@@ -204,18 +204,18 @@ uses https://github.com/anvai-labs/pgdatalake/pull/373[reader subscriptions].
 Require a balanced wait ledger and independent evidence of fallback.
 An observed notification alone cannot establish a fill. A successful
 aggregate alone cannot establish waiter registration. Gate C still needs
-multiple simultaneous PGWire waiters, per-task attribution and progress
-under pressure.
+per-task attribution, bounded progress under pressure and authenticated
+multi-tenant trials.
 
-The link:../../../integrations/anvai-reader/qualification/native-sql/src/scan_proof.rs[local capture]
-admits two live attempts with two openings each. A third start can fail at
-the journal before the reader sees it. For a larger trial, vary the attempt
-limit independently of the stream and byte budgets. Keep the third-start
-rejection as a control and check that the next attempt can reuse a released
-slot. Distinct file probes and end-of-scan counters cannot establish how
-many followers waited on one reservation at the same instant. Require a
-live observation while the producer is held before claiming simultaneous
-waiters.
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#observe-three-simultaneous-waiters[simultaneous waiter control]
+raises only the local recording limit from two attempts to four. Keep the
+third-start rejection in the default host and prove rejection and slot
+recovery at the opt-in bound too. Sample three first subscriptions twice
+while the origin holds the producer. Require the same attempts to be
+pending in both collections, independent file validations and one
+transfer of the held bytes. Cross-check each terminal against its own
+native receipt and physical meter. A successful probe under a fixed
+budget leaves starvation, cache churn and producer loss under fan-out open.
 
 == Gate C controls and remaining proof
 
@@ -289,7 +289,7 @@ infer permission, freshness or a completed scan from a cache hit.
   multiple active statements per process. Process snapshots only support
   serial statements. A self-join needs one aggregate delta across siblings.
 * Extend local interruption controls to authenticated principals across tenants,
-  simultaneous waiters, constrained cache space and restart.
+  producer loss with several waiters, constrained cache space and restart.
   Require release of reservations and no partial fill served as complete.
 * Compare tails and fairness under a fixed host budget. Record pressure,
   cache occupancy and grant-check cost apart from decoded Arrow buffers.

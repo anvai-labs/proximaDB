@@ -10,29 +10,33 @@ from scan_proof import drained
 from test_evidence import native
 
 
+def samples(width=2):
+    starts, ends, receipts, meters = [], [], [], []
+    for i in range(1, width + 1):
+        uid = UUID(int=i)
+        owner = bytes(32)
+        start = json.dumps(dict(event="started", mode="select"))
+        starts.append((i, owner, uid.bytes, 0, start, 1))
+        ev = native()["evidence"][0]
+        ev.update(attempt_id=str(uid), sql=sha256(b"query").hexdigest(),
+                  scan_coverage=[dict(run=i, eof=drained(None, 49, 0))])
+        binding = dict(bound=0, declined=0, unreported=0)
+        ev["receipt"].update(operators={"scan": 1}, scans=1, hinted_scans=0,
+                             filter_bindings=binding, peak_reserved=i)
+        receipts.append(ev)
+        terminal = dict(event="converted", scans=1, rows=1, rows_read=3,
+                        peak_reserved=i, filter_bindings=binding, elapsed_us=1)
+        ends.append((2*width+1-i, owner, uid.bytes, 1, json.dumps(terminal), 2))
+        meters.append(dict(run=i, attempt_id=str(uid), ok=True, grants=137, resolutions=1,
+                           open_us=10, open_whole=13 if i == 1 else 0, open_ranges=2 if i == 1 else 15,
+                           whole=13 if i == 1 else 0, ranges=30 if i == 1 else 28,
+                           bad=0, range_4xx=0, hit=i-1, fill=1))
+    return [starts + ends[::-1], receipts, meters[::-1]]
+
+
 class OverlapTest(unittest.TestCase):
     def setUp(self):
-        starts, ends, receipts, meters = [], [], [], []
-        for i in (1, 2):
-            uid = UUID(int=i)
-            owner = bytes(32)
-            start = json.dumps(dict(event="started", mode="select"))
-            starts.append((i, owner, uid.bytes, 0, start, 1))
-            ev = native()["evidence"][0]
-            ev.update(attempt_id=str(uid), sql=sha256(b"query").hexdigest(),
-                      scan_coverage=[dict(run=i, eof=drained(None, 49, 0))])
-            binding = dict(bound=0, declined=0, unreported=0)
-            ev["receipt"].update(operators={"scan": 1}, scans=1, hinted_scans=0,
-                                 filter_bindings=binding, peak_reserved=i)
-            receipts.append(ev)
-            terminal = dict(event="converted", scans=1, rows=1, rows_read=3,
-                            peak_reserved=i, filter_bindings=binding, elapsed_us=1)
-            ends.append((5-i, owner, uid.bytes, 1, json.dumps(terminal), 2))
-            meters.append(dict(run=i, attempt_id=str(uid), ok=True, grants=137, resolutions=1,
-                               open_us=10, open_whole=13 if i == 1 else 0, open_ranges=2 if i == 1 else 15,
-                               whole=13 if i == 1 else 0, ranges=30 if i == 1 else 28,
-                               bad=0, range_4xx=0, hit=i-1, fill=1))
-        self.data = [starts + ends[::-1], receipts, meters[::-1]]
+        self.data = samples()
 
     def check(self, data):
         verify(*data, "query", 1, 3, 15)

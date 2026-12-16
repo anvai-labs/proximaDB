@@ -207,6 +207,11 @@ async fn serve(
         live: live.clone(),
         peer: paired.then(|| Arc::new(AtomicBool::new(true))),
     };
+    let observer = journal
+        .as_ref()
+        .and_then(Journal::coverage)
+        .filter(|c| c.wait_group)
+        .cloned();
     let host = Arc::new(Lab {
         inputs: if garage {
             garage_input::load(
@@ -263,6 +268,22 @@ async fn serve(
     tokio::task::spawn_blocking(move || {
         for line in io::stdin().lines() {
             match line.as_deref() {
+                Ok("observe") => {
+                    let Some(capture) = &observer else { break };
+                    // One bounded request on the private test controller.
+                    let start = std::time::Instant::now();
+                    let group = loop {
+                        let sample = capture.waiting_group();
+                        if sample.is_some() || start.elapsed() >= std::time::Duration::from_secs(5)
+                        {
+                            break sample;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    };
+                    println!("WAITERS {}", json!(group));
+                    let _ = io::stdout().flush();
+                    continue;
+                }
                 Ok("off") => live.store(false, Ordering::Release),
                 Ok("on") => live.store(true, Ordering::Release),
                 Ok("peer-off") => {
@@ -287,7 +308,8 @@ async fn serve(
 #[tokio::main(flavor = "multi_thread", worker_threads = 6)]
 async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let paired = args.first().is_some_and(|a| a == "--garage-pair");
+    let waiters = args.first().is_some_and(|a| a == "--garage-waiters");
+    let paired = waiters || args.first().is_some_and(|a| a == "--garage-pair");
     let (garage, args) = match args.split_first() {
         Some((mode, rest)) if mode == "--garage" || paired => (true, rest),
         _ => (false, args.as_slice()),
@@ -308,7 +330,9 @@ async fn main() -> Result<()> {
             let port = |value: &str| value.parse::<u16>().context("invalid port");
             let ports = [port(pg)?, port(rest)?, port(grpc)?, port(flight)?];
             let journal = attempts.map(Journal::open).transpose()?;
-            let journal = if coverage {
+            let journal = if waiters {
+                journal.map(Journal::with_waiters)
+            } else if coverage {
                 journal.map(Journal::with_coverage)
             } else {
                 journal
@@ -324,7 +348,7 @@ async fn main() -> Result<()> {
             .await
         }
         _ => bail!(
-            "expected --plan PINS or [--garage] [--attempts DB | --scan-coverage DB] PINS RECEIPTS PG REST GRPC FLIGHT (use --garage-pair with --scan-coverage for two subjects)"
+            "expected --plan PINS or [--garage] [--attempts DB | --scan-coverage DB] PINS RECEIPTS PG REST GRPC FLIGHT (use --garage-pair or --garage-waiters with --scan-coverage for two subjects)"
         ),
     }
 }

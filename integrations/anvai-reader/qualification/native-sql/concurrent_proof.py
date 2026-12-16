@@ -28,10 +28,11 @@ def check_grants(samples, rows):
             "grant checks do not cover identical full scans")
 
 
-def check_pair(journal, receipts, meters, sql, scale, rows, metadata, *, offset, owners):
-    # Both starts must commit before either terminal. Never infer overlap
-    # from two client processes or require their completions in launch order.
-    require(len(journal) == 4 and len(receipts) == len(meters) == 2, "incomplete pair")
+def check_overlapping(journal, receipts, meters, sql, scale, rows, metadata, *, offset, owners, width=2):
+    # All starts must commit before any terminal. Never infer overlap
+    # from client processes or require their completions in launch order.
+    require(width in (2, 4) and len(journal) == 2*width and len(receipts) == len(meters) == width,
+            "incomplete overlap")
     principal = journal[0][1]
     require(type(principal) is bytes and len(principal) == 32, "invalid principal")
     pending = set()
@@ -40,7 +41,7 @@ def check_pair(journal, receipts, meters, sql, scale, rows, metadata, *, offset,
         n, owner, key, step, body, _ = row
         identifier = str(UUID(bytes=key))
         expected_owner = principal if owners is None else owners.get(identifier)
-        require(n == seq + offset and owner == expected_owner and step == int(seq > 2),
+        require(n == seq + offset and owner == expected_owner and step == int(seq > width),
                 "wrong owner or no overlap")
         if step == 0:
             require(identifier not in pending and json.loads(body) ==
@@ -51,7 +52,7 @@ def check_pair(journal, receipts, meters, sql, scale, rows, metadata, *, offset,
             pending.remove(identifier)
             terminals[identifier] = json.loads(body)
 
-    runs = {offset // 2 + 1, offset // 2 + 2}
+    runs = set(range(offset // 2 + 1, offset // 2 + 1 + width))
     files, groups = {1: (13, 49), 10: (123, 490)}[scale]
     require(metadata == files + 2, "expected the fragmented snapshot")
     expected = drained(None, groups, 0)
@@ -79,7 +80,7 @@ def check_pair(journal, receipts, meters, sql, scale, rows, metadata, *, offset,
 
 
 def verify(journal, receipts, meters, sql, scale, rows, metadata):
-    files = check_pair(journal, receipts, meters, sql, scale, rows, metadata,
+    files = check_overlapping(journal, receipts, meters, sql, scale, rows, metadata,
                        offset=0, owners=None)
     # Both clients may miss concurrently. At least one must fetch the
     # manifests, and together they must do more than warm file probes.
@@ -118,7 +119,7 @@ def verify_principals(journal, receipts, meters, sql, scale, rows, metadata):
             and sorted(slots[1:3]) == [0, 1], "wrong grant slots")
     owners = {m["attempt_id"]: (primary, peer)[slot]
               for m, slot in zip(samples[1:3], slots[1:3], strict=True)}
-    files = check_pair(journal[2:6], receipts[1:3], samples[1:3], sql, scale, rows,
+    files = check_overlapping(journal[2:6], receipts[1:3], samples[1:3], sql, scale, rows,
                        metadata, offset=2, owners=owners)
     groups = {1: 49, 10: 490}[scale]
 

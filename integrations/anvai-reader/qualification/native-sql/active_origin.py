@@ -154,7 +154,7 @@ def handler(objects, gate):
 
 
 @contextmanager
-def origin(root, folder, scale):
+def origin(root, folder, scale, *, gate_type=RangeGate):
     # This is the same publisher used by garage_publish.py. Only the sink
     # changes. Never derive a local filesystem path from a request.
     import pyarrow.parquet as pq
@@ -182,7 +182,9 @@ def origin(root, folder, scale):
     layout = folder / f"layout-{scale}a"
     fixture = publish(Path(unquote(uri.path)), layout, "published-inventory",
                       f"scale-{scale}a", register)
-    gate = RangeGate(chunks)
+    gate = gate_type(chunks)
+    gate.file_sizes = {key: path.stat().st_size for key, (path, _, _) in objects.items()
+                       if key in chunks}
     with ThreadingHTTPServer(("127.0.0.1", 0), handler(objects, gate)) as server:
         endpoint = f"http://127.0.0.1:{server.server_port}"
         fixture.update(storage_endpoint=endpoint, data_validators=tags)

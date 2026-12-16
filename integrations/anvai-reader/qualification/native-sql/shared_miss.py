@@ -8,7 +8,7 @@ from pathlib import Path
 
 from active_origin import origin, publication_keys
 from attempts import events
-from concurrent_proof import check_pair, owner
+from concurrent_proof import check_overlapping, owner
 from evidence import csv_rows, lines, sha
 from garage_pg import GarageServer, freeze_fixture, independent
 from report import require
@@ -46,7 +46,7 @@ def verify(journal, receipts, meters, sql, scale, rows, files, *, shared=False):
                 and meter["open_whole"] == (0 if i else files)
                 and meter["fill"] == meter["hit"] == 1, "wrong subject or inventory")
         owners[meter["attempt_id"]] = owner(subject)
-    check_pair(journal, receipts, samples, sql, scale, rows, files+2, offset=0, owners=owners)
+    check_overlapping(journal, receipts, samples, sql, scale, rows, files+2, offset=0, owners=owners)
     if shared:
         require(waits[1]["recheck_hits"] > 0, "no follower reuse after waiting")
         # Each handle validates the file once before joining any reservation.
@@ -58,28 +58,40 @@ def verify(journal, receipts, meters, sql, scale, rows, files, *, shared=False):
 
 
 def check_requests(phases, held, chunk, scale, files, shared, gets):
-    check_pair_traffic(phases, held, chunk, scale, files, gets,
+    check_traffic(phases, held, chunk, scale, files, gets,
                        retry_phase=None if shared else "blocked")
 
 
-def check_pair_traffic(phases, held, chunk, scale, files, gets, *, retry_phase):
-    """While the first transfer is blocked, new requests belong to the follower."""
+def check_traffic(phases, held, chunk, scale, files, gets, *, retry_phase, followers=1):
+    """While the first transfer is blocked, new requests belong to the followers."""
     data, metadata = publication_keys(scale, files)
     first, blocked, after = phases
     path, start, stop = held
     require(path in data and 0 < chunk[0] <= start < stop <= chunk[1]
             and stop-start == 8192 and first and first[-1] == held, "wrong held column range")
-    for requests in (first, blocked):
-        require(Counter(p for p, _, _ in requests if p not in data) == Counter(metadata),
+    require(followers in (1, 3) and len(gets) == followers + 1, "wrong client count")
+    for requests, count in ((first, 1), (blocked, followers)):
+        require(Counter(p for p, _, _ in requests if p not in data)
+                == Counter({p: count for p in metadata})
+                and all(a == 0 and b > 0 for p, a, b in requests if p in metadata),
                 "missing independent metadata reads")
-    require(len(first) == len(metadata) + 3 and len(blocked) > len(metadata)
-            and all(p in metadata and a == 0 and b > 0
-                    for phase in (first, blocked) for p, a, b in phase[:len(metadata)]),
-            "unexpected metadata order")
+    require(len(first) == len(metadata) + 3
+            and all(p in metadata for p, _, _ in first[:len(metadata)]),
+            "unexpected producer metadata order")
+    probe = (path, 0, 2048)
+    if followers == 1:
+        require(len(blocked) > len(metadata) and blocked[len(metadata)] == probe
+                and all(p in metadata for p, _, _ in blocked[:len(metadata)]),
+                "missing initial follower probe")
+    else:
+        # Metadata requests can interleave. Only the independent prefix
+        # probes can reach data before all three subscribers are observed.
+        require(retry_phase is None
+                and [r for r in blocked if r[0] in data] == [probe] * followers,
+                "unexpected traffic before release")
     trailer, footer = first[-3:-1]
     require(trailer[0] == footer[0] == path and trailer[2] - trailer[1] == 8
             and stop <= footer[1] < footer[2] == trailer[1], "missing cold footer")
-    require(blocked[len(metadata)] == (path, 0, 2048), "missing initial follower probe")
     # A widened or split read can fetch the same bytes under different keys.
     require(retry_phase in (None, "blocked", "after"), "invalid retry phase")
     for name, phase in zip(("first", "blocked", "after"), phases, strict=True):
@@ -87,7 +99,7 @@ def check_pair_traffic(phases, held, chunk, scale, files, gets, *, retry_phase):
         overlaps = [r for r in phase if r[0] == path and r[1] < stop and start < r[2]]
         require(overlaps == expected, "unexpected transfer of held bytes")
     require(all(p in data for p, _, _ in after) and len(first) <= gets[0]
-            and len(blocked) <= gets[1] and sum(map(len, phases)) == sum(gets),
+            and len(blocked) <= sum(gets[1:]) and sum(map(len, phases)) == sum(gets),
             "unattributed origin traffic")
 
 

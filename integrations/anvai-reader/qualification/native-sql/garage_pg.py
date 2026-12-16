@@ -119,7 +119,11 @@ class GarageServer(Server):
         paired=False,
         *,
         coalesce=False,
+        wait_group=False,
     ):
+        require(not wait_group or (paired and scan_coverage and coalesce),
+                "waiter trial requires paired grants, scan coverage and shared ranges")
+        self.wait_group = wait_group
         self.paired = paired
         self.scan_coverage = scan_coverage
         super().__init__(fixture, output, binary, scale, stock)
@@ -152,7 +156,8 @@ class GarageServer(Server):
     def command(self):
         binary, *args = super().command()
         flags = ["--scan-coverage", self.path / "attempts.db"] if self.scan_coverage else []
-        return [binary, "--garage-pair" if self.paired else "--garage", *flags, *args]
+        mode = "--garage-pair" if self.paired else "--garage"
+        return [binary, "--garage-waiters" if self.wait_group else mode, *flags, *args]
 
     def register(self):
         uri = self.location

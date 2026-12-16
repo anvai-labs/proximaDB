@@ -94,6 +94,11 @@ impl Journal {
         self
     }
 
+    pub(super) fn with_waiters(mut self) -> Self {
+        self.1 = Some(Arc::new(super::scan_proof::Capture::for_waiters()));
+        self
+    }
+
     pub(super) fn coverage(&self) -> Option<&Arc<super::scan_proof::Capture>> {
         self.1.as_ref()
     }

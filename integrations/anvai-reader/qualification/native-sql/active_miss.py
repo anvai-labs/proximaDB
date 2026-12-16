@@ -22,7 +22,7 @@ from pg_schema import connection
 from report import check_sql, require
 from runner import fresh, port_environment, psql, write_json
 from scan_proof import check_conversion, drained
-from shared_miss import check_pair_traffic, take_waits, trace
+from shared_miss import check_traffic, take_waits, trace
 
 
 def check_requests(phases, held, meters, scale, files, chunk):
@@ -49,7 +49,7 @@ def check_overlap(phases, held, meters, scale, files, chunk, timing):
     first, blocked, after, warm = phases
     require(timing in ("probe", "retry"), "unknown interruption boundary")
     gets = [m["whole"] + m["ranges"] for m in meters]
-    check_pair_traffic(phases[:3], held, chunk, scale, files, gets[:2],
+    check_traffic(phases[:3], held, chunk, scale, files, gets[:2],
                        retry_phase="after" if timing == "probe" else "blocked")
     # The origin holds the retry too. Neither client can advance beyond
     # that column until the producer reports cancellation.

@@ -348,3 +348,20 @@ fn abandoned_handoff_and_cancelled_callback_release_only_volatile_state() {
 
 #[cfg(unix)]
 mod crash;
+
+#[test]
+fn waiter_capture_rejects_fifth_start_and_recycles_a_retired_attempt() {
+    let dir = tempdir().unwrap();
+    let db = Journal::open(&dir.path().join("audit"))
+        .unwrap()
+        .with_waiters();
+    for n in 1..=4 {
+        db.persist(OWNER, Uuid::from_u128(n), START).unwrap();
+    }
+    let fifth = Uuid::from_u128(5);
+    assert!(db.persist(OWNER, fifth, START).is_err());
+    assert!(bodies(&db, fifth).is_empty());
+    db.persist(OWNER, Uuid::from_u128(3), DENIAL).unwrap();
+    db.persist(OWNER, fifth, START).unwrap();
+    assert!(db.coverage().unwrap().waiting_group().is_none());
+}

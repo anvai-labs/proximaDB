@@ -404,10 +404,12 @@ the workload ledger.
 ```
 
 The local host's `--scan-coverage DB` option requires exclusive use of a
-private journal. The host holds up to two attempts with two openings
-each, four shared stream permits, eight outstanding batches and a shared
-64 MiB retained Arrow limit. It refuses excess starts before committing
-them. A blocking worker can wait up to five seconds while all
+private journal. By default it records up to two simultaneous attempts
+with up to two openings each. The [waiter control](#observe-three-simultaneous-waiters)
+records up to four attempts with one opening each. Both modes share four
+stream permits, eight outstanding batches and a 64 MiB retained Arrow
+limit. The journal rolls back excess starts before commit.
+A blocking worker can wait up to five seconds while all
 stream permits are in use. This is a snapshot check. Another worker
 may take the last permit before the reader opens. The reader enforces
 capacity atomically and can refuse that open without retry. Each attempt releases its
@@ -595,14 +597,15 @@ host for each scale. Run SF1 first and stop on any failed check.
     "$binary" "$STOCK19" "$sf" "$trial/principals-$sf" --paired
 ```
 
-Only `--garage-pair --scan-coverage DB` enrolls a second subject. On this
-disposable loopback host the two startup names are trust assertions in
-the same default tenant. Never use this mode as an authentication check.
+Both `--garage-pair` and `--garage-waiters` enroll a second subject and
+require `--scan-coverage DB`. On this disposable loopback host the two
+startup names are trust assertions in the same default tenant. Neither
+mode establishes authentication.
 The reader shares immutable inputs and cache handles. Each binding checks
 its own live grant at bind, scan and each reader callback. A private slot
 in each meter identifies the bound source. Join it to the journal by
 attempt UUID and verify both event owners against the corresponding v1
-scope digest. Either subject can start or finish first.
+scope digest. In the paired trial either subject can start or finish first.
 
 Prime the fragmented layout with one full aggregate from `postgres`.
 Require cold manifest and data reads. Next run that aggregate concurrently
@@ -800,3 +803,60 @@ request meter instead of inferring one from the other.
 `elapsed_us` sums retired wait intervals. Concurrent intervals overlap and
 short waits can round to zero. Keep this private diagnostic separate from
 query latency, grant accounting and physical GET charges.
+
+## Observe three simultaneous waiters
+
+Use the [active range setup](#interrupt-an-active-range-miss). Run the
+[paired control](#compare-two-cold-range-readers) separately. Give every
+trial a fresh output directory.
+
+```bash
+for sf in 1 10; do
+    PYTHONPATH="$tools" "$py" "$qualification/wait_group.py" \
+        "$run/tpcds" "$run/group-$sf" "$binary" "$STOCK19" "$sf"
+done
+```
+
+The private `--garage-waiters` host requires scan coverage, an attempt
+journal, two local grant slots, both caches and coalescing. It admits four
+recorded attempts instead of the usual two. The shared admission budget
+stays at four streams, eight batches and 64 MiB. Each client opens one
+scan. The host tests verify rollback of a fifth start and
+admit a fresh start after one attempt retires. Other modes keep the
+two-attempt control.
+
+1. Start one `reader_peer` query. Pause its first footer response after
+   the trailer. Launch three `postgres` clients and hold the responses to
+   their three independent prefix probes. Complete the footer. Hold half
+   of the producer's first 8 KiB ticket column response, then finish the
+   three probes. This stages the metadata work outside the reservation
+   interval. It does not measure uncoordinated client arrivals.
+2. Send `observe` to the host over its private stdin. Under a stable
+   set of active attempts, read all three follower meters twice. Each
+   must report exactly one cumulative join and one pending subscription
+   on both passes. The join count cannot decrease. A retired subscriber
+   would need a second join to be pending again. The three intervals
+   therefore overlap between passes.
+3. Release as soon as the host reports the three run and attempt IDs.
+   The controller releases on failure too. The five-second observation
+   limit leaves the reader's 250 ms deadline unchanged. A late sample
+   fails this test. Keep the origin trace even on a failed contrast.
+4. Require three independent metadata reads per object and three prefix
+   probes while the footer is held. Allow only the producer column
+   request until release. Reject any further transfer overlapping the
+   held bytes. At each registered file length, count exactly four
+   initial checks across the clients. Each is a final eight-byte trailer
+   or a conditional 2 KiB prefix. At least one must fetch the trailer.
+   Require every admitted wait to retire by notification and hit on
+   recheck. This stricter control fails on timeout or independent fallback.
+5. Reconcile the four overlapping journal starts, live IDs, grant checks,
+   physical meters, native receipts, EOF and CSV results against Parquet.
+   Use `shared/waiting.json`, `shared/file_sizes.json`,
+   `shared/requests.json` and `verified.json`
+   with the per-attempt records. Never infer simultaneous admission from
+   the completed scans alone.
+
+The first column is the only contested interval at observation in this
+fixture. The reader meter does not export object keys. This test does
+not measure general scheduler fairness, a billing rate or isolation
+between authenticated tenants.

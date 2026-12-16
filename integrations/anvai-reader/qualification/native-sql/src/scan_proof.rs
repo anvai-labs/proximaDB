@@ -3,7 +3,8 @@ use anyhow::{Result, ensure};
 use proximadb::datafusion::native_tiles::ScanExecution;
 use proximadb::query::execution::native_published::NativeAttemptEvent;
 use proximadb_anvai_reader::{
-    AnvaiReaderScan, ScanCompletion, reader::published_reader::ReaderAdmission,
+    AnvaiReaderScan, ScanCompletion,
+    reader::{RangeWaitMeter, RangeWaitStats, published_reader::ReaderAdmission},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -16,17 +17,21 @@ use uuid::Uuid;
 
 const ATTEMPTS: usize = 2;
 const OPENINGS: usize = 2;
+// The larger diagnostic changes only the journal capacity.
 const STREAMS: usize = ATTEMPTS * OPENINGS;
+const GROUP: usize = 4;
 
 #[derive(Default)]
 struct Attempt {
     converted: bool,
+    observer: Option<RangeWaitMeter>,
     scans: BTreeMap<usize, (Option<u64>, ScanCompletion)>,
 }
 
 pub(super) struct Capture {
     active: Mutex<BTreeMap<Uuid, Attempt>>,
     admission: ReaderAdmission,
+    pub(super) wait_group: bool,
 }
 
 impl fmt::Debug for Capture {
@@ -39,8 +44,66 @@ impl Capture {
     pub(super) fn new() -> Self {
         Self {
             active: Mutex::new(BTreeMap::new()),
+            wait_group: false,
             admission: ReaderAdmission::new(STREAMS, STREAMS * 2, 64 << 20),
         }
+    }
+
+    pub(super) fn for_waiters() -> Self {
+        Self {
+            wait_group: true,
+            ..Self::new()
+        }
+    }
+
+    pub(super) fn observe(&self, id: Uuid, meter: RangeWaitMeter) -> Result<(), String> {
+        let mut active = self.active.lock().map_err(|_| "scan capture poisoned")?;
+        let attempt = active
+            .get_mut(&id)
+            .filter(|a| {
+                self.wait_group
+                    && !a.converted
+                    && a.observer.is_none()
+                    && a.scans.len() == 1
+                    && a.scans.contains_key(&1)
+            })
+            .ok_or("expected one active metered scan")?;
+        attempt.observer = Some(meter);
+        Ok(())
+    }
+
+    // Hold the attempt map fixed. No reader or storage locks span snapshots.
+    // Each opening must still be in its first subscription on the second
+    // pass. A dropped and replaced waiter would have joined at least twice.
+    pub(super) fn waiting_group(&self) -> Option<Vec<(u64, Uuid)>> {
+        let active = self.active.lock().ok()?;
+        if !self.wait_group || active.len() != GROUP {
+            return None;
+        }
+        let mut followers = Vec::new();
+        for (id, attempt) in active.iter() {
+            if attempt.converted || attempt.scans.len() != 1 {
+                return None;
+            }
+            let run = attempt.scans.get(&1)?.0?;
+            let meter = attempt.observer.as_ref()?;
+            if run != 1 {
+                followers.push((run, *id, meter));
+            }
+        }
+        followers.sort_unstable_by_key(|x| x.0);
+        if !followers.iter().map(|x| x.0).eq(2..=GROUP as u64) {
+            return None;
+        }
+        if !simultaneous(|index| followers[index].2.stats()) {
+            return None;
+        }
+        Some(
+            followers
+                .into_iter()
+                .map(|(run, id, _)| (run, id))
+                .collect(),
+        )
     }
 
     // Only fresh inserts reach this point. Replaying a durable event
@@ -58,7 +121,8 @@ impl Capture {
         match event {
             NativeAttemptEvent::Started { .. } => {
                 ensure!(
-                    slot.len() < ATTEMPTS && !slot.contains_key(&id),
+                    slot.len() < (if self.wait_group { GROUP } else { ATTEMPTS })
+                        && !slot.contains_key(&id),
                     "scan attempt limit"
                 );
                 tx.commit()?;
@@ -158,6 +222,15 @@ impl Capture {
     }
 }
 
+fn simultaneous(mut sample: impl FnMut(usize) -> RangeWaitStats) -> bool {
+    (0..2).all(|_| {
+        (0..GROUP - 1).all(|index| {
+            let w = sample(index);
+            w.joined == 1 && w.pending == 1 && w.expired == 0 && w.limited == 0
+        })
+    })
+}
+
 fn observation(handle: &ScanCompletion) -> Value {
     let Some(done) = handle.get() else {
         return Value::Null;
@@ -195,4 +268,34 @@ fn handoff_waits_for_delayed_release_and_bounds_a_stuck_worker() {
     .unwrap();
     assert_eq!(checks, 3);
     assert!(wait_idle(Duration::ZERO, || true).is_err());
+}
+
+#[test]
+fn single_pass_or_replacement_wait_is_insufficient() {
+    let mut pending = RangeWaitStats::default();
+    pending.joined = 1;
+    pending.pending = 1;
+    let mut seen = Vec::new();
+    assert!(simultaneous(|i| {
+        seen.push(i);
+        pending
+    }));
+    assert_eq!(seen, [0, 1, 2, 0, 1, 2]);
+    for changing in 0..3 {
+        for replaced in [false, true] {
+            let mut passes = 0;
+            assert!(!simultaneous(|i| {
+                let mut sample = pending;
+                if i == changing {
+                    passes += 1;
+                    if passes == 2 {
+                        sample.notified = 1;
+                        sample.joined += u64::from(replaced);
+                        sample.pending = u64::from(replaced);
+                    }
+                }
+                sample
+            }));
+        }
+    }
 }
