@@ -3,6 +3,7 @@ import argparse
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 from active_origin import origin, publication_keys
@@ -49,14 +50,31 @@ def check_requests(phases, held, chunk, scale, files, shared, gets):
     require(trailer[0] == footer[0] == path and trailer[2] - trailer[1] == 8
             and stop <= footer[1] < footer[2] == trailer[1], "missing cold footer")
     require(blocked[len(metadata)] == (path, 0, 2048), "missing initial follower probe")
-    require(first.count(held) == 1 and blocked.count(held) == int(not shared)
-            and held not in after, "unexpected held range count")
+    # A widened or split read can fetch the same bytes under different keys.
+    for phase, expected in zip(phases, ([held], [] if shared else [held], []), strict=True):
+        overlaps = [r for r in phase if r[0] == path and r[1] < stop and start < r[2]]
+        require(overlaps == expected, "unexpected transfer of held bytes")
     require(all(p in data for p, _, _ in after) and len(first) <= gets[0]
             and len(blocked) <= gets[1] and sum(map(len, phases)) == sum(gets),
             "unattributed origin traffic")
 
 
-def overlap(host, gate, stock, sql, want):
+@contextmanager
+def trace(arm, gate):
+    phases = []
+    verified = False
+    try:
+        yield phases
+        verified = True
+    finally:
+        chunk = gate.chunks[gate.held[0]] if gate.held else None
+        write_json(arm / "requests.json", dict(
+            verified=verified, phases=phases, held=gate.held, chunk=chunk,
+            unassigned=[] if verified else gate.take_requests(), expired=gate.expired.is_set(),
+        ))
+
+
+def overlap(host, gate, stock, sql, want, phases):
     def query(subject):
         status, data, _, _ = psql(stock, host.port, sql, 1800, user=subject)
         require(status == 0, "client failed")
@@ -68,19 +86,19 @@ def overlap(host, gate, stock, sql, want):
         peer = pool.submit(query, SUBJECTS[0])
         try:
             require(gate.partial.wait(30), "missing cold range")
-            first = gate.take_requests()
+            phases.append(gate.take_requests())
             other = pool.submit(query, SUBJECTS[1])
             require(gate.probed.wait(10), "no independent file validation")
             # Same observation window in both arms. Scheduling or bounded
             # fallback can miss it. Never infer an internal wait from timing.
             time.sleep(0.1)
-            blocked = gate.take_requests()
+            phases.append(gate.take_requests())
         finally:
             gate.release.set()
         peer.result()
         other.result()
     require(not gate.expired.is_set(), "origin timed out")
-    return [first, blocked, gate.take_requests()]
+    phases.append(gate.take_requests())
 
 
 def run(root, output, binary, stock, scale):
@@ -98,12 +116,12 @@ def run(root, output, binary, stock, scale):
             host = GarageServer(root, arm, binary, scale, stock, output, digest,
                                 fixture["layouts"][0], True, True, scan_coverage=True,
                                 paired=True, coalesce=shared)
-            phases = overlap(host, gate, stock, sql, want)
-            chunk = gate.chunks[gate.held[0]]
-            write_json(arm / "requests.json", dict(phases=phases, held=gate.held, chunk=chunk))
-            gets = verify(events(arm / "attempts.db"), lines(host.receipts), lines(host.meters),
-                          sql, scale, fixture["rows"], fixture["files"])
-            check_requests(phases, gate.held, chunk, scale, fixture["files"], shared, gets)
+            with trace(arm, gate) as phases:
+                overlap(host, gate, stock, sql, want, phases)
+                chunk = gate.chunks[gate.held[0]]
+                gets = verify(events(arm / "attempts.db"), lines(host.receipts), lines(host.meters),
+                              sql, scale, fixture["rows"], fixture["files"])
+                check_requests(phases, gate.held, chunk, scale, fixture["files"], shared, gets)
             results[label] = dict(gets=gets, held=gate.held,
                                   held_gets=sum(phase.count(gate.held) for phase in phases))
         require(results["probe"]["held"] == results["shared"]["held"]

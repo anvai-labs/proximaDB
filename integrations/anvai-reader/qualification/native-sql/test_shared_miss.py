@@ -51,3 +51,45 @@ class RequestsTest(unittest.TestCase):
         for gets in ([6, 4], [8, 3], [5, 6]):
             with self.assertRaises(ValueError):
                 self.check(self.phases, True, gets)
+
+    def test_held_bytes_cannot_be_fetched_again_under_different_boundaries(self):
+        path, start, stop = self.held
+        for additional in (
+            [(path, start, stop + 1)],
+            [(path, start - 1, start + 1)],
+            [(path, start, start + 4), (path, start + 4, stop)],
+            [(path, stop - 1, stop)],
+            [(path, 0, 19008)],
+        ):
+            for phase in (1, 2):
+                for shared in (False, True):
+                    phases = deepcopy(self.phases)
+                    if not shared:
+                        phases[1].append(self.held)
+                    phases[phase].extend(additional)
+                    with self.subTest(extra=additional, phase=phase, shared=shared):
+                        with self.assertRaises(ValueError):
+                            self.check(phases, shared, [7, len(phases[1]) + len(phases[2]) - 1])
+
+    def test_timeout_keeps_partial_trace_without_certifying_the_arm(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from active_origin import RangeGate
+        from shared_miss import trace
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder)
+            gate = RangeGate({self.held[0]: (3000, 12000)})
+            gate.arm_pair()
+            with self.assertRaises(TimeoutError):
+                with trace(path, gate) as phases:
+                    gate.claim(*self.held)
+                    phases.append(gate.take_requests())
+                    gate.claim(*self.probe)
+                    raise TimeoutError
+            saved = json.loads((path / "requests.json").read_bytes())
+            self.assertIs(saved["verified"], False)
+            self.assertEqual(saved["phases"], [[list(self.held)]])
+            self.assertEqual(saved["unassigned"], [list(self.probe)])

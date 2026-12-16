@@ -692,7 +692,8 @@ Omit the field to restore the ordinary reader on the next host start.
    metadata requests and the conditional 2 KiB prefix for that file. Leave
    the first transfer open for another 100 ms in both arms, then finish it.
 3. Require a second GET of the held range during that interval in the probe
-   arm and only one GET overall in the sharing arm. A scheduling delay or
+   arm and only one GET overall in the sharing arm. Reject overlapping
+   transfers even when widened or split. A scheduling delay or
    a bounded fallback that defeats this contrast fails the experiment.
    Keep the trace for diagnosis. Do not discard an unsuccessful trial.
 4. Check both CSV answers against the independent Parquet aggregate.
@@ -702,7 +703,9 @@ Omit the field to restore the ordinary reader on the next host start.
 `verified.json` lists GETs in launch order. Each arm's private
 `requests.json` separates the first client's requests, the follower's
 requests while the first is blocked, and traffic after release. Keep all
-raw artifacts local. The paired total must reconcile to the origin.
+raw artifacts local. On failure inspect the incomplete phases, unassigned
+requests and expiry flag. Only the final `verified.json` certifies both arms.
+The paired total must reconcile to the origin.
 Requests after release can interleave, so use the meters for per-opening
 totals. The observed GET contrast cannot distinguish an internal waiter
 from a later cache hit. It establishes neither a latency percentile nor a
