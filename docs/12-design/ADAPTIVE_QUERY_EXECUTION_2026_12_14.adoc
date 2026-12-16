@@ -981,14 +981,30 @@ link:../../integrations/anvai-reader/README.md#sharing-reader-capacity-and-obser
 
 Make direct authority checks and metadata reuse available before planning
 the recorded read. At the
-https://github.com/anvai-labs/pgdatalake/blob/fd70b9dd05efaa903395e43455f14fe4164757b3/src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs#L456-L544[current pin],
+https://github.com/anvai-labs/pgdatalake/blob/abbc2f6eeeb262151d12ed08aded9ada6e81d2b3/src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs#L456-L544[current pin],
 `plan_recorded` precedes `set_recorded_cache`. Enlarging the Parquet
 cache cannot remove those planning calls. The separate
-https://github.com/anvai-labs/pgdatalake/blob/fd70b9dd05efaa903395e43455f14fe4164757b3/specs/lakehouse/modules/23a-published-inventory.md[inventory owner]
+https://github.com/anvai-labs/pgdatalake/blob/abbc2f6eeeb262151d12ed08aded9ada6e81d2b3/specs/lakehouse/modules/23a-published-inventory.md[inventory owner]
 retains unpruned tasks. Every new assignment still checks the current
 grant, resolves the pointer, verifies the list witness and validates each
 child. A cache hit reduces decoding work. Reducing the number of child
 requests requires a publication change under this validation contract.
+
+2026-12-16. Keep verified path reuse inside the shared AnvaiLakeIO
+reader. The embedded core owns manifest decoding, bounded retention
+of ordered paths with their proofs, and revalidation. When reuse is enabled,
+ProximaDB passes an inventory owner into each eligible S3 scan.
+ProximaDB owns the SQL projection,
+the exact residual filter, the live grant and per-attempt accounting.
+It must never retain a parallel path index or pass a cached authorization
+decision to a later scan. On an inventory hit the reader still checks the
+list digest and reopens each child under the new handle. If the paths
+cannot fit the inventory budget, the normal uncached scan remains valid.
+
+Take the qualification reader revision from the adapter's explicit Cargo
+dependency. Verify both locked builds against it and keep the reviewed
+SQL digests independent. The server workspace stays independent of
+this optional dependency.
 
 A manifest-list digest identifies the inventory. A data key can still
 be replaced before its first range request. For mutable S3 keys, require
@@ -1016,7 +1032,7 @@ link:../../integrations/anvai-reader/README.md#binding-an-s3-publication-to-the-
 
 link:../../integrations/anvai-reader/qualification/native-sql/README.md#garage-qualification[Compare both effects]
 on the same files and keep the range budget independent. The
-https://github.com/anvai-labs/pgdatalake/blob/fd70b9dd05efaa903395e43455f14fe4164757b3/src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs[reader owner]
+https://github.com/anvai-labs/pgdatalake/blob/abbc2f6eeeb262151d12ed08aded9ada6e81d2b3/src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs[reader owner]
 can promote a disk hit while retaining cold coverage.
 link:adr/ADR-085-persistent-pax-warm-tier.adoc[PAX's persistent tier]
 has its own integrity and restart contract. Measure both before sharing

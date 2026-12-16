@@ -65,7 +65,11 @@ do not bound the RSS of the generator, allocator or test client.
 
 Start at the ProximaDB root. Set `STOCK19` to the PostgreSQL installation
 prefix. Set `PGDATALAKE` to a clean pgdatalake checkout at the reader
-revision used for these SQL inputs.
+revision used for these SQL inputs. The qualification tools read that
+revision from the adapter Cargo manifest. Both lockfiles must resolve it
+with the embedded feature set. The separate SQL digest lock still guards
+the contents of every statement. Use the corresponding source checkout
+when replaying an older run.
 
 ```bash
 set -eu -o pipefail
@@ -74,7 +78,8 @@ repo=$PWD
 qualification=$repo/integrations/anvai-reader/qualification/native-sql
 run=$repo/target/native-qualification
 mkdir -p "$run"
-test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = fd70b9dd05efaa903395e43455f14fe4164757b3
+reader=$(PYTHONPATH="$repo/scripts/bench" python3.12 -c 'import sql_corpus; print(sql_corpus.READER)')
+test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = "$reader"
 "$STOCK19/bin/postgres" --version
 python3.12 -m venv "$run/venv"
 py=$run/venv/bin/python
@@ -458,7 +463,7 @@ publication. They are separate from the inventory, range and Arrow budgets.
 Larger deployments must budget their own publications and concurrency.
 
 Start from the shell used above after preparing both DS scales. Use the
-[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/fd70b9dd05efaa903395e43455f14fe4164757b3/scripts/perf/published_inventory)
+[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/abbc2f6eeeb262151d12ed08aded9ada6e81d2b3/scripts/perf/published_inventory)
 at the locked revision. It requires Docker and a bridge outside
 `192.168.1.0/24`. Use a private directory and keep the credentials, raw
 host logs and server inputs local. Run inside a subshell so the disposable
