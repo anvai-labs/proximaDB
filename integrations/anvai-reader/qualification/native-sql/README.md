@@ -404,11 +404,12 @@ the workload ledger.
 ```
 
 The local host's `--scan-coverage DB` option requires exclusive use of a
-private journal. By default it records up to two simultaneous attempts.
-The [waiter control](#observe-three-simultaneous-waiters) records up to
-four. Both allow two openings per attempt and share four stream permits,
-eight outstanding batches and a 64 MiB retained Arrow limit. It refuses excess starts before committing
-them. A blocking worker can wait up to five seconds while all
+private journal. By default it records up to two simultaneous attempts
+with up to two openings each. The [waiter control](#observe-three-simultaneous-waiters)
+records up to four attempts with one opening each. Both modes share four
+stream permits, eight outstanding batches and a 64 MiB retained Arrow
+limit. The journal rolls back excess starts before commit.
+A blocking worker can wait up to five seconds while all
 stream permits are in use. This is a snapshot check. Another worker
 may take the last permit before the reader opens. The reader enforces
 capacity atomically and can refuse that open without retry. Each attempt releases its
@@ -598,13 +599,13 @@ host for each scale. Run SF1 first and stop on any failed check.
 
 Both `--garage-pair` and `--garage-waiters` enroll a second subject and
 require `--scan-coverage DB`. On this disposable loopback host the two
-startup names are trust assertions in
-the same default tenant. Never use this mode as an authentication check.
+startup names are trust assertions in the same default tenant. Neither
+mode establishes authentication.
 The reader shares immutable inputs and cache handles. Each binding checks
 its own live grant at bind, scan and each reader callback. A private slot
 in each meter identifies the bound source. Join it to the journal by
 attempt UUID and verify both event owners against the corresponding v1
-scope digest. Either subject can start or finish first.
+scope digest. In the paired trial either subject can start or finish first.
 
 Prime the fragmented layout with one full aggregate from `postgres`.
 Require cold manifest and data reads. Next run that aggregate concurrently
@@ -846,7 +847,7 @@ two-attempt control.
    held bytes. At each registered file length, count exactly four
    initial checks across the clients. Each is a final eight-byte trailer
    or a conditional 2 KiB prefix. At least one must fetch the trailer.
-   Require every admitted wait across each scan to retire by notification and hit on
+   Require every admitted wait to retire by notification and hit on
    recheck. This stricter control fails on timeout or independent fallback.
 5. Reconcile the four overlapping journal starts, live IDs, grant checks,
    physical meters, native receipts, EOF and CSV results against Parquet.
