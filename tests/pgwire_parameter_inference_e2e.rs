@@ -727,6 +727,19 @@ fn postgresql_cases() -> Vec<(&'static str, Vec<i32>)> {
             "INSERT INTO probe_types VALUES ($1, $2, $3, $4, $5, $6, $7)",
             vec![INT4, INT8, FLOAT8, BOOL, TEXT, TIMESTAMP, UUID_OID],
         ),
+        // An integer literal types a parameter by its width (make_const:
+        // int4, int8, numeric); a negative one by its negated value.
+        ("SELECT $1 + 2147483647", vec![INT4]),
+        ("SELECT $1 + 2147483648", vec![INT8]),
+        ("SELECT $1 + 99999999999999999999", vec![NUMERIC]),
+        ("SELECT $1 = -2147483648", vec![INT4]),
+        ("SELECT $1 = -2147483649", vec![INT8]),
+        // A minus written against the parameter: the literal before it types it.
+        ("SELECT id FROM probe_types WHERE big > 0-$1", vec![INT4]),
+        (
+            "DELETE FROM probe_types WHERE big > 0-$1 AND id = $2",
+            vec![INT4, INT4],
+        ),
     ]
 }
 
