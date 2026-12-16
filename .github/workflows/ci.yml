@@ -622,6 +622,8 @@ jobs:
             # same client stack), and this job re-proves restart recovery
             # UNCONDITIONALLY at develop->qa.
             object_store_restart_changes:
+              - 'tests/object_store_library_contracts.rs'
+              - 'src/graph/cold_payload_store.rs'
               - 'src/storage/persistence/**'
               # The relational spill on object storage (TD-SEAM-3).
               - 'src/services/spill_placement.rs'
@@ -2987,10 +2989,9 @@ jobs:
   object-store-restart-recovery:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    # TD-CI-8: the server integration target and root lib-test both build with
-    # Azure, but the lib-test compiles the root again with cfg(test). Separate
-    # them onto fresh runners. Each runner also reports independent compile,
-    # fixture setup, and test execution steps.
+    # Build the server restart and public library contracts as focused
+    # integration targets. Each runner reports independent compilation,
+    # emulator setup, and execution steps.
     strategy:
       fail-fast: false
       matrix:

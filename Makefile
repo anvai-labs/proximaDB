@@ -598,7 +598,7 @@ integration-full: build-release
 
 # Cloud object-store emulator tier validation (TD-168/TD-173): Azurite/LocalStack/fake-gcs
 # via Docker. The exact path the qa-gate CI job runs (single source of truth).
-# Requires docker + aws/az CLIs + curl.
+# Requires Docker, cargo-nextest, the AWS and Azure CLIs, and curl.
 cloud-emulator-test:
 	@echo "☁️  Validating object-store Cool tier against Azure/S3/GCS emulators..."
 	@bash scripts/run_cloud_emulator_tests.sh

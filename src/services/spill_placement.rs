@@ -250,11 +250,13 @@ fn is_marker_temp(name: &str) -> bool {
 /// (retrying cannot fix it) and names what the server needs.
 fn fs_error(context: &str, error: FilesystemError) -> anyhow::Error {
     match error {
-        FilesystemError::PermissionDenied(_) | FilesystemError::Auth(_) => Refused(format!(
-            "{context}: {error}; the server's credentials need GET, HEAD, PUT and LIST on the \
+        FilesystemError::PermissionDenied(_) | FilesystemError::Auth(_) => {
+            SpillPlacementRefused(format!(
+                "{context}: {error}; the server's credentials need GET, HEAD, PUT and LIST on the \
              spill prefix, and GET on `{OWNER_MARKER}` at each ancestor prefix below the bucket"
-        ))
-        .into(),
+            ))
+            .into()
+        }
         other => anyhow!("{context}: {other}"),
     }
 }
@@ -278,9 +280,9 @@ fn parse_owner(path: &str, bytes: &[u8]) -> Result<Option<OwnerMarker>> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    serde_json::from_slice(bytes)
-        .map(Some)
-        .map_err(|e| Refused(format!("spill owner marker {path} is unreadable: {e}")).into())
+    serde_json::from_slice(bytes).map(Some).map_err(|e| {
+        SpillPlacementRefused(format!("spill owner marker {path} is unreadable: {e}")).into()
+    })
 }
 
 /// Write the owner marker: create-only for a fresh prefix (two servers racing
@@ -620,20 +622,21 @@ pub struct DurableWitness {
     pub timestamp: u64,
 }
 
-/// A decisive refusal: retrying cannot change it.
+/// A permanent spill-placement refusal. The caller can distinguish it
+/// from a transient storage error that may succeed on retry.
 #[derive(Debug)]
-struct Refused(String);
+pub struct SpillPlacementRefused(String);
 
-impl std::fmt::Display for Refused {
+impl std::fmt::Display for SpillPlacementRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for Refused {}
+impl std::error::Error for SpillPlacementRefused {}
 
 fn refuse<T>(message: String) -> Result<T> {
-    Err(Refused(message).into())
+    Err(SpillPlacementRefused(message).into())
 }
 
 fn read_placement(dir: &Path) -> Result<Option<PlacementMarker>> {
@@ -691,7 +694,7 @@ pub async fn resolve_spill_target(
     wal_truncated: bool,
 ) -> Result<SpillTarget> {
     let url = configured_spill_url()?;
-    let settings = Settings {
+    let settings = SpillPlacementSettings {
         url: url.as_deref(),
         spill_on: crate::services::record_spill::configured_flush_threshold().is_some(),
         adopt: std::env::var(SPILL_ADOPT_ENV).is_ok_and(|v| {
@@ -704,23 +707,42 @@ pub async fn resolve_spill_target(
     resolve_spill_target_for(dir, factory, wal_truncated, settings).await
 }
 
-/// What boot asked for.
+/// Server spill placement settings, supplied independently of process environment.
 #[derive(Clone, Copy, Default)]
-struct Settings<'a> {
-    /// Canonical [`SPILL_URL_ENV`]; `None` is local.
-    url: Option<&'a str>,
-    /// Whether the spill is on.
-    spill_on: bool,
-    /// [`SPILL_ADOPT_ENV`]: a placement change may adopt the segments already
-    /// at the new placement (the operator moved them there).
-    adopt: bool,
+pub struct SpillPlacementSettings<'a> {
+    /// The object-store URL. `None` selects the local data directory.
+    pub url: Option<&'a str>,
+    /// Whether spilling is enabled.
+    pub spill_on: bool,
+    /// A placement change can adopt segments already at the new placement.
+    pub adopt: bool,
+}
+
+/// Resolve and record placement using explicit server settings.
+pub async fn resolve_spill_target_with_settings(
+    dir: &Path,
+    factory: &FilesystemFactory,
+    wal_truncated: bool,
+    settings: SpillPlacementSettings<'_>,
+) -> Result<SpillTarget> {
+    let url = settings.url.map(canonical_spill_url).transpose()?;
+    resolve_spill_target_for(
+        dir,
+        factory,
+        wal_truncated,
+        SpillPlacementSettings {
+            url: url.as_deref(),
+            ..settings
+        },
+    )
+    .await
 }
 
 async fn resolve_spill_target_for(
     dir: &Path,
     factory: &FilesystemFactory,
     wal_truncated: bool,
-    settings: Settings<'_>,
+    settings: SpillPlacementSettings<'_>,
 ) -> Result<SpillTarget> {
     let local_root = dir.join("record-spill");
     let recorded = read_placement(dir)?;
@@ -773,7 +795,9 @@ async fn resolve_spill_target_for(
     loop {
         match step.place(&mut state).await {
             Ok(()) => break,
-            Err(error) if error.is::<Refused>() || attempt == CLAIM_ATTEMPTS => return Err(error),
+            Err(error) if error.is::<SpillPlacementRefused>() || attempt == CLAIM_ATTEMPTS => {
+                return Err(error);
+            }
             Err(error) => {
                 tracing::warn!(
                     target = %target.location(),
@@ -1116,7 +1140,7 @@ mod tests {
         wal_truncated: bool,
         url: Option<&str>,
     ) -> Result<SpillTarget> {
-        let settings = Settings {
+        let settings = SpillPlacementSettings {
             url,
             spill_on: true,
             adopt: false,
@@ -1132,7 +1156,7 @@ mod tests {
     ) -> String {
         match resolve(dir, factory, wal_truncated, url).await {
             Err(error) => {
-                assert!(error.is::<Refused>(), "decisive: {error:#}");
+                assert!(error.is::<SpillPlacementRefused>(), "decisive: {error:#}");
                 format!("{error:#}")
             }
             Ok(_) => panic!("expected a refusal"),
@@ -1270,7 +1294,7 @@ mod tests {
         let (_data, bucket, dir, url, factory) = fixture().await;
         resolve(&dir, &factory, false, None).await.expect("local");
         segment(&dir.join("record-spill"), "spill-0.parquet");
-        let adopting = Settings {
+        let adopting = SpillPlacementSettings {
             url: Some(&url),
             spill_on: true,
             adopt: true,
@@ -1328,7 +1352,7 @@ mod tests {
             .await
             .expect("to an empty prefix, WAL intact");
         segment(&bucket.path().join("other"), "spill-5.parquet");
-        let back = Settings {
+        let back = SpillPlacementSettings {
             url: Some(&url),
             spill_on: true,
             adopt: true,
@@ -1506,7 +1530,7 @@ mod tests {
     #[tokio::test]
     async fn with_the_spill_off_nothing_is_claimed_or_recorded() {
         let (_data, bucket, dir, url, factory) = fixture().await;
-        let off = |url| Settings {
+        let off = |url| SpillPlacementSettings {
             url,
             spill_on: false,
             adopt: false,
@@ -1535,57 +1559,6 @@ mod tests {
             .err()
             .expect("location unknown");
         assert!(format!("{err:#}").contains("is missing"), "{err:#}");
-    }
-
-    /// The claim against a real object store (run by the `--restart` scope of
-    /// `scripts/run_cloud_emulator_tests.sh`, Azurite).
-    #[tokio::test]
-    #[ignore = "requires an object-store emulator (PROXIMADB_OBJECT_STORE_URL)"]
-    async fn placement_is_claimed_and_fenced_on_object_store() {
-        let base = std::env::var("PROXIMADB_OBJECT_STORE_URL")
-            .expect("set PROXIMADB_OBJECT_STORE_URL to an emulator prefix");
-        let run = uuid::Uuid::new_v4().simple().to_string();
-        let url = canonical_spill_url(&format!("{base}/spill-placement/{run}")).expect("url");
-        let factory = factory().await;
-        let data = tempfile::tempdir().expect("tempdir");
-        let dir = data.path().join("pgwire");
-        let target = resolve(&dir, &factory, false, Some(&url))
-            .await
-            .expect("claim");
-        assert!(
-            !target.has_state().await.expect("scan"),
-            "the owner marker is not state"
-        );
-        resolve(&dir, &factory, true, Some(&url))
-            .await
-            .expect("again");
-        assert_eq!(state(&dir).epoch, 2);
-        let SpillTarget::Object { filesystem, .. } = &target else {
-            panic!("expected an object target");
-        };
-        filesystem
-            .write(
-                &format!("{url}/t/c/spill-1.parquet"),
-                b"x",
-                Some(FileOptions {
-                    create_dirs: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .expect("segment");
-        assert!(target.has_state().await.expect("scan"));
-        let other = tempfile::tempdir().expect("tempdir");
-        let err = refusal(&other.path().join("pgwire"), &factory, false, Some(&url)).await;
-        assert!(err.contains("belongs to another data directory"), "{err}");
-        let err = refusal(
-            &other.path().join("pgwire"),
-            &factory,
-            false,
-            Some(&format!("{url}/t")),
-        )
-        .await;
-        assert!(err.contains("must not nest"), "{err}");
     }
 
     #[test]

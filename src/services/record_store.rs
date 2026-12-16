@@ -7117,17 +7117,6 @@ mod tests {
         spill_segments_round_trip_at(format!("file://{}/bucket/spill", root.display())).await;
     }
 
-    /// The same against a real object store (run by the `--restart` scope of
-    /// `scripts/run_cloud_emulator_tests.sh`, Azurite).
-    #[tokio::test]
-    #[ignore = "requires an object-store emulator (PROXIMADB_OBJECT_STORE_URL)"]
-    async fn spill_segments_round_trip_on_object_store() {
-        let base = std::env::var("PROXIMADB_OBJECT_STORE_URL")
-            .expect("set PROXIMADB_OBJECT_STORE_URL to an emulator prefix");
-        let run = uuid::Uuid::new_v4().simple().to_string();
-        spill_segments_round_trip_at(format!("{base}/spill-round-trip/{run}")).await;
-    }
-
     /// The UNTENANTED partition spills too, and persists its deletes.
     ///
     /// `tenant_key` and the replay path are both `unwrap_or_default()`, so `""`

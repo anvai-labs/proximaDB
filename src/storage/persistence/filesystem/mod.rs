@@ -2383,28 +2383,6 @@ pub async fn check_missing_object_contract(fs: &dyn FileSystem, key: &str) -> Re
     }
 }
 
-/// Object-store backends against an emulator (run by the `--restart` scope of
-/// `scripts/run_cloud_emulator_tests.sh`, which exports
-/// `PROXIMADB_OBJECT_STORE_URL`).
-#[cfg(test)]
-mod object_store_contract_tests {
-    use super::*;
-
-    #[tokio::test]
-    #[ignore = "requires an object-store emulator (PROXIMADB_OBJECT_STORE_URL)"]
-    async fn a_missing_object_is_not_found_on_object_store() {
-        let base = std::env::var("PROXIMADB_OBJECT_STORE_URL")
-            .expect("set PROXIMADB_OBJECT_STORE_URL to an emulator prefix");
-        let run = uuid::Uuid::new_v4().simple().to_string();
-        let key = format!("{base}/missing-object/{run}/never-written.json");
-        let factory = FilesystemFactory::create_default().await.expect("factory");
-        let fs = factory.get_filesystem(&key).expect("backend for the key");
-        if let Err(violation) = check_missing_object_contract(fs.as_ref(), &key).await {
-            panic!("{violation}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod access_tier_publish_tests {
     //! TD-TIER-1 SC5 (review S2): the factory's move to the final key — the

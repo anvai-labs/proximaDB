@@ -512,57 +512,6 @@ mod tests {
         }
     }
 
-    /// TD-CACHE-7: full warm-manifest ROUND-TRIP through the FilesystemFactory
-    /// against a real object-store backend — the boundary that kept regressing
-    /// with ZERO coverage. Emit → write (create_dirs) → read → deserialize.
-    /// Gated on a cloud endpoint; run via the cloud-emulator tier or locally:
-    ///   PROXIMADB_AZURE_EMULATOR=1 AZURITE_BLOB_STORAGE_URL=http://127.0.0.1:11000 \
-    ///   AZURE_STORAGE_ACCOUNT=devstoreaccount1 \
-    ///   PROXIMADB_WARM_TEST_BASE=azure://benchbucket/warmtest \
-    ///   cargo test -p proximadb --features azure warm_manifest_round_trips -- --ignored --nocapture
-    #[tokio::test]
-    #[ignore = "requires a cloud object-store endpoint (PROXIMADB_WARM_TEST_BASE + Azurite/MinIO/creds)"]
-    async fn warm_manifest_round_trips_on_object_store() {
-        // Accept the dedicated var, or slot into the shared cloud-emulator
-        // env (the runner exports PROXIMADB_OBJECT_STORE_URL for the whole tier).
-        let base = std::env::var("PROXIMADB_WARM_TEST_BASE")
-            .or_else(|_| {
-                std::env::var("PROXIMADB_OBJECT_STORE_URL").map(|b| format!("{b}/warm-manifest-rt"))
-            })
-            .expect("set PROXIMADB_WARM_TEST_BASE or PROXIMADB_OBJECT_STORE_URL");
-        let factory =
-            std::sync::Arc::new(FilesystemFactory::create_default().await.expect("factory"));
-        let url = manifest_url(&base, "tenant-a").expect("url");
-        let manifest = WarmManifest {
-            version: WARM_MANIFEST_VERSION,
-            created_unix: 1_700_000_000,
-            entries: vec![WarmKey {
-                k: 0,
-                p: "seg1.pax".to_string(),
-                o: 128,
-                l: 4096,
-            }],
-        };
-        let bytes = serde_json::to_vec(&manifest).unwrap();
-        let options = proximadb_storage_filesystem_types::FileOptions {
-            overwrite: true,
-            create_dirs: true,
-            ..Default::default()
-        };
-        factory
-            .write(&url, &bytes, Some(options))
-            .await
-            .unwrap_or_else(|e| panic!("write {url} failed (container-strip regression?): {e}"));
-        let read = factory
-            .read(&url)
-            .await
-            .unwrap_or_else(|e| panic!("read {url} failed: {e}"));
-        let got: WarmManifest = serde_json::from_slice(&read).expect("round-trip deserialize");
-        assert_eq!(got.entries.len(), 1);
-        assert_eq!(got.entries[0].p, "seg1.pax");
-        assert_eq!(got.entries[0].l, 4096);
-    }
-
     /// TD-CACHE-1 S4: notice parsers — Azure fires only on lifecycle-ending
     /// event types; GCP on the TRUE flag; malformed input never fires.
     #[test]
