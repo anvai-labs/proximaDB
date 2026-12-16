@@ -764,8 +764,6 @@ pub enum SqlValueLiteral {
     Boolean(bool),
     /// Integer literal
     Integer(i64),
-    /// Width-checked integer from an explicit SQL predicate cast.
-    IntegerCast(i64),
     /// Float literal
     Float(f64),
     /// Exact numeric token, kept until a predicate's column type is known.
@@ -791,6 +789,15 @@ pub enum SqlValueLiteral {
         /// Arguments passed to the function.
         args: Vec<SqlValueLiteral>,
     },
+}
+
+impl SqlValueLiteral {
+    fn is_numeric(&self) -> bool {
+        matches!(
+            self,
+            Self::Integer(_) | Self::Float(_) | Self::NumericText(_)
+        )
+    }
 }
 
 /// WHERE clause for UPDATE/DELETE
@@ -9907,9 +9914,7 @@ impl DmlService {
         match column.data_type {
             ProximaType::Int8 | ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64 => {
                 let canonical = match value {
-                    SqlValueLiteral::Integer(value) | SqlValueLiteral::IntegerCast(value) => {
-                        Some(*value)
-                    }
+                    SqlValueLiteral::Integer(value) => Some(*value),
                     // Extended Bind represents integer parameters as text.
                     SqlValueLiteral::String(text) => text
                         .parse::<i64>()
@@ -9921,12 +9926,7 @@ impl DmlService {
             }
             ProximaType::Float32 | ProximaType::Float64 | ProximaType::Decimal { .. } => false,
             ProximaType::Boolean => matches!(value, SqlValueLiteral::Boolean(_)),
-            _ => {
-                !matches!(
-                    value,
-                    SqlValueLiteral::IntegerCast(_) | SqlValueLiteral::NumericText(_)
-                ) && !Self::literal_is_null(value)
-            }
+            _ => !value.is_numeric() && !Self::literal_is_null(value),
         }
     }
 
@@ -9979,19 +9979,18 @@ impl DmlService {
         table_schema: &CatalogTableSchema,
     ) -> Result<RelationalPredicateTree> {
         let literal_text = |column: &str, literal: &SqlValueLiteral| -> Result<String> {
-            if matches!(
-                literal,
-                SqlValueLiteral::IntegerCast(_) | SqlValueLiteral::NumericText(_)
-            ) && !matches!(
-                Self::resolve_select_column(table_schema, column)?.data_type,
-                ProximaType::Int8
-                    | ProximaType::Int16
-                    | ProximaType::Int32
-                    | ProximaType::Int64
-                    | ProximaType::Float32
-                    | ProximaType::Float64
-                    | ProximaType::Decimal { .. }
-            ) {
+            if literal.is_numeric()
+                && !matches!(
+                    Self::resolve_select_column(table_schema, column)?.data_type,
+                    ProximaType::Int8
+                        | ProximaType::Int16
+                        | ProximaType::Int32
+                        | ProximaType::Int64
+                        | ProximaType::Float32
+                        | ProximaType::Float64
+                        | ProximaType::Decimal { .. }
+                )
+            {
                 return Err(anyhow!(
                     "numeric predicate operand does not match column '{column}'"
                 ));
@@ -10228,7 +10227,7 @@ impl DmlService {
     fn literal_to_string(&self, val: &SqlValueLiteral) -> Result<String> {
         match val {
             SqlValueLiteral::String(s) | SqlValueLiteral::NumericText(s) => Ok(s.clone()),
-            SqlValueLiteral::Integer(i) | SqlValueLiteral::IntegerCast(i) => Ok(i.to_string()),
+            SqlValueLiteral::Integer(i) => Ok(i.to_string()),
             SqlValueLiteral::Float(f) => Ok(f.to_string()),
             SqlValueLiteral::Boolean(b) => Ok(b.to_string()),
             SqlValueLiteral::Null => Err(anyhow!("Cannot convert NULL to string")),
@@ -10495,9 +10494,7 @@ impl DmlService {
         match val {
             SqlValueLiteral::Null => Ok(ProximaValue::Null),
             SqlValueLiteral::Boolean(value) => Ok(ProximaValue::Boolean(*value)),
-            SqlValueLiteral::Integer(value) | SqlValueLiteral::IntegerCast(value) => {
-                Ok(ProximaValue::Int64(*value))
-            }
+            SqlValueLiteral::Integer(value) => Ok(ProximaValue::Int64(*value)),
             SqlValueLiteral::Float(value) => Ok(ProximaValue::Float64(*value)),
             SqlValueLiteral::NumericText(value) => Ok(ProximaValue::Decimal(value.clone())),
             SqlValueLiteral::String(value) => Ok(ProximaValue::String(value.clone())),

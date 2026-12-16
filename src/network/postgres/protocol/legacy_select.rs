@@ -306,7 +306,7 @@ impl LegacySelect {
                 Expr::Cast { .. } if ExactPredicateCast::from_expr(expr).is_none() => {
                     ControlFlow::Break("this CAST in WHERE")
                 }
-                Expr::Cast { .. } => {
+                Expr::Cast { .. } | Expr::TypedString(_) => {
                     requires_where_ast = true;
                     ControlFlow::Continue(())
                 }

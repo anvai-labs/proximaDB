@@ -260,7 +260,7 @@ pub(crate) enum ExactPredicateCast {
 
 impl ExactPredicateCast {
     pub(crate) fn from_expr(expression: &SqlExpr) -> Option<Self> {
-        use sqlparser::ast::{CastKind, DataType, ExactNumberInfo};
+        use sqlparser::ast::CastKind;
 
         let SqlExpr::Cast {
             kind: CastKind::Cast | CastKind::DoubleColon,
@@ -271,6 +271,12 @@ impl ExactPredicateCast {
         else {
             return None;
         };
+        Self::from_type(data_type)
+    }
+
+    fn from_type(data_type: &sqlparser::ast::DataType) -> Option<Self> {
+        use sqlparser::ast::{DataType, ExactNumberInfo};
+
         match data_type {
             DataType::Numeric(ExactNumberInfo::None) | DataType::Decimal(ExactNumberInfo::None) => {
                 Some(Self::Numeric)
@@ -1866,46 +1872,71 @@ impl SqlFrontendParser {
             }
         }
 
-        let (lexical, is_integral_token) = match operand {
+        let (lexical, cast) = match operand {
             SqlExpr::Value(value) => match &value.value {
-                Value::Number(number, _) => (number.clone(), true),
+                Value::Number(number, _) => (number.clone(), None),
                 _ => return self.convert_expr_to_dml_literal(expression),
             },
             SqlExpr::Cast { expr, .. } => {
                 let target = ExactPredicateCast::from_expr(operand)
                     .ok_or_else(|| anyhow!("unsupported cast in WHERE predicate"))?;
                 let lexical = match self.convert_predicate_literal(expr)? {
-                    SqlValueLiteral::Integer(number) | SqlValueLiteral::IntegerCast(number) => {
-                        number.to_string()
-                    }
+                    SqlValueLiteral::Integer(number) => number.to_string(),
                     SqlValueLiteral::NumericText(text) | SqlValueLiteral::String(text) => text,
                     _ => return Err(anyhow!("unsupported numeric predicate operand")),
                 };
-                let text = lexical.trim();
-                let integer = match target {
-                    ExactPredicateCast::SmallInt => {
-                        Some((i64::from(text.parse::<i16>()?), i64::from(i16::MIN)))
-                    }
-                    ExactPredicateCast::Integer => {
-                        Some((i64::from(text.parse::<i32>()?), i64::from(i32::MIN)))
-                    }
-                    ExactPredicateCast::BigInt => Some((text.parse::<i64>()?, i64::MIN)),
-                    ExactPredicateCast::Numeric if DecimalRef::parse(text).is_some() => None,
-                    ExactPredicateCast::Numeric => {
-                        return Err(anyhow!("invalid NUMERIC predicate operand"));
-                    }
-                };
-                match integer {
-                    Some((integer, min)) => {
-                        if contains_negation && integer == min {
-                            return Err(anyhow!("integer predicate negation out of range"));
-                        }
-                        (integer.to_string(), true)
-                    }
-                    None => (lexical, false),
+                (lexical, Some(target))
+            }
+            SqlExpr::TypedString(typed) => {
+                use sqlparser::ast::DataType;
+
+                if matches!(
+                    typed.data_type,
+                    DataType::Date
+                        | DataType::Time(..)
+                        | DataType::Timestamp(..)
+                        | DataType::Datetime(..)
+                ) {
+                    return self.convert_expr_to_dml_literal(expression);
                 }
+
+                let target = ExactPredicateCast::from_type(&typed.data_type)
+                    .ok_or_else(|| anyhow!("unsupported typed literal in WHERE predicate"))?;
+                let SqlValueLiteral::String(lexical) =
+                    self.convert_value_to_dml_literal(&typed.value.value)?
+                else {
+                    return Err(anyhow!("unsupported numeric predicate operand"));
+                };
+                (lexical, Some(target))
             }
             _ => return self.convert_expr_to_dml_literal(expression),
+        };
+        let (lexical, is_integral_token) = if let Some(target) = cast {
+            let text = lexical.trim();
+            let integer = match target {
+                ExactPredicateCast::SmallInt => {
+                    Some((i64::from(text.parse::<i16>()?), i64::from(i16::MIN)))
+                }
+                ExactPredicateCast::Integer => {
+                    Some((i64::from(text.parse::<i32>()?), i64::from(i32::MIN)))
+                }
+                ExactPredicateCast::BigInt => Some((text.parse::<i64>()?, i64::MIN)),
+                ExactPredicateCast::Numeric if DecimalRef::parse(text).is_some() => None,
+                ExactPredicateCast::Numeric => {
+                    return Err(anyhow!("invalid NUMERIC predicate operand"));
+                }
+            };
+            match integer {
+                Some((integer, min)) => {
+                    if contains_negation && integer == min {
+                        return Err(anyhow!("integer predicate negation out of range"));
+                    }
+                    (integer.to_string(), true)
+                }
+                None => (lexical, false),
+            }
+        } else {
+            (lexical, true)
         };
         let lexical = if negative {
             let lexical = lexical.trim();
@@ -1917,10 +1948,7 @@ impl SqlFrontendParser {
             lexical
         };
         if is_integral_token && let Ok(integer) = lexical.parse::<i64>() {
-            return Ok(match operand {
-                SqlExpr::Cast { .. } => SqlValueLiteral::IntegerCast(integer),
-                _ => SqlValueLiteral::Integer(integer),
-            });
+            return Ok(SqlValueLiteral::Integer(integer));
         }
         Ok(SqlValueLiteral::NumericText(lexical))
     }

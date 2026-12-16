@@ -260,6 +260,7 @@ async fn bigint_predicates_distinguish_adjacent_keys_e2e() {
         "id = 9007199254740992.0::numeric",
         "id = 9007199254740992::bigint",
         "id = 9007199254740992::int8",
+        "id = BIGINT '9007199254740992'",
         "id = -(-9007199254740992.0)",
         "id IN (9007199254740992)",
         "id < 9007199254740993",
@@ -382,8 +383,12 @@ async fn numeric_casts_do_not_reinterpret_text_primary_keys_e2e() {
 
     for sql in [
         "SELECT id FROM text_keys WHERE id = '01'::integer",
+        "SELECT id FROM text_keys WHERE id = +1",
+        "SELECT id FROM text_keys WHERE id = INTEGER '01'",
         "SELECT id FROM text_keys WHERE id IN ('01', '01'::numeric)",
         "DELETE FROM text_keys WHERE id = '01'::integer",
+        "DELETE FROM text_keys WHERE id = +1",
+        "DELETE FROM text_keys WHERE id = INTEGER '01'",
     ] {
         client.simple_query(sql).await.expect_err(sql);
     }
