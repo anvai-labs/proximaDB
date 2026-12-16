@@ -398,6 +398,33 @@ fn retained_column_keeps_the_readers_slot_and_release_allows_next_pull() {
 
 #[test]
 #[ignore = "run with the generated Iceberg fixture"]
+fn large_decode_target_respects_byte_admission_and_releases_permits() {
+    use pgdatalake_core::published_reader::{DecodeBatchRows, ReaderAdmission};
+    let owner = ReaderAdmission::new(1, 1, 1);
+    let (op, _) = source(
+        Arc::new(AtomicBool::new(true)),
+        Projection::Enrolled,
+        false,
+        false,
+        1,
+        None,
+    );
+    let completion = op.completion();
+    let op = op
+        .with_decode_batch_rows(DecodeBatchRows::new(131_072).unwrap())
+        .with_reader_admission(&owner);
+    let pipe = Pipeline::new(vec![Box::new(op)]);
+    let mut cursor = block_on(pipe.execute(stream::empty().boxed())).unwrap();
+    assert!(block_on(cursor.try_next()).is_err());
+    drop(cursor);
+    assert!(completion.get().is_none());
+    assert_eq!(owner.active_streams(), 0);
+    assert_eq!(owner.retained_batches(), 0);
+    assert_eq!(owner.retained_bytes(), 0);
+}
+
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
 fn competing_pipelines_release_stream_before_retained_slice() {
     let pool = pgdatalake_core::published_reader::ReaderAdmission::new(1, 1, 1 << 20);
     let pipeline = |done| {

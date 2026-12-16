@@ -141,6 +141,7 @@ pub struct AnvaiReaderScan {
     // None means no offer, Some(empty) means the complete offer was declined.
     pruning: Option<Vec<IntegerPredicate>>,
     caches: PublishedCaches,
+    decode_batch_rows: reader::published_reader::DecodeBatchRows,
     reader_admission: Option<ReaderAdmission>,
     completion: ScanCompletion,
     outstanding: usize,
@@ -195,6 +196,7 @@ impl AnvaiReaderScan {
             schema,
             pruning: None,
             caches: PublishedCaches::default(),
+            decode_batch_rows: Default::default(),
             reader_admission: None,
             completion: ScanCompletion(Arc::default()),
             outstanding,
@@ -204,6 +206,17 @@ impl AnvaiReaderScan {
                 evidence: DataEvidence::default(),
             })),
         }
+    }
+
+    /// Set the physical decode target for this admitted source. A server or
+    /// session can choose a different value for each newly bound scan.
+    #[must_use]
+    pub fn with_decode_batch_rows(
+        mut self,
+        rows: reader::published_reader::DecodeBatchRows,
+    ) -> Self {
+        self.decode_batch_rows = rows;
+        self
     }
 
     /// Share a process-local limit across recorded opens. Per-source limits
@@ -327,6 +340,7 @@ pub struct NativeRun {
     limits: RunReadLimits,
     pruning: Vec<IntegerPredicate>,
     caches: PublishedCaches,
+    decode_batch_rows: reader::published_reader::DecodeBatchRows,
     reader_admission: Option<ReaderAdmission>,
     requests: mpsc::Receiver<Reply>,
     reply: Option<Reply>,
@@ -373,7 +387,8 @@ impl NativeRun {
             || (catalog && (self.evidence.configured() || self.caches.inventory.is_some()));
         let mut options = self
             .limits()
-            .with_integer_pruning(std::mem::take(&mut self.pruning));
+            .with_integer_pruning(std::mem::take(&mut self.pruning))
+            .with_decode_batch_rows(self.decode_batch_rows);
         if let Some(owner) = &self.reader_admission {
             options = options.with_admission(owner);
         }
@@ -589,6 +604,7 @@ impl ExecutionOperator for AnvaiReaderScan {
             requests,
             reply: None,
             served: false,
+            decode_batch_rows: self.decode_batch_rows,
             reader_admission: self.reader_admission.clone(),
             terminal: Terminal::Incomplete,
             limits: RunReadLimits {

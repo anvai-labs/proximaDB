@@ -16,6 +16,7 @@ use proximadb::{
     datafusion::native_tiles::{BoundInput, Limits, NativeQuery, Receipt},
     query::execution::native_published::{BindingError, NativeAttemptLog, PublishedHost},
 };
+use proximadb_anvai_reader::reader::published_reader::DecodeBatchRows;
 use proximadb_catalog::CatalogTableSchema;
 use proximadb_runtime::OwnedPortIdentity;
 use serde::Deserialize;
@@ -161,6 +162,26 @@ struct Statement {
     suite: String,
     id: usize,
     sql: String,
+}
+
+fn parse_batch_rows(value: Option<&str>) -> Result<DecodeBatchRows> {
+    let Some(value) = value else {
+        return Ok(DecodeBatchRows::default());
+    };
+    let rows = value
+        .parse::<usize>()
+        .context("invalid PROXIMADB_ANVAI_BATCH_ROWS")?;
+    DecodeBatchRows::new(rows).context("PROXIMADB_ANVAI_BATCH_ROWS outside reader limits")
+}
+
+fn server_batch_rows() -> Result<DecodeBatchRows> {
+    let value = std::env::var_os("PROXIMADB_ANVAI_BATCH_ROWS");
+    parse_batch_rows(
+        value
+            .as_deref()
+            .map(|s| s.to_str().context("invalid PROXIMADB_ANVAI_BATCH_ROWS"))
+            .transpose()?,
+    )
 }
 
 // The physical explanations support investigation, never execution proof.
