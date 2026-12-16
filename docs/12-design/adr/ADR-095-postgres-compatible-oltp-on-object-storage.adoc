@@ -395,6 +395,9 @@ caller and a connection driving one statement at a time.
   on the same pod, including zero-row UPDATE and DELETE. Each guard holds one
   reference to the resource at its acquired generation. Coordinate the last
   holder's release with new acquisitions and renewal for that resource.
+  A process-owned worker can finish abandoned local cleanup independently of
+  lease renewal and unrelated resources. Once local ownership ends, a failed
+  or interrupted tombstone leaves durable expiry as the fallback.
   Publish a release only for the same durable generation, with the lease
   manifest's expected-parent check. A delayed guard from an older generation
   must leave newer ownership intact. Expiry or a fenced renewal ends the

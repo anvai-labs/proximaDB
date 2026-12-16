@@ -44,9 +44,9 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{OnceLock, RwLock as StdRwLock};
+use std::sync::{Arc, Weak};
+use std::sync::{Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -2566,6 +2566,7 @@ pub struct PartitionLeaseManager {
     /// Serialize claims, renewals, and releases on the same durable key.
     resource_operations: DashMap<String, Arc<Mutex<()>>>,
     dml_locks: RwLock<HashMap<DmlLockKey, DmlLockRegistration>>,
+    interrupted_dml_releases: StdMutex<Vec<InterruptedDmlRelease>>,
     /// Incarnation bumps already performed by this process. A new manager on
     /// restart starts empty and therefore performs a fresh durable CAS bump.
     writer_incarnations: DashMap<String, (u64, i64)>,
@@ -2606,6 +2607,7 @@ impl PartitionLeaseManager {
             held_resource_keys: DashMap::new(),
             resource_operations: DashMap::new(),
             dml_locks: RwLock::new(HashMap::new()),
+            interrupted_dml_releases: StdMutex::new(Vec::new()),
             writer_incarnations: DashMap::new(),
         }
     }
@@ -2904,6 +2906,7 @@ impl PartitionLeaseManager {
     }
 
     async fn renew_held_with_clock(&self, clock: impl Fn() -> i64) -> Result<usize> {
+        self.resume_interrupted_dml_releases();
         let now_ms = clock();
         let mut still_owned = 0;
         // TD-LEASE-2 (ADR-095 adoption): each authority call is bounded by
@@ -3336,11 +3339,197 @@ pub struct DmlLockService {
     shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
+struct DmlReleaseRequest {
+    key: ResourceKey,
+    scope: DmlLockKey,
+    holder: String,
+    generation: Option<u64>,
+    durable: bool,
+}
+
+struct InterruptedDmlRelease {
+    manager: Weak<PartitionLeaseManager>,
+    request: DmlReleaseRequest,
+}
+
+struct DmlReleaseTask {
+    manager: Arc<PartitionLeaseManager>,
+    request: Option<DmlReleaseRequest>,
+    retry_on_cancel: bool,
+}
+
+impl DmlReleaseTask {
+    async fn run(mut self, allow_durable: bool) {
+        let Some(request) = self.request.as_ref() else {
+            return;
+        };
+        let identity = PartitionLeaseManager::resource_key_identity(&request.key);
+        let _operation = self.manager.resource_operation(&identity).await;
+        let released = {
+            let mut locks = self.manager.dml_locks.write().await;
+            // From here the registry update is synchronous. Cancellation
+            // before this point leaves the request owned by Drop.
+            let request = self.request.as_mut().expect("release request");
+            let registration = locks.get_mut(&request.scope).filter(|registration| {
+                registration.lock.pod_id == request.holder && registration.identity == identity
+            });
+            let mut last = false;
+            if let Some(registration) = registration {
+                match request.generation {
+                    Some(generation)
+                        if generation == registration.generation && registration.guards > 0 =>
+                    {
+                        registration.guards -= 1;
+                        last = registration.guards == 0 && !registration.unguarded;
+                    }
+                    Some(_) => {}
+                    None => {
+                        registration.unguarded = false;
+                        last = registration.guards == 0;
+                    }
+                }
+            }
+            last.then(|| {
+                DmlLockService::remove_registration(&self.manager, &mut locks, &request.scope)
+            })
+            .flatten()
+        };
+        let request = self.request.take().expect("release request");
+        if request.durable
+            && allow_durable
+            && let Some(released) = released
+        {
+            let release = self.manager.store.release_generation(
+                &request.key,
+                &released.lock.pod_id,
+                Some(released.generation),
+                now_unix_ms(),
+            );
+            if tokio::time::timeout(Duration::from_secs(5), release)
+                .await
+                .is_err()
+            {
+                tracing::warn!(resource = %identity, "DML lease release timed out");
+            }
+        }
+    }
+}
+
+fn start_dml_cleanup_runtime() -> std::io::Result<tokio::runtime::Handle> {
+    let (ready, handle) = std::sync::mpsc::sync_channel(0);
+    // Use a fallible thread spawn. The server profile aborts on panic, so
+    // Tokio's multi-thread worker initializer cannot be used from Drop.
+    std::thread::Builder::new()
+        .name("proxima-lease-cleanup".to_owned())
+        .spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => {
+                    if ready.send(Ok(runtime.handle().clone())).is_ok() {
+                        runtime.block_on(std::future::pending::<()>());
+                    }
+                }
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                }
+            }
+        })?;
+    handle
+        .recv_timeout(Duration::from_secs(1))
+        .map_err(std::io::Error::other)?
+}
+
+fn dml_cleanup_runtime() -> Option<&'static tokio::runtime::Handle> {
+    static CLEANUP: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+    static INIT: StdMutex<()> = StdMutex::new(());
+    if let Some(runtime) = CLEANUP.get() {
+        return Some(runtime);
+    }
+    let _initializing = INIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(runtime) = CLEANUP.get() {
+        return Some(runtime);
+    }
+    match start_dml_cleanup_runtime() {
+        Ok(runtime) => {
+            let _ = CLEANUP.set(runtime);
+            CLEANUP.get()
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to start DML lease cleanup runtime");
+            None
+        }
+    }
+}
+
+fn fallback_dml_release(manager: Arc<PartitionLeaseManager>, request: DmlReleaseRequest) {
+    if let Some(runtime) = dml_cleanup_runtime() {
+        let release = DmlReleaseTask {
+            manager,
+            request: Some(request),
+            retry_on_cancel: false,
+        };
+        runtime.spawn(release.run(true));
+    } else {
+        manager.defer_interrupted_dml_release(request);
+    }
+}
+
+impl PartitionLeaseManager {
+    fn defer_interrupted_dml_release(self: &Arc<Self>, request: DmlReleaseRequest) {
+        self.interrupted_dml_releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(InterruptedDmlRelease {
+                manager: Arc::downgrade(self),
+                request,
+            });
+    }
+
+    fn resume_interrupted_dml_releases(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let interrupted = std::mem::take(
+            &mut *self
+                .interrupted_dml_releases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        // Runtime creation failures are rare. A surviving caller can recover
+        // that work by key without waiting for it on the renewal path.
+        for InterruptedDmlRelease { manager, request } in interrupted {
+            if let Some(manager) = manager.upgrade() {
+                let release = DmlReleaseTask {
+                    manager,
+                    request: Some(request),
+                    retry_on_cancel: true,
+                };
+                runtime.spawn(release.run(true));
+            }
+        }
+    }
+}
+
+impl Drop for DmlReleaseTask {
+    fn drop(&mut self) {
+        if self.retry_on_cancel
+            && let Some(request) = self.request.take()
+        {
+            fallback_dml_release(self.manager.clone(), request);
+        }
+    }
+}
+
 /// Guard returned for a successfully acquired DML lock.
 ///
 /// The guard owns the local lock registration. Call [`Self::release`] for an
 /// explicit async release. Cleanup uses the current runtime when available.
-/// Off-runtime drops fall back to the acquisition runtime.
+/// A process-owned fallback handles drops outside Tokio and cleanup tasks
+/// cancelled before they can release their reference.
 /// The last holder releases its exact generation,
 /// with expiry as the fallback if durable release fails.
 pub struct DmlLockGuard {
@@ -3350,7 +3539,6 @@ pub struct DmlLockGuard {
     scope: DmlLockScope,
     intent: LockIntent,
     lease_generation: u64,
-    release_runtime: Option<tokio::runtime::Handle>,
     released: bool,
 }
 
@@ -3372,54 +3560,55 @@ impl DmlLockGuard {
 
     /// Explicitly release the local in-memory lock registration.
     pub async fn release(mut self) {
-        if let Some(task) = self.spawn_release() {
-            let _ = task.await;
-        } else if !self.released {
-            self.released = true;
-            self.service
-                .release_registration(
-                    &self.tenant_id,
-                    self.namespace_id.as_deref(),
-                    &self.scope,
-                    Some(self.lease_generation),
-                    false,
-                )
-                .await;
+        let runtime = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| dml_cleanup_runtime().cloned());
+        let Some(request) = self.take_release(runtime.is_some()) else {
+            return;
+        };
+        let task = DmlReleaseTask {
+            manager: self.service.lease_manager.clone(),
+            request: Some(request),
+            retry_on_cancel: true,
+        };
+        if let Some(runtime) = runtime {
+            let _ = runtime.spawn(task.run(true)).await;
+        } else {
+            task.run(false).await;
         }
     }
 
-    fn spawn_release(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+    fn take_release(&mut self, durable: bool) -> Option<DmlReleaseRequest> {
         if self.released {
             return None;
         }
-        let runtime = tokio::runtime::Handle::try_current()
-            .ok()
-            .or_else(|| self.release_runtime.clone())?;
         self.released = true;
-
-        let service = self.service.clone();
-        let tenant_id = self.tenant_id.clone();
-        let namespace_id = self.namespace_id.clone();
-        let scope = self.scope.clone();
-        let generation = self.lease_generation;
-        // The task still owns the release if the explicit waiter is cancelled.
-        Some(runtime.spawn(async move {
-            service
-                .release_registration(
-                    &tenant_id,
-                    namespace_id.as_deref(),
-                    &scope,
-                    Some(generation),
-                    true,
-                )
-                .await;
-        }))
+        Some(self.service.release_request(
+            &self.tenant_id,
+            self.namespace_id.as_deref(),
+            &self.scope,
+            Some(self.lease_generation),
+            durable,
+        ))
     }
 }
 
 impl Drop for DmlLockGuard {
     fn drop(&mut self) {
-        let _ = self.spawn_release();
+        let Some(request) = self.take_release(true) else {
+            return;
+        };
+        let manager = self.service.lease_manager.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let task = DmlReleaseTask {
+                manager,
+                request: Some(request),
+                retry_on_cancel: true,
+            };
+            runtime.spawn(task.run(true));
+        } else {
+            fallback_dml_release(manager, request);
+        }
     }
 }
 
@@ -3756,7 +3945,6 @@ impl DmlLockService {
                 scope,
                 intent,
                 lease_generation: lease.generation,
-                release_runtime: tokio::runtime::Handle::try_current().ok(),
                 released: false,
             }),
             // Typed conflict errors (wrapped in anyhow) — mapped to
@@ -3800,6 +3988,23 @@ impl DmlLockService {
             .await;
     }
 
+    fn release_request(
+        &self,
+        tenant_id: &str,
+        namespace_id: Option<&str>,
+        scope: &DmlLockScope,
+        generation: Option<u64>,
+        durable: bool,
+    ) -> DmlReleaseRequest {
+        DmlReleaseRequest {
+            key: self.scope_to_resource_key(tenant_id, namespace_id, scope),
+            scope: Self::scoped_lock_key(tenant_id, namespace_id, scope),
+            holder: self.self_pod_id.clone(),
+            generation,
+            durable,
+        }
+    }
+
     async fn release_registration(
         &self,
         tenant_id: &str,
@@ -3808,46 +4013,14 @@ impl DmlLockService {
         generation: Option<u64>,
         durable: bool,
     ) {
-        let key = self.scope_to_resource_key(tenant_id, namespace_id, scope);
-        let identity = PartitionLeaseManager::resource_key_identity(&key);
-        let scope_key = Self::scoped_lock_key(tenant_id, namespace_id, scope);
-        let manager = &self.lease_manager;
-        let _operation = manager.resource_operation(&identity).await;
-        let released = {
-            let mut locks = self.lease_manager.dml_locks.write().await;
-            let Some(registration) = locks.get_mut(&scope_key) else {
-                return;
-            };
-            if registration.lock.pod_id != self.self_pod_id || registration.identity != identity {
-                return;
-            }
-            if let Some(generation) = generation {
-                if generation != registration.generation || registration.guards == 0 {
-                    return;
-                }
-                registration.guards -= 1;
-            } else {
-                registration.unguarded = false;
-            }
-            if registration.guards != 0 || registration.unguarded {
-                return;
-            }
-            Self::remove_registration(manager, &mut locks, &scope_key)
-        };
-        if durable && let Some(released) = released {
-            let release = manager.store.release_generation(
-                &key,
-                &released.lock.pod_id,
-                Some(released.generation),
-                now_unix_ms(),
-            );
-            if tokio::time::timeout(Duration::from_secs(5), release)
-                .await
-                .is_err()
-            {
-                tracing::warn!(resource = %identity, "DML lease release timed out");
-            }
+        let request = self.release_request(tenant_id, namespace_id, scope, generation, durable);
+        DmlReleaseTask {
+            manager: self.lease_manager.clone(),
+            request: Some(request),
+            retry_on_cancel: false,
         }
+        .run(durable)
+        .await;
     }
 
     /// Remove the local scope, returning its lease only when this was the
@@ -5621,6 +5794,140 @@ mod tests {
             assert_eq!(manager.renew_held(100).await?, 0);
             Ok(())
         })
+    }
+
+    #[tokio::test]
+    async fn a_surviving_runtime_resumes_cleanup_after_fallback_startup_fails() -> Result<()> {
+        let backing = shared_backing();
+        let manager = Arc::new(test_manager(&backing, "owner"));
+        let service = Arc::new(DmlLockService::new(manager.clone(), "owner"));
+        let scope = DmlLockScope::Table {
+            schema_name: "public".into(),
+            table_name: "users".into(),
+        };
+        let mut guard = service
+            .acquire_dml_lock_guard("tenant", None, scope, LockIntent::Write, 0)
+            .await?;
+        manager.defer_interrupted_dml_release(guard.take_release(true).expect("guard release"));
+        drop(guard);
+        manager.renew_held(100).await?;
+
+        let key = ResourceKey::table("tenant", "public", "users");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !manager
+                .store
+                .read_key(&key)
+                .await?
+                .context("lease")?
+                .1
+                .released
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert_eq!(manager.renew_held(200).await?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_dml_release_can_await_the_fallback_from_a_plain_thread() -> Result<()> {
+        let backing = shared_backing();
+        let manager = Arc::new(test_manager(&backing, "owner"));
+        let service = Arc::new(DmlLockService::new(manager.clone(), "owner"));
+        let scope = DmlLockScope::Table {
+            schema_name: "public".into(),
+            table_name: "users".into(),
+        };
+        let acquisition = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let guard = acquisition.block_on(service.acquire_dml_lock_guard(
+            "tenant",
+            None,
+            scope,
+            LockIntent::Write,
+            0,
+        ))?;
+        drop(acquisition);
+        futures::executor::block_on(guard.release());
+
+        let observer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        observer.block_on(async {
+            let key = ResourceKey::table("tenant", "public", "users");
+            assert!(
+                manager
+                    .store
+                    .read_key(&key)
+                    .await?
+                    .context("lease")?
+                    .1
+                    .released
+            );
+            assert!(manager.dml_locks.read().await.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn dml_guard_drops_survive_an_acquisition_runtime_shutdown() -> Result<()> {
+        for drop_before_shutdown in [false, true] {
+            let backing = shared_backing();
+            let manager = Arc::new(test_manager(&backing, "owner"));
+            let service = Arc::new(DmlLockService::new(manager.clone(), "owner"));
+            let scope = DmlLockScope::Table {
+                schema_name: "public".into(),
+                table_name: "users".into(),
+            };
+            let acquisition = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let guard = acquisition.block_on(service.acquire_dml_lock_guard(
+                "tenant",
+                None,
+                scope,
+                LockIntent::Write,
+                0,
+            ))?;
+            if drop_before_shutdown {
+                // Spawn the cleanup without ever polling it on this runtime.
+                let entered = acquisition.enter();
+                drop(guard);
+                drop(entered);
+                drop(acquisition);
+            } else {
+                drop(acquisition);
+                drop(guard);
+            }
+
+            let renewal = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            renewal.block_on(async {
+                let key = ResourceKey::table("tenant", "public", "users");
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !manager
+                        .store
+                        .read_key(&key)
+                        .await?
+                        .context("lease")?
+                        .1
+                        .released
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await??;
+                assert_eq!(manager.renew_held(100).await?, 0);
+                assert!(manager.dml_locks.read().await.is_empty());
+                Ok::<_, anyhow::Error>(())
+            })?;
+        }
+        Ok(())
     }
 
     #[tokio::test]
