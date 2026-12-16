@@ -202,6 +202,7 @@ async fn legacy_select_refuses_shapes_it_cannot_execute_e2e() {
         "SELECT id FROM menu_items FOR UPDATE",
         "SELECT id FROM menu_items TABLESAMPLE BERNOULLI (0)",
         "SELECT id FROM ONLY menu_items",
+        "SELECT count(*) FROM ONLY menu_items",
         r#"SELECT t."Score" FROM order_case t ORDER BY t.score"#,
     ] {
         let error = client
@@ -232,6 +233,13 @@ async fn legacy_select_refuses_shapes_it_cannot_execute_e2e() {
         .await
         .expect("point lookup after a refusal");
     assert_eq!(row.get::<_, i32>(0), 2);
+    for sql in [
+        "SELECT t.id FROM menu_items t WHERE t.ID = '02'",
+        "SELECT id FROM menu_items WHERE ID = '02'",
+    ] {
+        let row = client.query_one(sql, &[]).await.expect(sql);
+        assert_eq!(row.get::<_, i32>(0), 2);
+    }
 }
 
 /// Clients that send parameter OIDs at Parse (JDBC, Npgsql, psycopg 3,

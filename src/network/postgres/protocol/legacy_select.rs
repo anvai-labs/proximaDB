@@ -10,7 +10,10 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::PostgreSqlDialect;
 
-use crate::query::sql_frontend::admission::parse_admitted;
+use sqlparser::keywords::Keyword;
+use sqlparser::tokenizer::Token;
+
+use crate::query::sql_frontend::admission::{parse_admitted, tokenize_admitted};
 
 #[derive(Debug, thiserror::Error)]
 #[error("legacy single-table SELECT cannot serve {0}")]
@@ -99,6 +102,32 @@ fn parse_order_by(
 }
 
 impl LegacySelect {
+    /// Refuse the inheritance modifier before either reader can mistake it
+    /// for a relation. Strings, comments and quoted identifiers are distinct
+    /// tokens and never trigger the guard.
+    pub(super) fn has_only_source(sql: &str, screened_upper: &str) -> bool {
+        if !screened_upper.contains("ONLY") {
+            return false;
+        }
+        let Ok(tokens) = tokenize_admitted(sql) else {
+            return false;
+        };
+        let mut expects_table = false;
+        for token in tokens {
+            match token.token {
+                Token::Whitespace(_) => {}
+                Token::Word(word) if word.quote_style.is_none() => {
+                    if expects_table && word.keyword == Keyword::ONLY {
+                        return true;
+                    }
+                    expects_table = matches!(word.keyword, Keyword::FROM | Keyword::JOIN);
+                }
+                _ => expects_table = false,
+            }
+        }
+        false
+    }
+
     /// Find the named source without searching displayed SQL for FROM.
     pub(super) fn source_table(sql: &str) -> Option<Result<Option<String>, &'static str>> {
         let statements = parse_admitted(sql, &PostgreSqlDialect {}).ok()?;
@@ -503,6 +532,11 @@ mod tests {
             Some(Ok(Some("ONLY".to_string())))
         );
         assert!(LegacySelect::parse(quoted).is_ok());
+        assert!(LegacySelect::has_only_source(
+            "SELECT count(*) FROM /* hint */ ONLY t",
+            "SELECT COUNT(*) FROM           ONLY T"
+        ));
+        assert!(!LegacySelect::has_only_source(quoted, quoted));
     }
 
     #[test]

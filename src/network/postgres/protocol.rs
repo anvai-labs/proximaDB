@@ -4295,6 +4295,11 @@ impl PostgresProtocol {
         // limits like `(SELECT 1) UNION SELECT 2` and `(SELECT 1) LIMIT 1`).
         // TD-185a: WITH (CTE) statements are dispatched here too.
         if starts_as_select_or_with(&upper) {
+            if LegacySelect::has_only_source(query, &upper) {
+                return self
+                    .send_error("ERROR", "0A000", "FROM ONLY requires inheritance support")
+                    .await;
+            }
             // S5c new-pipeline interception. When the env flag is
             // set AND the SQL lowers cleanly against the in-memory
             // relational engine's catalog, route through
@@ -8476,6 +8481,11 @@ impl PostgresProtocol {
             return DescribedShape::Unknown;
         };
         let upper = screened.trim().to_uppercase();
+        if starts_as_select_or_with(&upper) && LegacySelect::has_only_source(query, &upper) {
+            return DescribedShape::Declined(
+                "0A000: FROM ONLY requires inheritance support".into(),
+            );
+        }
         if let Some((_, column)) = Self::single_value(query, &upper, from_show) {
             return DescribedShape::Fields(vec![(
                 FieldDescription::new(&column, PgType::Text),
@@ -9778,6 +9788,11 @@ impl PostgresProtocol {
             return Ok(PortalFastPathOutcome::Declined);
         };
         let upper = screened.trim().to_uppercase();
+        if starts_as_select_or_with(&upper) && LegacySelect::has_only_source(query, &upper) {
+            self.send_error("ERROR", "0A000", "FROM ONLY requires inheritance support")
+                .await?;
+            return Ok(PortalFastPathOutcome::Handled);
+        }
         // A one-value query drivers send (`SELECT version()`,
         // `current_schema()`, `pg_settings`, …) is the dispatcher's to answer,
         // before any executor. The pipeline takes FROM-less SELECTs now, so

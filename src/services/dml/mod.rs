@@ -2230,16 +2230,14 @@ impl DmlService {
 
         let (access_path, records, predicate_count) = match where_clause {
             Some(where_clause) => {
-                let mut where_clause = where_clause.clone();
-                Self::resolve_select_where_columns(&table_schema, &mut where_clause.conditions)?;
-                let tree = self.where_clause_to_predicate_tree(&where_clause, &table_schema)?;
+                let tree = self.where_clause_to_predicate_tree(where_clause, &table_schema)?;
                 let predicate_count = tree.leaf_count();
                 let (access_path, records) = self
                     .select_table_records_with_tree(
                         &table_schema,
                         &table_id_name,
                         limit,
-                        &where_clause,
+                        where_clause,
                         &tree,
                         tenant_context,
                     )
@@ -5176,30 +5174,6 @@ impl DmlService {
                 })
             })
             .collect()
-    }
-
-    /// Use the same exact catalog names for row matching and index probes.
-    fn resolve_select_where_columns(
-        table_schema: &CatalogTableSchema,
-        conditions: &mut [Condition],
-    ) -> Result<()> {
-        for condition in conditions {
-            let column = match condition {
-                Condition::Comparison { column, .. }
-                | Condition::In { column, .. }
-                | Condition::Between { column, .. }
-                | Condition::IsNull { column, .. }
-                | Condition::Like { column, .. } => column,
-                Condition::Nested { conditions, .. } => {
-                    Self::resolve_select_where_columns(table_schema, conditions)?;
-                    continue;
-                }
-            };
-            *column = Self::resolve_select_column(table_schema, column)?
-                .name
-                .clone();
-        }
-        Ok(())
     }
 
     /// Resolve a selected catalog name exactly, then allow a unique folded
@@ -9785,17 +9759,19 @@ impl DmlService {
         if indexed.is_empty() {
             return Ok(None);
         }
-        let is_indexed = |column: &String| indexed.iter().any(|c| c == column);
+        let is_indexed = |name: &str, value: &SqlValueLiteral| {
+            indexed.iter().any(|column| column == name)
+                && table_schema.columns.iter().any(|column| {
+                    column.name == name && Self::can_probe_index_literal(column, value)
+                })
+        };
         for condition in &where_clause.conditions {
             match condition {
                 Condition::Comparison {
                     column,
                     operator,
                     value,
-                } if matches!(operator, ComparisonOperator::Equal)
-                    && is_indexed(column)
-                    && !Self::literal_is_null(value) =>
-                {
+                } if matches!(operator, ComparisonOperator::Equal) && is_indexed(column, value) => {
                     return Ok(Some((
                         column.clone(),
                         vec![self.literal_to_secondary_text(value)?],
@@ -9805,12 +9781,12 @@ impl DmlService {
                     column,
                     values,
                     negated,
-                } if !*negated && is_indexed(column) && !values.is_empty() => {
+                } if !*negated
+                    && !values.is_empty()
+                    && values.iter().all(|value| is_indexed(column, value)) =>
+                {
                     let mut texts = Vec::with_capacity(values.len());
                     for value in values {
-                        if Self::literal_is_null(value) {
-                            continue; // NULL never equals anything; skip the term
-                        }
                         texts.push(self.literal_to_secondary_text(value)?);
                     }
                     if !texts.is_empty() {
@@ -9876,6 +9852,13 @@ impl DmlService {
         let Some(primary_key_column) = Self::primary_key_column(table_schema) else {
             return Ok(Vec::new());
         };
+        let Some(key) = table_schema
+            .columns
+            .iter()
+            .find(|column| column.name == primary_key_column)
+        else {
+            return Ok(Vec::new());
+        };
         let mut ids = Vec::new();
         for condition in &where_clause.conditions {
             match condition {
@@ -9884,7 +9867,8 @@ impl DmlService {
                     operator,
                     value,
                 } if column == &primary_key_column
-                    && matches!(operator, ComparisonOperator::Equal) =>
+                    && matches!(operator, ComparisonOperator::Equal)
+                    && Self::can_probe_index_literal(key, value) =>
                 {
                     ids.push(self.literal_to_string(value)?);
                 }
@@ -9892,7 +9876,12 @@ impl DmlService {
                     column,
                     values,
                     negated,
-                } if column == &primary_key_column && !negated => {
+                } if column == &primary_key_column
+                    && !negated
+                    && values
+                        .iter()
+                        .all(|value| Self::can_probe_index_literal(key, value)) =>
+                {
                     for v in values {
                         ids.push(self.literal_to_string(v)?);
                     }
@@ -9903,6 +9892,19 @@ impl DmlService {
         ids.sort_unstable();
         ids.dedup();
         Ok(ids)
+    }
+
+    /// Equality probes must agree with the predicate evaluator. A string may
+    /// compare numerically (e.g. '01' = 1), although its encoded key differs.
+    fn can_probe_index_literal(column: &CatalogColumn, value: &SqlValueLiteral) -> bool {
+        match column.data_type {
+            ProximaType::Int8 | ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64 => {
+                matches!(value, SqlValueLiteral::Integer(value) if value.unsigned_abs() < (1 << 53))
+            }
+            ProximaType::Float32 | ProximaType::Float64 | ProximaType::Decimal { .. } => false,
+            ProximaType::Boolean => matches!(value, SqlValueLiteral::Boolean(_)),
+            _ => !Self::literal_is_null(value),
+        }
     }
 
     /// Convert an UPDATE/DELETE `WhereClause` into a resolved boolean predicate
