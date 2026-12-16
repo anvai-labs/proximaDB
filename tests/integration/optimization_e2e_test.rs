@@ -17,7 +17,6 @@ use proximadb::proto::proximadb_v1::{
     Collection, CollectionConfig, DistanceMetric, SqlValue, StorageEngine, VectorRecord, sql_value,
 };
 use proximadb::storage::engines::sst::SstEngine;
-use proximadb::storage::metadata::store::{MetadataStore, MetadataStoreConfig};
 use proximadb::storage::persistence::filesystem::FilesystemFactory;
 use proximadb::storage::traits::UnifiedStorageEngine;
 use proximadb::storage::transaction_coordinator::TransactionCoordinator;
@@ -187,24 +186,6 @@ async fn test_optimization_end_to_end() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-
-    // Create metadata store config with temp directory
-    let metadata_config = MetadataStoreConfig {
-        metadata_storage_urls: vec![
-            temp_dir
-                .path()
-                .join("metadata")
-                .to_str()
-                .unwrap()
-                .to_string(),
-        ],
-        enable_atomic_operations: true,
-        cache_config: Default::default(),
-        backup_config: None,
-        replication_config: None,
-    };
-
-    let _metadata_store = Arc::new(MetadataStore::new(metadata_config).await.unwrap());
 
     // Create SST engine
     let _distance_compute = Arc::new(UnifiedDistanceCompute::new(

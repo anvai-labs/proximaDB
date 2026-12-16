@@ -328,7 +328,7 @@ pub use transaction_coordinator::{
 pub use engine::StorageEngine;
 // Write Buffer system exports
 use crate::core::StorageError;
-pub use metadata::{MetadataStore, SystemMetadata};
+pub use metadata::SystemMetadata;
 pub use persistence::write_ahead_log::{BatchId, WALConfig, WALOperation, WriteAheadLogManager};
 
 // Multi-model transaction exports

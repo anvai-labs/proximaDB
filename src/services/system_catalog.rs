@@ -7882,4 +7882,69 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn schema_fingerprint_stamps_survives_restart_and_updates_on_evolution() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wal = dir.path().join("fp.wal");
+        let ns = vec!["default".to_string()];
+        let id = TableIdentifier::new(ns.clone(), "fp_table");
+
+        let created_fp = {
+            let cat = SystemCatalog::open("default", &wal).await?;
+            cat.create_namespace(&ns, HashMap::new()).await?;
+            let mut emb_col = CatalogColumn::new(
+                2,
+                "embedding",
+                ProximaType::DenseVector {
+                    element: proximadb_data_model::VectorElement::Float32,
+                    dim: 128,
+                },
+            );
+            emb_col
+                .properties
+                .insert("dimension".to_string(), "128".to_string());
+            let schema = CatalogTableSchema::new("fp_table")
+                .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false))
+                .with_column(emb_col)
+                .with_primary_key(vec!["id".to_string()]);
+            assert_eq!(schema.fingerprint, 0, "fresh builder starts unstamped");
+            let created = cat.create_table(&id, schema).await?;
+            assert_ne!(created.fingerprint, 0);
+            assert_eq!(created.fingerprint, created.compute_fingerprint());
+            created.fingerprint
+        };
+
+        // Restart from WAL and verify fingerprint round-trips verbatim.
+        let reopened = SystemCatalog::open("default", &wal).await?;
+        let loaded = reopened.get_table(&id).await?;
+        assert_eq!(loaded.fingerprint, created_fp);
+        assert_eq!(loaded.effective_fingerprint(), created_fp);
+
+        // Evolving the schema refreshes the fingerprint deterministically.
+        let evolved = proximadb_catalog::schema::apply_evolution(
+            &loaded,
+            &CatalogSchemaEvolution {
+                changes: vec![proximadb_catalog::SchemaChange::AddColumn {
+                    name: "tag".to_string(),
+                    data_type: ProximaType::String,
+                    nullable: true,
+                    default_value: None,
+                    comment: None,
+                    after: None,
+                }],
+            },
+        )?;
+        assert_ne!(evolved.fingerprint, 0);
+        assert_ne!(evolved.fingerprint, created_fp);
+        let replaced = reopened.replace_table(&id, evolved).await?;
+        assert_ne!(replaced.fingerprint, created_fp);
+        assert_eq!(replaced.fingerprint, replaced.compute_fingerprint());
+
+        // Reopen again to confirm evolved fingerprint persisted.
+        let reopened2 = SystemCatalog::open("default", &wal).await?;
+        let loaded2 = reopened2.get_table(&id).await?;
+        assert_eq!(loaded2.fingerprint, replaced.fingerprint);
+        Ok(())
+    }
 }

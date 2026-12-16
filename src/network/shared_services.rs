@@ -2059,24 +2059,29 @@ impl SharedServices {
         let graph_metadata_url =
             crate::services::GraphCollectionService::registry_url(&storage_config.metadata_url);
         let graph_collection_service = match if graph_metadata_url.starts_with("file://") {
-            crate::services::GraphCollectionService::new_with_recovery_at(std::path::PathBuf::from(
-                graph_metadata_url.trim_start_matches("file://"),
-            ))
+            crate::services::GraphCollectionService::new_with_catalog_recovery_at(
+                std::path::PathBuf::from(graph_metadata_url.trim_start_matches("file://")),
+                catalog_manager.clone(),
+            )
             .await
         } else {
-            crate::services::GraphCollectionService::new_with_recovery_at_url(
+            crate::services::GraphCollectionService::new_with_catalog_recovery_at_url(
                 graph_metadata_url.clone(),
                 filesystem_factory.clone(),
+                catalog_manager.clone(),
             )
             .await
         } {
             Ok(svc) => Arc::new(svc),
             Err(e) => {
                 warn!(
-                    "Failed to create GraphCollectionService with recovery at {}: {}. Using non-persistent service.",
+                    "Failed to create GraphCollectionService with recovery at {}: {}. \
+                     Continuing with catalog-backed service.",
                     graph_metadata_url, e
                 );
-                Arc::new(crate::services::GraphCollectionService::new())
+                Arc::new(crate::services::GraphCollectionService::new_with_catalog(
+                    catalog_manager.clone(),
+                ))
             }
         };
         debug!(

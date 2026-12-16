@@ -110,7 +110,6 @@ pub mod corpus_version_fs_store;
 pub mod fc_metamodel;
 #[cfg(feature = "fc-metamodel")]
 pub mod grants;
-pub mod internal;
 pub mod partition_pruning;
 #[cfg(feature = "fc-metamodel")]
 pub mod principal_registry;
@@ -205,10 +204,12 @@ pub use proximadb_catalog_schema::{
     CatalogPhysicalFormat, CatalogPrimaryPod, CatalogPrimaryPodReason, CatalogProjection,
     CatalogProjectionKind, CatalogStorageConfig, CatalogStorageLayout, CatalogStorageLayoutKind,
     CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile, CatalogWriteMode,
-    ColumnConstraint, ObservabilityCompressionHint, PrecisionMigrationState, ProjectionFreshness,
+    ColumnConstraint, GRAPH_COLLECTIONS_NAMESPACE, LEGACY_SCHEMA_FINGERPRINT_SENTINEL,
+    ObservabilityCompressionHint, PrecisionMigrationState, ProjectionFreshness,
     ProjectionFreshnessState, PropsAutoPromotionPolicy, PropsEvaluationCadence,
     RebuildEstimateSource, RebuildRtoSpec, RecallSlo, RecallTargets, ReferentialAction,
-    RelationalCapabilities, StoragePoolClass, catalog_arrow_type, same_column_set,
+    RelationalCapabilities, StoragePoolClass, catalog_arrow_type, is_internal_graph_namespace,
+    same_column_set,
 };
 
 /// Layout property recording the latest Iceberg metadata generation the

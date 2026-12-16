@@ -173,6 +173,7 @@ impl MultiServer {
             services.record_ops.clone(),
         )
         .with_segment_registry(services.segment_registry.clone())
+        .with_catalog_manager(services.catalog_manager.clone())
         .with_primary_pod_gate(
             services.primary_pod_registry.clone(),
             services.self_pod_id.clone(),

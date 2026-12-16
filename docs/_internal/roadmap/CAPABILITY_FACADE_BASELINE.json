@@ -1,5 +1,5 @@
 {
-  "total": 998,
+  "total": 993,
   "by_file": {
     "apps/proximadb-migrate/src/main.rs": 2,
     "crates/binding/proximadb-embedded/src/lib.rs": 9,
@@ -11,7 +11,6 @@
     "crates/control/proximadb-catalog/src/delta.rs": 1,
     "crates/control/proximadb-catalog/src/glue.rs": 2,
     "crates/control/proximadb-catalog/src/iceberg.rs": 1,
-    "crates/control/proximadb-catalog/src/internal/enforcement.rs": 4,
     "crates/control/proximadb-catalog/src/manager.rs": 4,
     "crates/control/proximadb-catalog/src/native.rs": 1,
     "crates/control/proximadb-catalog/src/oltp.rs": 1,
@@ -407,7 +406,6 @@
     "src/storage/memtable/mod.rs": 1,
     "src/storage/memtable/serialization/avro.rs": 2,
     "src/storage/memtable/specialized/wal_behavior.rs": 1,
-    "src/storage/metadata/atomic.rs": 1,
     "src/storage/metadata/write_ahead_log.rs": 1,
     "src/storage/multimodel/facade.rs": 2,
     "src/storage/multimodel/htap/replication.rs": 1,

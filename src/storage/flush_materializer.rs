@@ -117,6 +117,16 @@ pub struct CollectionFlushPlan {
     /// not applied over an opt-out the flush cannot see. A plain map here
     /// silently re-introduced "empty means loaded" for every such caller.
     pub properties: Option<std::collections::HashMap<String, String>>,
+    /// Deterministic 64-bit schema fingerprint from `CatalogTableSchema` (`0` = legacy/absent).
+    pub schema_fingerprint: u64,
+}
+
+impl CollectionFlushPlan {
+    /// Attach the catalog schema fingerprint to this flush plan.
+    pub fn with_schema_fingerprint(mut self, fingerprint: u64) -> Self {
+        self.schema_fingerprint = fingerprint;
+        self
+    }
 }
 
 /// Build a [`CollectionFlushPlan`] from a collection's catalog metadata. The single
@@ -188,6 +198,7 @@ pub fn flush_plan_from_collection_meta(
         default_access_tier: config.and_then(|c| c.default_access_tier),
         pool_id: config.and_then(|c| c.pool_id.clone()),
         properties,
+        schema_fingerprint: 0,
     })
 }
 
@@ -760,7 +771,8 @@ async fn materialize_collection_scoped(
         // Loaded-or-not is carried from the plan builder verbatim.
         collection_properties: plan.properties.clone(),
         ..Default::default()
-    };
+    }
+    .with_schema_fingerprint(plan.schema_fingerprint);
 
     // The single trait `flush()` funnel (validation + post-processing + do_flush).
     let result = match engine.flush(flush_params).await {
@@ -1081,6 +1093,7 @@ mod tests {
             default_access_tier: None,
             pool_id: None,
             properties: None,
+            schema_fingerprint: 0,
         }
     }
 

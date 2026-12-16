@@ -405,7 +405,7 @@ impl StorageEngine {
                 &meta.collection,
                 Some(meta.properties.clone()),
             ) {
-                Ok(plan) => plan,
+                Ok(plan) => plan.with_schema_fingerprint(meta.schema_fingerprint),
                 Err(error) => {
                     tracing::warn!(
                         collection_id,

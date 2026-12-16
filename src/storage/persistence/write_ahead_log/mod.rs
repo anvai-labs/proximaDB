@@ -1082,6 +1082,8 @@ pub(crate) async fn resolve_collection_meta_from_catalog(
 pub(crate) struct CatalogCollectionMeta {
     pub collection: crate::proto::proximadb_v1::Collection,
     pub properties: std::collections::HashMap<String, String>,
+    /// Deterministic 64-bit schema fingerprint from `CatalogTableSchema` (`0` = legacy/absent).
+    pub schema_fingerprint: u64,
 }
 
 /// List every collection known to the global catalog, each paired with its
@@ -1138,9 +1140,11 @@ async fn collection_meta_by_id(
             )
         && collection.id == collection_id
     {
+        let schema_fingerprint = schema.effective_fingerprint();
         return Some(CatalogCollectionMeta {
             collection,
             properties: schema.properties,
+            schema_fingerprint,
         });
     }
     collections_from_catalog_walk(catalog)
@@ -1177,12 +1181,14 @@ async fn collections_from_catalog_walk(
                 )
                 && seen_ids.insert(collection.id.clone())
             {
+                let schema_fingerprint = schema.effective_fingerprint();
                 collections.push(CatalogCollectionMeta {
                     collection,
                     // Policy properties ride alongside (TD-COMPACT-15): the
                     // proto cannot carry them and derived tags would leak
                     // into catalog read-modify-write saves.
                     properties: schema.properties, // moved: `schema` is owned per iteration
+                    schema_fingerprint,
                 });
             }
         }
@@ -1298,7 +1304,7 @@ fn spawn_inline_flush(collection_id: String) {
             &meta.collection,
             Some(meta.properties.clone()),
         ) {
-            Ok(plan) => plan,
+            Ok(plan) => plan.with_schema_fingerprint(meta.schema_fingerprint),
             Err(error) => {
                 tracing::warn!(
                     collection_id,
@@ -2094,7 +2100,8 @@ impl WriteAheadLogManager {
             .with_context(|| {
                 format!("cannot flush collection {collection_id:?}: catalog metadata was not found")
             })?;
-        let plan = flush_plan_from_collection_meta(&meta.collection, Some(meta.properties))?;
+        let plan = flush_plan_from_collection_meta(&meta.collection, Some(meta.properties))?
+            .with_schema_fingerprint(meta.schema_fingerprint);
         #[cfg(feature = "axis")]
         let axis = crate::index::get_global_axis_manager();
         #[cfg(feature = "axis")]

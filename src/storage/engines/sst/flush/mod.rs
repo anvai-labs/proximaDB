@@ -524,8 +524,8 @@ impl SstEngine {
                 // `segment_format::read_segment_records` (magic-byte detection), so no
                 // manifest/reader change is required for this segment to be read back.
                 use crate::storage::engines::sst::segment_format::{
-                    write_pax_segment_full_with_cache_seed_and_layout,
-                    write_pax_segment_full_with_layout,
+                    write_pax_segment_full_with_cache_seed_and_layout_and_fingerprint,
+                    write_pax_segment_full_with_layout_and_fingerprint,
                 };
                 // Local write path from the staged write (uploaded on finalize
                 // when the staging URL is remote).
@@ -541,6 +541,7 @@ impl SstEngine {
                     .unwrap_or(1);
                 let records: Vec<_> = sorted_vectors.into_iter().map(|(_, rec)| rec).collect();
                 let collection_id = params.collection_id.as_deref().unwrap_or("default");
+                let schema_fingerprint = params.schema_fingerprint();
                 // P3 Phase D / TD-155 + Phase F + M1-3: vector-quantization
                 // strategy. Precedence (see `resolve_pax_vector_quant`): kill-switch
                 // / `pax_vector_format:off` → recall-exact RawF32 (M1-3: the legacy
@@ -583,10 +584,11 @@ impl SstEngine {
                 // (empty spec ⇒ byte-identical to the non-shredded write).
                 let shred_spec = resolve_flush_shred_spec(params.collection_config.as_ref());
                 let meta = if cache_on_write.includes_invariants() {
-                    let write = write_pax_segment_full_with_cache_seed_and_layout(
+                    let write = write_pax_segment_full_with_cache_seed_and_layout_and_fingerprint(
                         std::path::Path::new(staging_path),
                         &records,
                         collection_id,
+                        schema_fingerprint,
                         embedding_count,
                         quant,
                         rerank_quant,
@@ -601,10 +603,11 @@ impl SstEngine {
                     pax_cache_seed = write.cache_seed;
                     write.meta
                 } else {
-                    write_pax_segment_full_with_layout(
+                    write_pax_segment_full_with_layout_and_fingerprint(
                         std::path::Path::new(staging_path),
                         &records,
                         collection_id,
+                        schema_fingerprint,
                         embedding_count,
                         quant,
                         rerank_quant,

@@ -32,10 +32,6 @@ use crate::storage::persistence::filesystem::{
     write_strategy::{MetadataWriteStrategy, WriteStrategyFactory},
 };
 
-// Re-export metadata transaction types for backward compatibility
-pub use crate::storage::metadata::atomic::{
-    AtomicMetadataStore, IsolationLevel, MetadataTransaction,
-};
 // Note: TransactionState is defined locally to avoid conflicts
 
 #[cfg(test)]
