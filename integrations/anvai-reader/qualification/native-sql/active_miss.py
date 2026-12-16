@@ -79,6 +79,17 @@ def check_waits(meter, index, overlap):
                 "retry without timeout or late arrival")
 
 
+def check_failed_producer(terminal, meter, files):
+    require(terminal == {"event": "failed", "stage": "execution", "reason": "cancelled"},
+            "missing execution cancellation")
+    require(set(meter) == COUNTERS | {"ok", "attempt_id"} and meter["ok"] is False
+            and all(type(meter[k]) is int and meter[k] >= 0 for k in COUNTERS)
+            and meter["run"] == 1 and meter["bad"] == meter["range_4xx"] == 0
+            and meter["open_whole"] == meter["whole"] == files
+            and meter["open_ranges"] == 2 and meter["ranges"] == 5
+            and meter["grants"] == 8, "missing interrupted cold scan")
+
+
 def verify(journal, receipts, meters, sql, scale, rows, *, overlap=None):
     """One interrupted attempt, two complete attempts and no hidden retries."""
     require(len(journal) == 6 and len(receipts) == 2 and len(meters) == 3,
@@ -108,14 +119,7 @@ def verify(journal, receipts, meters, sql, scale, rows, *, overlap=None):
         seen.add(key)
         terminal = json.loads(end[4])
         if peer:
-            require(terminal == {"event": "failed", "stage": "execution", "reason": "cancelled"},
-                    "missing execution cancellation")
-            require(set(meter) == COUNTERS | {"ok", "attempt_id"} and meter["ok"] is False
-                    and all(type(meter[k]) is int and meter[k] >= 0 for k in COUNTERS)
-                    and meter["run"] == 1 and meter["bad"] == meter["range_4xx"] == 0
-                    and meter["open_whole"] == meter["whole"] == files
-                    and meter["open_ranges"] == 2 and meter["ranges"] == 5
-                    and meter["grants"] == 8, "missing interrupted cold scan")
+            check_failed_producer(terminal, meter, files)
         else:
             event = receipts[i-1]
             check_sql(sql, event)
@@ -133,10 +137,12 @@ def verify(journal, receipts, meters, sql, scale, rows, *, overlap=None):
     check_grants(meters[1:], rows)
 
 
-def interrupt(host, child, gate, sql, mode, *, before_signal=None):
+def interrupt(host, child, gate, sql, mode, *, after_send=None, before_signal=None):
     with connection(dict(port_environment(host.port), PGUSER="reader_peer")) as conn:
         conn.send_query(sql.encode())
         try:
+            if after_send is not None:
+                after_send()
             require(gate.partial.wait(30), "no active partial range")
             if before_signal is not None:
                 before_signal()

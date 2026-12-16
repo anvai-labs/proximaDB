@@ -86,7 +86,7 @@ def check_traffic(phases, held, chunk, scale, files, gets, *, retry_phase, follo
     else:
         # Metadata requests can interleave. Only the independent prefix
         # probes can reach data before all three subscribers are observed.
-        require(retry_phase is None
+        require(retry_phase in (None, "after")
                 and [r for r in blocked if r[0] in data] == [probe] * followers,
                 "unexpected traffic before release")
     trailer, footer = first[-3:-1]
@@ -95,7 +95,7 @@ def check_traffic(phases, held, chunk, scale, files, gets, *, retry_phase, follo
     # A widened or split read can fetch the same bytes under different keys.
     require(retry_phase in (None, "blocked", "after"), "invalid retry phase")
     for name, phase in zip(("first", "blocked", "after"), phases, strict=True):
-        expected = [held] if name in ("first", retry_phase) else []
+        expected = [held] if name == "first" else ([held]*followers if name == retry_phase else [])
         overlaps = [r for r in phase if r[0] == path and r[1] < stop and start < r[2]]
         require(overlaps == expected, "unexpected transfer of held bytes")
     require(all(p in data for p, _, _ in after) and len(first) <= gets[0]
