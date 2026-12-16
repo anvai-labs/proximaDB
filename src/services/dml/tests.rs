@@ -9425,6 +9425,11 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         .err()
         .expect("the guarded commit must refuse the volatile WAL");
     assert_eq!(error.sqlstate("XX000"), "0A000");
+    let message = error.message();
+    assert!(
+        message.contains("WAL appender cannot validate retained DML leases"),
+        "the WAL boundary must see the retained guard, got {message}"
+    );
     assert!(volatile_wal.entries().await.is_empty());
 
     let unguarded = Arc::new(DmlService::with_record_store(manager, router));
