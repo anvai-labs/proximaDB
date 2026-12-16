@@ -84,11 +84,18 @@ fixtures: CI has no PostgreSQL.
 | `{"query": "SELECT 1 + 1 + … "}` past the bounds | — | HTTP 400 (SQLSTATE 54001) with the section 6 admission checks
 |===
 
+_Re-verified 2026-12-16 on develop `ae9d20006`_ (`POST /api/v2/sql`, 79 statements, against a
+server built from that commit): the first two rows are unchanged, HTTP 500 `internal_error` with
+SQLSTATE 22012 and 42703. A statement over the admission budget (a 1,025-operator sum, a
+257-operand `UNION ALL`) answers HTTP 400 `invalid_argument`, `SQL exceeds the resource budget
+(32768 tokens, 256 set operands, 1024 operators, 256 recursive clause keywords, or 256 levels of
+grouping) (SQLSTATE 54001)`; before #2680 both answered HTTP 500.
+
 The endpoint's own document says 400 for "Invalid SQL request (incl. data / undefined-object
 violations)": class 22 is Data Exception and class 42 is Syntax Error or Access Rule Violation.
 
 Next action: map the pipeline's coded failures by their class where the REST handler classifies
-execution errors, and decide the class of 54 (a statement too large is the client's to change).
+execution errors. Class 54 from the admission budget already answers 400 (since #2680).
 A change to the document regenerates the SDKs with it.
 
 == 4. Engine-internal text in a message
@@ -291,6 +298,12 @@ default, the operand budget is not a margin: the `VALUES` chain overflowed at
 | Parse `SELECT $1::text` with one text parameter, Bind with no value | `08P01` at Bind | `08P01` at Bind since #2665 (`63f1fd682`)
 | `SELECT $0` | `42P02` | Placeholder-number validation remains an acceptance case.
 |===
+
+_Re-verified 2026-12-16 on develop `ae9d20006`:_ the first row is unchanged (XX000 on the simple
+protocol). A Bind with no value for `SELECT $1::text`, with one value for `SELECT $1, $2`, or with
+two values for `SELECT $1` is refused at Bind with `08P01`, as in PostgreSQL. The message is
+`Bind parameter count does not match the prepared statement`, where PostgreSQL says
+`bind message supplies 0 parameters, but prepared statement "" requires 1`.
 
 TD-PGEXT-1 records the change to Bind arity. Return `42P02` for a
 placeholder in Simple Query or an invalid parameter index. Keep tests for

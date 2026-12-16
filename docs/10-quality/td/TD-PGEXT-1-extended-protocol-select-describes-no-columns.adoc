@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Partial (2026-10-22).** Describe(statement) and Describe(portal) now report the columns Execute streams, typed from the same source Execute uses: the legacy single-table reader's shape comes from the DML service's own column resolution (`SELECT *` included), a relational-pipeline SELECT of plain columns and `count()` is typed from the table schema, and the pgvector shape keeps its typed lowerer. Clients that send parameter OIDs are described too. Bind result-format codes are honored, with binary encoders for the describable types, and an Execute-time error is an ErrorResponse instead of a dropped connection. Pinned by `tests/pgwire_extended_relational_e2e.rs`, including a differential check against the simple protocol. Execute re-checks the shape it streams against Describe and answers 0A000 ("cached plan must not change result type") on any difference, so a parameter value that changes the route or DDL on a cached statement fails cleanly. After an extended-protocol error the server skips messages until Sync. Remaining: (a) pipeline shapes other than plain columns and `count()` (other aggregates, expressions, joins, set operations) are described as empty; (b) sparse/binary vectors and UInt64 above `i64::MAX` cannot be binary-encoded and fail the Execute with XX000 when a client requests binary; (c) pipeline column names and types on the DataFusion (MATERIALIZEd) route are not covered by the differential test — JSON, UUID and bytea pipeline columns are therefore described as empty, and a pipeline SELECT under a non-default `search_path` is too; (d) Describe of a no-result statement sends an empty RowDescription instead of NoData (pre-existing); (e) Parse now does one catalog lookup per SELECT — unmeasured; (f) an error in an implicit extended-protocol transaction does not roll back statements already executed before it in the same Sync batch; (g) a statement described as empty serves binary-format requests as text (pre-existing); (h) a COPY framing error inside an extended Execute leaves the connection desynced instead of closing it (the simple path already behaved this way). A FROM-less SELECT is evaluated since 2026-12-05 — planned by the engine, described, typed and failed with PostgreSQL's code (see "FROM-less SELECT" below; its rules were rebuilt on the SQL tokenizer and the parse tree on 2026-12-08, after an independent review, and on 2026-12-11 its bounds became the first thing every entry point reads and a `UNION ALL` under a limit kept its operands' order); (a) does not apply to it. Integer overflow, the names of unaliased columns and the other differences from PostgreSQL that remain are TD-PGWIRE-PARITY-2's list.
+| Status | **Partial (2026-10-22).** Describe(statement) and Describe(portal) now report the columns Execute streams, typed from the same source Execute uses: the legacy single-table reader's shape comes from the DML service's own column resolution (`SELECT *` included), a relational-pipeline SELECT of plain columns and `count()` is typed from the table schema, and the pgvector shape keeps its typed lowerer. Clients that send parameter OIDs are described too. Bind result-format codes are honored, with binary encoders for the describable types, and an Execute-time error is an ErrorResponse instead of a dropped connection. Pinned by `tests/pgwire_extended_relational_e2e.rs`, including a differential check against the simple protocol. Execute re-checks the shape it streams against Describe and answers 0A000 ("cached plan must not change result type") on any difference, so a parameter value that changes the route or DDL on a cached statement fails cleanly. After an extended-protocol error the server skips messages until Sync. Remaining: (a) pipeline shapes other than plain columns and `count()` (other aggregates, expressions, joins, set operations) are described as empty; (b) sparse/binary vectors and UInt64 above `i64::MAX` cannot be binary-encoded and fail the Execute with XX000 when a client requests binary; (c) pipeline column names and types on the DataFusion (MATERIALIZEd) route are not covered by the differential test — JSON, UUID and bytea pipeline columns are therefore described as empty, and a pipeline SELECT under a non-default `search_path` is too; (d) Describe of a no-result statement sends an empty RowDescription instead of NoData (pre-existing); (e) Parse now does one catalog lookup per SELECT — unmeasured; (f) an error in an implicit extended-protocol transaction does not roll back statements already executed before it in the same Sync batch; (g) a statement described as empty serves binary-format requests as text (pre-existing); (h) a COPY framing error inside an extended Execute leaves the connection desynced instead of closing it (the simple path already behaved this way). A FROM-less SELECT is evaluated since 2026-12-05 — planned by the engine, described, typed and failed with PostgreSQL's code (see "FROM-less SELECT" below; its rules were rebuilt on the SQL tokenizer and the parse tree on 2026-12-08, after an independent review, and on 2026-12-11 its bounds became the first thing every entry point reads and a `UNION ALL` under a limit kept its operands' order); (a) does not apply to it. Integer overflow, the names of unaliased columns and the other differences from PostgreSQL that remain are TD-PGWIRE-PARITY-2's list. Also open (verified 2026-12-16 on `ae9d20006`): since #2696 the legacy single-table reader refuses every `OFFSET`, a computed projection, an ordinal `ORDER BY` and `= ANY (ARRAY[…])` with 0A000 (all but the ordinal answered wrong rows before; the ordinal was XX000), and `SELECT version() FROM DUAL` regressed from 42P01 to 0A000; see "Open: what the legacy reader refuses".
 | Priority | **HIGH** — JDBC, asyncpg, psycopg 3 and most ORMs use the extended protocol, so most real clients fail; ADR-096 makes pgwire the front door.
 | Component | pgwire extended protocol (`Describe` for portals and statements, `src/network/postgres/protocol.rs`)
 | Relates to | ADR-096, TD-102 (extended protocol, Slice A), roadmap v0.5, link:TD-PGWIRE-PARITY-2-constant-select-differences-from-postgresql.adoc[TD-PGWIRE-PARITY-2] (what a SELECT without FROM still answers unlike PostgreSQL)
@@ -328,27 +328,27 @@ Remaining after this fix:
   (SELECT 1 FROM t)` was read as a column list (42703, `Column '1' does not exist`). Lowering a
   FROM-less outer SELECT onto a one-row `Values` source in the frontend is the work that would
   close it.
-* A plain single-table read whose `FROM` is not followed by a space — `SELECT id FROM(t)`,
-  `FROM` and a tab, `FROM` and a newline before the table — is served by no path, and over
-  pgwire it is an error (0A000) where it was an empty result. The relational pipeline leaves a
-  simple single-table SELECT to the legacy reader (`query_engages_relational_engine`), and that
-  reader finds its table in the text after `FROM` and a space (`extract_table_name`). Reading
-  the table from the parse tree, or letting the pipeline take the statement, closes it.
+* `SELECT id FROM(t)` is served by no path: over pgwire it is 0A000 (`this SELECT is served by
+  no path of the server`), where PostgreSQL 14.25 answers 42601 (`syntax error at or near ")"`).
+  _Re-verified 2026-12-16 on `ae9d20006`:_ `FROM` followed by a tab or a newline before the table
+  (`SELECT id FROM<TAB>t`, `SELECT id FROM<NEWLINE>t`) no longer reproduces; both answer the
+  table's rows on all four paths, as PostgreSQL does.
 * A `pg_catalog` or `information_schema` SELECT the catalog service does not serve still answers
   an empty result: the dispatcher's compatibility shorthand for them is unchanged. The legacy
   readers of the other stores answer an empty result for a missing or failed collection too
-  (`SELECT * FROM doc_missing`, `vec_missing`, `log_missing`, `metric_missing`), where PostgreSQL
-  answers 42P01. The legacy single-table reader answers `SELECT * FROM t WHERE id = ANY
-  (ARRAY[1, 2])` with no rows (PostgreSQL: two), and reads `SELECT name AS n`, `SELECT id + 1`
-  and an `OFFSET` as if the alias, the arithmetic and the offset were not there; all four are
-  as they were before this fix. Every other `SELECT` that reaches the relational paths is
+  (`SELECT * FROM doc_missing`, `log_missing`, `metric_missing`), where PostgreSQL
+  answers 42P01. _Re-verified 2026-12-16 on `ae9d20006`:_ `SELECT * FROM vec_missing` answers
+  42P01 (`Table 'vec_missing' does not exist`), as PostgreSQL does; the other three still
+  answer `SELECT 0`. Since #2696 the legacy single-table reader labels `SELECT name AS n` with
+  `n`, and refuses `= ANY (ARRAY[1, 2])`, `SELECT id + 1` and every `OFFSET` with 0A000 instead
+  of answering them wrongly: see "Legacy single-table SELECT admission" below, where the
+  refusals are open work. Every other `SELECT` that reaches the relational paths is
   answered or refused, never empty.
-* A statement that does not parse but has `FROM <name>` in its text
-  (`SELECT 1 UNION VALUES (SELECT id FROM t)`, `SELECT 1 |> SELECT * FROM t`) is read by the
-  legacy single-table reader off its text and fails with that reader's error: 42P01, `Table 't)'
-  does not exist`, or 42703, `Column '1' does not exist in table 't'`, where PostgreSQL gives the
-  syntax error. It is an error, not an empty answer; the reader reads the table from the text
-  (see two bullets above).
+* _No longer reproduces (re-verified 2026-12-16 on `ae9d20006`):_ a statement that does not
+  parse but has `FROM <name>` in its text (`SELECT 1 UNION VALUES (SELECT id FROM t)`,
+  `SELECT 1 |> SELECT * FROM t`) was read by the legacy single-table reader off its text and
+  failed with 42P01 or 42703. Both now answer 42601 with the parser's message, the class
+  PostgreSQL 14.25 answers.
 * A parameter is bound as a quoted text literal on every path but a FROM-less `SELECT`'s,
   where it is a literal of its type (`$1 + 1` with an int4 parameter is 42). Elsewhere, and
   for a parameter of a FROM-less `SELECT` left undeclared and uncast (inferred text), `$1 + 1`
@@ -374,7 +374,10 @@ Remaining after this fix:
   keys. Simple Query and extended tests exercise numeric ordering and NULL
   placement. The paged portal checks integer key order. The 2026-12-14 comparison on
   `df0cc0c37` found that a single-table `ORDER BY 1` still fails with
-  `XX000` where PostgreSQL uses projection position 1. Ordinal binding is a
+  `XX000` where PostgreSQL uses projection position 1. On `ae9d20006` (2026-12-16) it fails
+  with 0A000 instead (see "Legacy single-table SELECT admission"), and `ORDER BY id`,
+  `ORDER BY id DESC`, `ORDER BY name` and `WHERE id > 2 ORDER BY id` on an integer key still
+  answer PostgreSQL's order. Ordinal binding is a
   separate acceptance case. A literal left operand in a legacy `WHERE`
   predicate remains a separate execution case.
 * A Parse is neither rate-limited nor inside the request's I/O trace, and it plans the statement
@@ -413,21 +416,32 @@ Remaining after this fix:
   timestamp in UTC, and `SELECT $1::timestamp` with an offset in the value shifts it where
   PostgreSQL ignores the offset; ParameterDescription answers OID 0 for numeric, char and time
   parameters, which the type table has no entry for. Unchanged.
-* `SELECT current_user, session_user`, `SELECT user` and `SELECT version() FROM t` are errors
+* `SELECT current_user, session_user` and `SELECT user` are errors
   (42703): one-value answers are for a single-column statement, and the engine has no such
-  columns. Before this fix the first answered one column, the second the text `user`, the third
-  one row; PostgreSQL answers all three. `SELECT 1.0 / 0` is `inf` (PostgreSQL: 22012) and
+  columns. Before this fix the first answered one column, the second the text `user`;
+  PostgreSQL answers both. `SELECT version() FROM t` was 42703 too; on `ae9d20006` (2026-12-16)
+  it is 0A000, `legacy single-table SELECT cannot serve this projection expression`, where
+  PostgreSQL answers one row per table row. `SELECT 1.0 / 0` is `inf` (PostgreSQL: 22012) and
   `SELECT length(1)` is 1 (42883): the engine's answers.
-* `DROP TABLE x` followed by `CREATE TABLE x` leaves a table that reads as its backing
+* `DROP TABLE x` followed by `CREATE TABLE x` left a table that read as its backing
   collection's system columns: found while reviewing this fix, the same before it, outside it.
+  _Did not reproduce on `ae9d20006` (2026-12-16):_ `at_t (id INTEGER PRIMARY KEY, name TEXT)`
+  was dropped and created again over pgwire (`ROLLBACK`, `DROP TABLE at_t`, `CREATE TABLE …` on
+  one connection). A second connection then sent the one-message batch
+  `INSERT INTO at_t VALUES (5,'d'); SELECT 1/0;`: the INSERT completed before the 22012, and
+  `SELECT count(*) FROM at_t WHERE name = 'd'` on the first connection answered 1 by the declared column. That run did
+  not read a `SELECT *` column list of the recreated table.
 * The bounds on a SELECT without FROM are the server's: a UNION of 257 operands, which
   PostgreSQL answers, is refused with 54001.
 * Planning failures the engine reports without a class of their own are XX000 with the engine's
   message: `SELECT 1 ORDER BY 2` (PostgreSQL: 42P10), `sqrt(-1)` and an invalid regular
   expression (2201F, 2201B).
 * Found while reviewing this fix, not changed: the default `storage.metadata_url` is
-  `file://metadata`, relative to the process's working directory, and `data_dir` alone does not
-  move it (`src/services/catalog_backend_choice.rs`, `SystemCatalogLocal`). A server test that
+  `file://./metadata` (`src/core/config.rs:885`), relative to the process's working directory,
+  and `data_dir` alone does not move it (`src/services/catalog_backend_choice.rs`,
+  `SystemCatalogLocal`). Since #2655 the server and `proximadb-migrate` binaries move it under
+  `-d` or `PROXIMADB_DATA_DIR`; a caller that sets `data_dir` in its `Config` does not
+  (link:TD-CAT-11-catalog-survives-fresh-data-dir.adoc[TD-CAT-11]). A server test that
   sets `data_dir` to a temporary directory and nothing else therefore shares one catalog with
   every test run from the same directory: the worktree keeps `metadata/system-catalog.wal`, and
   a table one test creates is there for the next run. A test has to name its tables uniquely to
@@ -457,6 +471,57 @@ including a sign or exponent. Floating-point equality in the legacy scan
 compares the parsed stored values without an epsilon. The legacy WHERE parser
 handles unbounded NUMERIC and checked integral literal casts. Other casts
 require the typed route.
+
+=== Open: what the legacy reader refuses (verified 2026-12-16 on `ae9d20006`)
+
+#2696 (`2929e319f`) made these refusals the answer where the reader used to answer wrongly
+(messages at `src/network/postgres/protocol/legacy_select.rs:18`, `:88`, `:275`, `:301`, `:370`).
+The e2e test `legacy_select_refuses_shapes_it_cannot_execute_e2e`
+(`tests/pgwire_extended_relational_e2e.rs`) pins the projection, OFFSET and ANY cases on
+both protocols. Each statement below was run against a server built from `ae9d20006` and against
+PostgreSQL 14.25, over the simple and the extended protocol unless marked; the simple
+protocol's message is prefixed `execution failed:`.
+
+[cols="3,3,4", options="header"]
+|===
+| Statement | Before #2696 (`a6ab8c47c`) | Now (`ae9d20006`)
+| `SELECT id FROM off_t ORDER BY id LIMIT 2 OFFSET 1` (and `ORDER BY id OFFSET 2`, `LIMIT 2 OFFSET 3`, `OFFSET 1 LIMIT 2`, `ORDER BY id DESC LIMIT 1 OFFSET 1`, `ORDER BY name LIMIT 3 OFFSET 2`, `WHERE id > 1 ORDER BY id LIMIT 1 OFFSET 1`, `OFFSET 1::int`) | wrong rows (`LIMIT 2 OFFSET 1` answered 1, 2) | 0A000 `legacy single-table SELECT cannot serve OFFSET or nonstandard LIMIT`
+| `SELECT id FROM t OFFSET 1` | all rows | the same 0A000
+| `SELECT id + 1 FROM t`; `SELECT v * 2 FROM n_t WHERE id = 2` (simple protocol only) | the raw column | 0A000 `legacy single-table SELECT cannot serve this projection expression`
+| `SELECT id FROM ord_t ORDER BY 1 DESC LIMIT 2` | XX000 | 0A000 `legacy single-table SELECT cannot serve this ORDER BY expression`
+| `SELECT * FROM t WHERE id = ANY (ARRAY[1, 2])` | the columns, no rows | 0A000 `legacy single-table SELECT cannot serve ANY or ALL predicates`
+|===
+
+PostgreSQL answers each with the correct rows. Pagination with `OFFSET` over a table on this
+path therefore works for no client: asyncpg 0.31.0 raises `FeatureNotSupportedError` and pgx
+v5.7.5 `ERROR: ... (SQLSTATE 0A000)` for `SELECT id, name FROM ord_t ORDER BY id LIMIT 2 OFFSET 1`,
+which both answered with the wrong rows before. (The two driver results are recorded in the
+2026-12-16 re-verification's notes only; no raw driver output was kept.) Serving OFFSET, computed projections, ordinal
+`ORDER BY` and `ANY`/`ALL` on this path (or routing such statements to the typed route) is the
+open work.
+
+*Regression found by the same run:* `SELECT version() FROM DUAL` answered 42P01
+(`Table 'DUAL' does not exist`), as PostgreSQL does; it now answers 0A000
+`legacy single-table SELECT cannot serve this projection expression` on all four paths. The
+reader refuses the projection before it finds that the table is missing.
+
+*Owner decision (2026-12-16).* When the legacy single-table reader refuses a statement, pgwire
+runs it through the relational pipeline, as the SQL port's read path already does
+(`try_run_select` with `require_engagement = false`: `src/query/facade/adapter.rs:956`, signature
+at `src/network/postgres/relational_pipeline.rs:1358`). The legacy reader is retired afterwards:
+one planner (ADR-098 D5) and no surviving twin (directive #19). Before building, check that the
+pipeline resolves pgwire tables for single-table reads. Rejected: extending the legacy reader,
+which would keep a second planner; refusing these statements permanently.
+
+*Owner decision (2026-12-16), implicit multi-statement transactions.* This TD tracks the
+extended-protocol case as remaining item (f) in the status row. The simple-protocol case
+reproduces on `ae9d20006` (2026-12-16): `INSERT INTO at_t VALUES (5,'d'); SELECT 1/0;` in one
+message keeps the row, where PostgreSQL keeps none. Decision: pgwire implements atomic implicit
+transactions as PostgreSQL defines them: a simple-protocol message with several statements
+runs as one transaction, and so does an extended-protocol batch up to Sync. This work comes
+next on pgwire, after the driver-parameters PR merges. Rejected: refusing multi-statement
+messages that contain a write, which breaks `psql -f`, Flyway and `executemany`; documenting
+the behaviour without fixing it.
 
 == Original fix proposal
 

@@ -12,6 +12,8 @@
 | Relates to | TD-OLAPFMT-2 (writes the manifest bounds; `truncate(16)` drops string upper bounds, `crates/storage/proximadb-iceberg-engine/src/stats.rs`), TD-SPINE-3, TD-OLAP-9 (partition spec: partition bounds in manifests build on this), ADR-050 (stats-fed routing), ADR-052 (scan avoidance is the dominant cost)
 |===
 
+*Corrected 2026-12-16 (develop `d17830003`):* the Status row says whole-table `statistics()` returns `None` until every footer is known. Since #2700 (`21de88b51`, link:TD-PLANSTATS-1-plan-time-table-statistics-from-manifests.adoc[TD-PLANSTATS-1]) a lazily opened, manifest-managed table serves `statistics()` from the cached manifest stats instead (`src/datafusion/engine_adapters/object_store_parquet_reader.rs:2286`). `estimated_rows`, `estimated_bytes` and `aggregate_numeric_bounds` still return `None` until then (`:1672`, `:1682`, `:1706`), so the route shape stat still waits for every footer and follow-up F1 stays open.
+
 == Problem
 
 * `manifest_selected_files` reads the latest `metadata.json` (LIST), the manifest list and manifests

@@ -157,3 +157,17 @@ next DDL commit of the account, needs two decisions first:
    bounded to planner hints, and that has to be stated as the contract, not assumed.
 2. *The repair path.* A periodic publish needs ANALYZE to recompute a table's statistics,
    which does not exist yet (see above).
+
+*Owner decision (2026-12-16) on both questions above.*
+
+. *What may be lost:* statistics are planner hints only. A pod replacement may lose up to one
+  publication period of unpublished statistics. No reader may answer a query from them
+  (`COUNT(*)`, for example) unless the counts are exact.
+. *Publication and repair:* statistics are published once per period (60 s) and at shutdown
+  instead of once per INSERT. ANALYZE is built as the repair path.
+
+Cost rationale (an estimate at S3 Standard list prices, $0.0004 per 1,000 GET and $0.005 per 1,000
+PUT): one publication is 18 requests. At 100 single-row inserts a second, per-INSERT publication
+is 100 × 86,400 × 18 ≈ 155 million requests a day. That is about $62 a day if every request were a
+GET, and about $778 if every one were a PUT. Rejected: publishing with the account's next DDL
+commit, which leaves staleness unbounded; keeping per-INSERT publication.

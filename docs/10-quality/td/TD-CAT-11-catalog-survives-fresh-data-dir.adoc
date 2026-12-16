@@ -1,7 +1,28 @@
 = TD-CAT-11: catalog rows outlive a fresh server instance with a fresh data_dir
-:status: Open
+:status: Partial
 :dim: D1
 :pillar: REL
+
+== Status (2026-12-16, develop `d17830003`)
+
+*Partial.* Fixed for the two binaries when they are given a data directory; open for every
+caller that gives none.
+
+* *Fixed:* `proximadb-server` (`apps/proximadb-server/src/main.rs:265` for serving, `:521` for
+  the offline admin subcommands) and `proximadb-migrate` (`apps/proximadb-migrate/src/main.rs:249`)
+  call `apply_data_dir_override` (`src/core/data_dir.rs:89`). With `-d` or, failing that,
+  `PROXIMADB_DATA_DIR`, it calls `rebase_default_relative_paths` (`src/core/data_dir.rs:27`), which
+  moves a `metadata_url` still at the built-in `file://./metadata` (or under the shipped
+  `/tmp/proximadb` tree) to `<data dir>/metadata` and leaves an explicit root alone. Unit tests:
+  `rebase_touches_only_builtin_defaults`, `rebase_moves_shipped_tmp_roots`,
+  `rebase_leaves_explicit_roots_alone` (same file).
+* *Open:* a caller that gives no data directory keeps the metadata root its configuration
+  names. That covers a library user of `ProximaDB::new(Config)` with the default
+  `file://./metadata` (`src/core/config.rs:885`), a test or host that sets
+  `config.server.data_dir` without calling the override, and a server started without `-d` or
+  `PROXIMADB_DATA_DIR`. The embedded default `metadata_path: "./data/metadata"`
+  (`crates/binding/proximadb-embedded/src/lib.rs:182`) is also open. With those defaults the catalog
+  resolves against the process working directory. Next action 1's reproduction has not been run.
 
 == Verified scope (2026-12-15)
 
