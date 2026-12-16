@@ -6333,6 +6333,7 @@ dependencies = [
  "base64 0.22.1",
  "bincode",
  "parking_lot 0.12.5",
+ "proximadb-cross-modal-fusion",
  "proximadb-data-model",
  "proximadb-document-query",
  "proximadb-filter-expression",

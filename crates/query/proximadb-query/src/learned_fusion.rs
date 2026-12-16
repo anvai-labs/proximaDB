@@ -9,7 +9,9 @@ use proximadb_data_model::DataModel;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, trace};
 
-use crate::fusion::{SubQueryResult, aggregate_metrics, compute_rrf_scores, merge_record_data};
+use crate::fusion::{
+    SubQueryResult, aggregate_metrics, cmp_score_desc, compute_rrf_scores, merge_record_data,
+};
 use crate::results::{QueryMetrics, QueryResult, UnifiedRecord};
 
 fn lock_poisoned<T>(context: &str, err: PoisonError<T>) -> anyhow::Error {
@@ -662,10 +664,8 @@ impl LearnedFusion {
             .collect::<Result<Vec<_>>>()?;
 
         records.sort_by(|a, b| {
-            b.score
-                .unwrap_or(0.0)
-                .partial_cmp(&a.score.unwrap_or(0.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            cmp_score_desc(a.score.unwrap_or(0.0), b.score.unwrap_or(0.0))
+                .then_with(|| a.id.cmp(&b.id))
         });
 
         let metrics = self.aggregate_metrics(&sub_results);
@@ -1209,6 +1209,114 @@ mod tests {
             .find(|r| r.id == "a")
             .expect("Record 'a' should be present in fused results");
         assert!(b_record.score > a_record.score);
+        // Verify fallback RRF scores match the canonical formula (k=60).
+        let expected_b = 1.0 / 62.0 + 1.0 / 61.0;
+        let expected_a = 1.0 / 61.0;
+        assert!((b_record.score.unwrap() - expected_b).abs() < 1e-12);
+        assert!((a_record.score.unwrap() - expected_a).abs() < 1e-12);
+        // Deterministic ordering: b first, then a (1/61), then c (1/62).
+        assert_eq!(fused.records[0].id, "b");
+        assert_eq!(fused.records[1].id, "a");
+        assert_eq!(fused.records[2].id, "c");
+    }
+
+    #[test]
+    fn test_learned_fusion_fallback_deterministic_ties() {
+        let fusion = LearnedFusion::new(LearnedFusionConfig::default());
+        let result1 = make_sub_result(
+            DataModel::Vector,
+            vec![make_record("z", 0.9, DataModel::Vector)],
+        );
+        let result2 = make_sub_result(
+            DataModel::Document,
+            vec![make_record("a", 0.9, DataModel::Document)],
+        );
+        let fused = fusion
+            .fuse(vec![result1, result2])
+            .expect("Failed to fuse tied results");
+        assert_eq!(fused.records.len(), 2);
+        assert_eq!(fused.records[0].id, "a");
+        assert_eq!(fused.records[1].id, "z");
+        assert!((fused.records[0].score.unwrap() - 1.0 / 61.0).abs() < 1e-12);
+        assert!((fused.records[1].score.unwrap() - 1.0 / 61.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_learned_fusion_sinks_nan_scores_to_bottom() {
+        // Test fallback path (NaN in input sub-results).
+        let fusion = LearnedFusion::new(LearnedFusionConfig::default());
+        let result1 = make_sub_result(
+            DataModel::Vector,
+            vec![
+                make_record("nan_doc", f64::NAN, DataModel::Vector),
+                make_record("good_doc", 0.9, DataModel::Vector),
+            ],
+        );
+        let result2 = make_sub_result(
+            DataModel::Document,
+            vec![
+                make_record("good_doc", 0.5, DataModel::Document),
+                make_record("nan_doc", f64::NAN, DataModel::Document),
+            ],
+        );
+        let fused = fusion
+            .fuse(vec![result1, result2])
+            .expect("Failed to fuse results with NaN");
+        assert_eq!(fused.records[0].id, "good_doc");
+        assert_eq!(fused.records[1].id, "nan_doc");
+
+        // Test trained-model path when a model predicts NaN for one record.
+        struct NanPredictingModel;
+        impl FusionModel for NanPredictingModel {
+            fn predict(
+                &self,
+                _features: &FusionFeatures,
+                record_ids: &[String],
+            ) -> Result<Vec<f64>> {
+                Ok(record_ids
+                    .iter()
+                    .map(|id| if id == "nan_doc" { f64::NAN } else { 0.42 })
+                    .collect())
+            }
+            fn update(&mut self, _sample: &TrainingSample) -> Result<()> {
+                Ok(())
+            }
+            fn train_batch(&mut self, _samples: &[TrainingSample]) -> Result<TrainingMetrics> {
+                Ok(TrainingMetrics::default())
+            }
+            fn get_weights(&self) -> Option<Vec<f64>> {
+                None
+            }
+            fn save(&self) -> Result<Vec<u8>> {
+                Ok(Vec::new())
+            }
+            fn load(&mut self, _data: &[u8]) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let trained_fusion = LearnedFusion {
+            config: LearnedFusionConfig::default(),
+            model: Arc::new(RwLock::new(Box::new(NanPredictingModel))),
+            training_buffer: Arc::new(RwLock::new(Vec::new())),
+            query_count: Arc::new(RwLock::new(0)),
+            feature_extractor: FeatureExtractor::new(32),
+            is_trained: Arc::new(RwLock::new(true)),
+        };
+        let r1 = make_sub_result(
+            DataModel::Vector,
+            vec![
+                make_record("nan_doc", 0.9, DataModel::Vector),
+                make_record("finite_doc", 0.5, DataModel::Vector),
+            ],
+        );
+        let r2 = make_sub_result(
+            DataModel::Document,
+            vec![make_record("finite_doc", 0.5, DataModel::Document)],
+        );
+        let trained_out = trained_fusion.fuse(vec![r1, r2]).unwrap();
+        assert_eq!(trained_out.records[0].id, "finite_doc");
+        assert_eq!(trained_out.records[1].id, "nan_doc");
     }
 
     #[test]

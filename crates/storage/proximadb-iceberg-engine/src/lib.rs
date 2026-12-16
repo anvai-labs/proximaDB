@@ -18,7 +18,7 @@
 //!     → ProximaObjectStore::put(path, bytes)                // F1
 //!
 //! read_parquet_batches(path, schema, batch_size)
-//!     = ParquetObjectReader::new(inner_store, full_key)      // F1 (footer + range reads)
+//!     = ProximaStoreParquetReader::new(store, path)          // F1 (footer + range reads)
 //!     → ParquetRecordBatchStreamBuilder (projection by name) // parquet async reader
 //!     → lazy RecordBatch stream (row groups read on demand)
 //! ```
@@ -29,28 +29,30 @@
 //!   catalog-authoritative schema becomes available at the call site (F3 wiring), prefer
 //!   passing it instead of inferring.
 //! - **Read is footer-driven + projected.** `read_parquet_batches` opens a
-//!   [`ParquetObjectReader`], so it fetches only the footer (suffix/range read) and then
-//!   range-reads row groups lazily as the stream is polled — no whole-object download. A
-//!   non-empty `schema` arg is applied as a column projection (by name); reorder/coercion
-//!   to the requested schema and value-predicate row-group pruning (needs a predicate this
-//!   signature lacks) remain follow-ups layered on the same metadata.
+//!   `ProximaStoreParquetReader` over [`ProximaObjectStore`], so it fetches only the footer
+//!   (suffix/range read) and then range-reads row groups lazily as the stream is polled — no
+//!   whole-object download. A non-empty `schema` arg is applied as a column projection (by name);
+//!   reorder/coercion to the requested schema and value-predicate row-group pruning (needs a
+//!   predicate this signature lacks) remain follow-ups layered on the same metadata.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 use object_store::ObjectStore;
 use object_store::path::Path;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::ProjectionMask;
-// arrow-rs 59.2 deprecated ParquetObjectReader (wants direct AsyncFileReader impls,
-// apache/arrow-rs#10308). Contained here; the migration is a tracked follow-up.
-#[allow(deprecated)]
-use parquet::arrow::async_reader::ParquetObjectReader;
+use parquet::arrow::arrow_reader::ArrowReaderOptions;
+use parquet::arrow::async_reader::AsyncFileReader;
+use parquet::errors::{ParquetError, Result as ParquetResult};
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use proximadb_kernel::error::StorageError;
 use proximadb_object_store::ProximaObjectStore;
 use proximadb_records::ProximaRecord;
@@ -117,6 +119,132 @@ pub mod stats;
 /// Map a Parquet read/decode failure into a [`StorageError`] with operation context.
 fn read_err(context: &str, e: impl std::fmt::Display) -> StorageError {
     StorageError::Serialization(format!("iceberg-engine: {context}: {e}"))
+}
+
+/// Default suffix prefetch (64 KiB) when reading Parquet footers through
+/// [`ProximaStoreParquetReader`].
+const PARQUET_FOOTER_PREFETCH_BYTES: usize = 64 * 1024;
+
+/// Direct Parquet [`AsyncFileReader`] over [`ProximaObjectStore`].
+///
+/// Routes every HEAD (`object_size`) and ranged GET (`get_range` / `get_ranges`)
+/// through [`ProximaObjectStore`]'s single I/O boundary (applying base prefix
+/// resolution and I/O recording) rather than bypassing it via the deprecated
+/// `ParquetObjectReader`.
+#[derive(Clone)]
+struct ProximaStoreParquetReader {
+    store: Arc<ProximaObjectStore>,
+    path: Path,
+    file_size: Option<u64>,
+    metadata: Option<Arc<ParquetMetaData>>,
+}
+
+impl ProximaStoreParquetReader {
+    fn new(store: Arc<ProximaObjectStore>, path: Path) -> Self {
+        Self {
+            store,
+            path,
+            file_size: None,
+            metadata: None,
+        }
+    }
+
+    fn verify_exact_len(path: &Path, range: &Range<u64>, bytes: Bytes) -> ParquetResult<Bytes> {
+        let wanted = range.end.saturating_sub(range.start);
+        if bytes.len() as u64 != wanted {
+            return Err(ParquetError::General(format!(
+                "short read of '{}' at {}..{}: got {} of {wanted} bytes",
+                path,
+                range.start,
+                range.end,
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+}
+
+impl AsyncFileReader for ProximaStoreParquetReader {
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
+        async move {
+            let bytes = self
+                .store
+                .get_range(&self.path, range.clone())
+                .await
+                .map_err(|e| ParquetError::External(Box::new(e)))?;
+            Self::verify_exact_len(&self.path, &range, bytes)
+        }
+        .boxed()
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
+        async move {
+            let buffers = self
+                .store
+                .get_ranges(&self.path, &ranges)
+                .await
+                .map_err(|e| ParquetError::External(Box::new(e)))?;
+            if buffers.len() != ranges.len() {
+                return Err(ParquetError::General(format!(
+                    "get_ranges of '{}' returned {} buffers for {} ranges",
+                    self.path,
+                    buffers.len(),
+                    ranges.len()
+                )));
+            }
+            ranges
+                .iter()
+                .zip(buffers)
+                .map(|(range, bytes)| Self::verify_exact_len(&self.path, range, bytes))
+                .collect()
+        }
+        .boxed()
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        options: Option<&'a ArrowReaderOptions>,
+    ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
+        async move {
+            // Only reuse default-cached metadata when the caller passes no
+            // custom options (page/column/offset index policies or metadata
+            // options may require loading additional footer sections).
+            if options.is_none()
+                && let Some(metadata) = &self.metadata
+            {
+                return Ok(metadata.clone());
+            }
+            let size = match self.file_size {
+                Some(size) => size,
+                None => {
+                    let size = self
+                        .store
+                        .object_size(&self.path)
+                        .await
+                        .map_err(|e| ParquetError::External(Box::new(e)))?;
+                    self.file_size = Some(size);
+                    size
+                }
+            };
+            let mut reader = ParquetMetaDataReader::new()
+                .with_metadata_options(options.map(|o| o.metadata_options().clone()))
+                .with_prefetch_hint(Some(PARQUET_FOOTER_PREFETCH_BYTES));
+            if let Some(opts) = options {
+                reader = reader
+                    .with_column_index_policy(opts.column_index_policy())
+                    .with_offset_index_policy(opts.offset_index_policy());
+            }
+            let metadata = Arc::new(reader.load_and_finish(&mut *self, size).await?);
+            if options.is_none() {
+                self.metadata = Some(metadata.clone());
+            }
+            Ok(metadata)
+        }
+        .boxed()
+    }
 }
 
 /// How a snapshot commit treats a data file whose Parquet footer cannot be read.
@@ -363,8 +491,7 @@ impl IcebergObjectStoreBridge {
         &self,
         path: &Path,
     ) -> Result<std::sync::Arc<parquet::file::metadata::ParquetMetaData>, StorageError> {
-        #[allow(deprecated)]
-        let reader = ParquetObjectReader::new(self.store.store(), self.full_object_path(path));
+        let reader = ProximaStoreParquetReader::new(Arc::new(self.store.clone()), path.clone());
         let builder = ParquetRecordBatchStreamBuilder::new(reader)
             .await
             .map_err(|e| read_err("open parquet footer", e))?;
@@ -833,11 +960,12 @@ impl ObjectStoreBridge for IcebergObjectStoreBridge {
     /// Footer-driven, range-read, lazily-streamed Parquet read.
     ///
     /// Instead of a full-object `get` followed by an in-memory decode, this opens
-    /// a [`ParquetObjectReader`] over the wrapped object store, which fetches only
-    /// the Parquet footer (via a suffix/range read), parses the file metadata, and
-    /// then range-reads row groups **on demand** as the returned stream is polled.
-    /// On a cloud store that turns a whole-file download into a footer read plus
-    /// per-row-group ranges; on small in-memory objects it is equivalent.
+    /// a [`ProximaStoreParquetReader`] directly over [`ProximaObjectStore`], which
+    /// fetches only the Parquet footer (via `object_size` + a suffix `get_range`),
+    /// parses the file metadata, and then range-reads row groups **on demand** as
+    /// the returned stream is polled. On a cloud store that turns a whole-file
+    /// download into a footer read plus per-row-group ranges; on small in-memory
+    /// objects it is equivalent.
     ///
     /// `schema` is honored as a **column projection**: when it carries fields, only
     /// the file columns whose (root) names appear in it are read (matched by name
@@ -853,13 +981,7 @@ impl ObjectStoreBridge for IcebergObjectStoreBridge {
         batch_size: usize,
         _tenant_id: Option<&str>,
     ) -> Result<BoxStream<'static, Result<RecordBatch, StorageError>>, StorageError> {
-        // Use the raw inner store + base-resolved key: ParquetObjectReader issues
-        // its own range reads, so it must address the concrete object key the way
-        // ProximaObjectStore's own methods do (which apply the base prefix).
-        // arrow-rs 59.2 deprecated ParquetObjectReader (wants direct AsyncFileReader impls,
-        // apache/arrow-rs#10308). Contained here; the migration is a tracked follow-up.
-        #[allow(deprecated)]
-        let reader = ParquetObjectReader::new(self.store.store(), self.full_object_path(path));
+        let reader = ProximaStoreParquetReader::new(Arc::new(self.store.clone()), path.clone());
         let mut builder = ParquetRecordBatchStreamBuilder::new(reader)
             .await
             .map_err(|e| read_err("open parquet stream (footer)", e))?
@@ -2392,5 +2514,218 @@ mod tests {
             batch.column_by_name("score").is_none(),
             "inference must omit a column that no record carries"
         );
+    }
+
+    /// Direct `ProximaStoreParquetReader` routes every read through `ProximaObjectStore`
+    /// without full-object GETs, honors base prefixes, and projects only requested columns
+    /// (so unrequested wide columns are never fetched).
+    #[tokio::test]
+    async fn direct_async_reader_projects_via_range_reads_and_honors_base_prefix() {
+        use object_store::memory::InMemory;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingStore {
+            inner: InMemory,
+            full_gets: AtomicUsize,
+            range_gets: AtomicUsize,
+            ranged_bytes: AtomicU64,
+        }
+
+        impl CountingStore {
+            fn new() -> Self {
+                Self {
+                    inner: InMemory::new(),
+                    full_gets: AtomicUsize::new(0),
+                    range_gets: AtomicUsize::new(0),
+                    ranged_bytes: AtomicU64::new(0),
+                }
+            }
+        }
+
+        impl std::fmt::Display for CountingStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("CountingStore")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for CountingStore {
+            async fn put_opts(
+                &self,
+                path: &Path,
+                payload: PutPayload,
+                options: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(path, payload, options).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                path: &Path,
+                options: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(path, options).await
+            }
+            async fn get_opts(
+                &self,
+                path: &Path,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                let is_head = options.head;
+                let has_range = options.range.is_some();
+                let res = self.inner.get_opts(path, options).await?;
+                if !is_head {
+                    if has_range {
+                        self.range_gets.fetch_add(1, Ordering::Relaxed);
+                        self.ranged_bytes.fetch_add(
+                            res.range.end.saturating_sub(res.range.start),
+                            Ordering::Relaxed,
+                        );
+                    } else {
+                        self.full_gets.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Ok(res)
+            }
+            async fn get_ranges(
+                &self,
+                path: &Path,
+                ranges: &[Range<u64>],
+            ) -> object_store::Result<Vec<Bytes>> {
+                let buffers = self.inner.get_ranges(path, ranges).await?;
+                self.range_gets.fetch_add(1, Ordering::Relaxed);
+                let total: u64 = buffers.iter().map(|b| b.len() as u64).sum();
+                self.ranged_bytes.fetch_add(total, Ordering::Relaxed);
+                Ok(buffers)
+            }
+            fn delete_stream(
+                &self,
+                paths: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(paths)
+            }
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        // Part A: verify zero full-object GETs and reduced ranged bytes when projecting a narrow column.
+        let counting = Arc::new(CountingStore::new());
+        let b = IcebergObjectStoreBridge::new(ProximaObjectStore::new(counting.clone()));
+        let path = Path::from("warehouse/t/wide.parquet");
+
+        // Write 256 records with a narrow `name` column and a wide, high-entropy `blob` column
+        // so the full object is well over the 64 KiB footer prefetch window.
+        let records: Vec<ProximaRecord> = (0..256usize)
+            .map(|i| {
+                // Pseudo-random printable bytes so Parquet compression cannot collapse `blob`.
+                let mut state = (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1);
+                let wide: String = (0..1024)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        (b'a' + ((state >> 33) % 26) as u8) as char
+                    })
+                    .collect();
+                record(
+                    &format!("r{i}"),
+                    vec![
+                        ("name", ProximaValue::String(format!("user_{i}"))),
+                        ("blob", ProximaValue::String(wide)),
+                    ],
+                )
+            })
+            .collect();
+        b.write_records_to_parquet(&path, &records, None)
+            .await
+            .unwrap();
+        let file_size = b.object_size(&path).await.unwrap();
+        assert!(
+            file_size > 128 * 1024,
+            "fixture must exceed footer prefetch size (got {file_size} bytes)"
+        );
+
+        let projection = Arc::new(ArrowSchema::new(vec![Field::new(
+            "name",
+            DataType::Utf8,
+            true,
+        )]));
+        let mut stream = b
+            .read_parquet_batches(&path, projection.clone(), 64, None)
+            .await
+            .unwrap();
+        let mut names = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            assert_eq!(batch.num_columns(), 1);
+            let col = batch
+                .column_by_name("name")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..col.len() {
+                names.push(col.value(i).to_string());
+            }
+        }
+        assert_eq!(names.len(), 256);
+        assert_eq!(names[0], "user_0");
+        assert_eq!(names[255], "user_255");
+        assert_eq!(
+            counting.full_gets.load(Ordering::Relaxed),
+            0,
+            "read_parquet_batches must never issue full-object GETs"
+        );
+        assert!(
+            counting.range_gets.load(Ordering::Relaxed) >= 1,
+            "read_parquet_batches must issue ranged reads"
+        );
+        let read_bytes = counting.ranged_bytes.load(Ordering::Relaxed);
+        assert!(
+            read_bytes < file_size,
+            "projected read ({read_bytes} bytes) must read less than full object ({file_size} bytes)"
+        );
+
+        // Part B: verify base-prefixed ProximaObjectStore + projection + batch_size.
+        let prefixed = IcebergObjectStoreBridge::from_url("memory:///tenant_alpha/wh").unwrap();
+        assert_eq!(prefixed.object_store().base().as_ref(), "tenant_alpha/wh");
+        let rel_path = Path::from("ns/tbl/part-0.parquet");
+        prefixed
+            .write_records_to_parquet(&rel_path, &records[..10], None)
+            .await
+            .unwrap();
+        let mut pstream = prefixed
+            .read_parquet_batches(&rel_path, projection, 4, None)
+            .await
+            .unwrap();
+        let mut batch_sizes = Vec::new();
+        while let Some(batch) = pstream.next().await {
+            let batch = batch.unwrap();
+            assert_eq!(batch.num_columns(), 1);
+            batch_sizes.push(batch.num_rows());
+        }
+        assert_eq!(batch_sizes, vec![4, 4, 2]);
     }
 }
