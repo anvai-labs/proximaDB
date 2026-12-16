@@ -426,8 +426,10 @@ Remaining after this fix:
 * `DROP TABLE x` followed by `CREATE TABLE x` left a table that read as its backing
   collection's system columns: found while reviewing this fix, the same before it, outside it.
   _Did not reproduce on `ae9d20006` (2026-12-16):_ `at_t (id INTEGER PRIMARY KEY, name TEXT)`
-  dropped and created again over pgwire took `INSERT INTO at_t VALUES (5,'d')`, and
-  `SELECT count(*) FROM at_t WHERE name = 'd'` answered 1 by the declared column. That run did
+  was dropped and created again over pgwire (`ROLLBACK`, `DROP TABLE at_t`, `CREATE TABLE …` on
+  one connection). A second connection then sent the one-message batch
+  `INSERT INTO at_t VALUES (5,'d'); SELECT 1/0;`: the INSERT completed before the 22012, and
+  `SELECT count(*) FROM at_t WHERE name = 'd'` on the first connection answered 1 by the declared column. That run did
   not read a `SELECT *` column list of the recreated table.
 * The bounds on a SELECT without FROM are the server's: a UNION of 257 operands, which
   PostgreSQL answers, is refused with 54001.
@@ -493,7 +495,8 @@ protocol's message is prefixed `execution failed:`.
 PostgreSQL answers each with the correct rows. Pagination with `OFFSET` over a table on this
 path therefore works for no client: asyncpg 0.31.0 raises `FeatureNotSupportedError` and pgx
 v5.7.5 `ERROR: ... (SQLSTATE 0A000)` for `SELECT id, name FROM ord_t ORDER BY id LIMIT 2 OFFSET 1`,
-which both answered with the wrong rows before. Serving OFFSET, computed projections, ordinal
+which both answered with the wrong rows before. (The two driver results are recorded in the
+2026-12-16 re-verification's notes only; no raw driver output was kept.) Serving OFFSET, computed projections, ordinal
 `ORDER BY` and `ANY`/`ALL` on this path (or routing such statements to the typed route) is the
 open work.
 
@@ -511,9 +514,9 @@ pipeline resolves pgwire tables for single-table reads. Rejected: extending the 
 which would keep a second planner; refusing these statements permanently.
 
 *Owner decision (2026-12-16), implicit multi-statement transactions.* This TD tracks the
-extended-protocol case as remaining item (f) in the status row. The simple-protocol case is
-recorded under P-3 of the 2026-12-16 re-verification: `INSERT INTO at_t VALUES (5,'d'); SELECT 1/0;`
-in one message keeps the row, where PostgreSQL keeps none. Decision: pgwire implements atomic implicit
+extended-protocol case as remaining item (f) in the status row. The simple-protocol case
+reproduces on `ae9d20006` (2026-12-16): `INSERT INTO at_t VALUES (5,'d'); SELECT 1/0;` in one
+message keeps the row, where PostgreSQL keeps none. Decision: pgwire implements atomic implicit
 transactions as PostgreSQL defines them: a simple-protocol message with several statements
 runs as one transaction, and so does an extended-protocol batch up to Sync. This work comes
 next on pgwire, after the driver-parameters PR merges. Rejected: refusing multi-statement

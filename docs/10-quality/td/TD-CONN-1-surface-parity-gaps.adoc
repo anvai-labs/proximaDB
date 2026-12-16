@@ -58,7 +58,8 @@ engine surface the REST handlers call. Proto contract + generated stubs in the s
 either surface resolves on both, through one catalog (directive 18b). Observed 2026-12-16 on
 develop `ae9d20006`: a table created over pgwire answers REST `/api/v2/sql` with HTTP 500
 (`… not configured in FederatedQueryContext …`), and a table
-created over REST answers pgwire with 42P01 (`Table 'y_t' does not exist`). This is built after
+created over REST answers pgwire with 42P01 (`Table 'y_t' does not exist`). Both directions are
+recorded in the 2026-12-16 re-verification's notes only; no raw output of that check was kept. This is built after
 link:TD-COLLNAME-1-collection-names-are-global-across-tenants.adoc[TD-COLLNAME-1] PR-2 lands,
 because its resolver changes are the foundation. Rejected: documenting two table worlds.
 
