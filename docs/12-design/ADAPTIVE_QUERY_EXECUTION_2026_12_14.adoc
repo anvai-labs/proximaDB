@@ -1172,9 +1172,13 @@ single exact value to the existing Decimal256 accumulator. An empty or
 all-NULL batch contributes no value. Retain the checked final conversion
 and the existing partial-state ABI. Budget the subtotal before allocation.
 
-A grouped, windowed, ordered, filtered or DISTINCT sum, a computed input
-or a state merge must follow its original route. Preserve per-opening
-authorization, cancellation, completeness and byte accounting. Compare
+Check the physical aggregate after planning. Leave groups, windows,
+DISTINCT, state merges and any remaining filter, ordering key or
+computed argument on their original paths. The planner can remove
+`ORDER BY` from an order-insensitive sum. A projection can also expose
+an already computed value as a column. Both can qualify when the bound
+input meets the physical contract. Preserve per-opening authorization,
+cancellation, completeness and byte accounting. Compare
 identical SQL and snapshot hashes through PGWire. Separate the time inside
 reader pulls from the interval before the next demand. That interval also
 includes scheduling and cannot by itself establish aggregate CPU time.

@@ -1745,28 +1745,31 @@ async fn bigint_sum_uses_bounded_batch_scratch_and_preserves_wide_totals() {
     let mut data = vec![Some(i64::MAX); 1027];
     data[0] = None;
     data[1024] = Some(i64::MIN);
-    let plan = NativeQuery::prepare(
+    // The planner discards immaterial ordering for this checked sum.
+    for sql in [
         "SELECT sum(k) AS total FROM t",
-        [("t".into(), seq(&data, 1024, data.len()))],
-    )
-    .await
-    .unwrap();
-    // The scan is already paid for. 32 KiB covers the standard batch
-    // reservation, but cannot also hold a Decimal256 vector of 1024 rows.
-    let out = plan
-        .run(Limits {
-            max_bytes: 32 << 10,
-            ..Limits::default()
-        })
-        .await
-        .unwrap();
-    let value = out.batches[0].column(0);
-    assert_eq!(value.data_type(), &DataType::Decimal128(38, 0));
-    let total: i128 = data.iter().flatten().copied().map(i128::from).sum();
-    assert_eq!(
-        arrow::util::display::array_value_to_string(value, 0).unwrap(),
-        total.to_string()
-    );
+        "SELECT sum(k ORDER BY k) AS total FROM t",
+    ] {
+        let plan = NativeQuery::prepare(sql, [("t".into(), seq(&data, 1024, data.len()))])
+            .await
+            .unwrap();
+        // The scan is already paid for. 32 KiB covers the standard batch
+        // reservation, but cannot also hold a Decimal256 vector of 1024 rows.
+        let out = plan
+            .run(Limits {
+                max_bytes: 32 << 10,
+                ..Limits::default()
+            })
+            .await
+            .unwrap();
+        let value = out.batches[0].column(0);
+        assert_eq!(value.data_type(), &DataType::Decimal128(38, 0));
+        let total: i128 = data.iter().flatten().copied().map(i128::from).sum();
+        assert_eq!(
+            arrow::util::display::array_value_to_string(value, 0).unwrap(),
+            total.to_string()
+        );
+    }
 }
 
 #[tokio::test]
@@ -1802,10 +1805,11 @@ async fn bigint_sum_preserves_nulls_and_separate_aggregate_policies() {
 
 #[tokio::test]
 async fn bigint_subtotals_keep_the_reservation_boundary() {
-    // A direct sum still pays for the batch and its fixed subtotal.
-    // DISTINCT and FILTER must keep their input arrays until evaluation.
+    // Fit the standard batch and either the subtotal or accumulator
+    // alone. A successful reduction must reserve both at the same time.
+    let one_temporary = size_of::<arrow_array::Decimal256Array>() + 128;
     for (sql, cap) in [
-        ("SELECT sum(k) FROM t", 24 << 10),
+        ("SELECT sum(k) FROM t", (24 << 10) + one_temporary),
         ("SELECT sum(DISTINCT k) FROM t", 32 << 10),
         ("SELECT sum(k) FILTER (WHERE k > 1) FROM t", 32 << 10),
     ] {
