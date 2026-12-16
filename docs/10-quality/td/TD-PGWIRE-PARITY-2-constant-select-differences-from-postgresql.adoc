@@ -201,10 +201,10 @@ end of each series, and answered `SELECT 1 + 1 AS two` after every refusal.
 | Past the budget, within 1 MiB | `POST /api/v2/sql` | HTTP 400 `invalid_argument`, the same message with `(SQLSTATE 54001)`
 | Past the budget, within 1 MiB | `POST /api/v2/query` | HTTP 400 `Query rejected: … (SQLSTATE 54001)`
 | Past the budget, within 1 MiB | gRPC `ExecuteQuery` | `INVALID_ARGUMENT`, the same message with `(SQLSTATE 54001)`
-| More than 1 MiB of text | pgwire, both protocols | `FATAL` 54001 `PGWire message exceeds its size limit`, and the connection is closed; 2, 10 and 50 MiB were not read (5 to 30 ms, no growth)
+| More than 1 MiB of text | pgwire, both protocols | `FATAL` 54001 `PGWire message exceeds its size limit`, and the connection is closed; 2, 10 and 50 MiB were not read (5 to 32 ms, no growth)
 | More than 1 MiB of text | `POST /api/v2/sql`, `POST /api/v2/query` | HTTP 400 `… exceeds the 1048576-byte limit (SQLSTATE 54001)`
 | More than 1 MiB of text | gRPC `ExecuteQuery` | `INVALID_ARGUMENT` `SQL text exceeds the 1048576-byte limit (SQLSTATE 54001)`
-| A body past 6 MiB + 64 KiB | `POST /api/v2/sql` | The body limit (413): 0.14 s for 30 MiB
+| A body past 6 MiB + 64 KiB | `POST /api/v2/sql` | Refused at the body limit in 0.14 s for 30 MiB, with no growth. The connection was closed while the body was still arriving; the 413 the route answers is what #2680's own test pins, not something this probe observed
 | A `COPY` frame of 2 MiB | pgwire | `COPY` completes, and the session goes on
 |===
 
@@ -245,7 +245,7 @@ with its worker stack patched to 2 MiB and to 8 MiB, and at its own 32 MiB).
 
 | `INSERT INTO t VALUES (1 + 1 + …)` | 1,109 terms | 6,473 | 27,436
 | `(1 = 1) AND (1 = 1) …` in a `WHERE` | 1,420 terms | 7,873 | 33,684
-| `SELECT 1 + 1 + … FROM t` | 3,442 terms | 19,689 | 86,015
+| `SELECT 1 + 1 + … FROM t` | 3,442 terms | 20,000 (19,689 survived) | 86,015
 | `VALUES (1) UNION ALL VALUES (1) …` | 47 operands | 400 | 1,844
 | `SELECT 1 FROM t UNION ALL SELECT 1 FROM t …` | 236 operands | 1,590 | 7,038
 |===
