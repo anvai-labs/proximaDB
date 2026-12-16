@@ -94,10 +94,14 @@ def traffic(phases, held, chunk, scale, files, gets, sizes):
     require(set(sizes) == data and all(type(n) is int and n > 2048 for n in sizes.values()),
             "missing file lengths")
     transfers = Counter()
+    unseen = set(data)
     for phase in phases:
         for path, start, stop in phase:
             require(type(start) is type(stop) is int and 0 <= start < stop
                     and (path not in data or stop <= sizes[path]), "invalid range")
+            if path in unseen:
+                require((start, stop) == (sizes[path]-8, sizes[path]), "missing cold trailer")
+                unseen.remove(path)
             transfers[path, start, stop] += 1
     for path, end in sizes.items():
         trailers = transfers[path, end-8, end]
