@@ -10573,12 +10573,14 @@ fn is_number_literal(text: &str) -> bool {
         count > 0
     }
     let mut rest = text.strip_prefix(['+', '-']).unwrap_or(text);
-    if !digits(&mut rest) {
-        return false;
-    }
+    // Digits before the point, after it, or both (`12`, `12.`, `.5`).
+    let mut any_digit = digits(&mut rest);
     if let Some(after_dot) = rest.strip_prefix('.') {
         rest = after_dot;
-        digits(&mut rest);
+        any_digit |= digits(&mut rest);
+    }
+    if !any_digit {
+        return false;
     }
     if let Some(after_e) = rest.strip_prefix(['e', 'E']) {
         rest = after_e.strip_prefix(['+', '-']).unwrap_or(after_e);
@@ -10641,8 +10643,20 @@ fn substitute_placeholders_with(
         // before expanding a value. A parameter can occur many times.
         let cast = casts.get(num - 1).copied().flatten();
         let plain = cast.is_none() && plain.get(num - 1).copied().unwrap_or(false);
+        // A signed bare number is set apart from the text before it: after a
+        // minus, `-5` would otherwise read as `--5`, a comment to the end of
+        // the line that drops the rest of the statement (its WHERE).
+        let separate = plain
+            && rendered[num - 1]
+                .as_deref()
+                .is_some_and(|value| value.starts_with(['-', '+']))
+            && query[last..start]
+                .chars()
+                .next_back()
+                .or_else(|| out.chars().next_back())
+                .is_some_and(|before| !before.is_ascii_whitespace() && !matches!(before, '(' | ','));
         let value_bytes = match &rendered[num - 1] {
-            Some(value) if plain => value.len(),
+            Some(value) if plain => value.len() + usize::from(separate),
             Some(value) => value.len() + value.bytes().filter(|&byte| byte == b'\'').count() + 2,
             None => "NULL".len(),
         };
@@ -10655,7 +10669,12 @@ fn substitute_placeholders_with(
             out.push_str("CAST(");
         }
         match &rendered[num - 1] {
-            Some(v) if plain => out.push_str(v),
+            Some(v) if plain => {
+                if separate {
+                    out.push(' ');
+                }
+                out.push_str(v);
+            }
             Some(v) => {
                 out.push('\'');
                 out.push_str(&v.replace('\'', "''"));

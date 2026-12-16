@@ -1210,13 +1210,7 @@ impl<'a> Resolver<'a> {
             });
         }
         Ok(match value {
-            Value::Number(number, _) => {
-                if number.contains(['.', 'e', 'E']) {
-                    Ty::Known(oid::NUMERIC)
-                } else {
-                    Ty::Known(oid::INT4)
-                }
-            }
+            Value::Number(number, _) => Ty::Known(number_type(number)),
             Value::Boolean(_) => Ty::Known(oid::BOOL),
             // A string literal is unknown until a context types it.
             _ => Ty::Unknown,
@@ -1230,6 +1224,13 @@ impl<'a> Resolver<'a> {
                 Ok(Ty::Known(oid::BOOL))
             }
             UnaryOperator::Minus => {
+                // The grammar folds a minus into a number literal, so
+                // `-2147483648` is int4 (`doNegate`).
+                if let Expr::Value(value) = expr
+                    && let Value::Number(number, _) = &value.value
+                {
+                    return Ok(Ty::Known(number_type(&format!("-{number}"))));
+                }
                 let ty = self.expr(expr)?;
                 if ty == Ty::Unknown && direct_parameter(expr).is_some() {
                     return Err(InferenceError::OperatorNotUnique {
@@ -1533,6 +1534,21 @@ const FLOAT_FUNCTIONS: &[&str] = &[
     "abs", "round", "floor", "ceil", "ceiling", "sqrt", "exp", "ln", "cbrt", "degrees", "radians",
     "trunc",
 ];
+
+/// The type of a number literal as PostgreSQL's `make_const` gives it: a
+/// fraction or an exponent is numeric; an integer is int4 when it fits, int8
+/// when it fits that, numeric otherwise.
+fn number_type(number: &str) -> i32 {
+    if number.contains(['.', 'e', 'E']) {
+        oid::NUMERIC
+    } else if number.parse::<i32>().is_ok() {
+        oid::INT4
+    } else if number.parse::<i64>().is_ok() {
+        oid::INT8
+    } else {
+        oid::NUMERIC
+    }
+}
 
 /// The parameter number a `$N` value names.
 fn parameter_number(written: &str) -> Option<usize> {
