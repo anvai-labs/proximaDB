@@ -11,6 +11,34 @@ from garage_publish import upload_once
 
 
 class TestMeter(unittest.TestCase):
+    def test_window_comparison_is_complete_and_coverage_bound(self):
+        from garage_pg import trial_settings
+
+        for smoke, coverage in [(True, True), (False, False)]:
+            with self.assertRaises(ValueError):
+                trial_settings(True, smoke, coverage)
+        self.assertEqual(trial_settings(True, False, True),
+                         [(True, True, enabled) for enabled in [False, True, True, False]])
+        self.assertEqual(trial_settings(False, False, False),
+                         [(True, True, False), (False, True, False),
+                          (True, False, False), (False, False, False)])
+
+    def test_window_rejects_changed_work_and_ignores_runtime(self):
+        from garage_pg import comparable
+
+        event = {"receipt": {"rows_read": 100}, "scan_coverage": [{"run": 1}]}
+        row = dict(key="cold", pin=1, csv="abc", list_sha256="list", fixture_sha256="same",
+                   metadata_requests=5, data_requests=8, native=event, seconds=1.0)
+        reference = comparable([row])
+        self.assertEqual(reference, comparable([dict(row, seconds=2.0)]))
+        for change in [dict(pin=2), dict(csv="other"), dict(key="warm"),
+                       dict(fixture_sha256="changed"), dict(list_sha256="different"),
+                       dict(data_requests=9, metadata_requests=4),
+                       dict(native=dict(event, scan_coverage=[])),
+                       dict(native=dict(event, receipt={"rows_read": 0}))]:
+            with self.subTest(change=change):
+                self.assertNotEqual(reference, comparable([dict(row, **change)]))
+
     def test_only_publication_responses_can_supply_the_file_validators(self):
         class Publisher:
             result = {}

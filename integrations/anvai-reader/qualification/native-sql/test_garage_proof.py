@@ -22,6 +22,20 @@ class GarageProofTest(unittest.TestCase):
                              open_us=10, open_whole=0, open_ranges=3, whole=0, ranges=4,
                              bad=0, range_4xx=0, hit=i-1, fill=1) for i in (5, 4)]
 
+    def test_window_requires_exact_policy_evidence_on_every_open(self):
+        policy = {"slots": 4, "bytes": 1 << 20}
+        window = [dict(s, cold_manifest_window=policy) for s in self.samples]
+        match_scans(self.event, window, "join", 1, cold_window=True)
+        with self.assertRaises(ValueError):
+            match_scans(self.event, window, "join", 1)
+        for value in [None, True, {"slots": 4}, dict(policy, slots=4.0),
+                      dict(policy, bytes=0), dict(policy, extra=True)]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                match_scans(self.event, [window[0], dict(window[1], cold_manifest_window=value)],
+                            "join", 1, cold_window=True)
+        with self.assertRaises(ValueError):
+            match_scans(self.event, [window[0], self.samples[1]], "join", 1, cold_window=True)
+
     def test_join_accepts_reordered_meters_but_not_foreign_or_reused_ids(self):
         match_scans(self.event, self.samples, "join", 1)
         for field, value in (("attempt_id", str(UUID(int=20))), ("run", 4),
