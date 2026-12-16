@@ -9126,7 +9126,7 @@ impl PostgresProtocol {
         // (`param_inference`). The OID is what asyncpg and pgx encode by, and
         // what Bind decodes a binary value by. What nothing types, PostgreSQL
         // refuses at Parse, and so does the server.
-        let param_oids = match self.deduce_parameter_types(&query, &declared).await {
+        let mut param_oids = match self.deduce_parameter_types(&query, &declared).await {
             Ok(oids) => oids,
             Err(error) => {
                 return self
@@ -9138,6 +9138,7 @@ impl PostgresProtocol {
             .iter()
             .map(|oid| PgType::from_oid(*oid))
             .collect();
+        let types_at_parse = param_types.clone();
         let no_result = super::param_inference::returns_rows(&query) == Some(false);
         // TD-PGEXT-1: resolve the result shape once, here, for EVERY client —
         // Describe(statement/portal) echoes it and Execute encodes binary
@@ -9175,6 +9176,9 @@ impl PostgresProtocol {
             DescribedShape::Unknown => (Vec::new(), Vec::new(), None, false),
             DescribedShape::Declined(error) => (Vec::new(), Vec::new(), Some(error), false),
         };
+        // A parameter the shape re-typed is decoded by that type at Bind, so
+        // it is the OID ParameterDescription reports.
+        reported_oids_follow_rewritten_types(&mut param_oids, &types_at_parse, &param_types);
 
         // Translate and store prepared statement
         match self.translator.translate(&query) {
@@ -10601,6 +10605,21 @@ fn boolean_literal(text: &str) -> Option<&'static str> {
     }
 }
 
+/// ParameterDescription reports the OID of the type Bind decodes a value by.
+/// Parse deduces the OIDs first; the published plan path
+/// (`native-sql-tiles`) may then re-type an open parameter with its own
+/// planner (`$1 + 1`: integer by PostgreSQL, bigint by that planner). An
+/// entry whose `PgType` was rewritten to a concrete type after Parse reports
+/// that type; an OID the server has no `PgType` for (a declared `bpchar`, …)
+/// stays as it was.
+fn reported_oids_follow_rewritten_types(oids: &mut [i32], at_parse: &[PgType], after: &[PgType]) {
+    for (oid, (at_parse, after)) in oids.iter_mut().zip(at_parse.iter().zip(after)) {
+        if at_parse != after && *after != PgType::Unknown {
+            *oid = after.oid();
+        }
+    }
+}
+
 /// [`substitute_placeholders`] where a `plain[i]` value is written as its
 /// text instead of a quoted string literal (see [`plain_literal`]).
 fn substitute_placeholders_with(
@@ -10654,7 +10673,9 @@ fn substitute_placeholders_with(
                 .chars()
                 .next_back()
                 .or_else(|| out.chars().next_back())
-                .is_some_and(|before| !before.is_ascii_whitespace() && !matches!(before, '(' | ','));
+                .is_some_and(|before| {
+                    !before.is_ascii_whitespace() && !matches!(before, '(' | ',')
+                });
         let value_bytes = match &rendered[num - 1] {
             Some(value) if plain => value.len() + usize::from(separate),
             Some(value) => value.len() + value.bytes().filter(|&byte| byte == b'\'').count() + 2,

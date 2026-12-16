@@ -591,6 +591,45 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
     assert_eq!(out, "SELECT CAST('true' AS BOOLEAN)");
 }
 
+/// ParameterDescription reports the OID of the type Bind decodes a value by.
+/// The published plan path (`native-sql-tiles`) re-types an open parameter
+/// after Parse deduced it (`$1 + 1`: integer by PostgreSQL, bigint by that
+/// planner); the reported OID follows the re-typed one, and nothing else moves.
+#[test]
+fn a_reported_parameter_oid_follows_a_type_rewritten_after_parse() {
+    use super::reported_oids_follow_rewritten_types;
+    let types = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| match *name {
+                "int4" => PgType::Int4,
+                "int8" => PgType::Int8,
+                "text" => PgType::Text,
+                "unknown" => PgType::Unknown,
+                "bpchar" => PgType::from_oid(1042),
+                _ => panic!("no such type in this test: {name}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    // `$1 + 1` re-typed bigint, `$2` untouched, `$3::bpchar` kept as declared.
+    let mut oids = vec![23, 25, 1042];
+    reported_oids_follow_rewritten_types(
+        &mut oids,
+        &types(&["int4", "text", "bpchar"]),
+        &types(&["int8", "text", "bpchar"]),
+    );
+    assert_eq!(oids, vec![20, 25, 1042]);
+    // Nothing rewritten (every build without that path): the OIDs stand.
+    let mut oids = vec![23, 20, 1042, 1186];
+    let at_parse = types(&["int4", "int8", "bpchar", "unknown"]);
+    reported_oids_follow_rewritten_types(&mut oids, &at_parse, &at_parse);
+    assert_eq!(oids, vec![23, 20, 1042, 1186]);
+    // A rewrite to `Unknown` is no type to report: the OID stands.
+    let mut oids = vec![23];
+    reported_oids_follow_rewritten_types(&mut oids, &types(&["int4"]), &types(&["unknown"]));
+    assert_eq!(oids, vec![23]);
+}
+
 #[test]
 fn decode_binary_param_rejects_bad_width_and_unsupported() {
     // Wrong byte width is rejected rather than mis-decoded.
