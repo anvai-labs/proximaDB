@@ -939,20 +939,14 @@ mod tests {
         );
 
         // Empty projection: `SELECT COUNT(*) FROM vector_search(...)`
-        let count_batches = ctx
-            .sql("SELECT COUNT(*) AS n FROM vector_search('docs_vec', '[0.1,0.2]', 10)")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        let n = count_batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0);
-        assert_eq!(n, 3);
+        assert_eq!(
+            query_scalar_i64(
+                &ctx,
+                "SELECT COUNT(*) AS n FROM vector_search('docs_vec', '[0.1,0.2]', 10)"
+            )
+            .await,
+            3
+        );
 
         // Reordered column projection: `SELECT score, id`
         let reordered = ctx
@@ -1198,8 +1192,17 @@ mod tests {
         assert_eq!(spy.last_search().unwrap().threshold, Some(0.85_f32));
     }
 
-    #[tokio::test]
-    async fn limit_pushdown_tightens_top_k_only_when_no_filters_present() {
+    async fn query_scalar_i64(ctx: &SessionContext, sql: &str) -> i64 {
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0)
+    }
+
+    fn six_rank_spy_ctx() -> (Arc<SpyVectorOps>, SessionContext) {
         let spy = Arc::new(SpyVectorOps::from_scores(&[
             ("rank1", 0.99),
             ("rank2", 0.95),
@@ -1213,6 +1216,12 @@ mod tests {
             "vector_search",
             Arc::new(VectorSearchTableFunction::new(spy.clone())),
         );
+        (spy, ctx)
+    }
+
+    #[tokio::test]
+    async fn limit_pushdown_tightens_top_k_only_when_no_filters_present() {
+        let (spy, ctx) = six_rank_spy_ctx();
 
         // (1) Unfiltered LIMIT 2 tightens effective_top_k to 2.
         let plan = ctx
@@ -1376,20 +1385,14 @@ mod tests {
             .unwrap();
         assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
 
-        let count_batches = ctx
-            .sql("SELECT COUNT(*) FROM vector_search('docs', '[0.1]', 5)")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        let n = count_batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0);
-        assert_eq!(n, 0);
+        assert_eq!(
+            query_scalar_i64(
+                &ctx,
+                "SELECT COUNT(*) FROM vector_search('docs', '[0.1]', 5)"
+            )
+            .await,
+            0
+        );
     }
 
     #[tokio::test]
@@ -1624,19 +1627,7 @@ mod tests {
 
     #[tokio::test]
     async fn join_over_limited_vector_search_subquery_preserves_pushed_limit() {
-        let spy = Arc::new(SpyVectorOps::from_scores(&[
-            ("rank1", 0.99),
-            ("rank2", 0.95),
-            ("rank3", 0.90),
-            ("rank4", 0.85),
-            ("rank5", 0.80),
-            ("rank6", 0.75),
-        ]));
-        let ctx = SessionContext::new();
-        ctx.register_udtf(
-            "vector_search",
-            Arc::new(VectorSearchTableFunction::new(spy.clone())),
-        );
+        let (spy, ctx) = six_rank_spy_ctx();
 
         let dim_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
         let dim = RecordBatch::try_new(
@@ -1675,18 +1666,7 @@ mod tests {
 
     #[tokio::test]
     async fn order_by_score_desc_limit_topk_does_not_stall_on_dynamic_filter() {
-        let spy = Arc::new(SpyVectorOps::from_scores(&[
-            ("rank1", 0.99),
-            ("rank2", 0.95),
-            ("rank3", 0.90),
-            ("rank4", 0.85),
-            ("rank5", 0.80),
-        ]));
-        let ctx = SessionContext::new();
-        ctx.register_udtf(
-            "vector_search",
-            Arc::new(VectorSearchTableFunction::new(spy.clone())),
-        );
+        let (_spy, ctx) = six_rank_spy_ctx();
 
         let started = std::time::Instant::now();
         let batches = ctx

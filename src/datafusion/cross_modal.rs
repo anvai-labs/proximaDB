@@ -1600,23 +1600,7 @@ mod tests {
         .unwrap();
 
         // Relational modality.
-        let docs_schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Utf8, false),
-            Field::new("title", DataType::Utf8, false),
-        ]));
-        let docs = RecordBatch::try_new(
-            docs_schema.clone(),
-            vec![
-                Arc::new(StringArray::from(vec!["a", "b", "z"])),
-                Arc::new(StringArray::from(vec!["Alpha", "Bravo", "Zulu"])),
-            ],
-        )
-        .unwrap();
-        ctx.register_table(
-            "docs",
-            Arc::new(MemTable::try_new(docs_schema, vec![vec![docs]]).unwrap()),
-        )
-        .unwrap();
+        register_sample_docs_table(&ctx);
 
         // One SQL plan joining vector similarity with relational rows.
         let df = ctx
@@ -1749,23 +1733,7 @@ mod tests {
         assert_eq!(scanned, 3);
 
         // (2) Join it with a relational table in ONE plan.
-        let docs_schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Utf8, false),
-            Field::new("title", DataType::Utf8, false),
-        ]));
-        let docs = RecordBatch::try_new(
-            docs_schema.clone(),
-            vec![
-                Arc::new(StringArray::from(vec!["a", "b", "z"])),
-                Arc::new(StringArray::from(vec!["Alpha", "Bravo", "Zulu"])),
-            ],
-        )
-        .unwrap();
-        ctx.register_table(
-            "docs",
-            Arc::new(MemTable::try_new(docs_schema, vec![vec![docs]]).unwrap()),
-        )
-        .unwrap();
+        register_sample_docs_table(&ctx);
         let joined: usize = ctx
             .sql(
                 "SELECT d.title, v.score FROM docs d JOIN vsearch v ON d.id = v.id \
@@ -1805,23 +1773,7 @@ mod tests {
             Arc::new(VectorSearchTableFunction::new(ops)),
         );
 
-        let docs_schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Utf8, false),
-            Field::new("title", DataType::Utf8, false),
-        ]));
-        let docs = RecordBatch::try_new(
-            docs_schema.clone(),
-            vec![
-                Arc::new(StringArray::from(vec!["a", "b", "z"])),
-                Arc::new(StringArray::from(vec!["Alpha", "Bravo", "Zulu"])),
-            ],
-        )
-        .unwrap();
-        ctx.register_table(
-            "docs",
-            Arc::new(MemTable::try_new(docs_schema, vec![vec![docs]]).unwrap()),
-        )
-        .unwrap();
+        register_sample_docs_table(&ctx);
 
         let n: usize = ctx
             .sql(
@@ -2900,20 +2852,14 @@ mod tests {
             "timeseries_range",
             Arc::new(TimeseriesRangeTableFunction::new(fixed_port)),
         );
-        let count_batches = ctx2
-            .sql("SELECT COUNT(*) FROM timeseries_range('sensor', 0, 5000)")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        let n = count_batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0);
-        assert_eq!(n, 3);
+        assert_eq!(
+            query_scalar_i64(
+                &ctx2,
+                "SELECT COUNT(*) FROM timeseries_range('sensor', 0, 5000)"
+            )
+            .await,
+            3
+        );
 
         // WHERE metric = 'disk' LIMIT 1 must NOT truncate before FilterExec!
         let filtered = ctx2
@@ -2988,20 +2934,14 @@ mod tests {
         );
 
         // COUNT(*) empty projection works cleanly.
-        let count_batches = ctx
-            .sql("SELECT COUNT(*) FROM graph_traverse('g', 'n0', 'LINK', 3)")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        let n = count_batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0);
-        assert_eq!(n, 3);
+        assert_eq!(
+            query_scalar_i64(
+                &ctx,
+                "SELECT COUNT(*) FROM graph_traverse('g', 'n0', 'LINK', 3)"
+            )
+            .await,
+            3
+        );
 
         // WHERE node_id = 'n3' LIMIT 1 must NOT truncate before FilterExec!
         let filtered = ctx
@@ -3012,6 +2952,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids_of(&filtered), vec!["n3"]);
+    }
+
+    fn register_sample_docs_table(ctx: &SessionContext) {
+        let docs_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("title", DataType::Utf8, false),
+        ]));
+        let docs = RecordBatch::try_new(
+            docs_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "z"])),
+                Arc::new(StringArray::from(vec!["Alpha", "Bravo", "Zulu"])),
+            ],
+        )
+        .unwrap();
+        ctx.register_table(
+            "docs",
+            Arc::new(MemTable::try_new(docs_schema, vec![vec![docs]]).unwrap()),
+        )
+        .unwrap();
+    }
+
+    async fn query_scalar_i64(ctx: &SessionContext, sql: &str) -> i64 {
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0)
     }
 
     #[test]
