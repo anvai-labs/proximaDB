@@ -31,6 +31,9 @@ class RangeGate:
         self.lock = Lock()
         self.requests = []
         self.complete = False
+        self.pause_retry = False
+        self.retry = Event()
+        self.resume_retry = Event()
         self.probed = Event()
         self.partial = Event()
         self.release = Event()
@@ -64,7 +67,14 @@ class RangeGate:
             if self.held is None:
                 self.held = key
                 return True
-            return False
+            if not self.pause_retry or key != self.held:
+                return False
+            self.retry.set()
+        # The controller drains requests under the same lock. Wait outside
+        # it and keep the survivor blocked until the failed meter is visible.
+        if not self.resume_retry.wait(45):
+            self.expired.set()
+        return False
 
 
 def identity(stat):
@@ -177,5 +187,6 @@ def origin(root, folder, scale):
             yield gate
         finally:
             gate.release.set()
+            gate.resume_retry.set()
             server.shutdown()
             thread.join()

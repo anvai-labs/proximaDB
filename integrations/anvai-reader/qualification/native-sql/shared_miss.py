@@ -33,6 +33,11 @@ def verify(journal, receipts, meters, sql, scale, rows, files):
 
 
 def check_requests(phases, held, chunk, scale, files, shared, gets):
+    check_pair_traffic(phases, held, chunk, scale, files, gets,
+                       retry_phase=None if shared else "blocked")
+
+
+def check_pair_traffic(phases, held, chunk, scale, files, gets, *, retry_phase):
     """While the first transfer is blocked, new requests belong to the follower."""
     data, metadata = publication_keys(scale, files)
     first, blocked, after = phases
@@ -51,7 +56,9 @@ def check_requests(phases, held, chunk, scale, files, shared, gets):
             and stop <= footer[1] < footer[2] == trailer[1], "missing cold footer")
     require(blocked[len(metadata)] == (path, 0, 2048), "missing initial follower probe")
     # A widened or split read can fetch the same bytes under different keys.
-    for phase, expected in zip(phases, ([held], [] if shared else [held], []), strict=True):
+    require(retry_phase in (None, "blocked", "after"), "invalid retry phase")
+    for name, phase in zip(("first", "blocked", "after"), phases, strict=True):
+        expected = [held] if name in ("first", retry_phase) else []
         overlaps = [r for r in phase if r[0] == path and r[1] < stop and start < r[2]]
         require(overlaps == expected, "unexpected transfer of held bytes")
     require(all(p in data for p, _, _ in after) and len(first) <= gets[0]

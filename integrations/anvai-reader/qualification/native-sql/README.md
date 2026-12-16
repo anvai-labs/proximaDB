@@ -710,3 +710,51 @@ Requests after release can interleave, so use the meters for per-opening
 totals. The observed GET contrast cannot distinguish an internal waiter
 from a later cache hit. It establishes neither a latency percentile nor a
 reduction in billed requests. These local identities share a tenant.
+
+## Interrupt a shared producer
+
+Use the [active range setup](#interrupt-an-active-range-miss). Keep the
+[successful pair](#compare-two-cold-range-readers) and serial interruption
+as separate controls. The optional `--overlap` flag uses two local subjects
+in the same tenant and enables the qualification host's shared range cache.
+
+```bash
+for sf in 1 10; do
+    for timing in probe retry; do
+        for mode in revoke cancel; do
+            PYTHONPATH="$tools" "$py" "$qualification/active_miss.py" \
+                "$run/tpcds" "$run/loss-$timing-$mode-$sf" "$binary" \
+                "$STOCK19" "$sf" "$mode" --overlap "$timing"
+        done
+    done
+done
+```
+
+Hold half of the first 8 KiB ticket range for `reader_peer`. Start the
+same query as `postgres` and wait for the origin to accept the second
+client's independent conditional file probe. Take a sample immediately
+before initiating cancellation or revocation.
+
+| Timing | Expected traffic at the sample |
+| --- | --- |
+| `probe` | No second GET of the held bytes after a 30 ms observation window following the probe |
+| `retry` | A second GET for the exact range has arrived while the first is incomplete |
+
+The sample precedes the cancellation signal. In the first case the retry
+can start while cancellation is in progress. Neither case proves internal
+waiter registration. A missed observation window fails the trial.
+
+Keep the two responses independent. Require SQLSTATE `57014` with no
+successful receipt for the producer before closing its incomplete response.
+Release the retry only after the failed meter is visible. Require the
+surviving query and its warm repeat to match the independent aggregate,
+including separate live grants, inventory validation, request meters and
+native EOF receipts. The origin must see exactly one complete refetch of
+the held range and no widened or split transfer overlapping those bytes.
+
+The overlap trace has four phases in `arm/requests.json`. They cover the
+producer alone, traffic up to the sample, the rest of the survivor's scan
+and the warm repeat. Meter totals in `verified.json` follow the three
+attempts in launch order. A failed control keeps partial trace evidence
+when available. These measurements do not establish fairness, authenticated
+cross-tenant access, resource reclamation or hosted performance.

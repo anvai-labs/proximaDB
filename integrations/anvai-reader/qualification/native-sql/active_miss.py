@@ -5,6 +5,7 @@ import json
 import select
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import UUID
 
@@ -21,6 +22,7 @@ from pg_schema import connection
 from report import check_sql, require
 from runner import fresh, port_environment, psql, write_json
 from scan_proof import check_conversion, drained
+from shared_miss import check_pair_traffic, trace
 
 
 def check_requests(phases, held, meters, scale, files, chunk):
@@ -42,23 +44,44 @@ def check_requests(phases, held, meters, scale, files, chunk):
             "expected one warm validation prefix per file")
 
 
-def verify(journal, receipts, meters, sql, scale, rows):
+def check_overlap(phases, held, meters, scale, files, chunk, timing):
+    """The first client stays blocked until cancellation. Only the survivor can retry."""
+    first, blocked, after, warm = phases
+    require(timing in ("probe", "retry"), "unknown interruption boundary")
+    gets = [m["whole"] + m["ranges"] for m in meters]
+    check_pair_traffic(phases[:3], held, chunk, scale, files, gets[:2],
+                       retry_phase="after" if timing == "probe" else "blocked")
+    # The origin holds the retry too. Neither client can advance beyond
+    # that column until the producer reports cancellation.
+    boundary = after[:1] if timing == "probe" else blocked[-1:]
+    require(len(blocked) == files + 3 + int(timing == "retry") and boundary == [held],
+            "unexpected retry boundary")
+    check_requests([first, blocked + after, warm], held, meters, scale, files, chunk)
+    require(all(b == 2048 for p, _, b in warm if p.endswith(".parquet")),
+            "wrong warm prefix size")
+
+
+def verify(journal, receipts, meters, sql, scale, rows, *, concurrent=False):
     """One interrupted attempt, two complete attempts and no hidden retries."""
     require(len(journal) == 6 and len(receipts) == 2 and len(meters) == 3,
             "missing or late evidence")
     files, groups = {1: (13, 49), 10: (123, 490)}[scale]
     seen = set()
+    # Each journal offset is fixed by the origin barriers. In the overlap
+    # case the follower starts before the failed terminal can be emitted.
+    offsets = ((0, 2), (1, 3), (4, 5)) if concurrent else ((0, 1), (2, 3), (4, 5))
     for i, original in enumerate(meters):
         meter = dict(original)
         peer = i == 0
         slot = meter.pop("slot", None)
         require(type(slot) is int and slot == int(peer), "wrong grant slot")
-        start, end = journal[2*i:2*i+2]
+        a, b = offsets[i]
+        start, end = journal[a], journal[b]
         key = start[2]
         uid = str(UUID(bytes=key))
         scope = owner("reader_peer" if peer else "postgres")
-        require(key not in seen and start[:4] == (2*i+1, scope, key, 0)
-                and end[:4] == (2*i+2, scope, key, 1)
+        require(key not in seen and start[:4] == (a+1, scope, key, 0)
+                and end[:4] == (b+1, scope, key, 1)
                 and json.loads(start[4]) == {"event": "started", "mode": "select"}
                 and meter["attempt_id"] == uid, "attempt or principal mismatch")
         seen.add(key)
@@ -83,16 +106,19 @@ def verify(journal, receipts, meters, sql, scale, rows):
             data_reads = meter["ranges"] - meter["open_ranges"]
             require(data_reads > files if i == 1 else data_reads == files,
                     "unexpected recovery range count")
-        require(meter["resolutions"] == 1 and meter["fill"] == 1 and meter["hit"] == i,
+        expected_hits = max(1, i) if concurrent else i
+        require(meter["resolutions"] == 1 and meter["fill"] == 1 and meter["hit"] == expected_hits,
                 "inventory or resolution drift")
     check_grants(meters[1:], rows)
 
 
-def interrupt(host, child, gate, sql, mode):
+def interrupt(host, child, gate, sql, mode, *, before_signal=None):
     with connection(dict(port_environment(host.port), PGUSER="reader_peer")) as conn:
         conn.send_query(sql.encode())
         try:
             require(gate.partial.wait(30), "no active partial range")
+            if before_signal is not None:
+                before_signal()
             conn.consume_input()
             require(conn.is_busy(), "query already completed")
             started = time.monotonic()
@@ -115,8 +141,8 @@ def interrupt(host, child, gate, sql, mode):
             elapsed = time.monotonic() - started
         finally:
             gate.release.set()
-    # Wait for the failed read call to flush its meter before the next
-    # statement. This does not establish that the detached thread exited.
+    # The survivor cannot finish until this meter is visible. This does
+    # not establish that the detached thread exited.
     deadline = time.monotonic() + 10
     while not host.meters.read_bytes().endswith(b"\n"):
         require(time.monotonic() < deadline, "missing failed read meter")
@@ -126,7 +152,50 @@ def interrupt(host, child, gate, sql, mode):
     return elapsed
 
 
-def run(root, output, binary, stock, scale, mode):
+def exercise(host, child, gate, stock, sql, want, mode, timing, phases):
+    def primary(phase):
+        status, data, _, _ = psql(stock, host.port, sql, 1800)
+        require(status == 0, "failed recovery query")
+        path = host.path / f"{phase}.csv"
+        path.write_bytes(data)
+        require(csv_rows(path)[1] == [[str(v) for v in want]], "wrong aggregate")
+
+    if timing is None:
+        elapsed = interrupt(host, child, gate, sql, mode)
+        phases.append(gate.take_requests())
+        primary("recovery")
+    else:
+        gate.pause_retry = True
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            survivor = None
+
+            def start_survivor():
+                nonlocal survivor
+                phases.append(gate.take_requests())
+                survivor = pool.submit(primary, "recovery")
+                require(gate.probed.wait(10), "missing independent file probe")
+                if timing == "retry":
+                    require(gate.retry.wait(10), "missing fallback GET")
+                else:
+                    require(not gate.retry.wait(0.030), "early refetch before interruption")
+                # This sample is the decision boundary. A refetch can begin
+                # during cancellation, before the producer connection closes.
+                phases.append(gate.take_requests())
+                require(not survivor.done(), "survivor already finished")
+
+            try:
+                elapsed = interrupt(host, child, gate, sql, mode, before_signal=start_survivor)
+            finally:
+                gate.resume_retry.set()
+            survivor.result()
+        require(gate.retry.is_set() and not gate.expired.is_set(), "missing live retry")
+    phases.append(gate.take_requests())
+    primary("warm")
+    phases.append(gate.take_requests())
+    return elapsed
+
+
+def run(root, output, binary, stock, scale, mode, overlap=None):
     output = output.resolve()
     fresh(output)
     program = sha(binary)
@@ -136,27 +205,24 @@ def run(root, output, binary, stock, scale, mode):
         fixture, digest = freeze_fixture(output / f"layout-{scale}a/fixture.json", output)
         _, sql, want, _ = next(independent(root, fixture, scale))
         host = GarageServer(root, arm, binary, scale, stock, output, digest,
-                            fixture["layouts"][0], True, True, scan_coverage=True, paired=True)
-        with host.running() as child:
-            elapsed = interrupt(host, child, gate, sql, mode)
-            phases = [gate.take_requests()]
-            for phase in ("recovery", "warm"):
-                status, data, _, _ = psql(stock, host.port, sql, 1800)
-                require(status == 0, "failed recovery query")
-                phases.append(gate.take_requests())
-                path = arm / f"{phase}.csv"
-                path.write_bytes(data)
-                require(csv_rows(path)[1] == [[str(v) for v in want]], "wrong aggregate")
-        meters = lines(host.meters)
-        verify(events(arm.resolve() / "attempts.db"), lines(host.receipts), meters,
-               sql, scale, fixture["rows"])
-        require(not gate.take_requests(), "unexpected late request")
-        chunk = gate.chunks[gate.held[0]]
-        check_requests(phases, gate.held, meters, scale, fixture["files"], chunk)
-        write_json(arm / "requests.json", dict(held=gate.held, phases=phases, chunk=chunk))
+                            fixture["layouts"][0], True, True, scan_coverage=True,
+                            paired=True, coalesce=overlap is not None)
+        with trace(arm, gate) as phases:
+            with host.running() as child:
+                elapsed = exercise(host, child, gate, stock, sql, want, mode, overlap, phases)
+            meters = lines(host.meters)
+            verify(events(arm / "attempts.db"), lines(host.receipts), meters,
+                   sql, scale, fixture["rows"], concurrent=overlap is not None)
+            with gate.lock:
+                require(not gate.requests, "unexpected late request")
+            chunk = gate.chunks[gate.held[0]]
+            if overlap is None:
+                check_requests(phases, gate.held, meters, scale, fixture["files"], chunk)
+            else:
+                check_overlap(phases, gate.held, meters, scale, fixture["files"], chunk, overlap)
     require(program == sha(binary) and sha(output / "fixture.json") == digest,
             "program or fixture changed")
-    write_json(output / "verified.json", dict(mode=mode, scale=scale, program=program,
+    write_json(output / "verified.json", dict(mode=mode, overlap=overlap, scale=scale, program=program,
                fixture_sha256=digest, rows=fixture["rows"], interruption_seconds=elapsed,
                gets=[m["ranges"] + m["whole"] for m in meters], refetched=True))
 
@@ -167,4 +233,6 @@ if __name__ == "__main__":
         parser.add_argument(name, type=Path)
     parser.add_argument("scale", type=int, choices=(1, 10))
     parser.add_argument("mode", choices=("revoke", "cancel"))
+    parser.add_argument("--overlap", choices=("probe", "retry"),
+                        help="start a second query before interrupting the producer")
     run(**vars(parser.parse_args()))

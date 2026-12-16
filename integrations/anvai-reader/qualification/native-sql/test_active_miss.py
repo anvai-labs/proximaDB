@@ -166,3 +166,89 @@ class ActiveMissTest(unittest.TestCase):
                     gate.release.set()
                     server.shutdown()
                     thread.join()
+
+    def test_shared_producer_loss_requires_real_overlap_and_owner_continuity(self):
+        j, r, m = evidence()
+        j[1], j[2] = (2, *j[2][1:]), (3, *j[1][1:])
+        m[0]["hit"] = 1
+        verify(j, r, m, "query", 1, 3, concurrent=True)
+        with self.assertRaises(ValueError):
+            verify(*evidence(), "query", 1, 3, concurrent=True)
+        with self.assertRaises(ValueError):
+            verify(j, r, m, "query", 1, 3)
+        for mutate in (
+            lambda j, r, m: j.__setitem__(1, (2, j[0][1], *j[1][2:])),
+            lambda j, r, m: j.__setitem__(2, (3, j[1][1], *j[2][2:])),
+            lambda j, r, m: m[0].update(hit=0),
+            lambda j, r, m: m[1].update(slot=1),
+            lambda j, r, m: m[1].update(attempt_id=m[0]["attempt_id"]),
+            lambda j, r, m: m[1].update(grants=1),
+            lambda j, r, m: r[0].update(route="fallback"),
+            lambda j, r, m: r[0].update(scan_coverage=[]),
+            lambda j, r, m: r.append(r[0]),
+        ):
+            data = deepcopy((j, r, m))
+            mutate(*data)
+            with self.assertRaises(ValueError):
+                verify(*data, "query", 1, 3, concurrent=True)
+
+    def test_retry_requires_the_right_file_and_phase_and_a_warm_repeat(self):
+        from active_miss import check_overlap
+
+        prefix = "/published-inventory/scale-1a/"
+        path = prefix + "data/000000.parquet"
+        meta = [(prefix + "metadata/" + name, 0, 100) for name in
+                ("table.metadata.json", "list-001.avro", "m-001-000000.avro")]
+        held = (path, 3000, 11192)
+        warm = meta + [(path, 0, 2048)]
+        cold = meta + [(path, 19000, 19008), (path, 18000, 19000), held]
+        rest = [(path, 11192, 12000)]
+        meters = [dict(whole=0, ranges=n) for n in (6, 6, 4)]
+
+        def check(phases, timing, counts=meters):
+            check_overlap(phases, held, counts, 1, 1, (3000, 12000), timing)
+
+        early = [cold, warm, [held] + rest, warm]
+        late = [cold, warm + [held], rest, warm]
+        for phases, timing, wrong in [(early, "probe", "retry"), (late, "retry", "probe")]:
+            check(phases, timing)
+            with self.assertRaises(ValueError):
+                check(phases, wrong)
+            for change in (
+                lambda p: p[1].__setitem__(-1, (path, 0, 2047)),
+                lambda p: p[2].__setitem__(-1, (path, 3000, 11193)),
+                lambda p: p[2].__setitem__(-1, (path, 8000, 9000)),
+                lambda p: p[3].__setitem__(-1, held),
+                lambda p: p[3].__setitem__(-1, (path, 0, 1)),
+                lambda p: p[1].__setitem__(0, p[1][1]),
+                lambda p: p[1].append(p[2].pop()),
+            ):
+                altered = deepcopy(phases)
+                change(altered)
+                with self.assertRaises(ValueError):
+                    check(altered, timing)
+            with self.assertRaises(ValueError):
+                check(phases, timing, [dict(whole=0, ranges=n) for n in (7, 5, 4)])
+
+    def test_retry_barrier_is_independent_of_producer_release(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from active_origin import RangeGate
+
+        gate = RangeGate({"/file": (3000, 12000)})
+        gate.pause_retry = True
+        held = ("/file", 3000, 11192)
+        self.assertTrue(gate.claim(*held))
+        self.assertFalse(gate.claim("/file", 0, 2048))
+        self.assertFalse(gate.claim("/file", 11192, 12000))
+        self.assertFalse(gate.retry.is_set())
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            retry = pool.submit(gate.claim, *held)
+            try:
+                self.assertTrue(gate.retry.wait(2))
+                gate.release.set()
+                self.assertFalse(retry.done())
+                self.assertEqual(gate.take_requests().count(held), 2)
+            finally:
+                gate.resume_retry.set()
+            self.assertFalse(retry.result(timeout=2))
+        self.assertFalse(gate.expired.is_set())
