@@ -26,8 +26,8 @@ import java.util.UUID;
  *        jdbc:postgresql://127.0.0.1:55432/postgres?user=postgres ../matrix.tsv 424242
  * </pre>
  *
- * <p>It reads matrix.tsv (written by run_drivers.py --write-matrix) and writes the
- * same TSV lines as run_drivers.py: driver, case, outcome, detail. The outcome is
+ * <p>It reads matrix.tsv (written by driver_matrix.py --write-matrix) and writes the
+ * same TSV lines as driver_matrix.py: driver, case, outcome, detail. The outcome is
  * {@code ok}, {@code error:<SQLSTATE>} for a server refusal, or {@code
  * error:<Java exception class>} for a refusal the driver raised on its own.
  */
@@ -43,7 +43,7 @@ public final class PgwireJdbcProbe {
 
     private PgwireJdbcProbe() {}
 
-    /** The value of each parameter type, as run_drivers.py binds it. */
+    /** The value of each parameter type, as driver_matrix.py binds it. */
     static Object valueOf(String parameter, int runId) throws SQLException {
         switch (parameter) {
             case "integer":

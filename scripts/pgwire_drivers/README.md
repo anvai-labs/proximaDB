@@ -25,8 +25,8 @@ they are the controls that must keep working.
 | --- | --- |
 | `pgwire_probe.py` | The raw frontend protocol, standard library only. Records, per statement, the ParameterDescription OIDs, whether Describe answers NoData or a RowDescription, and the SQLSTATE of a refused Parse/Bind/Execute; the ParameterStatus values sent at startup; and the message sequence of no-result statements on both protocols. `--compare` diffs two documents. |
 | `fixture_postgresql_14_25.json` | `pgwire_probe.py`'s document for PostgreSQL 14.25 (Homebrew `postgresql@14/14.25`), the oracle. |
-| `matrix.tsv` | The case list every driver executes (`run_drivers.py --write-matrix` regenerates it from `pgwire_probe.py`'s cases): name, kind, parameter types, SQL. |
-| `run_drivers.py` | Runs the matrix with asyncpg 0.31.0, psycopg2 2.9.12 or psycopg 3.3.10; `--compare` diffs outcome files. |
+| `matrix.tsv` | The case list every driver executes (`driver_matrix.py --write-matrix` regenerates it from `pgwire_probe.py`'s cases): name, kind, parameter types, SQL. |
+| `driver_matrix.py` | Runs the matrix with asyncpg 0.31.0, psycopg2 2.9.12 or psycopg 3.3.10; `--compare` diffs outcome files. |
 | `pgx/` | A Go module that runs the matrix with pgx v5.7.5 (`go run .`). |
 | `jdbc/PgwireJdbcProbe.java` | Runs the matrix with pgjdbc 42.7.5. |
 | `fixture_postgresql_14_25_drivers/*.tsv` | Each driver's outcomes on PostgreSQL 14.25, to compare against without a PostgreSQL install. |
@@ -49,7 +49,7 @@ python3 -I pgwire_probe.py --compare fixture_postgresql_14_25.json /tmp/prox.jso
 
 # 2. The drivers, each against both servers.
 for d in asyncpg psycopg2 psycopg3; do
-  /tmp/pgwire_drivers_venv/bin/python run_drivers.py --driver $d --run-id 424242 \
+  /tmp/pgwire_drivers_venv/bin/python driver_matrix.py --driver $d --run-id 424242 \
       --dsn postgresql://postgres@127.0.0.1:55433/postgres > /tmp/prox_$d.tsv
 done
 (cd pgx && go run . -dsn postgres://postgres@127.0.0.1:55433/postgres -run-id 1424242 > /tmp/prox_pgx.tsv)
@@ -58,9 +58,9 @@ java -cp /tmp/pgwire_jdbc/postgresql-42.7.5.jar:/tmp/pgwire_jdbc/classes PgwireJ
 
 # 3. Compare with PostgreSQL 14.25 (run the same commands against port 55432 to
 #    refresh the fixtures, or use the committed ones).
-python3 run_drivers.py --compare fixture_postgresql_14_25_drivers/asyncpg.tsv /tmp/prox_asyncpg.tsv
-python3 run_drivers.py --compare fixture_postgresql_14_25_drivers/pgx.tsv /tmp/prox_pgx.tsv
-python3 run_drivers.py --compare fixture_postgresql_14_25_drivers/jdbc.tsv /tmp/prox_jdbc.tsv
+python3 driver_matrix.py --compare fixture_postgresql_14_25_drivers/asyncpg.tsv /tmp/prox_asyncpg.tsv
+python3 driver_matrix.py --compare fixture_postgresql_14_25_drivers/pgx.tsv /tmp/prox_pgx.tsv
+python3 driver_matrix.py --compare fixture_postgresql_14_25_drivers/jdbc.tsv /tmp/prox_jdbc.tsv
 ```
 
 `pgwire_probe.py` needs no driver: `python3 -I pgwire_probe.py` works with the
@@ -75,7 +75,7 @@ system Python.
   refusal, and the eight ParameterStatus parameters PostgreSQL sends that the
   server did not. Result cells are recorded but not compared: how a float or a
   timestamp is rendered is a separate concern.
-* `run_drivers.py --compare`: per driver and case, `ok`, `error:<SQLSTATE>` for
+* `driver_matrix.py --compare`: per driver and case, `ok`, `error:<SQLSTATE>` for
   a server refusal, or `error:<exception class>` for a refusal the driver
   raised on its own. A driver-side refusal is the expected outcome wherever
   PostgreSQL types a parameter differently from the value the case binds

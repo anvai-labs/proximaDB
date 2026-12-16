@@ -6,8 +6,8 @@
 //
 //	go run ./scripts/pgwire_drivers/pgx -dsn postgres://postgres@127.0.0.1:55432/postgres
 //
-// It reads matrix.tsv (written by run_drivers.py --write-matrix) and writes
-// the same TSV lines as run_drivers.py: driver, case, outcome, detail. The
+// It reads matrix.tsv (written by driver_matrix.py --write-matrix) and writes
+// the same TSV lines as driver_matrix.py: driver, case, outcome, detail. The
 // outcome is `ok`, `error:<SQLSTATE>` for a server refusal, or
 // `error:<Go error type>` for a refusal pgx raised on its own.
 package main
@@ -29,7 +29,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// The value of each parameter type, as run_drivers.py binds it.
+// The value of each parameter type, as driver_matrix.py binds it.
 func valueOf(parameter string, runID int) any {
 	switch parameter {
 	case "integer":
@@ -122,7 +122,7 @@ const (
 
 func main() {
 	dsn := flag.String("dsn", "", "PostgreSQL URL or DSN")
-	matrix := flag.String("matrix", "matrix.tsv", "the case list run_drivers.py writes")
+	matrix := flag.String("matrix", "matrix.tsv", "the case list driver_matrix.py writes")
 	runID := flag.Int("run-id", 1424242, "the first id DML cases insert")
 	out := flag.String("json", "", "also write the outcomes to this JSON file")
 	flag.Parse()

@@ -1,0 +1,6979 @@
+{
+ "parameter_status": {
+  "application_name": "",
+  "client_encoding": "UTF8",
+  "DateStyle": "ISO, MDY",
+  "default_transaction_read_only": "off",
+  "in_hot_standby": "off",
+  "integer_datetimes": "on",
+  "IntervalStyle": "postgres",
+  "is_superuser": "on",
+  "server_encoding": "UTF8",
+  "server_version": "14.25 (Homebrew)",
+  "session_authorization": "postgres",
+  "standard_conforming_strings": "on",
+  "TimeZone": "America/Chicago"
+ },
+ "startup_tags": [
+  "R",
+  "S",
+  "S",
+  "S",
+  "S",
+  "S",
+  "S",
+  "S",
+  "S",
+  "S",
+  "S",
+  "S",
+  "S",
+  "S",
+  "K",
+  "Z"
+ ],
+ "inference": [
+  {
+   "name": "cast_int4",
+   "sql": "SELECT $1::int4",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int4"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "cast_int",
+   "sql": "SELECT $1::int",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int4"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "cast_integer",
+   "sql": "SELECT $1::integer",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int4"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "cast_int2",
+   "sql": "SELECT $1::int2",
+   "oids": [
+    21
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int2"
+    ]
+   ],
+   "column_oids": [
+    [
+     21
+    ]
+   ]
+  },
+  {
+   "name": "cast_smallint",
+   "sql": "SELECT $1::smallint",
+   "oids": [
+    21
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int2"
+    ]
+   ],
+   "column_oids": [
+    [
+     21
+    ]
+   ]
+  },
+  {
+   "name": "cast_int8",
+   "sql": "SELECT $1::int8",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int8"
+    ]
+   ],
+   "column_oids": [
+    [
+     20
+    ]
+   ]
+  },
+  {
+   "name": "cast_bigint",
+   "sql": "SELECT $1::bigint",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int8"
+    ]
+   ],
+   "column_oids": [
+    [
+     20
+    ]
+   ]
+  },
+  {
+   "name": "cast_float4",
+   "sql": "SELECT $1::float4",
+   "oids": [
+    700
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "float4"
+    ]
+   ],
+   "column_oids": [
+    [
+     700
+    ]
+   ]
+  },
+  {
+   "name": "cast_real",
+   "sql": "SELECT $1::real",
+   "oids": [
+    700
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "float4"
+    ]
+   ],
+   "column_oids": [
+    [
+     700
+    ]
+   ]
+  },
+  {
+   "name": "cast_float8",
+   "sql": "SELECT $1::float8",
+   "oids": [
+    701
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "float8"
+    ]
+   ],
+   "column_oids": [
+    [
+     701
+    ]
+   ]
+  },
+  {
+   "name": "cast_double",
+   "sql": "SELECT $1::double precision",
+   "oids": [
+    701
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "float8"
+    ]
+   ],
+   "column_oids": [
+    [
+     701
+    ]
+   ]
+  },
+  {
+   "name": "cast_numeric",
+   "sql": "SELECT $1::numeric",
+   "oids": [
+    1700
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "numeric"
+    ]
+   ],
+   "column_oids": [
+    [
+     1700
+    ]
+   ]
+  },
+  {
+   "name": "cast_decimal",
+   "sql": "SELECT $1::decimal",
+   "oids": [
+    1700
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "numeric"
+    ]
+   ],
+   "column_oids": [
+    [
+     1700
+    ]
+   ]
+  },
+  {
+   "name": "cast_bool",
+   "sql": "SELECT $1::bool",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "bool"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "cast_boolean",
+   "sql": "SELECT $1::boolean",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "bool"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "cast_text",
+   "sql": "SELECT $1::text",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "text"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "cast_varchar",
+   "sql": "SELECT $1::varchar",
+   "oids": [
+    1043
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "varchar"
+    ]
+   ],
+   "column_oids": [
+    [
+     1043
+    ]
+   ]
+  },
+  {
+   "name": "cast_varchar_len",
+   "sql": "SELECT $1::varchar(10)",
+   "oids": [
+    1043
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "varchar"
+    ]
+   ],
+   "column_oids": [
+    [
+     1043
+    ]
+   ]
+  },
+  {
+   "name": "cast_char",
+   "sql": "SELECT $1::char",
+   "oids": [
+    1042
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "bpchar"
+    ]
+   ],
+   "column_oids": [
+    [
+     1042
+    ]
+   ]
+  },
+  {
+   "name": "cast_timestamp",
+   "sql": "SELECT $1::timestamp",
+   "oids": [
+    1114
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "timestamp"
+    ]
+   ],
+   "column_oids": [
+    [
+     1114
+    ]
+   ]
+  },
+  {
+   "name": "cast_timestamptz",
+   "sql": "SELECT $1::timestamptz",
+   "oids": [
+    1184
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "timestamptz"
+    ]
+   ],
+   "column_oids": [
+    [
+     1184
+    ]
+   ]
+  },
+  {
+   "name": "cast_date",
+   "sql": "SELECT $1::date",
+   "oids": [
+    1082
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "date"
+    ]
+   ],
+   "column_oids": [
+    [
+     1082
+    ]
+   ]
+  },
+  {
+   "name": "cast_time",
+   "sql": "SELECT $1::time",
+   "oids": [
+    1083
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "time"
+    ]
+   ],
+   "column_oids": [
+    [
+     1083
+    ]
+   ]
+  },
+  {
+   "name": "cast_uuid",
+   "sql": "SELECT $1::uuid",
+   "oids": [
+    2950
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "uuid"
+    ]
+   ],
+   "column_oids": [
+    [
+     2950
+    ]
+   ]
+  },
+  {
+   "name": "cast_bytea",
+   "sql": "SELECT $1::bytea",
+   "oids": [
+    17
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "bytea"
+    ]
+   ],
+   "column_oids": [
+    [
+     17
+    ]
+   ]
+  },
+  {
+   "name": "cast_json",
+   "sql": "SELECT $1::json",
+   "oids": [
+    114
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "json"
+    ]
+   ],
+   "column_oids": [
+    [
+     114
+    ]
+   ]
+  },
+  {
+   "name": "cast_jsonb",
+   "sql": "SELECT $1::jsonb",
+   "oids": [
+    3802
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "jsonb"
+    ]
+   ],
+   "column_oids": [
+    [
+     3802
+    ]
+   ]
+  },
+  {
+   "name": "cast_function",
+   "sql": "SELECT CAST($1 AS integer)",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int4"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "cast_function_varchar",
+   "sql": "SELECT CAST($1 AS varchar(5))",
+   "oids": [
+    1043
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "varchar"
+    ]
+   ],
+   "column_oids": [
+    [
+     1043
+    ]
+   ]
+  },
+  {
+   "name": "cast_repeat_same",
+   "sql": "SELECT $1::int4, $1::integer",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T2"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int4",
+     "int4"
+    ]
+   ],
+   "column_oids": [
+    [
+     23,
+     23
+    ]
+   ]
+  },
+  {
+   "name": "cast_repeat_conflict",
+   "sql": "SELECT $1::int4, $1::text",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T2"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int4",
+     "text"
+    ]
+   ],
+   "column_oids": [
+    [
+     23,
+     25
+    ]
+   ]
+  },
+  {
+   "name": "cast_repeat_conflict_widths",
+   "sql": "SELECT $1::int4, $1::int8",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T2"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int4",
+     "int8"
+    ]
+   ],
+   "column_oids": [
+    [
+     23,
+     20
+    ]
+   ]
+  },
+  {
+   "name": "cast_then_bare",
+   "sql": "SELECT $1::int4, $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T2"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int4",
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23,
+     23
+    ]
+   ]
+  },
+  {
+   "name": "cast_into_column",
+   "sql": "INSERT INTO probe_types (id, name) VALUES ($1::int4, $2)",
+   "oids": [
+    23,
+    25
+   ],
+   "describe": [
+    "n"
+   ],
+   "error": null,
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "cast_into_column_conflict",
+   "sql": "INSERT INTO probe_types (id, name) VALUES ($1::text, $2)",
+   "oids": [],
+   "describe": [],
+   "error": "42804: column \"id\" is of type integer but expression is of type text",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "cast_into_column_wider",
+   "sql": "INSERT INTO probe_types (id) VALUES ($1::bigint)",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "n"
+   ],
+   "error": null,
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "bare",
+   "sql": "SELECT $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "bare_two",
+   "sql": "SELECT $1, $2",
+   "oids": [
+    25,
+    25
+   ],
+   "describe": [
+    "T2"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?",
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     25,
+     25
+    ]
+   ]
+  },
+  {
+   "name": "bare_repeat",
+   "sql": "SELECT $1, $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T2"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?",
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     25,
+     25
+    ]
+   ]
+  },
+  {
+   "name": "bare_then_cast",
+   "sql": "SELECT $1, $1::int4",
+   "oids": [],
+   "describe": [],
+   "error": "42P08: inconsistent types deduced for parameter $1",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "bare_then_plus",
+   "sql": "SELECT $1, $1 + 1",
+   "oids": [],
+   "describe": [],
+   "error": "42P08: inconsistent types deduced for parameter $1",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "plus_then_bare",
+   "sql": "SELECT $1 + 1, $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T2"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?",
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23,
+     23
+    ]
+   ]
+  },
+  {
+   "name": "cast_then_plus",
+   "sql": "SELECT $1::int4, $1 + 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T2"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int4",
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23,
+     23
+    ]
+   ]
+  },
+  {
+   "name": "bare_other_cast_bare",
+   "sql": "SELECT $1, $2::int4, $1",
+   "oids": [
+    25,
+    23
+   ],
+   "describe": [
+    "T3"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?",
+     "int4",
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     25,
+     23,
+     25
+    ]
+   ]
+  },
+  {
+   "name": "paren_bare_then_cast",
+   "sql": "SELECT ($1), $1::int4",
+   "oids": [],
+   "describe": [],
+   "error": "42P08: inconsistent types deduced for parameter $1",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "bare_is_null",
+   "sql": "SELECT $1 IS NULL",
+   "oids": [],
+   "describe": [],
+   "error": "42P18: could not determine data type of parameter $1",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "bare_is_not_null",
+   "sql": "SELECT $1 IS NOT NULL",
+   "oids": [],
+   "describe": [],
+   "error": "42P18: could not determine data type of parameter $1",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "plus_int",
+   "sql": "SELECT 1 + $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "plus_int_reverse",
+   "sql": "SELECT $1 + 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "plus_decimal",
+   "sql": "SELECT $1 + 1.5",
+   "oids": [
+    1700
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     1700
+    ]
+   ]
+  },
+  {
+   "name": "plus_decimal_int",
+   "sql": "SELECT $1 + 1.0",
+   "oids": [
+    1700
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     1700
+    ]
+   ]
+  },
+  {
+   "name": "plus_scientific",
+   "sql": "SELECT $1 + 1e0",
+   "oids": [
+    1700
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     1700
+    ]
+   ]
+  },
+  {
+   "name": "plus_bigint",
+   "sql": "SELECT $1 + 1::bigint",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     20
+    ]
+   ]
+  },
+  {
+   "name": "plus_int2",
+   "sql": "SELECT $1 + 1::int2",
+   "oids": [
+    21
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     21
+    ]
+   ]
+  },
+  {
+   "name": "plus_string",
+   "sql": "SELECT $1 + '1'",
+   "oids": [],
+   "describe": [],
+   "error": "42725: operator is not unique: unknown + unknown",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "plus_param",
+   "sql": "SELECT $1 + $2",
+   "oids": [],
+   "describe": [],
+   "error": "42725: operator is not unique: unknown + unknown",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "plus_param_cast",
+   "sql": "SELECT $1 + $2::int4",
+   "oids": [
+    23,
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "plus_param_then_cast",
+   "sql": "SELECT $1 + $2, $1::int4",
+   "oids": [],
+   "describe": [],
+   "error": "42725: operator is not unique: unknown + unknown",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "plus_int2_int4",
+   "sql": "SELECT $1::int2 + 1",
+   "oids": [
+    21
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "minus_int",
+   "sql": "SELECT $1 - 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "times_int",
+   "sql": "SELECT $1 * 2",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "divide_int",
+   "sql": "SELECT $1 / 2",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "modulo_int",
+   "sql": "SELECT $1 % 2",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "negate",
+   "sql": "SELECT - $1",
+   "oids": [],
+   "describe": [],
+   "error": "42725: operator is not unique: - unknown",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "eq_int",
+   "sql": "SELECT $1 = 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "eq_string",
+   "sql": "SELECT $1 = 'x'",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "eq_bool",
+   "sql": "SELECT $1 = true",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "eq_decimal",
+   "sql": "SELECT $1 = 1.5",
+   "oids": [
+    1700
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "eq_bigint",
+   "sql": "SELECT $1 = 1::bigint",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "eq_reverse",
+   "sql": "SELECT 1 = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "eq_param",
+   "sql": "SELECT $1 = $2",
+   "oids": [
+    25,
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "eq_then_eq_other",
+   "sql": "SELECT $1 = 1, $1 = 'x'",
+   "oids": [],
+   "describe": [],
+   "error": "22P02: invalid input syntax for type integer: \"x\"",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "eq_str_then_eq_int",
+   "sql": "SELECT $1 = 'x', $1 = 1",
+   "oids": [],
+   "describe": [],
+   "error": "42883: operator does not exist: text = integer",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "ne_int",
+   "sql": "SELECT $1 <> 2",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "ne_bang",
+   "sql": "SELECT $1 != 2",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "lt_int",
+   "sql": "SELECT $1 < 5",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "gt_string",
+   "sql": "SELECT $1 > 'a'",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "eq_now",
+   "sql": "SELECT $1 = now()",
+   "oids": [
+    1184
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "lt_now",
+   "sql": "SELECT $1 < now()",
+   "oids": [
+    1184
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "eq_current_date",
+   "sql": "SELECT $1 = current_date",
+   "oids": [
+    1082
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "plus_interval",
+   "sql": "SELECT $1 + interval '1 day'",
+   "oids": [
+    1186
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     1186
+    ]
+   ]
+  },
+  {
+   "name": "and_bool",
+   "sql": "SELECT $1 AND true",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "or_bool",
+   "sql": "SELECT $1 OR false",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "not_param",
+   "sql": "SELECT NOT $1",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "is_distinct",
+   "sql": "SELECT $1 IS DISTINCT FROM 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "is_true",
+   "sql": "SELECT $1 IS TRUE",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "like",
+   "sql": "SELECT $1 LIKE 'a%'",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "ilike_param",
+   "sql": "SELECT $1 ILIKE $2",
+   "oids": [
+    25,
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "not_like",
+   "sql": "SELECT $1 NOT LIKE 'a%'",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "similar",
+   "sql": "SELECT $1 SIMILAR TO 'a%'",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "in_ints",
+   "sql": "SELECT $1 IN (1, 2)",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "in_mixed",
+   "sql": "SELECT $1 IN (1, 2.5)",
+   "oids": [
+    1700
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "in_param",
+   "sql": "SELECT $1 IN ($2)",
+   "oids": [
+    25,
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "in_strings",
+   "sql": "SELECT $1 IN ('a', 'b')",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "not_in_ints",
+   "sql": "SELECT $1 NOT IN (1, 2)",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "between_ints",
+   "sql": "SELECT $1 BETWEEN 1 AND 10",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "between_strings",
+   "sql": "SELECT $1 BETWEEN 'a' AND 'b'",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "not_between_ints",
+   "sql": "SELECT $1 NOT BETWEEN 1 AND 10",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "fn_lower",
+   "sql": "SELECT lower($1)",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "lower"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "fn_upper",
+   "sql": "SELECT upper($1)",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "upper"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "fn_trim",
+   "sql": "SELECT trim($1)",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "btrim"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "fn_length",
+   "sql": "SELECT length($1)",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "length"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "fn_char_length",
+   "sql": "SELECT char_length($1)",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "char_length"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "fn_substring",
+   "sql": "SELECT substring($1, 1, 2)",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "substring"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "fn_abs",
+   "sql": "SELECT abs($1)",
+   "oids": [
+    701
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "abs"
+    ]
+   ],
+   "column_oids": [
+    [
+     701
+    ]
+   ]
+  },
+  {
+   "name": "fn_round",
+   "sql": "SELECT round($1)",
+   "oids": [
+    701
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "round"
+    ]
+   ],
+   "column_oids": [
+    [
+     701
+    ]
+   ]
+  },
+  {
+   "name": "fn_floor",
+   "sql": "SELECT floor($1)",
+   "oids": [
+    701
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "floor"
+    ]
+   ],
+   "column_oids": [
+    [
+     701
+    ]
+   ]
+  },
+  {
+   "name": "fn_coalesce_int",
+   "sql": "SELECT coalesce($1, 1)",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "coalesce"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "fn_coalesce_params",
+   "sql": "SELECT coalesce($1, $2)",
+   "oids": [
+    25,
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "coalesce"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "fn_coalesce_string",
+   "sql": "SELECT coalesce($1, 'x')",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "coalesce"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "fn_date_trunc",
+   "sql": "SELECT date_trunc('day', $1)",
+   "oids": [],
+   "describe": [],
+   "error": "42725: function date_trunc(unknown, unknown) is not unique",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "fn_extract",
+   "sql": "SELECT extract(year from $1)",
+   "oids": [],
+   "describe": [],
+   "error": "42725: function pg_catalog.extract(unknown, unknown) is not unique",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "concat_string",
+   "sql": "SELECT $1 || 'x'",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "concat_int",
+   "sql": "SELECT $1 || 1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "array_param",
+   "sql": "SELECT ARRAY[$1]",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "array"
+    ]
+   ],
+   "column_oids": [
+    [
+     1009
+    ]
+   ]
+  },
+  {
+   "name": "any_param",
+   "sql": "SELECT 1 = ANY($1)",
+   "oids": [
+    1007
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "where_bare",
+   "sql": "SELECT 1 WHERE $1",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "where_eq",
+   "sql": "SELECT 1 WHERE $1 = 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "where_is_true",
+   "sql": "SELECT 1 WHERE $1 IS TRUE",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "where_cast",
+   "sql": "SELECT 1 WHERE $1::int = 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "order_by_param",
+   "sql": "SELECT 1 ORDER BY $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "limit_param",
+   "sql": "SELECT 1 LIMIT $1",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "offset_param",
+   "sql": "SELECT 1 OFFSET $1",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "limit_cast",
+   "sql": "SELECT 1 LIMIT $1::int",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "values_param",
+   "sql": "VALUES ($1)",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "column1"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "values_after_int",
+   "sql": "VALUES (1), ($1)",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "column1"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "values_after_string",
+   "sql": "VALUES ('a'), ($1)",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "column1"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "values_two",
+   "sql": "VALUES ($1, $2)",
+   "oids": [
+    25,
+    25
+   ],
+   "describe": [
+    "T2"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "column1",
+     "column2"
+    ]
+   ],
+   "column_oids": [
+    [
+     25,
+     25
+    ]
+   ]
+  },
+  {
+   "name": "case_when",
+   "sql": "SELECT CASE WHEN $1 THEN 1 ELSE 2 END",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "case"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "case_result",
+   "sql": "SELECT CASE WHEN true THEN $1 ELSE 2 END",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "case"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "case_result_text",
+   "sql": "SELECT CASE WHEN true THEN $1 ELSE 'x' END",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "case"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "case_result_reverse",
+   "sql": "SELECT CASE WHEN true THEN 2 ELSE $1 END",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "case"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "union_param",
+   "sql": "SELECT $1 UNION SELECT 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "union_param_reverse",
+   "sql": "SELECT 1 UNION SELECT $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "with_cte",
+   "sql": "WITH x AS (SELECT $1) SELECT * FROM x",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "distinct",
+   "sql": "SELECT DISTINCT $1 FROM probe_types",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "group_by",
+   "sql": "SELECT count(*) FROM probe_types GROUP BY $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "count"
+    ]
+   ],
+   "column_oids": [
+    [
+     20
+    ]
+   ]
+  },
+  {
+   "name": "having",
+   "sql": "SELECT id FROM probe_types GROUP BY id HAVING $1",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_eq_id",
+   "sql": "SELECT id FROM probe_types WHERE id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_eq_id_cast",
+   "sql": "SELECT id FROM probe_types WHERE id = $1::int4",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_eq_id_bigcast",
+   "sql": "SELECT id FROM probe_types WHERE id = $1::bigint",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_eq_big",
+   "sql": "SELECT id FROM probe_types WHERE big = $1",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_eq_fl",
+   "sql": "SELECT id FROM probe_types WHERE fl = $1",
+   "oids": [
+    701
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_eq_flag",
+   "sql": "SELECT id FROM probe_types WHERE flag = $1",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_eq_name",
+   "sql": "SELECT id FROM probe_types WHERE name = $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_eq_ts",
+   "sql": "SELECT id FROM probe_types WHERE ts = $1",
+   "oids": [
+    1114
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_eq_u",
+   "sql": "SELECT id FROM probe_types WHERE u = $1",
+   "oids": [
+    2950
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_id_gt_param_order",
+   "sql": "SELECT id FROM probe_types WHERE id > $1 ORDER BY id",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_id_gt_bigcast_order",
+   "sql": "SELECT id FROM probe_types WHERE id > $1::bigint ORDER BY id",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_param_eq_id",
+   "sql": "SELECT id FROM probe_types WHERE $1 = id",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_id_plus_one_eq",
+   "sql": "SELECT id FROM probe_types WHERE id + 1 = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_eq_param_plus_one",
+   "sql": "SELECT id FROM probe_types WHERE id = $1 + 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_eq_and_eq",
+   "sql": "SELECT id FROM probe_types WHERE id = $1 AND big = $2",
+   "oids": [
+    23,
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_name_and_gt",
+   "sql": "SELECT id FROM probe_types WHERE name = $1 AND id > $2",
+   "oids": [
+    25,
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_id_in_params",
+   "sql": "SELECT id FROM probe_types WHERE id IN ($1, $2)",
+   "oids": [
+    23,
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_id_between",
+   "sql": "SELECT id FROM probe_types WHERE id BETWEEN $1 AND $2",
+   "oids": [
+    23,
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_name_like",
+   "sql": "SELECT id FROM probe_types WHERE name LIKE $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_ts_lt",
+   "sql": "SELECT id FROM probe_types WHERE ts < $1",
+   "oids": [
+    1114
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_where_then_bare",
+   "sql": "SELECT $1 FROM probe_types WHERE id = $1",
+   "oids": [],
+   "describe": [],
+   "error": "42P08: inconsistent types deduced for parameter $1",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "t_where_text_then_bare",
+   "sql": "SELECT $1 FROM probe_types WHERE name = $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "t_bare_then_where",
+   "sql": "SELECT $1, id FROM probe_types WHERE id = $1",
+   "oids": [],
+   "describe": [],
+   "error": "42P08: inconsistent types deduced for parameter $1",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "t_eq_limit",
+   "sql": "SELECT id FROM probe_types WHERE id = $1 LIMIT $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_alias_eq",
+   "sql": "SELECT a.id FROM probe_types a WHERE a.id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_join_eq",
+   "sql": "SELECT a.id FROM probe_types a JOIN probe_types b ON a.id = b.id WHERE a.id = $1 AND b.big = $2",
+   "oids": [
+    23,
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_join_bare",
+   "sql": "SELECT a.id FROM probe_types a JOIN probe_types b ON a.id = b.id WHERE big = $1",
+   "oids": [],
+   "describe": [],
+   "error": "42702: column reference \"big\" is ambiguous",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "t_limit",
+   "sql": "SELECT id FROM probe_types WHERE id = $1 LIMIT $2",
+   "oids": [
+    23,
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "t_select_star",
+   "sql": "SELECT * FROM probe_types WHERE id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T7"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id",
+     "big",
+     "fl",
+     "flag",
+     "name",
+     "ts",
+     "u"
+    ]
+   ],
+   "column_oids": [
+    [
+     23,
+     20,
+     701,
+     16,
+     25,
+     1114,
+     2950
+    ]
+   ]
+  },
+  {
+   "name": "t_sum",
+   "sql": "SELECT sum(id) FROM probe_types",
+   "oids": [],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "sum"
+    ]
+   ],
+   "column_oids": [
+    [
+     20
+    ]
+   ]
+  },
+  {
+   "name": "t_count",
+   "sql": "SELECT count(*) FROM probe_types",
+   "oids": [],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "count"
+    ]
+   ],
+   "column_oids": [
+    [
+     20
+    ]
+   ]
+  },
+  {
+   "name": "t_subquery_in",
+   "sql": "SELECT id FROM probe_types WHERE id IN (SELECT $1)",
+   "oids": [],
+   "describe": [],
+   "error": "42883: operator does not exist: integer = text",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "t_exists",
+   "sql": "SELECT EXISTS (SELECT 1 FROM probe_types WHERE id = $1)",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "exists"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "ins_all",
+   "sql": "INSERT INTO probe_types (id, big, fl, flag, name, ts, u) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+   "oids": [
+    23,
+    20,
+    701,
+    16,
+    25,
+    1114,
+    2950
+   ],
+   "describe": [
+    "n"
+   ],
+   "error": null,
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "ins_two",
+   "sql": "INSERT INTO probe_types (id, name) VALUES ($1, $2)",
+   "oids": [
+    23,
+    25
+   ],
+   "describe": [
+    "n"
+   ],
+   "error": null,
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "ins_no_columns",
+   "sql": "INSERT INTO probe_types VALUES ($1, $2, $3, $4, $5, $6, $7)",
+   "oids": [
+    23,
+    20,
+    701,
+    16,
+    25,
+    1114,
+    2950
+   ],
+   "describe": [
+    "n"
+   ],
+   "error": null,
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "ins_returning",
+   "sql": "INSERT INTO probe_types (id, name) VALUES ($1, $2) RETURNING id, name",
+   "oids": [
+    23,
+    25
+   ],
+   "describe": [
+    "T2"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id",
+     "name"
+    ]
+   ],
+   "column_oids": [
+    [
+     23,
+     25
+    ]
+   ]
+  },
+  {
+   "name": "ins_on_conflict",
+   "sql": "INSERT INTO probe_types (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name",
+   "oids": [
+    23,
+    25
+   ],
+   "describe": [
+    "n"
+   ],
+   "error": null,
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "ins_select",
+   "sql": "INSERT INTO probe_types (id, name) SELECT $1, $2",
+   "oids": [
+    23,
+    25
+   ],
+   "describe": [
+    "n"
+   ],
+   "error": null,
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "upd_set_where",
+   "sql": "UPDATE probe_types SET name = $1, big = $2 WHERE id = $3",
+   "oids": [
+    25,
+    20,
+    23
+   ],
+   "describe": [
+    "n"
+   ],
+   "error": null,
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "upd_returning",
+   "sql": "UPDATE probe_types SET name = $1 WHERE id = $2 RETURNING id",
+   "oids": [
+    25,
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "del_where",
+   "sql": "DELETE FROM probe_types WHERE id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "n"
+   ],
+   "error": null,
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "del_returning",
+   "sql": "DELETE FROM probe_types WHERE id = $1 RETURNING id",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "declared_int4_bare",
+   "sql": "SELECT $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "declared_int8_plus",
+   "sql": "SELECT $1 + 1",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     20
+    ]
+   ]
+  },
+  {
+   "name": "declared_int2_plus",
+   "sql": "SELECT $1 + 1",
+   "oids": [
+    21
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "declared_text_eq_id",
+   "sql": "SELECT id FROM probe_types WHERE id = $1",
+   "oids": [],
+   "describe": [],
+   "error": "42883: operator does not exist: integer = text",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "declared_int8_eq_id",
+   "sql": "SELECT id FROM probe_types WHERE id = $1",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "declared_unknown_int4_plus",
+   "sql": "SELECT $1 + $2",
+   "oids": [
+    23,
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "declared_int4_unknown_plus",
+   "sql": "SELECT $1 + $2",
+   "oids": [
+    23,
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "declared_int8_cast_int4",
+   "sql": "SELECT $1::int4",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "int4"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "declared_int4_cast_text",
+   "sql": "SELECT $1::text",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "text"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "declared_bool_where",
+   "sql": "SELECT 1 WHERE $1",
+   "oids": [],
+   "describe": [],
+   "error": "42804: argument of WHERE must be type boolean, not type integer",
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "declared_int4_limit",
+   "sql": "SELECT 1 LIMIT $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "declared_int4_insert_name",
+   "sql": "INSERT INTO probe_types (id, name) VALUES ($1, $2)",
+   "oids": [
+    23,
+    23
+   ],
+   "describe": [
+    "n"
+   ],
+   "error": null,
+   "columns": [],
+   "column_oids": []
+  },
+  {
+   "name": "declared_int4_in",
+   "sql": "SELECT id FROM probe_types WHERE id IN ($1, $2)",
+   "oids": [
+    23,
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "declared_first_only",
+   "sql": "SELECT id FROM probe_types WHERE id = $1 AND big = $2",
+   "oids": [
+    23,
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  }
+ ],
+ "matrix": [
+  {
+   "name": "select_param:integer",
+   "sql": "SELECT $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     25
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for integer as OID [25]"
+   },
+   "binary": {
+    "skipped": "no encoder for integer as OID [25]"
+   }
+  },
+  {
+   "name": "select_cast:integer",
+   "sql": "SELECT $1::int4",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "7"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "7"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_one_plus_param:integer",
+   "sql": "SELECT 1 + $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "8"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "8"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_one_plus_cast:integer",
+   "sql": "SELECT 1 + $1::int4",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "8"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "8"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_param_plus_one:integer",
+   "sql": "SELECT $1 + 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "8"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "8"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "where_column_eq:integer",
+   "sql": "SELECT id FROM probe_types WHERE id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_column_eq_cast:integer",
+   "sql": "SELECT id FROM probe_types WHERE id = $1::int4",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_id_eq:integer",
+   "sql": "SELECT id FROM probe_types WHERE id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_id_eq_cast:integer",
+   "sql": "SELECT id FROM probe_types WHERE id = $1::int4",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_id_gt_order:integer",
+   "sql": "SELECT id FROM probe_types WHERE id > $1 ORDER BY id",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_id_gt_cast_order:integer",
+   "sql": "SELECT id FROM probe_types WHERE id > $1::int4 ORDER BY id",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "select_param:bigint",
+   "sql": "SELECT $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     25
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for bigint as OID [25]"
+   },
+   "binary": {
+    "skipped": "no encoder for bigint as OID [25]"
+   }
+  },
+  {
+   "name": "select_cast:bigint",
+   "sql": "SELECT $1::bigint",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     20
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "5000000000"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "5000000000"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_one_plus_param:bigint",
+   "sql": "SELECT 1 + $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for bigint as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for bigint as OID [23]"
+   }
+  },
+  {
+   "name": "select_one_plus_cast:bigint",
+   "sql": "SELECT 1 + $1::bigint",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     20
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "5000000001"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "5000000001"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_param_plus_one:bigint",
+   "sql": "SELECT $1 + 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for bigint as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for bigint as OID [23]"
+   }
+  },
+  {
+   "name": "where_column_eq:bigint",
+   "sql": "SELECT id FROM probe_types WHERE big = $1",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_column_eq_cast:bigint",
+   "sql": "SELECT id FROM probe_types WHERE big = $1::bigint",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_id_eq:bigint",
+   "sql": "SELECT id FROM probe_types WHERE id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for bigint as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for bigint as OID [23]"
+   }
+  },
+  {
+   "name": "where_id_eq_cast:bigint",
+   "sql": "SELECT id FROM probe_types WHERE id = $1::bigint",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_id_gt_order:bigint",
+   "sql": "SELECT id FROM probe_types WHERE id > $1 ORDER BY id",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for bigint as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for bigint as OID [23]"
+   }
+  },
+  {
+   "name": "where_id_gt_cast_order:bigint",
+   "sql": "SELECT id FROM probe_types WHERE id > $1::bigint ORDER BY id",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "select_param:float",
+   "sql": "SELECT $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     25
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for float as OID [25]"
+   },
+   "binary": {
+    "skipped": "no encoder for float as OID [25]"
+   }
+  },
+  {
+   "name": "select_cast:float",
+   "sql": "SELECT $1::float8",
+   "oids": [
+    701
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     701
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "2.5"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "2.5"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_one_plus_param:float",
+   "sql": "SELECT 1 + $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for float as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for float as OID [23]"
+   }
+  },
+  {
+   "name": "select_one_plus_cast:float",
+   "sql": "SELECT 1 + $1::float8",
+   "oids": [
+    701
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     701
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "3.5"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "3.5"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_param_plus_one:float",
+   "sql": "SELECT $1 + 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for float as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for float as OID [23]"
+   }
+  },
+  {
+   "name": "where_column_eq:float",
+   "sql": "SELECT id FROM probe_types WHERE fl = $1",
+   "oids": [
+    701
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_column_eq_cast:float",
+   "sql": "SELECT id FROM probe_types WHERE fl = $1::float8",
+   "oids": [
+    701
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_id_eq:float",
+   "sql": "SELECT id FROM probe_types WHERE id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for float as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for float as OID [23]"
+   }
+  },
+  {
+   "name": "where_id_eq_cast:float",
+   "sql": "SELECT id FROM probe_types WHERE id = $1::float8",
+   "oids": [
+    701
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_id_gt_order:float",
+   "sql": "SELECT id FROM probe_types WHERE id > $1 ORDER BY id",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for float as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for float as OID [23]"
+   }
+  },
+  {
+   "name": "where_id_gt_cast_order:float",
+   "sql": "SELECT id FROM probe_types WHERE id > $1::float8 ORDER BY id",
+   "oids": [
+    701
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "select_param:boolean",
+   "sql": "SELECT $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     25
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for boolean as OID [25]"
+   },
+   "binary": {
+    "skipped": "no encoder for boolean as OID [25]"
+   }
+  },
+  {
+   "name": "select_cast:boolean",
+   "sql": "SELECT $1::boolean",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     16
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "t"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "t"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_one_plus_param:boolean",
+   "sql": "SELECT 1 + $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for boolean as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for boolean as OID [23]"
+   }
+  },
+  {
+   "name": "select_one_plus_cast:boolean",
+   "sql": "SELECT 1 + $1::boolean",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42883: operator does not exist: integer + boolean",
+   "columns": []
+  },
+  {
+   "name": "select_param_plus_one:boolean",
+   "sql": "SELECT $1 + 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for boolean as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for boolean as OID [23]"
+   }
+  },
+  {
+   "name": "where_column_eq:boolean",
+   "sql": "SELECT id FROM probe_types WHERE flag = $1",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_column_eq_cast:boolean",
+   "sql": "SELECT id FROM probe_types WHERE flag = $1::boolean",
+   "oids": [
+    16
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_id_eq:boolean",
+   "sql": "SELECT id FROM probe_types WHERE id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for boolean as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for boolean as OID [23]"
+   }
+  },
+  {
+   "name": "where_id_eq_cast:boolean",
+   "sql": "SELECT id FROM probe_types WHERE id = $1::boolean",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42883: operator does not exist: integer = boolean",
+   "columns": []
+  },
+  {
+   "name": "where_id_gt_order:boolean",
+   "sql": "SELECT id FROM probe_types WHERE id > $1 ORDER BY id",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for boolean as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for boolean as OID [23]"
+   }
+  },
+  {
+   "name": "where_id_gt_cast_order:boolean",
+   "sql": "SELECT id FROM probe_types WHERE id > $1::boolean ORDER BY id",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42883: operator does not exist: integer > boolean",
+   "columns": []
+  },
+  {
+   "name": "select_param:text",
+   "sql": "SELECT $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     25
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "héllo wörld 日本語"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "héllo wörld 日本語"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_cast:text",
+   "sql": "SELECT $1::text",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     25
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "héllo wörld 日本語"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "héllo wörld 日本語"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_one_plus_param:text",
+   "sql": "SELECT 1 + $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for text as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for text as OID [23]"
+   }
+  },
+  {
+   "name": "select_one_plus_cast:text",
+   "sql": "SELECT 1 + $1::text",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42883: operator does not exist: integer + text",
+   "columns": []
+  },
+  {
+   "name": "select_param_plus_one:text",
+   "sql": "SELECT $1 + 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for text as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for text as OID [23]"
+   }
+  },
+  {
+   "name": "where_column_eq:text",
+   "sql": "SELECT id FROM probe_types WHERE name = $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_column_eq_cast:text",
+   "sql": "SELECT id FROM probe_types WHERE name = $1::text",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_id_eq:text",
+   "sql": "SELECT id FROM probe_types WHERE id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for text as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for text as OID [23]"
+   }
+  },
+  {
+   "name": "where_id_eq_cast:text",
+   "sql": "SELECT id FROM probe_types WHERE id = $1::text",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42883: operator does not exist: integer = text",
+   "columns": []
+  },
+  {
+   "name": "where_id_gt_order:text",
+   "sql": "SELECT id FROM probe_types WHERE id > $1 ORDER BY id",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for text as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for text as OID [23]"
+   }
+  },
+  {
+   "name": "where_id_gt_cast_order:text",
+   "sql": "SELECT id FROM probe_types WHERE id > $1::text ORDER BY id",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42883: operator does not exist: integer > text",
+   "columns": []
+  },
+  {
+   "name": "select_param:timestamp",
+   "sql": "SELECT $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     25
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "2024-01-02 03:04:05"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "2024-01-02 03:04:05"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_cast:timestamp",
+   "sql": "SELECT $1::timestamp",
+   "oids": [
+    1114
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     1114
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "2024-01-02 03:04:05"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "2024-01-02 03:04:05"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_one_plus_param:timestamp",
+   "sql": "SELECT 1 + $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for timestamp as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for timestamp as OID [23]"
+   }
+  },
+  {
+   "name": "select_one_plus_cast:timestamp",
+   "sql": "SELECT 1 + $1::timestamp",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42883: operator does not exist: integer + timestamp without time zone",
+   "columns": []
+  },
+  {
+   "name": "select_param_plus_one:timestamp",
+   "sql": "SELECT $1 + 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for timestamp as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for timestamp as OID [23]"
+   }
+  },
+  {
+   "name": "where_column_eq:timestamp",
+   "sql": "SELECT id FROM probe_types WHERE ts = $1",
+   "oids": [
+    1114
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_column_eq_cast:timestamp",
+   "sql": "SELECT id FROM probe_types WHERE ts = $1::timestamp",
+   "oids": [
+    1114
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_id_eq:timestamp",
+   "sql": "SELECT id FROM probe_types WHERE id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for timestamp as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for timestamp as OID [23]"
+   }
+  },
+  {
+   "name": "where_id_eq_cast:timestamp",
+   "sql": "SELECT id FROM probe_types WHERE id = $1::timestamp",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42883: operator does not exist: integer = timestamp without time zone",
+   "columns": []
+  },
+  {
+   "name": "where_id_gt_order:timestamp",
+   "sql": "SELECT id FROM probe_types WHERE id > $1 ORDER BY id",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for timestamp as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for timestamp as OID [23]"
+   }
+  },
+  {
+   "name": "where_id_gt_cast_order:timestamp",
+   "sql": "SELECT id FROM probe_types WHERE id > $1::timestamp ORDER BY id",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42883: operator does not exist: integer > timestamp without time zone",
+   "columns": []
+  },
+  {
+   "name": "select_param:uuid",
+   "sql": "SELECT $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     25
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_cast:uuid",
+   "sql": "SELECT $1::uuid",
+   "oids": [
+    2950
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     2950
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_one_plus_param:uuid",
+   "sql": "SELECT 1 + $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for uuid as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for uuid as OID [23]"
+   }
+  },
+  {
+   "name": "select_one_plus_cast:uuid",
+   "sql": "SELECT 1 + $1::uuid",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42883: operator does not exist: integer + uuid",
+   "columns": []
+  },
+  {
+   "name": "select_param_plus_one:uuid",
+   "sql": "SELECT $1 + 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for uuid as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for uuid as OID [23]"
+   }
+  },
+  {
+   "name": "where_column_eq:uuid",
+   "sql": "SELECT id FROM probe_types WHERE u = $1",
+   "oids": [
+    2950
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_column_eq_cast:uuid",
+   "sql": "SELECT id FROM probe_types WHERE u = $1::uuid",
+   "oids": [
+    2950
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 0"
+    ],
+    "rows": []
+   }
+  },
+  {
+   "name": "where_id_eq:uuid",
+   "sql": "SELECT id FROM probe_types WHERE id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for uuid as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for uuid as OID [23]"
+   }
+  },
+  {
+   "name": "where_id_eq_cast:uuid",
+   "sql": "SELECT id FROM probe_types WHERE id = $1::uuid",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42883: operator does not exist: integer = uuid",
+   "columns": []
+  },
+  {
+   "name": "where_id_gt_order:uuid",
+   "sql": "SELECT id FROM probe_types WHERE id > $1 ORDER BY id",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for uuid as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for uuid as OID [23]"
+   }
+  },
+  {
+   "name": "where_id_gt_cast_order:uuid",
+   "sql": "SELECT id FROM probe_types WHERE id > $1::uuid ORDER BY id",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42883: operator does not exist: integer > uuid",
+   "columns": []
+  },
+  {
+   "name": "select_param:bytes",
+   "sql": "SELECT $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     25
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for bytes as OID [25]"
+   },
+   "binary": {
+    "skipped": "no encoder for bytes as OID [25]"
+   }
+  },
+  {
+   "name": "select_cast:bytes",
+   "sql": "SELECT $1::bytea",
+   "oids": [
+    17
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     17
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "\\x0001ff204e554c2d66726565"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "\\x0001ff204e554c2d66726565"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "select_one_plus_param:bytes",
+   "sql": "SELECT 1 + $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for bytes as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for bytes as OID [23]"
+   }
+  },
+  {
+   "name": "select_one_plus_cast:bytes",
+   "sql": "SELECT 1 + $1::bytea",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42883: operator does not exist: integer + bytea",
+   "columns": []
+  },
+  {
+   "name": "select_param_plus_one:bytes",
+   "sql": "SELECT $1 + 1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23
+    ]
+   ],
+   "text": {
+    "skipped": "no encoder for bytes as OID [23]"
+   },
+   "binary": {
+    "skipped": "no encoder for bytes as OID [23]"
+   }
+  },
+  {
+   "name": "cast:quote",
+   "sql": "SELECT $1::text",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     25
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "O'Reilly \"x\" \\ it's"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "O'Reilly \"x\" \\ it's"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "untyped:quote",
+   "sql": "SELECT $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     25
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "O'Reilly \"x\" \\ it's"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "O'Reilly \"x\" \\ it's"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "cast:multibyte",
+   "sql": "SELECT $1::text",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     25
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "héllo wörld 日本語 🙂"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "héllo wörld 日本語 🙂"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "untyped:multibyte",
+   "sql": "SELECT $1",
+   "oids": [
+    25
+   ],
+   "describe": [
+    "T1"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     25
+    ]
+   ],
+   "text": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "héllo wörld 日本語 🙂"
+     ]
+    ]
+   },
+   "binary": {
+    "oids": [],
+    "describe": [
+     "T1"
+    ],
+    "error": null,
+    "tags": [
+     "SELECT 1"
+    ],
+    "rows": [
+     [
+      "héllo wörld 日本語 🙂"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "plus:two_params",
+   "sql": "SELECT $1 + $2",
+   "oids": [],
+   "describe": [],
+   "parse_error": "42725: operator is not unique: unknown + unknown",
+   "columns": []
+  },
+  {
+   "name": "insert:all_columns",
+   "sql": "INSERT INTO probe_types (id, big, fl, flag, name, ts, u) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+   "oids": [
+    23,
+    20,
+    701,
+    16,
+    25,
+    1114,
+    2950
+   ],
+   "describe": [
+    "n"
+   ],
+   "parse_error": null,
+   "columns": []
+  },
+  {
+   "name": "insert:two_columns",
+   "sql": "INSERT INTO probe_types (id, name) VALUES ($1, $2)",
+   "oids": [
+    23,
+    25
+   ],
+   "describe": [
+    "n"
+   ],
+   "parse_error": null,
+   "columns": []
+  },
+  {
+   "name": "insert:returning",
+   "sql": "INSERT INTO probe_types (id, name) VALUES ($1, $2) RETURNING id, name",
+   "oids": [
+    23,
+    25
+   ],
+   "describe": [
+    "T2"
+   ],
+   "parse_error": null,
+   "columns": [
+    [
+     23,
+     25
+    ]
+   ]
+  },
+  {
+   "name": "update:set_and_where",
+   "sql": "UPDATE probe_types SET name = $1, big = $2 WHERE id = $3",
+   "oids": [
+    25,
+    20,
+    23
+   ],
+   "describe": [
+    "n"
+   ],
+   "parse_error": null,
+   "columns": []
+  },
+  {
+   "name": "delete:where",
+   "sql": "DELETE FROM probe_types WHERE id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "n"
+   ],
+   "parse_error": null,
+   "columns": []
+  }
+ ],
+ "no_result": [
+  {
+   "name": "set",
+   "sql": "SET application_name = 'probe'",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "C",
+    "S",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": null,
+   "simple_tags": [
+    "C",
+    "Z"
+   ],
+   "simple_error": null
+  },
+  {
+   "name": "set_encoding",
+   "sql": "SET client_encoding = 'UTF8'",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": null,
+   "simple_tags": [
+    "C",
+    "Z"
+   ],
+   "simple_error": null
+  },
+  {
+   "name": "create_table",
+   "sql": "CREATE TABLE nd_ext (id INT)",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": null,
+   "simple_tags": [
+    "C",
+    "Z"
+   ],
+   "simple_error": null
+  },
+  {
+   "name": "drop_table",
+   "sql": "DROP TABLE nd_ext",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "E",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": "42P01: table \"nd_ext\" does not exist",
+   "simple_tags": [
+    "E",
+    "Z"
+   ],
+   "simple_error": "42P01: table \"nd_simple\" does not exist"
+  },
+  {
+   "name": "insert_literal",
+   "sql": "INSERT INTO probe_types (id) VALUES (101)",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": null,
+   "simple_tags": [
+    "C",
+    "Z"
+   ],
+   "simple_error": null
+  },
+  {
+   "name": "update_literal",
+   "sql": "UPDATE probe_types SET name = 'x' WHERE id = 101",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": null,
+   "simple_tags": [
+    "C",
+    "Z"
+   ],
+   "simple_error": null
+  },
+  {
+   "name": "delete_literal",
+   "sql": "DELETE FROM probe_types WHERE id = 101",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": null,
+   "simple_tags": [
+    "C",
+    "Z"
+   ],
+   "simple_error": null
+  },
+  {
+   "name": "begin",
+   "sql": "BEGIN",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": null,
+   "simple_tags": [
+    "C",
+    "Z"
+   ],
+   "simple_error": null
+  },
+  {
+   "name": "commit",
+   "sql": "COMMIT",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "N",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": null,
+   "simple_tags": [
+    "N",
+    "C",
+    "Z"
+   ],
+   "simple_error": null
+  },
+  {
+   "name": "rollback",
+   "sql": "ROLLBACK",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "N",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": null,
+   "simple_tags": [
+    "N",
+    "C",
+    "Z"
+   ],
+   "simple_error": null
+  },
+  {
+   "name": "empty",
+   "sql": "",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "I",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": null,
+   "simple_tags": [
+    "I",
+    "Z"
+   ],
+   "simple_error": null
+  },
+  {
+   "name": "semicolon_only",
+   "sql": ";",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "I",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": null,
+   "simple_tags": [
+    "I",
+    "Z"
+   ],
+   "simple_error": null
+  },
+  {
+   "name": "comment_only",
+   "sql": "-- nothing",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "I",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": null,
+   "simple_tags": [
+    "I",
+    "Z"
+   ],
+   "simple_error": null
+  },
+  {
+   "name": "declare_cursor",
+   "sql": "DECLARE probe_cursor CURSOR FOR SELECT 1",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "E",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": "25P01: DECLARE CURSOR can only be used in transaction blocks",
+   "simple_tags": [
+    "E",
+    "Z"
+   ],
+   "simple_error": "25P01: DECLARE CURSOR can only be used in transaction blocks"
+  },
+  {
+   "name": "close_cursor",
+   "sql": "CLOSE probe_cursor",
+   "extended_tags": [
+    "1",
+    "t",
+    "n",
+    "2",
+    "n",
+    "E",
+    "Z"
+   ],
+   "extended_describe": [
+    "n",
+    "n"
+   ],
+   "extended_error": "34000: cursor \"probe_cursor\" does not exist",
+   "simple_tags": [
+    "E",
+    "Z"
+   ],
+   "simple_error": "34000: cursor \"probe_cursor\" does not exist"
+  }
+ ],
+ "result_statements": [
+  {
+   "name": "select_one",
+   "sql": "SELECT 1",
+   "extended_tags": [
+    "1",
+    "t",
+    "T",
+    "2",
+    "T",
+    "D",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "T1",
+    "T1"
+   ],
+   "extended_error": null
+  },
+  {
+   "name": "show",
+   "sql": "SHOW server_version",
+   "extended_tags": [
+    "1",
+    "t",
+    "T",
+    "2",
+    "T",
+    "D",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "T1",
+    "T1"
+   ],
+   "extended_error": null
+  },
+  {
+   "name": "version",
+   "sql": "SELECT version()",
+   "extended_tags": [
+    "1",
+    "t",
+    "T",
+    "2",
+    "T",
+    "D",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "T1",
+    "T1"
+   ],
+   "extended_error": null
+  },
+  {
+   "name": "explain",
+   "sql": "EXPLAIN SELECT 1",
+   "extended_tags": [
+    "1",
+    "t",
+    "T",
+    "2",
+    "T",
+    "D",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "T1",
+    "T1"
+   ],
+   "extended_error": null
+  },
+  {
+   "name": "values",
+   "sql": "VALUES (1), (2)",
+   "extended_tags": [
+    "1",
+    "t",
+    "T",
+    "2",
+    "T",
+    "D",
+    "D",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "T1",
+    "T1"
+   ],
+   "extended_error": null
+  },
+  {
+   "name": "select_param",
+   "sql": "SELECT $1::int4",
+   "extended_tags": [
+    "1",
+    "t",
+    "T",
+    "2",
+    "T",
+    "D",
+    "C",
+    "Z"
+   ],
+   "extended_describe": [
+    "T1",
+    "T1"
+   ],
+   "extended_error": null
+  }
+ ]
+}
