@@ -73,10 +73,15 @@ def verify(journal, receipts, meters, live, sql, scale, rows, files):
             "missing or unrelated live waiters")
     check_overlapping(journal, receipts, samples, sql, scale, rows, files+2,
                       offset=0, owners=owners, width=4)
+    # The producer alone fetched the first trailer, footer and column.
+    # Its per-file validation floor includes just one of those three GETs.
+    lead = samples[0]
+    require(lead["ranges"] - lead["open_ranges"] >= files + 2,
+            "producer missing cold footer or column")
     return [m["whole"] + m["ranges"] for m in samples]
 
 
-def traffic(phases, held, chunk, scale, files, gets):
+def traffic(phases, held, chunk, scale, files, gets, sizes):
     cold, probes, column, waiting, after = phases
     require(column == [held] and not waiting, "traffic while followers should be waiting")
     # Keep the chronological trace. Validate the producer's two slices
@@ -84,10 +89,20 @@ def traffic(phases, held, chunk, scale, files, gets):
     check_traffic([cold + column, probes, after], held, chunk, scale, files, gets,
                   retry_phase=None, followers=3)
     data, _ = publication_keys(scale, files)
-    counts = Counter(p for phase in phases for p, _, _ in phase)
-    require(all(counts[p] >= 4 for p in data)
-            and all(type(a) is type(b) is int and 0 <= a < b
-                    for phase in phases for _, a, b in phase), "missing or invalid data reads")
+    # Use registered lengths, never the largest offset in the supplied
+    # trace. Payload ranges cannot substitute for first-handle checks.
+    require(set(sizes) == data and all(type(n) is int and n > 2048 for n in sizes.values()),
+            "missing file lengths")
+    transfers = Counter()
+    for phase in phases:
+        for path, start, stop in phase:
+            require(type(start) is type(stop) is int and 0 <= start < stop
+                    and (path not in data or stop <= sizes[path]), "invalid range")
+            transfers[path, start, stop] += 1
+    for path, end in sizes.items():
+        trailers = transfers[path, end-8, end]
+        require(trailers >= 1 and trailers + transfers[path, 0, 2048] == 4,
+                "missing independent trailer or prefix reads")
 
 
 def observe(child, arm):
@@ -162,7 +177,9 @@ def run(root, output, binary, stock, scale):
             live = overlap(host, gate, stock, sql, want, phases)
             gets = verify(events(arm / "attempts.db"), lines(host.receipts), lines(host.meters),
                           live, sql, scale, fixture["rows"], fixture["files"])
-            traffic(phases, gate.held, gate.chunks[gate.held[0]], scale, fixture["files"], gets)
+            write_json(arm / "file_sizes.json", gate.file_sizes)
+            traffic(phases, gate.held, gate.chunks[gate.held[0]], scale, fixture["files"],
+                    gets, gate.file_sizes)
             require(not gate.take_requests(), "late origin traffic")
     require(sha(binary) == program and sha(output / "fixture.json") == digest,
             "host or publication changed")

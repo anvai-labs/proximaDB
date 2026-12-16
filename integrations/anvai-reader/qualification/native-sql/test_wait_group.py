@@ -39,6 +39,7 @@ class WaitGroup(unittest.TestCase):
             lambda j, r, m, w: j.__setitem__(3, j[4]),
             lambda j, r, m, w: j.__setitem__(1, (2, j[0][1], *j[1][2:])),
             lambda j, r, m, w: r[2].update(route="fallback"),
+            lambda j, r, m, w: (m[-1].update(ranges=16), m[0].update(ranges=42)),
             lambda j, r, m, w: m[1].update(slot=1),
             lambda j, r, m, w: m[0].update(hit=2),
             lambda j, r, m, w: m[1].update(range_waits=counters()),
@@ -53,30 +54,34 @@ class WaitGroup(unittest.TestCase):
 
     def test_metadata_can_interleave_but_every_follower_probes(self):
         data, metadata = publication_keys(1, 13)
+        sizes = dict.fromkeys(data, 12008)
         path = sorted(data)[0]
         held = (path, 3000, 11192)
         meta = [(p, 0, 900) for p in sorted(metadata)]
         first = meta + [(path, 12000, 12008), (path, 11192, 12000), held]
         probes = [(path, 0, 2048)] * 3
         blocked = meta + probes[:1] + meta * 2 + probes[1:]
-        after = [(p, 0, 2048) for p in sorted(data)[1:] for _ in range(4)]
+        after = [(p, 12000, 12008) for p in sorted(data)[1:] for _ in range(4)]
         after += [(path, 11192, 11200)] * 13
 
         def check(a, b, c):
-            traffic([a[:-1], b, [a[-1]], [], c], held, (3000, 11192), 1, 13, [43, 28, 28, 28])
+            traffic([a[:-1], b, [a[-1]], [], c], held, (3000, 11192), 1, 13, [43, 28, 28, 28], sizes)
 
         check(first, blocked, after)
         with self.assertRaises(ValueError):
             traffic([first[:-1], blocked, [held], after[:1], after[1:]],
-                    held, (3000, 11192), 1, 13, [43, 28, 28, 28])
+                    held, (3000, 11192), 1, 13, [43, 28, 28, 28], sizes)
         for a, b, c in (
             (first, blocked[:-1] + [held], after),
             (first, blocked[1:] + [blocked[2]], after),
             (first, blocked, after[:-1]),
             (first, blocked, after[:-1] + [(path, 11191, 11200)]),
             (first, blocked, after[:-1] + [meta[0]]),
+            (first, blocked, [(after[0][0], 6000, 6008)] * 4 + after[4:]),
             (first, blocked, [after[5]] + after[1:]),
             (first, blocked, after[:-1] + [(path, 9999, 9999)]),
+            (first, blocked, after[:-1] + [(path, 12000, 12009)]),
+            (first, blocked, after[:-1] + [(path, 0, 2048)]),
             (first, blocked, [after[5]] * len(after)),
         ):
             with self.assertRaises(ValueError):

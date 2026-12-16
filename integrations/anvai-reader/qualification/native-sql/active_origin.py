@@ -183,6 +183,8 @@ def origin(root, folder, scale, *, gate_type=RangeGate):
     fixture = publish(Path(unquote(uri.path)), layout, "published-inventory",
                       f"scale-{scale}a", register)
     gate = gate_type(chunks)
+    gate.file_sizes = {key: path.stat().st_size for key, (path, _, _) in objects.items()
+                       if key in chunks}
     with ThreadingHTTPServer(("127.0.0.1", 0), handler(objects, gate)) as server:
         endpoint = f"http://127.0.0.1:{server.server_port}"
         fixture.update(storage_endpoint=endpoint, data_validators=tags)

@@ -404,9 +404,10 @@ the workload ledger.
 ```
 
 The local host's `--scan-coverage DB` option requires exclusive use of a
-private journal. The host holds up to two attempts with two openings
-each, four shared stream permits, eight outstanding batches and a shared
-64 MiB retained Arrow limit. It refuses excess starts before committing
+private journal. By default it records up to two simultaneous attempts.
+The [waiter control](#observe-three-simultaneous-waiters) records up to
+four. Both allow two openings per attempt and share four stream permits,
+eight outstanding batches and a 64 MiB retained Arrow limit. It refuses excess starts before committing
 them. A blocking worker can wait up to five seconds while all
 stream permits are in use. This is a snapshot check. Another worker
 may take the last permit before the reader opens. The reader enforces
@@ -595,8 +596,9 @@ host for each scale. Run SF1 first and stop on any failed check.
     "$binary" "$STOCK19" "$sf" "$trial/principals-$sf" --paired
 ```
 
-Only `--garage-pair --scan-coverage DB` enrolls a second subject. On this
-disposable loopback host the two startup names are trust assertions in
+Both `--garage-pair` and `--garage-waiters` enroll a second subject and
+require `--scan-coverage DB`. On this disposable loopback host the two
+startup names are trust assertions in
 the same default tenant. Never use this mode as an authentication check.
 The reader shares immutable inputs and cache handles. Each binding checks
 its own live grant at bind, scan and each reader callback. A private slot
@@ -818,7 +820,7 @@ The private `--garage-waiters` host requires scan coverage, an attempt
 journal, two local grant slots, both caches and coalescing. It admits four
 recorded attempts instead of the usual two. The shared admission budget
 stays at four streams, eight batches and 64 MiB. Each client opens one
-scan. The host tests reject a fifth attempt before journal insertion and
+scan. The host tests verify rollback of a fifth start and
 admit a fresh start after one attempt retires. Other modes keep the
 two-attempt control.
 
@@ -840,13 +842,16 @@ two-attempt control.
    fails this test. Keep the origin trace even on a failed contrast.
 4. Require three independent metadata reads per object and three prefix
    probes while the footer is held. Allow only the producer column
-   request until release. Reject
-   any further transfer overlapping the held bytes. Require every
-   admitted wait across each scan to retire by notification and hit on
+   request until release. Reject any further transfer overlapping the
+   held bytes. At each registered file length, count exactly four
+   initial checks across the clients. Each is a final eight-byte trailer
+   or a conditional 2 KiB prefix. At least one must fetch the trailer.
+   Require every admitted wait across each scan to retire by notification and hit on
    recheck. This stricter control fails on timeout or independent fallback.
 5. Reconcile the four overlapping journal starts, live IDs, grant checks,
    physical meters, native receipts, EOF and CSV results against Parquet.
-   Use `shared/waiting.json`, `shared/requests.json` and `verified.json`
+   Use `shared/waiting.json`, `shared/file_sizes.json`,
+   `shared/requests.json` and `verified.json`
    with the per-attempt records. Never infer simultaneous admission from
    the completed scans alone.
 
