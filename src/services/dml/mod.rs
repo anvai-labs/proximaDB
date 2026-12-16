@@ -1975,12 +1975,12 @@ impl DmlService {
         };
 
         let guard = lock_service
-            .acquire_dml_lock_guard(
+            .acquire_dml_lock_guard_with_clock(
                 tenant_id,
                 Some(namespace_id.as_str()),
                 scope,
                 intent,
-                Self::now_unix_ms(),
+                Self::now_unix_ms,
             )
             .await;
         match guard {

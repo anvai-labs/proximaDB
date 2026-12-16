@@ -866,13 +866,9 @@ async fn v2_fp32_point_read_is_byte_exact_after_flush() {
 /// "no input has the tier", so the merged segment was written lossy and an
 /// `fp32` collection re-lossified at its first compaction.
 ///
-/// Drives the production operator trigger: five forced flushes reach the
-/// default L0 threshold (`L0_COMPACTION_THRESHOLD = 5`), then an explicit
-/// operator compaction (the same entry point as `COMPACT TABLE`) merges the
-/// five tier'd segments into one and AWAITS the result. The background
-/// worker's admission gate never reliably opens on memory-tight CI runners,
-/// so the wall-clock poll this test used first could pass only on an idle
-/// dev box.
+/// Four forced flushes stay below the background L0 threshold. The explicit
+/// operator FULL compaction (the same entry point as `COMPACT TABLE`) then
+/// merges those segments into one and reports the pass it completed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v2_fp32_point_read_is_byte_exact_after_compaction() {
     let server = TestServer::start().await.expect("server start");
@@ -880,7 +876,7 @@ async fn v2_fp32_point_read_is_byte_exact_after_compaction() {
     let base = server.base_url();
     let name = unique_name("v2_fp32_cmp");
     let dim: usize = 8;
-    let flushes: usize = 5;
+    let flushes: usize = 4;
     let per_flush: usize = 3;
 
     let create = http
@@ -929,29 +925,36 @@ async fn v2_fp32_point_read_is_byte_exact_after_compaction() {
         server.force_flush(&name).await.expect("force flush");
     }
 
-    // Every flushed segment carries the exact tier (TD-READFID-1). The
-    // explicit operator compaction awaits the merge, so the result is
-    // deterministic on any runner; the short settle only covers the file
-    // listing's visibility of retired L0s.
-    // The PRODUCTION operator surface: POST /api/v2/collections/{id}/compact
-    // (TD-COMPACT-14) — same entry as `COMPACT TABLE`, awaits, and reports
-    // segments_before/after so the merge is asserted, not polled.
+    // This bit-exact read test needs one merged segment. Request a FULL
+    // cross-level collapse, since a plain compaction pass can leave
+    // multiple segments after background compaction has run.
     let compact = http
         .post(format!(
             "{}/api/v2/collections/{}/compact",
             server.base_url(),
             name
         ))
-        .json(&json!({"full": false}))
+        .json(&json!({"full": true, "target_segments": 1}))
         .send()
         .await
         .expect("compact request");
+    let compact_status = compact.status();
+    let compact_body = compact.text().await.expect("compact response body");
     assert!(
-        compact.status().is_success(),
-        "compact: {} {}",
-        compact.status(),
-        compact.text().await.unwrap_or_default()
+        compact_status.is_success(),
+        "compact: {compact_status} {compact_body}"
     );
+    let compact: serde_json::Value = serde_json::from_str(&compact_body).expect("compact response");
+    assert_eq!(
+        compact["segments_before"].as_u64(),
+        Some(flushes as u64),
+        "{compact}"
+    );
+    assert!(
+        compact["passes"].as_u64().is_some_and(|passes| passes > 0),
+        "{compact}"
+    );
+    assert_eq!(compact["segments_after"].as_u64(), Some(1), "{compact}");
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let merged = loop {
         let pax = server.persisted_pax_files();
