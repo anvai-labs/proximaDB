@@ -32,6 +32,7 @@ pub(super) struct Capture {
     active: Mutex<BTreeMap<Uuid, Attempt>>,
     admission: ReaderAdmission,
     pub(super) wait_group: bool,
+    single_stream: bool,
 }
 
 impl fmt::Debug for Capture {
@@ -45,8 +46,30 @@ impl Capture {
         Self {
             active: Mutex::new(BTreeMap::new()),
             wait_group: false,
+            single_stream: false,
             admission: ReaderAdmission::new(STREAMS, STREAMS * 2, 64 << 20),
         }
+    }
+
+    pub(super) fn for_pressure() -> Self {
+        Self {
+            single_stream: true,
+            admission: ReaderAdmission::new(1, STREAMS * 2, 64 << 20),
+            ..Self::new()
+        }
+    }
+
+    // Sample only at barriers where the other reader is held or absent.
+    // These relaxed observations do not reserve capacity.
+    pub(super) fn pressure_sample(&self, refused: bool) -> Option<Value> {
+        self.single_stream.then(|| {
+            json!({
+                "active":self.admission.active_streams(),
+                "batches":self.admission.retained_batches(),
+                "bytes":self.admission.retained_bytes(),
+                "refused":refused,
+            })
+        })
     }
 
     pub(super) fn for_waiters() -> Self {
@@ -160,6 +183,11 @@ impl Capture {
     // A snapshot cannot reserve a permit. The reader can still refuse
     // admission. Never retry an open or its independent grant check.
     pub(super) fn wait_for_release(&self) -> Result<()> {
+        // The single-slot control deliberately asks the shared reader
+        // to decide while the other stream is live.
+        if self.single_stream {
+            return Ok(());
+        }
         wait_idle(Duration::from_secs(5), || {
             self.admission.active_streams() >= STREAMS
         })
@@ -298,4 +326,16 @@ fn single_pass_or_replacement_wait_is_insufficient() {
             }));
         }
     }
+}
+
+#[test]
+fn single_stream_observations_are_private_to_the_pressure_control() {
+    assert!(Capture::new().pressure_sample(false).is_none());
+    assert!(Capture::for_waiters().pressure_sample(true).is_none());
+    let probe = Capture::for_pressure();
+    assert!(!probe.wait_group);
+    assert_eq!(
+        probe.pressure_sample(false),
+        Some(json!({"active":0,"batches":0,"bytes":0,"refused":false}))
+    );
 }

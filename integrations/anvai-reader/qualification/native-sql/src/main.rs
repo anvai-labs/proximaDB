@@ -309,7 +309,8 @@ async fn serve(
 async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let waiters = args.first().is_some_and(|a| a == "--garage-waiters");
-    let paired = waiters || args.first().is_some_and(|a| a == "--garage-pair");
+    let pressure = args.first().is_some_and(|a| a == "--garage-pressure");
+    let paired = pressure || waiters || args.first().is_some_and(|a| a == "--garage-pair");
     let (garage, args) = match args.split_first() {
         Some((mode, rest)) if mode == "--garage" || paired => (true, rest),
         _ => (false, args.as_slice()),
@@ -330,7 +331,9 @@ async fn main() -> Result<()> {
             let port = |value: &str| value.parse::<u16>().context("invalid port");
             let ports = [port(pg)?, port(rest)?, port(grpc)?, port(flight)?];
             let journal = attempts.map(Journal::open).transpose()?;
-            let journal = if waiters {
+            let journal = if pressure {
+                journal.map(Journal::with_pressure)
+            } else if waiters {
                 journal.map(Journal::with_waiters)
             } else if coverage {
                 journal.map(Journal::with_coverage)
@@ -348,7 +351,7 @@ async fn main() -> Result<()> {
             .await
         }
         _ => bail!(
-            "expected --plan PINS or [--garage] [--attempts DB | --scan-coverage DB] PINS RECEIPTS PG REST GRPC FLIGHT (use --garage-pair or --garage-waiters with --scan-coverage for two subjects)"
+            "expected --plan PINS or [--garage] [--attempts DB | --scan-coverage DB] PINS RECEIPTS PG REST GRPC FLIGHT (use --garage-pair, --garage-pressure or --garage-waiters with --scan-coverage for two subjects)"
         ),
     }
 }
