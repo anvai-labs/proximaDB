@@ -3223,7 +3223,11 @@ impl PostgresProtocol {
             }
             match stmt_txn {
                 Some(TransactionStatement::Control(control)) => {
+                    let errors_before = self.errors_sent;
                     self.handle_transaction_control(control, false).await?;
+                    if self.errors_sent != errors_before {
+                        break;
+                    }
                     continue;
                 }
                 Some(TransactionStatement::Unsupported(reason)) => {
@@ -3620,41 +3624,6 @@ impl PostgresProtocol {
         ))
         .await;
 
-        // Mandate #16b: invalidate whenever the commit may have reached the WAL
-        // — after success, and after an outcome-unknown failure too.
-        // Cascade children are written too (review S4a F11): invalidate every
-        // table the unit wrote, in the session's write tenant.
-        let written: Vec<String> = match &outcome {
-            Ok(done) => done.written_tables.clone(),
-            Err(error) => error.maybe_written_tables().to_vec(),
-        };
-        let maybe_durable = match &outcome {
-            Ok(_) => true,
-            Err(error) => error.maybe_durable(),
-        };
-        if maybe_durable {
-            let mut seen = std::collections::HashSet::new();
-            for entry in &entries {
-                if seen.insert((entry.write_tenant.clone(), entry.table.clone())) {
-                    super::relational_pipeline::invalidate_olap_result_cache_for(
-                        &entry.write_tenant,
-                        &entry.table,
-                    )
-                    .await;
-                }
-            }
-            if let Some(write_tenant) = entries.first().map(|entry| entry.write_tenant.clone()) {
-                for table in &written {
-                    if seen.insert((write_tenant.clone(), table.clone())) {
-                        super::relational_pipeline::invalidate_olap_result_cache_for(
-                            &write_tenant,
-                            table,
-                        )
-                        .await;
-                    }
-                }
-            }
-        }
         match outcome {
             Ok(_) => Ok(()),
             Err(error) => {
@@ -3737,15 +3706,6 @@ impl PostgresProtocol {
                 .await
                 {
                     Ok(mut done) => {
-                        // The caller invalidates `table`; the cascade children
-                        // were written too (F11).
-                        for child in done.written_tables.iter().filter(|t| t.as_str() != table) {
-                            super::relational_pipeline::invalidate_olap_result_cache_for(
-                                write_tenant,
-                                child,
-                            )
-                            .await;
-                        }
                         return done.results.pop().ok_or_else(|| {
                             AutocommitFailure::Atomic(AtomicTxnError::Setup(anyhow!(
                                 "atomic execution returned no result"
@@ -3767,7 +3727,7 @@ impl PostgresProtocol {
                 }
             }
         }
-        match dml_service.execute_scoped(statement, tenant_ctx).await {
+        let outcome = match dml_service.execute_scoped(statement, tenant_ctx).await {
             Ok(result) => Ok(result),
             // With the gate on, an indeterminate WAL write on the direct path is
             // reported like the atomic path's: outcome unknown, FATAL 08007.
@@ -3814,7 +3774,13 @@ impl PostgresProtocol {
                 Err(AutocommitFailure::Atomic(AtomicTxnError::Commit(error)))
             }
             Err(error) => Err(AutocommitFailure::Statement(error)),
+        };
+        if outcome.is_ok()
+            || matches!(&outcome, Err(AutocommitFailure::Atomic(error)) if error.maybe_durable())
+        {
+            super::relational_pipeline::invalidate_olap_result_cache_for(write_tenant, table).await;
         }
+        outcome
     }
 
     /// Report an [`AutocommitFailure::Atomic`] on the wire. An outcome-unknown
@@ -3822,20 +3788,9 @@ impl PostgresProtocol {
     async fn send_autocommit_atomic_failure(
         &mut self,
         error: crate::services::atomic_txn::AtomicTxnError,
-        write_tenant: &str,
-        table: &str,
     ) -> Result<()> {
         let message = error.message();
         if error.maybe_durable() {
-            super::relational_pipeline::invalidate_olap_result_cache_for(write_tenant, table).await;
-            for written in error
-                .maybe_written_tables()
-                .iter()
-                .filter(|t| t.as_str() != table)
-            {
-                super::relational_pipeline::invalidate_olap_result_cache_for(write_tenant, written)
-                    .await;
-            }
             self.send_error("FATAL", "08007", &message).await?;
             return Err(AtomicCommitFatal(message).into());
         }
@@ -7857,20 +7812,11 @@ impl PostgresProtocol {
                             "{} executed via DmlService",
                             verb.as_str()
                         );
-                        // Mandate #16b: invalidate the tenant-scoped OLAP result
-                        // cache for the written table (default-OFF no-op).
-                        super::relational_pipeline::invalidate_olap_result_cache_for(
-                            &write_tenant,
-                            &table,
-                        )
-                        .await;
                         self.send_command_complete(&verb.command_tag(result.rows_affected))
                             .await
                     }
                     Err(AutocommitFailure::Atomic(error)) => {
-                        return self
-                            .send_autocommit_atomic_failure(error, &write_tenant, &table)
-                            .await;
+                        return self.send_autocommit_atomic_failure(error).await;
                     }
                     Err(AutocommitFailure::Statement(e)) => {
                         if let Some((resource, holder)) =

@@ -17,9 +17,15 @@
 //! Any failure before step 3 leaves nothing durable. Errors are typed so each
 //! wire surface maps them to its own status codes.
 
+use std::collections::HashSet;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
+
+use crate::query::cache::invalidation_coordinator::CacheInvalidationCoordinator;
+use crate::query::cache::olap::{enabled_olap_cache_coordinator, invalidate_olap_dependency};
 use crate::services::canonical_wal::{WalAppendIndeterminate, WalAppenderPoisoned};
 use crate::services::dml::{DmlResult, DmlService, DmlStatement, TxnLockScope};
 use crate::services::txn_staging::{
@@ -211,83 +217,386 @@ pub async fn execute_atomically_with_lock_set(
     statement_timeout: Option<Duration>,
     lock_set: std::collections::HashSet<crate::catalog::TableIdentifier>,
 ) -> Result<AtomicOutcome, AtomicTxnError> {
-    if dml.has_conditional_key_store() {
-        return Err(AtomicTxnError::Unsupported(
-            "atomic commit is not supported with the oltp-integrity key store yet (TD-PGOLTP-3)"
-                .to_string(),
-        ));
-    }
-    let permits = dml
-        .acquire_transaction_op_locks(&lock_set)
-        .await
-        .map_err(AtomicTxnError::Setup)?;
-
-    let base = dml.record_store();
-    let staging = Arc::new(StagingTableRecordStore::new(base.clone()));
-    let fork = dml.fork_for_transaction(staging.clone(), lock_set);
+    let mut txn = StagedDmlTransaction::begin(dml, lock_set).await?;
     let mut results = Vec::with_capacity(statements.len());
-    for (index, statement) in statements.iter().enumerate() {
-        let run = fork.execute_scoped(statement.statement.clone(), statement.tenant.as_ref());
+    for statement in statements {
+        let (staged, result) = txn.execute(statement, statement_timeout).await?;
+        txn = staged;
+        results.push(result);
+    }
+    Ok(AtomicOutcome {
+        written_tables: txn.commit().await?,
+        results,
+    })
+}
+
+/// Owns the DML transaction's private record overlay, deferred effects and
+/// table locks. Only committing this value can make its writes durable.
+struct StagedDmlTransaction {
+    dml: Arc<DmlService>,
+    fork: DmlService,
+    staging: Arc<StagingTableRecordStore>,
+    permits: Vec<tokio::sync::OwnedSemaphorePermit>,
+    cache: Option<Arc<CacheInvalidationCoordinator>>,
+    cache_targets: HashSet<(String, String)>,
+    executed: usize,
+}
+
+impl StagedDmlTransaction {
+    async fn begin(
+        dml: &Arc<DmlService>,
+        lock_set: std::collections::HashSet<crate::catalog::TableIdentifier>,
+    ) -> Result<Self, AtomicTxnError> {
+        if dml.has_conditional_key_store() {
+            return Err(AtomicTxnError::Unsupported(
+                "atomic commit is not supported with the oltp-integrity key store yet (TD-PGOLTP-3)"
+                    .to_string(),
+            ));
+        }
+        let permits = dml
+            .acquire_transaction_op_locks(&lock_set)
+            .await
+            .map_err(AtomicTxnError::Setup)?;
+        let staging = Arc::new(StagingTableRecordStore::new(dml.record_store()));
+        let fork = dml.fork_for_transaction(staging.clone(), lock_set);
+        Ok(Self {
+            dml: dml.clone(),
+            fork,
+            staging,
+            permits,
+            cache: enabled_olap_cache_coordinator(),
+            cache_targets: HashSet::new(),
+            executed: 0,
+        })
+    }
+
+    /// A failed or cancelled statement consumes the transaction, so none of
+    /// its previously staged changes can reach the durable commit.
+    async fn execute(
+        mut self,
+        statement: &AtomicStatement,
+        statement_timeout: Option<Duration>,
+    ) -> Result<(Self, DmlResult), AtomicTxnError> {
+        match &statement.statement {
+            DmlStatement::Insert { .. }
+            | DmlStatement::Update { .. }
+            | DmlStatement::Delete { .. }
+            | DmlStatement::Upsert { .. } => {}
+            DmlStatement::InsertSelect { .. } | DmlStatement::InsertOverwrite { .. } => {
+                return Err(AtomicTxnError::Unsupported(
+                    "INSERT … SELECT and INSERT OVERWRITE require a transactional table-write executor"
+                        .to_string(),
+                ));
+            }
+        }
+        let index = self.executed;
+        let run = self
+            .fork
+            .execute_scoped(statement.statement.clone(), statement.tenant.as_ref());
         let result = match statement_timeout {
-            Some(limit) => match tokio::time::timeout(limit, run).await {
-                Ok(result) => result,
-                Err(_) => return Err(AtomicTxnError::Timeout { index }),
-            },
+            Some(limit) => tokio::time::timeout(limit, run)
+                .await
+                .map_err(|_| AtomicTxnError::Timeout { index })?,
             None => run.await,
         };
-        results.push(result.map_err(|error| AtomicTxnError::Statement { index, error })?);
-    }
-    let deferred_stats = fork.take_deferred_stats();
-    let retained_guards = fork.take_retained_dml_guards();
-    drop(fork);
-    let staging = Arc::try_unwrap(staging).map_err(|_| {
-        AtomicTxnError::Setup(anyhow::anyhow!(
-            "transaction staging store still shared at commit"
-        ))
-    })?;
-    let batches = staging.into_batches();
-    let mut written_tables: Vec<String> = Vec::new();
-    for batch in &batches {
-        if !written_tables.contains(&batch.table_schema.name) {
-            written_tables.push(batch.table_schema.name.clone());
+        let result = result.map_err(|error| AtomicTxnError::Statement { index, error })?;
+        if self.cache.is_some() {
+            self.cache_targets
+                .insert(cache_target(statement.tenant.as_ref(), &statement.table));
         }
+        self.executed += 1;
+        Ok((self, result))
     }
 
-    // Own task: the caller's cancellation cannot split append from apply.
-    // Inside it, in order: durable commit → statistics (still under the
-    // op-locks, so concurrent writers' read-modify-write bumps cannot interleave)
-    // → release the retained cross-pod DML leases → drop the op-locks.
-    let dml_for_task = dml.clone();
-    let committed = tokio::spawn(async move {
-        let outcome = if batches.is_empty() {
-            Ok(Vec::new())
-        } else {
-            base.commit_atomic(batches).await
+    async fn commit(self) -> Result<Vec<String>, AtomicTxnError> {
+        let Self {
+            dml,
+            fork,
+            staging,
+            permits,
+            cache,
+            mut cache_targets,
+            ..
+        } = self;
+        let deferred_stats = fork.take_deferred_stats();
+        let retained_guards = fork.take_retained_dml_guards();
+        drop(fork);
+        let staging = Arc::try_unwrap(staging).map_err(|_| {
+            AtomicTxnError::Setup(anyhow::anyhow!(
+                "transaction staging store still shared at commit"
+            ))
+        })?;
+        let base = staging.base();
+        let batches = staging.into_batches();
+        let mut written_tables = Vec::new();
+        for batch in &batches {
+            if cache.is_some() {
+                cache_targets.insert(cache_target(
+                    batch.tenant_context.as_ref(),
+                    &batch.table_schema.name,
+                ));
+            }
+            if !written_tables.contains(&batch.table_schema.name) {
+                written_tables.push(batch.table_schema.name.clone());
+            }
+        }
+
+        // The commit task retains the op-locks through append, apply and the
+        // deferred effects, even if the caller drops its future.
+        let cache_targets = Arc::new(cache_targets);
+        let commit_cache = cache.clone();
+        let commit_cache_targets = cache_targets.clone();
+        let commit_written_tables = written_tables.clone();
+        let committed = tokio::spawn(async move {
+            let operation = async {
+                let outcome = if batches.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    base.commit_atomic(batches).await
+                };
+                if outcome.is_ok() {
+                    dml.apply_deferred_stats(deferred_stats).await;
+                }
+                outcome.map_err(|error| classify_commit_error(error, &commit_written_tables))
+            };
+            // If append, apply, or statistics unwinds, durable state may have
+            // changed. This task must still run invalidation for its targets.
+            let outcome = match AssertUnwindSafe(operation).catch_unwind().await {
+                Ok(outcome) => outcome,
+                Err(_) => Err(AtomicTxnError::OutcomeUnknown {
+                    reason: "atomic commit worker panicked during append, apply or statistics"
+                        .to_string(),
+                    written_tables: commit_written_tables,
+                }),
+            };
+            if outcome.is_ok() || outcome.as_ref().is_err_and(AtomicTxnError::maybe_durable) {
+                invalidate_cache_targets(commit_cache.as_deref(), &commit_cache_targets).await;
+            }
+            for guard in retained_guards {
+                guard.release().await;
+            }
+            drop(permits);
+            outcome
+        })
+        .await;
+        match committed {
+            Ok(outcome) => outcome?,
+            Err(join) => {
+                invalidate_cache_targets(cache.as_deref(), &cache_targets).await;
+                return Err(AtomicTxnError::OutcomeUnknown {
+                    reason: format!("commit task did not complete: {join}"),
+                    written_tables,
+                });
+            }
         };
-        if outcome.is_ok() {
-            dml_for_task.apply_deferred_stats(deferred_stats).await;
+        Ok(written_tables)
+    }
+}
+
+fn cache_target(tenant: Option<&TenantContext>, table: &str) -> (String, String) {
+    (
+        tenant
+            .map(|context| context.tenant_id.clone())
+            .unwrap_or_default(),
+        table.to_owned(),
+    )
+}
+
+async fn invalidate_cache_targets(
+    cache: Option<&CacheInvalidationCoordinator>,
+    targets: &HashSet<(String, String)>,
+) {
+    if let Some(cache) = cache {
+        for (tenant, table) in targets {
+            invalidate_olap_dependency(cache, tenant, table).await;
         }
-        for guard in retained_guards {
-            guard.release().await;
-        }
-        drop(permits);
-        outcome
-    })
-    .await
-    .map_err(|join| AtomicTxnError::OutcomeUnknown {
-        reason: format!("commit task did not complete: {join}"),
-        written_tables: written_tables.clone(),
-    })?;
-    committed.map_err(|error| classify_commit_error(error, &written_tables))?;
-    Ok(AtomicOutcome {
-        results,
-        written_tables,
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn detached_commit_invalidates_only_affected_tenants() -> anyhow::Result<()> {
+        use crate::core::search::VectorFreshnessMode;
+        use crate::query::cache::{CacheableResult, QueryKey, QueryResultCache, StructuralKey};
+        use crate::services::MemtableRecordStorage;
+        use crate::services::canonical_wal::MemoryTableWalAppender;
+        use crate::services::record_store::{
+            DirectWalTableRecordStore, TableRecordMutation, TableRecordMutationKind,
+            TableRecordStore, TableWalAppender,
+        };
+        use async_trait::async_trait;
+        use proximadb_catalog::CatalogTableSchema;
+        use proximadb_records::ProximaRecord;
+        use proximadb_storage_common::{CanonicalOperation, CanonicalWalEntry};
+        use tokio::sync::Notify;
+
+        #[derive(Clone, Copy)]
+        enum AppendOutcome {
+            Durable,
+            Indeterminate,
+            PanicAfterAppend,
+            Refused,
+        }
+
+        struct PausedWal {
+            inner: MemoryTableWalAppender,
+            entered: Notify,
+            resume: Notify,
+            outcome: AppendOutcome,
+        }
+
+        #[async_trait]
+        impl TableWalAppender for PausedWal {
+            async fn append_operations(
+                &self,
+                operations: Vec<CanonicalOperation>,
+                tenant_id: Option<String>,
+            ) -> anyhow::Result<Vec<CanonicalWalEntry>> {
+                self.inner.append_operations(operations, tenant_id).await
+            }
+
+            async fn append_operations_atomic(
+                &self,
+                operations: Vec<(CanonicalOperation, Option<String>)>,
+            ) -> anyhow::Result<Vec<CanonicalWalEntry>> {
+                self.entered.notify_one();
+                self.resume.notified().await;
+                if matches!(self.outcome, AppendOutcome::Refused) {
+                    return Err(WalAppenderPoisoned.into());
+                }
+                let entries = self.inner.append_operations_atomic(operations).await?;
+                match self.outcome {
+                    AppendOutcome::Indeterminate => {
+                        return Err(
+                            WalAppendIndeterminate("test acknowledgement lost".into()).into()
+                        );
+                    }
+                    AppendOutcome::PanicAfterAppend => panic!("test appender panic after append"),
+                    AppendOutcome::Durable | AppendOutcome::Refused => {}
+                }
+                Ok(entries)
+            }
+        }
+
+        #[derive(Clone)]
+        struct CachedRows;
+        impl CacheableResult for CachedRows {
+            fn estimated_size_bytes(&self) -> usize {
+                1
+            }
+        }
+
+        for outcome in [
+            AppendOutcome::Durable,
+            AppendOutcome::Indeterminate,
+            AppendOutcome::PanicAfterAppend,
+            AppendOutcome::Refused,
+        ] {
+            let cache = Arc::new(QueryResultCache::with_defaults());
+            let writer = StructuralKey::new(
+                "writer",
+                "public",
+                QueryKey::from_sql("SELECT * FROM orders"),
+            );
+            let other_writer = StructuralKey::new("other-writer", "public", writer.query.clone());
+            let bystander = StructuralKey::new("bystander", "public", writer.query.clone());
+            for key in [&writer, &other_writer, &bystander] {
+                cache.insert_fresh(key.clone(), CachedRows, vec!["orders".to_string()], Some(1))?;
+            }
+
+            let wal = Arc::new(PausedWal {
+                outcome,
+                inner: MemoryTableWalAppender::new(),
+                entered: Notify::new(),
+                resume: Notify::new(),
+            });
+            let store = Arc::new(DirectWalTableRecordStore::new(
+                Arc::new(MemtableRecordStorage::new()),
+                wal.clone(),
+            ));
+            let dml = Arc::new(DmlService::with_record_store(
+                Arc::new(crate::catalog::CatalogManager::new()),
+                store,
+            ));
+            let mut txn = StagedDmlTransaction::begin(&dml, HashSet::new())
+                .await
+                .expect("begin transaction");
+            txn.cache = Some(Arc::new(
+                CacheInvalidationCoordinator::empty().with_result_cache(cache.clone()),
+            ));
+            for key in [&writer, &other_writer] {
+                let tenant = TenantContext::for_tenant_id(&key.tenant);
+                txn.staging
+                    .write_mutations(
+                        &CatalogTableSchema::new("orders"),
+                        vec![TableRecordMutation::new(
+                            TableRecordMutationKind::Insert,
+                            ProximaRecord {
+                                oid: "one".to_string(),
+                                ..Default::default()
+                            },
+                        )],
+                        Some(&tenant),
+                    )
+                    .await?;
+            }
+
+            let caller = tokio::spawn(txn.commit());
+            tokio::time::timeout(Duration::from_secs(5), wal.entered.notified()).await?;
+            assert!(
+                cache
+                    .get_fresh(&writer, &VectorFreshnessMode::StaleOk, 0)
+                    .is_some()
+            );
+            if matches!(outcome, AppendOutcome::Refused) {
+                wal.resume.notify_one();
+                let error = tokio::time::timeout(Duration::from_secs(5), caller)
+                    .await??
+                    .expect_err("refusal must reach the caller");
+                assert!(!error.maybe_durable());
+                assert!(wal.inner.entries().await.is_empty());
+                for key in [&writer, &other_writer, &bystander] {
+                    assert!(
+                        cache
+                            .get_fresh(key, &VectorFreshnessMode::StaleOk, 0)
+                            .is_some()
+                    );
+                }
+                continue;
+            }
+            caller.abort();
+            assert!(
+                caller
+                    .await
+                    .expect_err("caller was cancelled")
+                    .is_cancelled()
+            );
+            wal.resume.notify_one();
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while cache
+                    .get_fresh(&writer, &VectorFreshnessMode::StaleOk, 0)
+                    .is_some()
+                    || cache
+                        .get_fresh(&other_writer, &VectorFreshnessMode::StaleOk, 0)
+                        .is_some()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            assert!(
+                cache
+                    .get_fresh(&bystander, &VectorFreshnessMode::StaleOk, 0)
+                    .is_some()
+            );
+            assert_eq!(wal.inner.entries().await.len(), 2);
+        }
+        Ok(())
+    }
 
     #[test]
     fn commit_errors_are_classified_by_type_not_text() {

@@ -124,6 +124,7 @@ pub use proximadb_query_cache::invalidation;
 pub mod invalidation_bus;
 pub mod invalidation_coordinator;
 pub use proximadb_query_cache::mismatch_cost;
+pub mod olap;
 pub use proximadb_query_cache::per_category_policy;
 pub mod plan_cache;
 pub use proximadb_query_cache::query_result_cache;

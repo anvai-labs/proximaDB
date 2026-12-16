@@ -823,6 +823,12 @@ jobs:
               - 'src/query/**'
               - 'src/network/**'
               - 'src/services/dml/**'
+              - 'src/cluster/partition_lease.rs'
+              - 'src/services/atomic_txn.rs'
+              - 'src/services/canonical_wal.rs'
+              - 'src/services/oltp_gate.rs'
+              - 'src/services/record_store.rs'
+              - 'src/services/txn_staging.rs'
               - 'src/core/**'
               - 'tests/*pgwire*'
               - 'tests/rel_*'
@@ -832,6 +838,9 @@ jobs:
               - 'tests/events_tsbs*'
               - 'tests/sql_value_roundtrip.rs'
               - 'tests/native_tpch_q18_q20_e2e.rs'
+              - 'tests/common/pg_server.rs'
+              - '.config/nextest.toml'
+              - '.github/actions/rust-setup/action.yml'
               - '.github/workflows/ci.yml'
             # SDK filters
             go_sdk:
@@ -3434,6 +3443,7 @@ jobs:
           save-if: false
           add-job-id-key: false
           apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+          install-nextest: 'true'
       - name: Run pgwire accuracy e2e
         env:
           # TD-STACK-1: keep the 16 MiB budget for targets whose stack
@@ -3498,6 +3508,12 @@ jobs:
               cargo test --test "$test_name" -- --test-threads=1 --skip pgwire_cascade_recurses
             else
               case "$test_name" in
+                pgwire_atomic_commit_e2e)
+                  # Fresh catalogs allocate independently while the vector
+                  # WAL memtable is process-global. Isolate each server test.
+                  cargo nextest run --test "$test_name" --profile integration --retries 0
+                  continue
+                  ;;
                 document_json_pgwire_e2e|events_tsbs_pgwire_e2e|pgwire_extended_relational_e2e|pgwire_insert_props_e2e|native_tpch_q18_q20_e2e|udtf_only_datafusion_e2e|pgwire_crossmodal_join_e2e)
                   RUST_MIN_STACK=2097152 cargo test --test "$test_name" -- --test-threads=1
                   continue
