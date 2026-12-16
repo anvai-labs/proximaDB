@@ -12,6 +12,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::cluster::partition_lease::DmlLockGuard;
 use anyhow::{Context, Result, anyhow};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
@@ -183,6 +184,22 @@ pub trait TableWalAppender: Send + Sync {
     /// watermarks. A readable log can temporarily require recovery.
     fn ensure_wal_readable(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// Append an atomic unit after checking its retained DML leases at the WAL
+    /// write boundary. Stores that cannot qualify the guards refuse the unit.
+    async fn append_operations_atomic_with_dml_guards(
+        &self,
+        operations: Vec<(CanonicalOperation, Option<String>)>,
+        guards: &[DmlLockGuard],
+    ) -> Result<Vec<CanonicalWalEntry>> {
+        if !guards.is_empty() {
+            return Err(crate::services::txn_staging::AtomicCommitUnsupported(
+                "WAL appender cannot validate retained DML leases".into(),
+            )
+            .into());
+        }
+        self.append_operations_atomic(operations).await
     }
 
     /// Read every canonical WAL entry this appender has durably recorded, oldest first.
@@ -1021,6 +1038,22 @@ pub trait TableRecordStore: Send + Sync {
         .into())
     }
 
+    /// Carry retained DML lease generations through planning to the atomic
+    /// WAL boundary. Existing unguarded callers use the same commit path.
+    async fn commit_atomic_with_dml_guards(
+        &self,
+        batches: Vec<StagedTableWrite>,
+        guards: &[DmlLockGuard],
+    ) -> Result<Vec<TableRecordWriteResult>> {
+        if !guards.is_empty() {
+            return Err(crate::services::txn_staging::AtomicCommitUnsupported(
+                "record store cannot validate retained DML leases".into(),
+            )
+            .into());
+        }
+        self.commit_atomic(batches).await
+    }
+
     /// Get the current visible record for a key.
     ///
     /// `read_context` (present only under `abac-policy`) is the FA-b required
@@ -1828,6 +1861,14 @@ impl TableRecordStore for CatalogRoutingTableRecordStore {
         &self,
         batches: Vec<StagedTableWrite>,
     ) -> Result<Vec<TableRecordWriteResult>> {
+        self.commit_atomic_with_dml_guards(batches, &[]).await
+    }
+
+    async fn commit_atomic_with_dml_guards(
+        &self,
+        batches: Vec<StagedTableWrite>,
+        guards: &[DmlLockGuard],
+    ) -> Result<Vec<TableRecordWriteResult>> {
         let Some(first) = batches.first() else {
             return Ok(Vec::new());
         };
@@ -1846,7 +1887,7 @@ impl TableRecordStore for CatalogRoutingTableRecordStore {
             ))
             .into());
         }
-        target.commit_atomic(batches).await
+        target.commit_atomic_with_dml_guards(batches, guards).await
     }
 
     async fn write_mutations(
@@ -3998,6 +4039,14 @@ impl TableRecordStore for DirectWalTableRecordStore {
         &self,
         batches: Vec<StagedTableWrite>,
     ) -> Result<Vec<TableRecordWriteResult>> {
+        self.commit_atomic_with_dml_guards(batches, &[]).await
+    }
+
+    async fn commit_atomic_with_dml_guards(
+        &self,
+        batches: Vec<StagedTableWrite>,
+        guards: &[DmlLockGuard],
+    ) -> Result<Vec<TableRecordWriteResult>> {
         self.ensure_healthy()?;
         use crate::services::txn_staging::TxnSerializationConflict;
 
@@ -4112,7 +4161,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
         let _inflight = self.reserve_inflight();
         let entries = self
             .wal_appender
-            .append_operations_atomic(operations)
+            .append_operations_atomic_with_dml_guards(operations, guards)
             .await
             .map_err(|error| self.classify_wal_append_error(error))?;
 

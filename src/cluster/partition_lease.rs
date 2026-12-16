@@ -3559,6 +3559,44 @@ impl DmlLockGuard {
         &self.intent
     }
 
+    /// Confirm every acquired generation against the durable lease authority.
+    /// Read a generation once even when several statements obtained guards for
+    /// it. Use the oldest confirmed expiry after the last authority read.
+    pub(crate) async fn validate_for_commit(guards: &[Self]) -> Result<bool> {
+        let Some(first) = guards.first() else {
+            return Ok(true);
+        };
+        let store = &first.service.lease_manager.store;
+        let mut checked = std::collections::HashSet::with_capacity(guards.len());
+        let mut expires_at_ms = i64::MAX;
+        for guard in guards {
+            if !Arc::ptr_eq(store, &guard.service.lease_manager.store) {
+                return Ok(false);
+            }
+            let key = guard.service.scope_to_resource_key(
+                &guard.tenant_id,
+                guard.namespace_id.as_deref(),
+                &guard.scope,
+            );
+            let holder = guard.service.self_pod_id.as_str();
+            if !checked.insert((key.clone(), holder, guard.lease_generation)) {
+                continue;
+            }
+            let Some((_, lease)) = store.read_key(&key).await? else {
+                return Ok(false);
+            };
+            if lease.resource_key.as_ref() != Some(&key)
+                || lease.released
+                || lease.generation != guard.lease_generation
+                || lease.holder_pod != holder
+            {
+                return Ok(false);
+            }
+            expires_at_ms = expires_at_ms.min(lease.expires_at_ms);
+        }
+        Ok(now_unix_ms() < expires_at_ms)
+    }
+
     /// Explicitly release the local in-memory lock registration.
     pub async fn release(mut self) {
         let runtime = tokio::runtime::Handle::try_current()

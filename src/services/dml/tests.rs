@@ -1465,17 +1465,14 @@ async fn cdc_change_feed_reports_ops_since_lsn() {
     );
 }
 
-#[tokio::test]
-async fn insert_rejects_duplicate_primary_key() {
-    // TD-110 Slice B: a second INSERT with the same primary key (and a duplicate within one
-    // INSERT) is rejected; a distinct key still succeeds.
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let temp_dir = tempfile::tempdir().expect("tempdir");
+async fn native_catalog_with_table(
+    path: &std::path::Path,
+    parser: &crate::query::sql_frontend::SqlFrontendParser,
+    create_table: &str,
+) -> Arc<CatalogManager> {
     let manager = Arc::new(CatalogManager::new());
     manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
+        .create_native_catalog("native", path.to_string_lossy().as_ref())
         .await
         .expect("native catalog");
     let ddl = DdlService::new(manager.clone());
@@ -1486,12 +1483,29 @@ async fn insert_rejects_duplicate_primary_key() {
     })
     .await
     .expect("create namespace");
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE users (id TEXT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (id));")
+    let statement = parser
+        .parse_ddl(create_table)
         .expect("parse create")
         .expect("ddl");
-    ddl.execute(ddl_stmt).await.expect("create table");
+    ddl.execute(statement).await.expect("create table");
+    manager
+}
+
+#[tokio::test]
+async fn insert_rejects_duplicate_primary_key() {
+    // TD-110 Slice B: a second INSERT with the same primary key (and a duplicate within one
+    // INSERT) is rejected; a distinct key still succeeds.
+    use crate::services::record_store::DirectWalTableRecordStore;
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
+
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+    let manager = native_catalog_with_table(
+        temp_dir.path(),
+        &parser,
+        "CREATE TABLE users (id TEXT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (id));",
+    )
+    .await;
 
     let wal_appender = Arc::new(
         FramedTableWalAppender::open(temp_dir.path().join("pk.wal"))
@@ -9189,25 +9203,13 @@ async fn transaction_fork_defers_statistics_until_commit() {
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE txn_stats (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
+    let manager = native_catalog_with_table(
+        temp_dir.path(),
+        &parser,
+        "CREATE TABLE txn_stats (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));",
+    )
+    .await;
 
     let wal = Arc::new(
         FramedTableWalAppender::open(temp_dir.path().join("txn-stats.wal"))
@@ -9286,30 +9288,21 @@ async fn transaction_fork_defers_statistics_until_commit() {
 /// pod could write between staging and commit (TD-110 S1 guarantee).
 #[tokio::test]
 async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
-    use crate::services::record_store::DirectWalTableRecordStore;
+    use crate::services::atomic_txn::{AtomicStatement, execute_atomically};
+    use crate::services::record_store::{
+        CatalogRoutingTableRecordStore, DirectWalTableRecordStore,
+    };
     use crate::services::txn_staging::StagingTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
+    use crate::services::{FramedTableWalAppender, MemoryTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE leased (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
+    let manager = native_catalog_with_table(
+        temp_dir.path(),
+        &parser,
+        "CREATE TABLE leased (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));",
+    )
+    .await;
 
     let lease_url = format!("file://{}", temp_dir.path().join("leases").display());
     let lease_manager = Arc::new(PartitionLeaseManager::new(
@@ -9336,7 +9329,7 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         base.clone(),
         Arc::new(PlannedOnlyTableWriteExecutor::new()),
     )
-    .with_dml_lock_service(lock_service);
+    .with_dml_lock_service(lock_service.clone());
     let (_, table_id) = manager.resolve_table("leased").await.expect("resolve");
 
     let locks = dml
@@ -9348,7 +9341,7 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         .parse_dml("INSERT INTO leased (id, val) VALUES ('a', 'v');")
         .expect("parse insert")
         .expect("dml stmt");
-    fork.execute(insert).await.expect("staged insert");
+    fork.execute(insert.clone()).await.expect("staged insert");
 
     let retained = fork.take_retained_dml_guards();
     assert!(
@@ -9394,6 +9387,46 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         .await?
         .expect("the other pod gets the lease once it is released");
     after.release().await;
+
+    // Volatile WAL accepts ordinary atomic units, but cannot check retained
+    // generations. A lease-enabled commit must keep its guards through both
+    // the coordinator and catalog router, and refuse before append here.
+    let volatile_wal = Arc::new(MemoryTableWalAppender::new());
+    let direct: Arc<dyn TableRecordStore> = Arc::new(DirectWalTableRecordStore::new(
+        Arc::new(MemtableRecordStorage::new()),
+        volatile_wal.clone(),
+    ));
+    let router = Arc::new(CatalogRoutingTableRecordStore::new(
+        direct.clone(),
+        direct.clone(),
+        direct,
+    ));
+    let statement = [AtomicStatement {
+        statement: insert,
+        tenant: None,
+        table: "leased".to_string(),
+    }];
+    let guarded = Arc::new(
+        DmlService::with_record_store(manager.clone(), router.clone())
+            .with_dml_lock_service(lock_service),
+    );
+    let error = execute_atomically(&guarded, &statement, None)
+        .await
+        .err()
+        .expect("the guarded commit must refuse the volatile WAL");
+    assert_eq!(error.sqlstate("XX000"), "0A000");
+    let message = error.message();
+    assert!(
+        message.contains("WAL appender cannot validate retained DML leases"),
+        "the WAL boundary must see the retained guard, got {message}"
+    );
+    assert!(volatile_wal.entries().await.is_empty());
+
+    let unguarded = Arc::new(DmlService::with_record_store(manager, router));
+    execute_atomically(&unguarded, &statement, None)
+        .await
+        .expect("the same router and WAL accept a transaction without leases");
+    assert_eq!(volatile_wal.entries().await.len(), 1);
     Ok(())
 }
 
