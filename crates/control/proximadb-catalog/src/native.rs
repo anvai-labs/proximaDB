@@ -496,6 +496,7 @@ impl NativeCatalog {
             return Ok(None);
         }
 
+        crate::validate_registered_tenant(account_str)?;
         // Existing values are checked under the same lock as first mint. A
         // concurrent waiter must not observe success until the first caller's
         // durable sidecar write has completed.
@@ -813,6 +814,7 @@ impl NativeCatalog {
                 // allocates strictly above every existing id and a restart never
                 // reuses one (mirrors load_table's recovery).
                 for ns in namespaces.values() {
+                    ns.validate_registered_owners()?;
                     self.raise_object_id_floor(ns.object_id);
                 }
                 // Idempotent backfill: legacy rows persisted before these identities
@@ -1072,6 +1074,7 @@ impl NativeCatalog {
         };
         let file: AccountRegistryFile = serde_json::from_slice(&data)?;
         for (account, u) in &file.entries {
+            crate::validate_registered_tenant(account)?;
             self.account_registry.insert(account.clone(), *u);
         }
         // Raise the floor above the max persisted u32 so the next mint is new.
@@ -1825,6 +1828,9 @@ impl NativeCatalog {
         properties: HashMap<String, String>,
         tenant_id: Option<String>,
     ) -> Result<CatalogNamespace> {
+        if let Some(id) = &tenant_id {
+            crate::validate_registered_tenant(id)?;
+        }
         let key = namespace.join(".");
         if self.namespaces.read().await.contains_key(&key) {
             return Err(anyhow!("Namespace '{}' already exists", key));
@@ -3109,6 +3115,38 @@ mod tests {
         let (left, right) = tokio::join!(cat.account_u32("acct"), cat.account_u32("acct"));
         assert_eq!(left, right, "one account string must never receive two ids");
         assert_eq!(cat.account_id_u32_lookup("acct"), left);
+    }
+
+    #[tokio::test]
+    async fn dot_only_account_refuses_native_reopen() -> Result<()> {
+        let (cat, dir) = catalog_in_tempdir().await;
+        assert!(cat.ensure_account_u32(".").await.is_err());
+        assert!(
+            cat.create_namespace_inner(&["ns".into()], HashMap::new(), Some("..".into()))
+                .await
+                .is_err()
+        );
+        cat.account_registry.insert("...".into(), 1);
+        cat.save_account_registry().await?;
+        drop(cat);
+        let cfg = NativeCatalogConfig {
+            storage_url: format!("file://{}", dir.path().join("cat").display()),
+            metadata_format: "json".into(),
+            versioned: false,
+            max_versions: 100,
+        };
+        let reopened = NativeCatalog::new(
+            "t".into(),
+            cfg,
+            Arc::new(crate::cache::CatalogCache::new(64, 60)),
+        )
+        .await;
+        let err = reopened.err().expect("boot must reject a dot-only account");
+        assert!(
+            err.to_string().contains(r#"dot-only tenant id "...""#),
+            "{err}"
+        );
+        Ok(())
     }
 
     #[tokio::test]

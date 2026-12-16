@@ -703,11 +703,10 @@ fn sanitize_object_path_segment(value: &str) -> String {
     }
 }
 
-#[allow(clippy::expect_used)] // DrPathBuilder::build is infallible for this internally-constructed namespace
 pub(crate) fn object_store_write_base_path(
     schema: &CatalogTableSchema,
     tenant_context: Option<&TenantContext>,
-) -> String {
+) -> Result<String> {
     // TODO ADR-031 Phase 4d: thread the collection's pre-minted
     // `CollectionIdentity` (from `schema.stable_namespace_id` /
     // `stable_collection_id` + the account u32) into `DrPathBuilder::build_from_identity`
@@ -735,10 +734,9 @@ pub(crate) fn object_store_write_base_path(
     let dr_path = crate::storage::trait_components::path_resolver::DrPathBuilder::build(
         &mock_namespace,
         &schema.name,
-    )
-    .expect("DrPathBuilder failed to construct valid tenant-isolated path");
+    )?;
 
-    dr_path.root_prefix()
+    Ok(dr_path.root_prefix())
 }
 
 /// The tenant segment the record store writes when no tenant was resolved is
@@ -777,24 +775,24 @@ fn object_store_parquet_mutation_path(
     schema: &CatalogTableSchema,
     kind: TableRecordMutationKind,
     tenant_context: Option<&TenantContext>,
-) -> ObjectPath {
-    let base = object_store_write_base_path(schema, tenant_context);
-    ObjectPath::from(format!(
+) -> Result<ObjectPath> {
+    let base = object_store_write_base_path(schema, tenant_context)?;
+    Ok(ObjectPath::from(format!(
         "{base}data/{}.parquet",
         mutation_object_stem(schema, kind)
-    ))
+    )))
 }
 
 fn object_store_pax_segment_path(
     schema: &CatalogTableSchema,
     kind: TableRecordMutationKind,
     tenant_context: Option<&TenantContext>,
-) -> ObjectPath {
-    let base = object_store_write_base_path(schema, tenant_context);
-    ObjectPath::from(format!(
+) -> Result<ObjectPath> {
+    let base = object_store_write_base_path(schema, tenant_context)?;
+    Ok(ObjectPath::from(format!(
         "{base}segments/{stem}{PAX_SEGMENT_EXT}",
         stem = mutation_object_stem(schema, kind)
-    ))
+    )))
 }
 
 fn temp_pax_segment_path(
@@ -8279,7 +8277,7 @@ impl ObjectStoreIcebergRecordStore {
         schema: &CatalogTableSchema,
         tenant_context: Option<&TenantContext>,
     ) -> Result<Vec<ProximaRecord>> {
-        let base = object_store_write_base_path(schema, tenant_context);
+        let base = object_store_write_base_path(schema, tenant_context)?;
         let prefix = ObjectPath::from(format!("{base}data"));
         let parquet_paths = list_objects_with_suffix(&self.bridge, &prefix, ".parquet").await?;
 
@@ -8331,7 +8329,7 @@ impl TableRecordStore for ObjectStoreIcebergRecordStore {
                 kind,
             } => (records, record_ids, kind),
         };
-        let path = object_store_parquet_mutation_path(schema, kind, _tenant_context);
+        let path = object_store_parquet_mutation_path(schema, kind, _tenant_context)?;
         let tenant_id = _tenant_context.map(|tc| tc.tenant_id.as_str());
         record_object_store_op(tenant_id, "write_parquet");
         self.bridge
@@ -8657,7 +8655,7 @@ impl ObjectStoreVectorRecordStore {
         schema: &CatalogTableSchema,
         tenant_context: Option<&TenantContext>,
     ) -> Result<Vec<ProximaRecord>> {
-        let base = object_store_write_base_path(schema, tenant_context);
+        let base = object_store_write_base_path(schema, tenant_context)?;
         let prefix = ObjectPath::from(format!("{base}segments"));
         let segment_paths =
             list_objects_with_suffix(&self.bridge, &prefix, PAX_SEGMENT_EXT).await?;
@@ -8733,7 +8731,7 @@ impl TableRecordStore for ObjectStoreVectorRecordStore {
                 kind,
             } => (records, record_ids, kind),
         };
-        let object_path = object_store_pax_segment_path(schema, kind, _tenant_context);
+        let object_path = object_store_pax_segment_path(schema, kind, _tenant_context)?;
         let local_path = temp_pax_segment_path(schema, kind);
         // P-Shred (ADR-055): resolve the shred-list from the catalog's props-auto-promotion
         // policy — each promoted prop key maps to a typed user-column (by name → id). Sorted by
@@ -8901,7 +8899,7 @@ impl TableRecordStore for ObjectStoreVectorRecordStore {
         };
 
         let limit = request.limit.unwrap_or(usize::MAX);
-        let base = object_store_write_base_path(table_schema, tenant_context);
+        let base = object_store_write_base_path(table_schema, tenant_context)?;
         let prefix = ObjectPath::from(format!("{base}segments"));
         let segment_paths =
             list_objects_with_suffix(&self.bridge, &prefix, PAX_SEGMENT_EXT).await?;

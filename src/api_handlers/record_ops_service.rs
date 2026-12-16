@@ -1078,7 +1078,8 @@ impl proximadb_runtime::RecordRoutePort for RecordOpsService {
         let base_path = crate::services::record_store::object_store_write_base_path(
             &schema,
             tenant_context.as_ref(),
-        );
+        )
+        .ok()?;
         // Shredded promoted columns: prop key (SQL-facing) → the `props__<key>` catalog
         // column's id + type. Mirrors the write-path shred spec (record_store.rs) so the
         // reader keys the SAME column ids that were written.

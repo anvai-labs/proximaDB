@@ -2542,11 +2542,13 @@ mod tests {
             &wal,
         );
         let globex_root = typed_root(globex_id);
-        let no_tenant = object_store_write_base_path(&CatalogTableSchema::new("orders"), None);
+        let no_tenant =
+            object_store_write_base_path(&CatalogTableSchema::new("orders"), None).unwrap();
         let acme_sql = object_store_write_base_path(
             &CatalogTableSchema::new("orders"),
             Some(&TenantContext::for_tenant_id("acme")),
-        );
+        )
+        .unwrap();
         let materialize = |t: &str, segment: &str| {
             resolve_materialize_prefix(
                 t,

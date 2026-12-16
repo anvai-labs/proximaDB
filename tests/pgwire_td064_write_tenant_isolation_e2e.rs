@@ -47,6 +47,7 @@ impl PgwireTestServer {
         config.api.grpc_port = grpc_port;
         config.api.unified_mode = false;
         config.api.pg_port = Some(pg_port);
+        config.storage.metadata_url = format!("file://{}/metadata", tmp_data.path().display());
         config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
             url: format!("file://{}", tmp_data.path().display()),
             ..Default::default()
@@ -127,7 +128,7 @@ async fn tenant_ingress_refuses_a_relative_dot_segment() {
     let client = connect(&server, "sales.us").await;
     assert!(client.simple_query("SELECT 1").await.is_ok());
 
-    let response = reqwest::Client::builder()
+    let rest = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .no_proxy()
         .build()
@@ -135,7 +136,16 @@ async fn tenant_ingress_refuses_a_relative_dot_segment() {
         .get(format!(
             "http://127.0.0.1:{}/api/v2/collections",
             server.rest_port
-        ))
+        ));
+    let control = rest
+        .try_clone()
+        .unwrap()
+        .header("x-tenant-id", "acme")
+        .send()
+        .await
+        .unwrap();
+    assert!(control.status().is_success(), "{}", control.status());
+    let response = rest
         .header("x-tenant-id", ".")
         .send()
         .await
@@ -149,6 +159,13 @@ async fn tenant_ingress_refuses_a_relative_dot_segment() {
         ProximaRecordServiceClient::connect(format!("http://127.0.0.1:{}", server.grpc_port))
             .await
             .expect("gRPC connection");
+    let mut control = tonic::Request::new(V2ListCollectionsRequest::default());
+    control
+        .metadata_mut()
+        .insert("x-tenant-id", "acme".parse().unwrap());
+    grpc.list_collections(control)
+        .await
+        .expect("ordinary tenant");
     let mut request = tonic::Request::new(V2ListCollectionsRequest::default());
     request
         .metadata_mut()

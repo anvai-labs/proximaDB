@@ -1976,6 +1976,11 @@ fn tenant_segment_attribution(segment: &str) -> Attribution {
     let mut candidates = Vec::new();
     let mut candidate = segment.to_string();
     for _ in 0..=2 {
+        // Older writers encoded a tenant named "." as "%2E". Its keys
+        // remain ambiguous with a literal "%2E" even after admission changes.
+        if candidate == "." && candidate != segment {
+            return unattributed_key(UnattributedReason::AmbiguousTenantEncoding);
+        }
         if let Some(tenant) = admitted_tenant(&candidate)
             && !candidates.contains(&tenant)
         {
@@ -2236,7 +2241,8 @@ mod tests {
             collection_id: u32::MAX,
         };
         // The record store's root for a write that resolved no tenant.
-        let no_tenant = object_store_write_base_path(&CatalogTableSchema::new("orders"), None);
+        let no_tenant =
+            object_store_write_base_path(&CatalogTableSchema::new("orders"), None).unwrap();
         assert_eq!(no_tenant, "data/default_tenant/ns_default/orders/");
         #[cfg(feature = "axis")]
         let ivf = |collection: &str| {
@@ -4115,7 +4121,8 @@ mod tests {
         let view = view();
         // The record store's placeholder for "no tenant was resolved" is not a
         // tenant: the warehouse writes the same one.
-        let record_store = object_store_write_base_path(&CatalogTableSchema::new("orders"), None);
+        let record_store =
+            object_store_write_base_path(&CatalogTableSchema::new("orders"), None).unwrap();
         let warehouse = resolve_materialize_prefix(
             crate::services::dml::DEFAULT_TENANT_PLACEHOLDER,
             "ns_1",
@@ -4921,7 +4928,8 @@ mod tests {
             let record_store = object_store_write_base_path(
                 &CatalogTableSchema::new("orders"),
                 Some(&TenantContext::for_tenant_id(tenant)),
-            );
+            )
+            .unwrap();
             let warehouse =
                 resolve_materialize_prefix(tenant, "ns_1", None, pc(), "orders", None).unwrap();
             let paths = [
@@ -5434,6 +5442,27 @@ mod tests {
 
     #[test]
     fn tenant_and_path_guard_reject_dot_segments() {
+        let view = view();
+        for (key, reason) in [
+            ("data/%2E/x", UnattributedReason::AmbiguousTenantEncoding),
+            ("data/./x", UnattributedReason::KeyNamesNoTenant),
+        ] {
+            assert_eq!(
+                attribute(BUCKET, &under(STORE, key), &view),
+                Attribution::Unattributed { reason }
+            );
+        }
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, "data/sales.us/x"), &view),
+            named("sales.us")
+        );
+        assert!(
+            object_store_write_base_path(
+                &CatalogTableSchema::new("orders"),
+                Some(&TenantContext::for_tenant_id("."))
+            )
+            .is_err()
+        );
         assert!(validate_request_tenant(".").is_err());
         assert!(DrPathBuilder::validate_id("tenant_id", ".").is_err());
         assert!(scoped_graph_id(".", "kg").is_err());
@@ -5757,11 +5786,13 @@ mod tests {
             &wal,
         );
         let globex_root = typed_root(globex_id);
-        let no_tenant = object_store_write_base_path(&CatalogTableSchema::new("orders"), None);
+        let no_tenant =
+            object_store_write_base_path(&CatalogTableSchema::new("orders"), None).unwrap();
         let acme_sql = object_store_write_base_path(
             &CatalogTableSchema::new("orders"),
             Some(&TenantContext::for_tenant_id("acme")),
-        );
+        )
+        .unwrap();
         let placeholder = crate::services::dml::DEFAULT_TENANT_PLACEHOLDER;
         let materialize = |t: &str, segment: &str| {
             resolve_materialize_prefix(t, "ns_default", None, pc(), segment, None).unwrap()
