@@ -3339,7 +3339,8 @@ pub struct DmlLockService {
 /// Guard returned for a successfully acquired DML lock.
 ///
 /// The guard owns the local lock registration. Call [`Self::release`] for an
-/// explicit async release. `Drop` schedules cleanup on the acquisition runtime.
+/// explicit async release. Cleanup uses the current runtime when available.
+/// Off-runtime drops fall back to the acquisition runtime.
 /// The last holder releases its exact generation,
 /// with expiry as the fallback if durable release fails.
 pub struct DmlLockGuard {
@@ -3391,10 +3392,9 @@ impl DmlLockGuard {
         if self.released {
             return None;
         }
-        let runtime = self
-            .release_runtime
-            .clone()
-            .or_else(|| tokio::runtime::Handle::try_current().ok())?;
+        let runtime = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.release_runtime.clone())?;
         self.released = true;
 
         let service = self.service.clone();
@@ -5582,6 +5582,45 @@ mod tests {
         assert_eq!(manager.renew_held(now + 100).await?, 0);
         assert!(manager.dml_locks.read().await.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn dml_guard_release_uses_the_live_runtime_after_a_handoff() -> Result<()> {
+        let backing = shared_backing();
+        let manager = Arc::new(test_manager(&backing, "owner"));
+        let service = Arc::new(DmlLockService::new(manager.clone(), "owner"));
+        let key = ResourceKey::table("tenant", "public", "users");
+        let scope = DmlLockScope::Table {
+            schema_name: "public".into(),
+            table_name: "users".into(),
+        };
+        let acquisition = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let guard = acquisition.block_on(service.acquire_dml_lock_guard(
+            "tenant",
+            None,
+            scope,
+            LockIntent::Write,
+            0,
+        ))?;
+        drop(acquisition);
+
+        let caller = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        caller.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), guard.release()).await?;
+            let (_, lease) = manager
+                .store
+                .read_key(&key)
+                .await?
+                .context("released lease")?;
+            assert!(lease.released);
+            assert!(manager.dml_locks.read().await.is_empty());
+            assert_eq!(manager.renew_held(100).await?, 0);
+            Ok(())
+        })
     }
 
     #[tokio::test]
