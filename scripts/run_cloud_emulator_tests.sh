@@ -210,13 +210,14 @@ restart_test() {
       cargo nextest run "${run_args[@]}" --binaries-metadata "$RESTART_STATE/server.json"
       ;;
     library)
-      echo "==> TD-CACHE-7 and spill: object-store contracts over Azurite (adls://)"
+      echo "==> TD-CACHE-7, spill, and cold graph: object-store contracts over Azurite (adls://)"
       PROXIMADB_RELATIONAL_SPILL_MAX_RESIDENT=4 \
         cargo nextest run "${run_args[@]}" --binaries-metadata "$RESTART_STATE/library.json" \
         -E 'test(=warm_manifest_round_trips_on_object_store)
           | test(=a_missing_object_is_not_found_on_object_store)
           | test(=spill_segments_round_trip_on_object_store)
-          | test(=placement_is_claimed_and_fenced_on_object_store)'
+          | test(=placement_is_claimed_and_fenced_on_object_store)
+          | test(=cold_graph_record_store_round_trips_on_real_azure)'
       ;;
   esac
 }

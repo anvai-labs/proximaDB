@@ -623,6 +623,7 @@ jobs:
             # UNCONDITIONALLY at develop->qa.
             object_store_restart_changes:
               - 'tests/object_store_library_contracts.rs'
+              - 'src/graph/cold_payload_store.rs'
               - 'src/storage/persistence/**'
               # The relational spill on object storage (TD-SEAM-3).
               - 'src/services/spill_placement.rs'
