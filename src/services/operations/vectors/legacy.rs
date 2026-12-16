@@ -664,6 +664,19 @@ fn abac_security_is_pushdown(
     abac_filter_is_conjunctive(security) && user_filter.is_none_or(abac_filter_is_conjunctive)
 }
 
+/// Metadata captured from Stage 1's single unflushed-WAL snapshot scan so
+/// [`VectorOperationsService::apply_delta_merge_with_explain`] can report exact
+/// EXPLAIN telemetry without re-scanning the unflushed WAL a second time
+/// (TD-DELTASCAN-1).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Stage1WalDeltaCapture {
+    /// Unflushed WAL records scored (plus dead-record suppression markers) in Stage 1.
+    pub records_scanned: u64,
+    /// Canonical WAL LSN observed immediately prior to the Stage 1 snapshot
+    /// (`None` when the global manifest service is not registered).
+    pub current_lsn: Option<u64>,
+}
+
 impl VectorOperationsService {
     /// Install the FA-2 vector ABAC enforcer (default-OFF behind `abac-policy`).
     /// When set, `unified_search_native` enforces the subject's accessibility
@@ -2252,6 +2265,7 @@ impl VectorOperationsService {
     /// `proximadb.vector_route.explain` for operator visibility. The
     /// caller MAY also surface the explain in a hints payload by
     /// reading the returned `Option`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn apply_delta_merge_with_explain(
         &self,
         collection_id: &str,
@@ -2261,6 +2275,7 @@ impl VectorOperationsService {
         freshness_mode: &crate::core::search::VectorFreshnessMode,
         distance_metric: crate::compute::distance_computation::DistanceMetric,
         optimized_results: Vec<crate::core::search::results::OptimizedSearchRecord>,
+        stage1_wal_delta: Option<Stage1WalDeltaCapture>,
     ) -> Result<(
         Vec<crate::core::search::results::OptimizedSearchRecord>,
         Option<crate::query::explain::VectorObjectEconomyExplain>,
@@ -2279,41 +2294,56 @@ impl VectorOperationsService {
             return Ok((optimized_results, None));
         }
 
-        // TD-OEDIRWM-1: the query path does NOT read the object-economy
-        // directory. Its watermark cannot soundly gate a delta-scan skip: it
-        // is stamped AFTER the flush commits (not at the flushed snapshot),
-        // and the sidecar is shared across pods while each memtable is
-        // per-pod — a sidecar written by pod A would let pod B skip its own
-        // unflushed rows. Every Strong/BoundedStale query therefore scans the
-        // delta (production already behaved this way: until #2443 the reader
-        // looked in the wrong place and never found a sidecar). No sidecar
-        // GET is made per query. The helper returns the WAL cursor it read,
-        // so EXPLAIN reuses that one read.
-        let (current_lsn, delta_outcome) = self
-            .scan_wal_delta_if_needed(
-                collection_id,
-                query_vector,
-                top_k,
-                distance_metric,
-                filter,
-                freshness_mode,
-            )
-            .await?;
-        let scanned_records = delta_outcome.as_ref().map(|d| d.len() as u64);
-        let (final_results, merge_input_directory) = match delta_outcome {
-            Some(delta) => {
+        // TD-DELTASCAN-1: when Stage 1 (`execute_two_stage_search_with_mode`)
+        // already took a consistent `unflushed_snapshot`, scored it WITH
+        // vectors (`include_vectors = true`), reconciled live/tombstone/TTL
+        // MVCC state against AXIS+storage (`reconcile_against_wal_state`), and
+        // dead-filtered the merged hits, reuse that single scan rather than
+        // scanning the WAL a second time. Re-scanning wasted a second snapshot
+        // + distance pass AND let a vector-less delta copy overwrite Stage 1's
+        // vector-carrying hit on an exact `updated_at` tie.
+        //
+        // Plans that did not run Stage 1 (e.g. IndexLookup-only plans) pass
+        // `stage1_wal_delta = None` and fall back to `scan_wal_delta_if_needed`.
+        let (current_lsn, scanned_records, final_results, merge_input_directory) =
+            if let Some(capture) = stage1_wal_delta {
                 let input_directory = optimized_results.len();
                 (
-                    crate::core::search::merge::merge_delta_with_directory_results(
-                        delta,
-                        optimized_results,
-                        top_k,
-                    ),
+                    capture.current_lsn,
+                    Some(capture.records_scanned),
+                    optimized_results,
                     Some(input_directory),
                 )
-            }
-            None => (optimized_results, None),
-        };
+            } else {
+                // TD-OEDIRWM-1: no sound sidecar freshness watermark exists;
+                // Strong/BoundedStale always scan the unflushed delta.
+                let (current_lsn, delta_outcome) = self
+                    .scan_wal_delta_if_needed(
+                        collection_id,
+                        query_vector,
+                        top_k,
+                        distance_metric,
+                        filter,
+                        freshness_mode,
+                    )
+                    .await?;
+                let scanned_records = delta_outcome.as_ref().map(|d| d.len() as u64);
+                let (merged, input_directory) = match delta_outcome {
+                    Some(delta) => {
+                        let input_directory = optimized_results.len();
+                        (
+                            crate::core::search::merge::merge_delta_with_directory_results(
+                                delta,
+                                optimized_results,
+                                top_k,
+                            ),
+                            Some(input_directory),
+                        )
+                    }
+                    None => (optimized_results, None),
+                };
+                (current_lsn, scanned_records, merged, input_directory)
+            };
 
         let explain = crate::query::explain::VectorObjectEconomyExplain {
             route_kind: "vector_object_economy".to_string(),
@@ -2421,7 +2451,7 @@ impl VectorOperationsService {
                 oversample,
                 distance_metric,
                 metadata_filters,
-                /* include_vectors */ false,
+                /* include_vectors */ true,
                 /* include_metadata */ true,
             )
             .await?;
@@ -3282,7 +3312,7 @@ impl VectorOperationsService {
 
         // Optimize and execute
         let execution_plan = self.query_optimizer.optimize_query(context).await?;
-        let optimized_results = self
+        let (optimized_results, stage1_wal_delta) = self
             .execute_unified_plan(
                 collection_id,
                 execution_plan,
@@ -3294,10 +3324,9 @@ impl VectorOperationsService {
             )
             .await?;
 
-        // Phase 5: shared delta-merge helper applies the WAL/memtable
-        // merge when the request's freshness mode requires it. The
-        // helper emits the EXPLAIN tracing event and returns the
-        // structured explain for hints-aware callers.
+        // Phase 5 / TD-DELTASCAN-1: shared delta-merge helper reuses Stage 1's
+        // single WAL scan when available (avoiding a second scan and vector
+        // stripping) and falls back to scanning only if Stage 1 did not run.
         let (merged_results, explain) = self
             .apply_delta_merge_with_explain(
                 collection_id,
@@ -3307,6 +3336,7 @@ impl VectorOperationsService {
                 &freshness_mode,
                 distance_metric,
                 optimized_results,
+                stage1_wal_delta,
             )
             .await?;
 
@@ -3537,7 +3567,7 @@ impl VectorOperationsService {
         let plan_time_us = plan_start.elapsed().as_micros();
 
         let execute_start = Instant::now();
-        let optimized_results = self
+        let (optimized_results, _stage1_wal_delta) = self
             .execute_unified_plan(
                 collection_id,
                 execution_plan.clone(),
@@ -3959,7 +3989,7 @@ impl VectorOperationsService {
 
         // Execute the unified plan with search parameters
         // Note: For execute_search_internal, we default to Exact search mode for 100% recall
-        let optimized_results = self
+        let (optimized_results, stage1_wal_delta) = self
             .execute_unified_plan(
                 collection_id,
                 execution_plan,
@@ -3971,11 +4001,8 @@ impl VectorOperationsService {
             )
             .await?;
 
-        // Phase 5: route through the shared delta-merge helper. Returns
-        // merged canonical results plus an optional explain payload.
-        // The explain is discarded on this path (it's already emitted
-        // via tracing inside the helper); the hints-aware sibling
-        // method captures it programmatically.
+        // Phase 5 / TD-DELTASCAN-1: route through the shared delta-merge helper,
+        // reusing Stage 1's WAL scan when present so the WAL is scanned at most once.
         let (merged_results, _explain) = self
             .apply_delta_merge_with_explain(
                 collection_id,
@@ -3985,6 +4012,7 @@ impl VectorOperationsService {
                 &freshness_mode,
                 distance_metric,
                 optimized_results,
+                stage1_wal_delta,
             )
             .await?;
 
@@ -4104,7 +4132,10 @@ impl VectorOperationsService {
         filter: Option<FilterExpression>,
         search_mode: crate::core::search::SearchMode,
         distance_metric: crate::compute::distance_computation::DistanceMetric,
-    ) -> Result<Vec<crate::core::search::results::OptimizedSearchRecord>> {
+    ) -> Result<(
+        Vec<crate::core::search::results::OptimizedSearchRecord>,
+        Option<Stage1WalDeltaCapture>,
+    )> {
         tracing::debug!(
             "🔍 execute_unified_plan received filter: {:?}",
             filter.as_ref().map(|f| format!("{:?}", f))
@@ -4117,6 +4148,7 @@ impl VectorOperationsService {
         let ann_filtering_selectivity = plan.ann_filtering_selectivity;
 
         let mut results: Vec<crate::core::search::results::OptimizedSearchRecord> = Vec::new();
+        let mut stage1_wal_delta: Option<Stage1WalDeltaCapture> = None;
         let mut intermediate_results: Option<
             Vec<crate::core::search::results::OptimizedSearchRecord>,
         > = None;
@@ -4155,7 +4187,7 @@ impl VectorOperationsService {
                         ann_filtering_mode,
                         filter.as_ref().map(|f| format!("{:?}", f))
                     );
-                    results = self
+                    let (search_results, wal_capture) = self
                         .execute_two_stage_search_with_mode(
                             collection_id,
                             search_method,
@@ -4169,6 +4201,8 @@ impl VectorOperationsService {
                             ann_filtering_selectivity,
                         )
                         .await?;
+                    results = search_results;
+                    stage1_wal_delta = Some(wal_capture);
                 }
 
                 // Traditional separate filter execution
@@ -4207,7 +4241,7 @@ impl VectorOperationsService {
                         filter.is_some()
                     );
 
-                    let search_results = self
+                    let (search_results, wal_capture) = self
                         .execute_two_stage_search_with_mode(
                             collection_id,
                             execution_method,
@@ -4223,6 +4257,7 @@ impl VectorOperationsService {
                         .await?;
 
                     results = search_results;
+                    stage1_wal_delta = Some(wal_capture);
                 }
 
                 // Index lookup optimization
@@ -4278,13 +4313,16 @@ impl VectorOperationsService {
             }
         }
 
-        // Return final results or intermediate if no final step produced results
-        let mut final_results = if results.is_empty() {
-            // Return intermediate results directly
-            intermediate_results.unwrap_or_default()
-        } else {
-            results
-        };
+        // Return final results or intermediate if no final step produced results.
+        // Only carry `stage1_wal_delta` when returning Stage-1-reconciled results;
+        // falling back to `intermediate_results` (e.g. IndexLookup-only) must still
+        // run the delta merge so unflushed writes/tombstones are never missed.
+        let (mut final_results, stage1_wal_delta) =
+            if results.is_empty() && intermediate_results.is_some() {
+                (intermediate_results.unwrap_or_default(), None)
+            } else {
+                (results, stage1_wal_delta)
+            };
 
         // CRITICAL FIX: Apply final top_k truncation
         // The query optimizer may request more candidates for re-ranking (e.g., top_k * 10),
@@ -4292,7 +4330,7 @@ impl VectorOperationsService {
         // Without this truncation, clients receive 10x more results than requested.
         final_results.truncate(top_k);
 
-        Ok(final_results)
+        Ok((final_results, stage1_wal_delta))
     }
 
     /// Apply filter pushdown to storage layer - NEW optimization!
@@ -4404,7 +4442,10 @@ impl VectorOperationsService {
         distance_metric: crate::compute::distance_computation::DistanceMetric,
         ann_filtering_mode: &Option<String>,
         ann_filtering_selectivity: Option<f64>,
-    ) -> Result<Vec<crate::core::search::results::OptimizedSearchRecord>> {
+    ) -> Result<(
+        Vec<crate::core::search::results::OptimizedSearchRecord>,
+        Stage1WalDeltaCapture,
+    )> {
         debug!(
             "TWO-STAGE search: collection={}, method={:?}, filter={}",
             collection_id,
@@ -4458,6 +4499,13 @@ impl VectorOperationsService {
             "🔍 Stage 1: Searching WAL/memtable for collection {}",
             collection_id
         );
+        // Capture the canonical WAL cursor right before taking the snapshot so
+        // EXPLAIN reports the LSN bound of this single WAL read (TD-DELTASCAN-1).
+        let stage1_lsn = match crate::storage::persistence::write_ahead_log::manifest::get_service()
+        {
+            Some(svc) => Some(svc.current_lsn().await),
+            None => None,
+        };
         // One WAL snapshot feeds BOTH the WAL leg's scoring and the merge's
         // reconciliation below, so no write can land between them.
         let wal_snapshot = self.wal_manager.unflushed_snapshot(collection_id).await?;
@@ -4476,6 +4524,10 @@ impl VectorOperationsService {
                 true,
                 true,
             );
+        let stage1_wal_capture = Stage1WalDeltaCapture {
+            records_scanned: wal_optimized_results.len() as u64,
+            current_lsn: stage1_lsn,
+        };
         debug!(
             "Stage 1 complete: {} WAL results",
             wal_optimized_results.len()
@@ -4734,7 +4786,7 @@ impl VectorOperationsService {
         all_results.truncate(candidates);
 
         debug!("TWO-STAGE search complete: {} results", all_results.len());
-        Ok(all_results)
+        Ok((all_results, stage1_wal_capture))
     }
 
     // Helper methods (simplified for demonstration)
@@ -6661,6 +6713,157 @@ mod index_first_search_tests {
         info!("   - Stage 1: WAL scan for unflushed vectors");
         info!("   - Stage 2: Storage scan for flushed vectors (SST files)");
         info!("   - WAL is scanned exactly once");
+
+        Ok(())
+    }
+
+    /// TD-DELTASCAN-1 regression test: with the global WAL manifest initialized
+    /// (server mode), a Strong vector search scans the unflushed WAL **once**
+    /// (not twice), preserves vectors on unflushed hits, surfaces unflushed
+    /// inserts/updates, suppresses in-delta tombstones (mandate 16d), filters
+    /// TTL-expired records (mandate 16a), and populates `VectorObjectEconomyExplain`.
+    #[tokio::test]
+    async fn td_deltascan_1_strong_search_scans_wal_once_and_preserves_mvcc_and_vectors()
+    -> Result<()> {
+        let _ = proximadb_hardware::hardware_capabilities();
+        let (service, temp_dir) = create_test_service().await?;
+
+        // Initialize the global WAL manifest singleton (server mode) so the
+        // old second-scan path in `scan_wal_delta_if_needed` WOULD have fired.
+        let mut manifest_wal_cfg =
+            crate::storage::persistence::write_ahead_log::WALConfig::default();
+        manifest_wal_cfg.global_manifest_url = Some(format!(
+            "file://{}",
+            temp_dir.path().join("wal_manifest").display()
+        ));
+        let _manifest =
+            crate::storage::persistence::write_ahead_log::manifest::init(&manifest_wal_cfg).await?;
+
+        let collection = service
+            .collection_port
+            .create_collection(
+                crate::proto::proximadb_v1::CollectionConfig {
+                    name: format!("td_deltascan_1_{}", uuid::Uuid::new_v4()),
+                    dimension: 3,
+                    distance_metric: Some(DistanceMetric::Cosine as i32),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+        let cid = collection.id.clone();
+
+        let now_ns = proximadb_kernel::time::now_unix_ns();
+        let make_rec = |oid: &str,
+                        vec: Vec<f32>,
+                        version: u64,
+                        updated_at_ns: i64,
+                        valid_to_ns: Option<i64>| {
+            let mut rec = proximadb_records::ProximaRecord {
+                oid: oid.to_string(),
+                record_version: version,
+                created_at_ns: updated_at_ns,
+                updated_at_ns,
+                valid_to_ns,
+                ..Default::default()
+            };
+            if !vec.is_empty() {
+                rec.embeddings
+                    .push(proximadb_records::EmbeddingCell::new_fp32(
+                        "default",
+                        "text",
+                        vec.len() as u32,
+                        vec,
+                    ));
+            }
+            rec
+        };
+
+        // 1. Live insert
+        let doc_live = make_rec("doc_live", vec![1.0, 0.0, 0.0], 1, now_ns, None);
+        // 2. Insert + update before flush (v2 matches query, v1 orthogonal)
+        let doc_upd_v1 = make_rec("doc_updated", vec![0.0, 1.0, 0.0], 1, now_ns, None);
+        let doc_upd_v2 = make_rec(
+            "doc_updated",
+            vec![0.9, 0.1, 0.0],
+            2,
+            now_ns + 1_000_000,
+            None,
+        );
+        // 3. Insert + tombstone delete in same unflushed WAL (mandate 16d)
+        let doc_del_live = make_rec("doc_deleted", vec![1.0, 0.0, 0.0], 1, now_ns, None);
+        let doc_del_tomb = make_rec("doc_deleted", Vec::new(), 0, now_ns + 1_000_000, Some(0));
+        // 4. TTL-expired record (mandate 16a)
+        let doc_expired = make_rec(
+            "doc_expired",
+            vec![1.0, 0.0, 0.0],
+            1,
+            now_ns,
+            Some(1), // 1ns past Unix epoch -> expired
+        );
+
+        service
+            .wal_manager
+            .insert_vectors(
+                cid.clone(),
+                vec![
+                    doc_live,
+                    doc_upd_v1,
+                    doc_upd_v2,
+                    doc_del_live,
+                    doc_del_tomb,
+                    doc_expired,
+                ],
+            )
+            .await?;
+
+        let scans_before = service.wal_manager.unflushed_snapshot_scan_count();
+        let cfg = UnifiedSearchConfig {
+            freshness_mode: Some(crate::core::search::VectorFreshnessMode::Strong),
+            ..Default::default()
+        };
+        let (results, hints) = service
+            .unified_search_with_hints_v1(&cid, vec![1.0, 0.0, 0.0], 10, None, Some(cfg))
+            .await?;
+        let scans_after = service.wal_manager.unflushed_snapshot_scan_count();
+
+        // Core TD-DELTASCAN-1 assertion: Strong search scans the unflushed WAL ONCE, not twice.
+        assert_eq!(
+            scans_after - scans_before,
+            1,
+            "Strong vector search must perform exactly 1 unflushed WAL scan (got {})",
+            scans_after - scans_before
+        );
+
+        // Verify EXPLAIN still captures Stage 1's WAL scan telemetry.
+        let explain = hints
+            .vector_object_economy
+            .expect("Strong search must emit VectorObjectEconomyExplain");
+        assert!(explain.wal_delta_searched);
+        assert!(
+            explain.wal_delta_records_scanned.unwrap_or(0) >= 2,
+            "EXPLAIN must report Stage 1 scanned records: {:?}",
+            explain
+        );
+
+        // Verify MVCC correctness + vector preservation (no vector stripping).
+        let records = &results[0].results;
+        let ids: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["doc_live", "doc_updated"],
+            "expected only live + updated records (tombstone & expired suppressed): {ids:?}"
+        );
+        assert_eq!(
+            records[0].vector,
+            vec![1.0, 0.0, 0.0],
+            "unflushed hit must preserve its vector (TD-DELTASCAN-1)"
+        );
+        assert_eq!(
+            records[1].vector,
+            vec![0.9, 0.1, 0.0],
+            "updated unflushed hit must return v2 vector"
+        );
 
         Ok(())
     }

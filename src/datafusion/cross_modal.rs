@@ -28,7 +28,6 @@
 //! passes), and a frontend source node that lowers (via the P4 `logical_lowering`) into the
 //! shared logical plane. All reuse the `*_to_batch` bridges below.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::{Float64Array, Int32Array, Int64Array, RecordBatch, StringArray};
@@ -41,10 +40,6 @@ use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::scalar::ScalarValue;
 use proximadb_graph_query::service::GraphQueryReadService;
-use proximadb_query::graph_lowering::parse_supported_graph_query;
-use proximadb_query::graph_runtime::{
-    execute_supported_graph_query_with_start_nodes, graph_query_row_id,
-};
 use proximadb_vector_query::{VectorSearchExpr, VectorSearchParams};
 
 // TD-XMODAL-4 S2: only the test mocks' (v1) `search()` impls reference these proto
@@ -644,39 +639,36 @@ impl TableProvider for GraphTraverseTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        // Derived-depth traversal: one `*k..k` reachability pass per depth k in 1..=max, tagging
-        // each first-seen node with its (shortest) depth. The inner BFS is visited-set bounded,
-        // so each pass is O(V+E); a single depth-carrying pass is a follow-on TD.
-        let max_depth = self.max_depth.clamp(1, MAX_GRAPH_TRAVERSE_DEPTH);
+        // Single-pass bounded BFS reachability traversal: expands each reachable
+        // node at most once in O(V + E) total work and returns each reachable
+        // `(node_id, shortest_depth)` in one call (replaces the prior O(D)
+        // repeated `*k..k` loop).
+        if self.max_depth <= 0 {
+            let batch = graph_nodes_to_batch(&[]).map_err(DataFusionError::from)?;
+            let mem = MemTable::try_new(graph_traverse_schema(), vec![vec![batch]])?;
+            return mem.scan(state, projection, filters, limit).await;
+        }
+        let max_depth = self.max_depth.clamp(1, MAX_GRAPH_TRAVERSE_DEPTH) as u32;
         // Structural tenant scope: read the SAME `{tenant}/{graph_id}` key the graph write path
         // composes (`TenantGraphOps`/`for_tenant`), so a cross-modal traverse sees exactly this
         // tenant's graph and never another's. `None` ⇒ the canonical default tenant.
         let tenant = proximadb_tenant::resolve_request_tenant(self.tenant.as_deref());
         let scoped_graph_id = crate::graph::scoped_graph_id(&tenant, &self.graph_id)
             .map_err(|e| DataFusionError::Execution(format!("graph_traverse tenant scope: {e}")))?;
-        let mut rows: Vec<(String, i32)> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        for k in 1..=max_depth {
-            let cypher = format!(
-                "MATCH (a)-[:{edge}*{k}..{k}]->(x) RETURN x.id AS node_id",
-                edge = self.edge_type
-            );
-            let parsed = parse_supported_graph_query(&cypher, None, Some(&scoped_graph_id))
-                .map_err(|e| DataFusionError::Execution(format!("graph_traverse parse: {e}")))?;
-            let executed = execute_supported_graph_query_with_start_nodes(
-                &*self.graph_ops,
-                &parsed,
-                Some(std::slice::from_ref(&self.start_id)),
+        let traversed = self
+            .graph_ops
+            .traverse_reachable_with_depths(
+                &scoped_graph_id,
+                &self.start_id,
+                &self.edge_type,
+                max_depth,
             )
             .await
             .map_err(|e| DataFusionError::Execution(format!("graph_traverse: {e}")))?;
-            for row in &executed.rows {
-                let id = graph_query_row_id(row, 0);
-                if !id.is_empty() && seen.insert(id.clone()) {
-                    rows.push((id, k as i32));
-                }
-            }
-        }
+        let rows: Vec<(String, i32)> = traversed
+            .into_iter()
+            .map(|(id, depth)| (id, depth as i32))
+            .collect();
         let batch = graph_nodes_to_batch(&rows).map_err(DataFusionError::from)?;
         let mem = MemTable::try_new(graph_traverse_schema(), vec![vec![batch]])?;
         mem.scan(state, projection, filters, limit).await
@@ -2095,5 +2087,233 @@ mod tests {
             seen.iter().all(|g| !g.contains("::")),
             "structural scope carries no `::` fold: {seen:?}"
         );
+    }
+
+    /// Counting wrapper over [`FixedGraphOps`] to verify `GraphTraverseTableProvider`
+    /// executes a SINGLE BFS pass (1 `traverse_reachable_with_depths` call and at most
+    /// 1 `query_edges` call per expanded node) instead of `max_depth` repeated passes.
+    struct CountingGraphOps {
+        inner: FixedGraphOps,
+        traverse_calls: std::sync::atomic::AtomicUsize,
+        query_edges_calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CountingGraphOps {
+        fn new(nodes: &[&str], edges: &[(&str, &str, &str)]) -> Self {
+            let mut inner = FixedGraphOps::default();
+            for id in nodes {
+                inner.nodes.insert(
+                    (*id).to_string(),
+                    Arc::new(Node {
+                        id: (*id).to_string(),
+                        labels: vec!["N".to_string()],
+                        ..Default::default()
+                    }),
+                );
+            }
+            for (idx, (from, to, ty)) in edges.iter().enumerate() {
+                inner.edges.push(Arc::new(Edge {
+                    id: format!("e{idx}"),
+                    from_node_id: (*from).to_string(),
+                    to_node_id: (*to).to_string(),
+                    edge_type: (*ty).to_string(),
+                    ..Default::default()
+                }));
+            }
+            Self {
+                inner,
+                traverse_calls: std::sync::atomic::AtomicUsize::new(0),
+                query_edges_calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.traverse_calls
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            self.query_edges_calls.lock().unwrap().clear();
+        }
+    }
+
+    #[async_trait]
+    impl GraphQueryReadService for CountingGraphOps {
+        async fn list_graphs(&self) -> GraphQueryResult<Vec<String>> {
+            self.inner.list_graphs().await
+        }
+        async fn get_node(&self, g: &str, id: &str) -> GraphQueryResult<Option<Arc<Node>>> {
+            self.inner.get_node(g, id).await
+        }
+        async fn query_nodes(&self, g: &str, q: NodeQuery) -> GraphQueryResult<Vec<Arc<Node>>> {
+            self.inner.query_nodes(g, q).await
+        }
+        async fn query_edges(&self, g: &str, q: EdgeQuery) -> GraphQueryResult<Vec<Arc<Edge>>> {
+            if let Some(ref from) = q.from_node_id {
+                self.query_edges_calls.lock().unwrap().push(from.clone());
+            }
+            self.inner.query_edges(g, q).await
+        }
+        async fn traverse_reachable_with_depths(
+            &self,
+            graph_id: &str,
+            start_node_id: &str,
+            edge_type: &str,
+            max_depth: u32,
+        ) -> GraphQueryResult<Vec<(String, u32)>> {
+            self.traverse_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            proximadb_graph_query::service::traverse_reachable_with_depths_default(
+                self,
+                graph_id,
+                start_node_id,
+                edge_type,
+                max_depth,
+            )
+            .await
+        }
+    }
+
+    async fn collect_traverse(
+        graph: Arc<dyn GraphQueryReadService>,
+        start: &str,
+        edge_type: &str,
+        max_depth: i64,
+    ) -> Vec<(String, i32)> {
+        let provider = Arc::new(GraphTraverseTableProvider::new(
+            graph, "g", start, edge_type, max_depth, None,
+        ));
+        let ctx = SessionContext::new();
+        ctx.register_table("t", provider).unwrap();
+        let batches = ctx
+            .sql("SELECT node_id, depth FROM t ORDER BY depth, node_id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        for batch in batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let depths = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                out.push((ids.value(i).to_string(), depths.value(i)));
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn graph_traverse_single_pass_bfs_handles_depths_diamonds_cycles_and_disconnected() {
+        // Diamond + cycle + disconnected component:
+        //   n0 -> a -> d       (shortest depth to d = 2)
+        //   n0 -> b -> c -> d  (longer path to d = 3; shortest depth 2 must win)
+        //   d  -> n0           (cycle back to start at depth 3; must not infinite-loop)
+        //   x  -> y            (disconnected component; must never appear)
+        //   n0 -> ignored (OTHER edge type; must be filtered out)
+        let ops = Arc::new(CountingGraphOps::new(
+            &["n0", "a", "b", "c", "d", "x", "y", "ignored"],
+            &[
+                ("n0", "a", "LINK"),
+                ("n0", "b", "LINK"),
+                ("a", "d", "LINK"),
+                ("b", "c", "LINK"),
+                ("c", "d", "LINK"),
+                ("d", "n0", "LINK"),
+                ("x", "y", "LINK"),
+                ("n0", "ignored", "OTHER"),
+            ],
+        ));
+        let ops_dyn: Arc<dyn GraphQueryReadService> = ops.clone();
+
+        // max_depth = 0 -> empty, 0 traverse calls.
+        let r0 = collect_traverse(ops_dyn.clone(), "n0", "LINK", 0).await;
+        assert!(r0.is_empty());
+        assert_eq!(
+            ops.traverse_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // max_depth = 1 -> only direct LINK neighbors (a, b), 1 traverse call.
+        ops.reset_counts();
+        let r1 = collect_traverse(ops_dyn.clone(), "n0", "LINK", 1).await;
+        assert_eq!(r1, vec![("a".to_string(), 1), ("b".to_string(), 1)]);
+        assert_eq!(
+            ops.traverse_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "single traverse call for max_depth = 1"
+        );
+
+        // max_depth = 3 -> diamond shortest depth (d=2), cycle back to n0 (n0=3),
+        // disconnected (x, y) absent, and ONLY 1 traverse call + each node expanded once!
+        ops.reset_counts();
+        let r3 = collect_traverse(ops_dyn.clone(), "n0", "LINK", 3).await;
+        assert_eq!(
+            r3,
+            vec![
+                ("a".to_string(), 1),
+                ("b".to_string(), 1),
+                ("c".to_string(), 2),
+                ("d".to_string(), 2),
+                ("n0".to_string(), 3),
+            ]
+        );
+        assert_eq!(
+            ops.traverse_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "must invoke traverse_reachable_with_depths ONCE, not max_depth times"
+        );
+        let expanded = ops.query_edges_calls.lock().unwrap().clone();
+        let unique_expanded: std::collections::HashSet<&str> =
+            expanded.iter().map(String::as_str).collect();
+        assert_eq!(
+            expanded.len(),
+            unique_expanded.len(),
+            "each frontier node must be expanded at most once in single-pass BFS: {expanded:?}"
+        );
+        assert!(
+            !unique_expanded.contains("x") && !unique_expanded.contains("y"),
+            "disconnected nodes must never be expanded"
+        );
+
+        // Also test the default trait implementation directly (without overriding it)
+        // via FixedGraphOps on a diamond + cycle graph.
+        let mut default_ops = FixedGraphOps::default();
+        for id in ["n0", "a", "b", "c", "d"] {
+            default_ops.nodes.insert(
+                id.to_string(),
+                Arc::new(Node {
+                    id: id.to_string(),
+                    labels: vec!["N".to_string()],
+                    ..Default::default()
+                }),
+            );
+        }
+        for (i, (f, t)) in [
+            ("n0", "a"),
+            ("n0", "b"),
+            ("a", "d"),
+            ("b", "c"),
+            ("c", "d"),
+            ("d", "n0"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            default_ops.edges.push(Arc::new(Edge {
+                id: format!("e{i}"),
+                from_node_id: (*f).to_string(),
+                to_node_id: (*t).to_string(),
+                edge_type: "LINK".to_string(),
+                ..Default::default()
+            }));
+        }
+        let default_rows = collect_traverse(Arc::new(default_ops), "n0", "LINK", 5).await;
+        assert_eq!(default_rows, r3);
     }
 }

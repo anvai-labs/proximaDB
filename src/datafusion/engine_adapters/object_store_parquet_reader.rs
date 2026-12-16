@@ -58,7 +58,7 @@ use super::super::schema_inference::{
 };
 use super::manifest_plan_cache::{
     CachedSnapshot, FileManifestStats, ManifestPlanCache, manifest_cache_enabled,
-    manifest_prune_enabled,
+    manifest_prune_enabled, statistics_from_manifest_files,
 };
 use crate::observability::object_store_trace::TracingObjectStore;
 
@@ -1142,13 +1142,27 @@ impl ObjectStoreParquetTable {
             let full = bridge.full_object_path(&vector.data_file);
             deletions.insert(full.as_ref().to_string(), Arc::new(decoded));
         }
+        let totals_by_path: HashMap<&str, proximadb_iceberg_engine::DataFileTotals> = plan
+            .file_totals
+            .iter()
+            .map(|(path, totals)| (path.as_ref(), *totals))
+            .collect();
         let file_stats: HashMap<String, Arc<FileManifestStats>> = plan
             .file_stats
             .iter()
             .map(|(path, stats)| {
+                let totals = totals_by_path
+                    .get(path.as_ref())
+                    .copied()
+                    .unwrap_or_default();
                 (
                     bridge.full_object_path(path).as_ref().to_string(),
-                    Arc::new(FileManifestStats::from_manifest(&plan.fields, stats)),
+                    Arc::new(FileManifestStats::from_manifest_with_totals(
+                        &plan.fields,
+                        stats,
+                        totals.record_count,
+                        totals.file_size_in_bytes,
+                    )),
                 )
             })
             .collect();
@@ -2253,16 +2267,37 @@ impl TableProvider for ObjectStoreParquetTable {
     }
 
     fn statistics(&self) -> Option<Statistics> {
-        // ADR-050 D2 / TD-DFR-1: footer-derived, zero-new-scan column
-        // statistics so the planner stops planning blind. Typed min/max value
-        // bounds are opt-in (default OFF) — see `df_stats_value_bounds_enabled`.
-        // TD-SPINE-4 lazy footers: whole-table statistics only once every
-        // footer is known — a partial view would understate rows and bounds.
-        // The scan's own (post-prune) statistics are always exact.
-        if !self.footers_complete() {
+        // ADR-058 D5/§9.A: fail closed for Untrusted (external/federated) tables
+        // so untrusted footers or manifests are never trusted for CBO or
+        // COUNT/MIN/MAX elision.
+        if matches!(
+            self.stats_trust,
+            proximadb_data_model::StatsTrust::Untrusted
+        ) {
             return None;
         }
+        // ADR-050 D2 / TD-DFR-1 / TD-PLANSTATS-1:
+        // * When every footer is already known (eager opens or lazy opens after
+        //   all footers resolved), return the footer-derived statistics.
+        // * When lazy footers are not yet complete, synthesize whole-table
+        //   statistics synchronously from cached `FileManifestStats` with ZERO
+        //   extra object-store I/O — failing closed (`None`) if manifest stats
+        //   are unavailable or incomplete for any file in the table.
+        if !self.footers_complete() {
+            let lazy = self.lazy_footers.as_ref()?;
+            return statistics_from_manifest_files(
+                &lazy.files,
+                &self.manifest_file_stats,
+                &self.deletions,
+                &self.schema,
+                self.table_name.as_deref(),
+                self.stats_trust,
+            );
+        }
         let splits = self.known_splits();
+        if splits.is_empty() {
+            return None;
+        }
         let mut stats = statistics_from_splits(
             &splits,
             &self.schema,
@@ -2929,7 +2964,10 @@ pub(crate) mod tests {
             assert_eq!(eager_pruned, pruned, "{predicate}");
         }
 
-        // Whole-table statistics wait for every footer, then equal the eager ones.
+        // TD-PLANSTATS-1: lazy tables synthesize whole-table `statistics()`
+        // immediately from cached `FileManifestStats` with ZERO extra footer
+        // reads, while `estimated_rows`/`aggregate_numeric_bounds` wait for
+        // footers; once all footers resolve, `statistics()` matches eager.
         unsafe { std::env::remove_var(LAZY_FOOTER_DISABLE_ENV) };
         let lazy = ObjectStoreParquetTable::open_with(&location, None, true)
             .await
@@ -2938,7 +2976,13 @@ pub(crate) mod tests {
         assert!(!lazy.footers_complete());
         assert_eq!(lazy.estimated_rows(), None);
         assert_eq!(lazy.aggregate_numeric_bounds("x"), None);
-        assert!(lazy.statistics().is_none());
+        let manifest_stats = lazy
+            .statistics()
+            .expect("TD-PLANSTATS-1: lazy table exposes manifest-backed statistics at open");
+        assert_eq!(
+            manifest_stats.num_rows,
+            datafusion_common::stats::Precision::Exact(8)
+        );
         assert_eq!(lazy.schema(), eager.schema(), "same planning schema");
         let lazy = Arc::new(lazy);
         let ctx = SessionContext::new();
@@ -4244,5 +4288,122 @@ pub(crate) mod tests {
             "only the [5000,6000) page is decoded; skipped={skipped}"
         );
         assert!(pages_pruned >= 19, "pages_pruned={pages_pruned}");
+    }
+
+    /// TD-PLANSTATS-1: a lazily opened, manifest-managed table synthesizes
+    /// whole-table `statistics()` synchronously from cached `FileManifestStats`
+    /// with ZERO extra object-store / footer reads; `StatsTrust::Untrusted`
+    /// fails closed (`None`); and `AbacTableProvider` wrapping it STILL returns
+    /// `None` so unfiltered stats never leak.
+    #[tokio::test]
+    async fn td_planstats_1_lazy_manifest_statistics_trust_and_abac() {
+        use super::super::abac_table_provider::AbacTableProvider;
+        use crate::core::search::{ComparisonOperator, FilterExpression};
+        use crate::observability::io_trace;
+        use crate::query::execution::engine::ParquetTableAbacPolicy;
+        use datafusion_common::stats::Precision;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        write_kx_parquet(&data.join("a.parquet"), &["apple", "berry"], &[10, 20]);
+        write_kx_parquet(&data.join("b.parquet"), &["melon", "peach"], &[100, 200]);
+        write_kx_parquet(&data.join("c.parquet"), &["plum", "quince"], &[300, 400]);
+        let base = publish_listed(tmp.path(), 1).await;
+        let location = format!("{base}/data");
+
+        unsafe { std::env::remove_var(LAZY_FOOTER_DISABLE_ENV) };
+        let lazy = ObjectStoreParquetTable::open_with(&location, None, true)
+            .await
+            .unwrap();
+        assert!(
+            !lazy.footers_complete(),
+            "lazy open resolves only the first file's footer"
+        );
+
+        // Calling `statistics()` MUST perform zero object-store / footer I/O.
+        let (stats, reads_during_stats, bytes_during_stats) = io_trace::scope(async {
+            let stats = TableProvider::statistics(&lazy);
+            let snap = io_trace::snapshot().expect("snapshot inside scope");
+            (stats, snap.parquet_footer_reads, snap.bytes_read)
+        })
+        .await;
+        assert_eq!(
+            reads_during_stats, 0,
+            "statistics() must not read any parquet footers"
+        );
+        assert_eq!(
+            bytes_during_stats, 0,
+            "statistics() must not issue any object-store I/O"
+        );
+
+        let stats = stats.expect("Trusted lazy manifest table exposes plan statistics");
+        assert_eq!(stats.num_rows, Precision::Exact(6));
+        assert!(
+            matches!(stats.total_byte_size, Precision::Exact(b) if b > 0),
+            "expected positive exact total_byte_size, got {:?}",
+            stats.total_byte_size
+        );
+        assert_eq!(stats.column_statistics.len(), 2);
+        // Column 0: k (Utf8), Column 1: x (Int64)
+        assert_eq!(stats.column_statistics[0].null_count, Precision::Inexact(0));
+        assert_eq!(
+            stats.column_statistics[0].min_value,
+            Precision::Inexact(DfScalarValue::Utf8(Some("apple".to_string())))
+        );
+        assert_eq!(
+            stats.column_statistics[0].max_value,
+            Precision::Inexact(DfScalarValue::Utf8(Some("quince".to_string())))
+        );
+        assert_eq!(stats.column_statistics[1].null_count, Precision::Inexact(0));
+        assert_eq!(
+            stats.column_statistics[1].min_value,
+            Precision::Inexact(DfScalarValue::Int64(Some(10)))
+        );
+        assert_eq!(
+            stats.column_statistics[1].max_value,
+            Precision::Inexact(DfScalarValue::Int64(Some(400)))
+        );
+
+        // ABAC wrapping a Trusted table MUST STILL return None (never leak unfiltered stats).
+        let lazy_arc: Arc<dyn TableProvider> = Arc::new(lazy);
+        let restricted_filter = FilterExpression::Comparison {
+            field: "x".to_string(),
+            operator: ComparisonOperator::GreaterThan,
+            value: serde_json::json!(50),
+        };
+        let abac_restricted = AbacTableProvider::wrap(
+            lazy_arc.clone(),
+            &ParquetTableAbacPolicy::Restricted(restricted_filter),
+        )
+        .expect("wrap restricted");
+        assert!(
+            abac_restricted.statistics().is_none(),
+            "AbacTableProvider (Restricted) must never leak unfiltered manifest stats"
+        );
+        let abac_denied = AbacTableProvider::wrap(lazy_arc, &ParquetTableAbacPolicy::Denied)
+            .expect("wrap denied");
+        assert!(
+            abac_denied.statistics().is_none(),
+            "AbacTableProvider (Denied) must never leak unfiltered manifest stats"
+        );
+
+        // Untrusted (lazy AND eager) MUST fail closed -> None.
+        let untrusted_lazy = ObjectStoreParquetTable::open_with(&location, None, true)
+            .await
+            .unwrap()
+            .with_stats_trust(proximadb_data_model::StatsTrust::Untrusted);
+        assert!(
+            TableProvider::statistics(&untrusted_lazy).is_none(),
+            "Untrusted lazy table must fail closed (None)"
+        );
+        let untrusted_eager = ObjectStoreParquetTable::open(&location)
+            .await
+            .unwrap()
+            .with_stats_trust(proximadb_data_model::StatsTrust::Untrusted);
+        assert!(
+            TableProvider::statistics(&untrusted_eager).is_none(),
+            "Untrusted eager table must fail closed (None)"
+        );
     }
 }

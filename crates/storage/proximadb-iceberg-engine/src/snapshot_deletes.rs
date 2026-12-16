@@ -52,6 +52,13 @@ fn to_u64(v: i64, what: &str) -> Result<u64, StorageError> {
     u64::try_from(v).map_err(|_| invalid(format!("negative {what} {v}")))
 }
 
+/// Per-file row count and byte size decoded from an Iceberg manifest data-file entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DataFileTotals {
+    pub record_count: Option<u64>,
+    pub file_size_in_bytes: Option<u64>,
+}
+
 /// A snapshot as a planner reads it (TD-SPINE-4): the data files and deletion
 /// vectors of [`IcebergSnapshotFiles`], plus each data file's manifest column
 /// metrics and the schema those metrics' field ids refer to. Every part is a
@@ -62,6 +69,9 @@ pub struct IcebergSnapshotPlan {
     /// `(data file, its manifest column metrics)`, one per data file, in
     /// manifest order. Metrics are keyed by Iceberg field id.
     pub file_stats: Vec<(Path, Vec<iceberg::ColumnFileStats>)>,
+    /// `(data file, row count & byte size)` from each manifest data entry,
+    /// parallel to `file_stats` (TD-PLANSTATS-1).
+    pub file_totals: Vec<(Path, DataFileTotals)>,
     /// The metadata document's current schema (primitive fields only).
     pub fields: Vec<iceberg::IcebergField>,
 }
@@ -464,6 +474,7 @@ impl IcebergObjectStoreBridge {
         futures::pin_mut!(reads);
         let mut out = IcebergSnapshotFiles::default();
         let mut file_stats = Vec::new();
+        let mut file_totals = Vec::new();
         let mut vectors = Vec::new();
         let mut sequences = Vec::new();
         for m in manifests {
@@ -488,6 +499,13 @@ impl IcebergObjectStoreBridge {
                         sequences.push(entry.data_sequence(m.sequence_number, false)?);
                         let df = entry.file;
                         let path = resolve(&df.file_path)?;
+                        file_totals.push((
+                            path.clone(),
+                            DataFileTotals {
+                                record_count: u64::try_from(df.record_count).ok(),
+                                file_size_in_bytes: u64::try_from(df.file_size_in_bytes).ok(),
+                            },
+                        ));
                         file_stats.push((path.clone(), df.column_stats));
                         out.data_files.push(path);
                     }
@@ -537,6 +555,7 @@ impl IcebergObjectStoreBridge {
         Ok(IcebergSnapshotPlan {
             files: out,
             file_stats,
+            file_totals,
             fields,
         })
     }
