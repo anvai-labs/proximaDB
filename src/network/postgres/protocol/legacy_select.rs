@@ -7,13 +7,11 @@ use sqlparser::ast::{
     Distinct, Expr, GroupByExpr, Ident, LimitClause, ObjectName, OrderByKind, OrderBySort, Query,
     Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
     TableFactor, UnaryOperator, Value, WildcardAdditionalOptions, visit_expressions,
+    visit_relations,
 };
-use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
 
-use sqlparser::keywords::Keyword;
-use sqlparser::tokenizer::Token;
-
-use crate::query::sql_frontend::admission::{parse_admitted, tokenize_admitted};
+use crate::query::sql_frontend::admission::parse_admitted;
 
 #[derive(Debug, thiserror::Error)]
 #[error("legacy single-table SELECT cannot serve {0}")]
@@ -109,24 +107,19 @@ impl LegacySelect {
         if !screened_upper.contains("ONLY") {
             return false;
         }
-        let Ok(tokens) = tokenize_admitted(sql) else {
-            return false;
-        };
-        let mut fetch_rows = false;
-        for token in tokens {
-            match token.token {
-                Token::Whitespace(_) => {}
-                Token::Word(word) if word.quote_style.is_none() => {
-                    // FETCH ... ROW(S) ONLY is a row budget, not inheritance.
-                    if word.keyword == Keyword::ONLY && !fetch_rows {
-                        return true;
+        let is_misrouted = |dialect: &dyn sqlparser::dialect::Dialect| {
+            parse_admitted(sql, dialect).is_ok_and(|statements| {
+                visit_relations(&statements, |name| {
+                    if is_unquoted_only(name) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
                     }
-                    fetch_rows = matches!(word.keyword, Keyword::ROW | Keyword::ROWS);
-                }
-                _ => fetch_rows = false,
-            }
-        }
-        false
+                })
+                .is_break()
+            })
+        };
+        is_misrouted(&GenericDialect) || is_misrouted(&PostgreSqlDialect {})
     }
 
     /// Find the named source without searching displayed SQL for FROM.
@@ -541,14 +534,24 @@ mod tests {
         for query in [
             "SELECT count(*) FROM a, ONLY b",
             "SELECT count(*) FROM (ONLY b JOIN a ON a.id = b.id)",
+            "SELECT count(*) FROM a, ONLY (b)",
+            "EXPLAIN ANALYZE SELECT count(*) FROM ONLY t",
         ] {
             assert!(LegacySelect::has_only_source(
                 query,
                 &query.to_ascii_uppercase()
             ));
         }
-        let fetch = "SELECT id FROM t FETCH FIRST 1 ROW ONLY";
-        assert!(!LegacySelect::has_only_source(fetch, fetch));
+        for query in [
+            "SELECT id FROM t FETCH FIRST 1 ROW ONLY",
+            "SELECT id AS only FROM t",
+            "SELECT t.only FROM t",
+        ] {
+            assert!(!LegacySelect::has_only_source(
+                query,
+                &query.to_ascii_uppercase()
+            ));
+        }
     }
 
     #[test]
