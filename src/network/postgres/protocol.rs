@@ -4225,6 +4225,14 @@ impl PostgresProtocol {
             }
         }
 
+        if (starts_as_select_or_with(&upper) || upper.starts_with("EXPLAIN"))
+            && LegacySelect::has_only_source(query, &upper)
+        {
+            return self
+                .send_error("ERROR", "0A000", "FROM ONLY requires inheritance support")
+                .await;
+        }
+
         // A SELECT without FROM past the bounds is refused before anything
         // below parses it (the one-value rule and the catalog shortcut read
         // the parse tree first); the pipeline would refuse it with the same
@@ -4295,11 +4303,6 @@ impl PostgresProtocol {
         // limits like `(SELECT 1) UNION SELECT 2` and `(SELECT 1) LIMIT 1`).
         // TD-185a: WITH (CTE) statements are dispatched here too.
         if starts_as_select_or_with(&upper) {
-            if LegacySelect::has_only_source(query, &upper) {
-                return self
-                    .send_error("ERROR", "0A000", "FROM ONLY requires inheritance support")
-                    .await;
-            }
             // S5c new-pipeline interception. When the env flag is
             // set AND the SQL lowers cleanly against the in-memory
             // relational engine's catalog, route through
@@ -8481,7 +8484,9 @@ impl PostgresProtocol {
             return DescribedShape::Unknown;
         };
         let upper = screened.trim().to_uppercase();
-        if starts_as_select_or_with(&upper) && LegacySelect::has_only_source(query, &upper) {
+        if (starts_as_select_or_with(&upper) || upper.starts_with("EXPLAIN"))
+            && LegacySelect::has_only_source(query, &upper)
+        {
             return DescribedShape::Declined(
                 "0A000: FROM ONLY requires inheritance support".into(),
             );

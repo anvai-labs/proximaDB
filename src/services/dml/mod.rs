@@ -9899,7 +9899,16 @@ impl DmlService {
     fn can_probe_index_literal(column: &CatalogColumn, value: &SqlValueLiteral) -> bool {
         match column.data_type {
             ProximaType::Int8 | ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64 => {
-                matches!(value, SqlValueLiteral::Integer(value) if value.unsigned_abs() < (1 << 53))
+                let canonical = match value {
+                    SqlValueLiteral::Integer(value) => Some(*value),
+                    // Extended Bind represents integer parameters as text.
+                    SqlValueLiteral::String(text) => text
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|value| value.to_string() == *text),
+                    _ => None,
+                };
+                canonical.is_some_and(|value| value.unsigned_abs() < (1 << 53))
             }
             ProximaType::Float32 | ProximaType::Float64 | ProximaType::Decimal { .. } => false,
             ProximaType::Boolean => matches!(value, SqlValueLiteral::Boolean(_)),
