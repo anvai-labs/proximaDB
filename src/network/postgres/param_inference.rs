@@ -1323,15 +1323,19 @@ impl<'a> Resolver<'a> {
         right_ty: Ty,
         both_unknown: i32,
     ) -> Inferred<()> {
+        // A comparison with a `varchar` operand is `text = text`: PostgreSQL
+        // has no comparison operator for character varying, so the open
+        // parameter takes the text type the operator names (`bpchar` keeps its own).
+        let operand = |ty: i32| if ty == oid::VARCHAR { oid::TEXT } else { ty };
         match (left_ty, right_ty) {
             (Ty::Known(ty), Ty::Unknown) => {
                 if let Some(parameter) = direct_parameter(right) {
-                    self.coerce(parameter, ty)?;
+                    self.coerce(parameter, operand(ty))?;
                 }
             }
             (Ty::Unknown, Ty::Known(ty)) => {
                 if let Some(parameter) = direct_parameter(left) {
-                    self.coerce(parameter, ty)?;
+                    self.coerce(parameter, operand(ty))?;
                 }
             }
             (Ty::Unknown, Ty::Unknown) => {

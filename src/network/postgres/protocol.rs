@@ -10649,8 +10649,31 @@ fn decode_binary_param(bytes: &[u8], ty: &PgType) -> std::result::Result<String,
             a.copy_from_slice(bytes);
             Ok(f64::from_be_bytes(a).to_string())
         }
-        PgType::Text | PgType::Varchar | PgType::Json | PgType::Jsonb | PgType::Uuid => {
+        PgType::Text | PgType::Varchar | PgType::Json => {
             Ok(String::from_utf8_lossy(bytes).into_owned())
+        }
+        // jsonb: a version byte (1) then the JSON text.
+        PgType::Jsonb => {
+            let text = if bytes.first() == Some(&1) {
+                &bytes[1..]
+            } else {
+                bytes
+            };
+            String::from_utf8(text.to_vec())
+                .map_err(|_| "jsonb parameter is not UTF-8 text".to_string())
+        }
+        // uuid: 16 bytes, written as the hyphenated hex the SQL layer reads.
+        PgType::Uuid => {
+            fixed(16)?;
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            Ok(format!(
+                "{}-{}-{}-{}-{}",
+                &hex[0..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..32]
+            ))
         }
         PgType::Vector => decode_binary_vector(bytes),
         PgType::Numeric => proximadb_pgwire_translator::numeric::decode(bytes),

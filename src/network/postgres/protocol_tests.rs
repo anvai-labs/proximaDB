@@ -473,6 +473,44 @@ fn numeric_and_date_params_round_trip_postgres_binary_shapes() {
 }
 
 #[test]
+fn decode_binary_param_timestamp_uuid_bytea_and_jsonb() {
+    // Microseconds since 2000-01-01: 24 years with six leap days and one more day.
+    let days = 24 * 365 + 6 + 1;
+    let seconds = days * 86_400 + 3 * 3_600 + 4 * 60 + 5;
+    let text =
+        |micros: i64, ty: &PgType| decode_binary_param(&micros.to_be_bytes(), ty).expect("decodes");
+    assert_eq!(
+        text(seconds * 1_000_000, &PgType::Timestamp),
+        "2024-01-02 03:04:05"
+    );
+    assert_eq!(text(0, &PgType::Timestamp), "2000-01-01 00:00:00");
+    assert_eq!(
+        text(1_000_001, &PgType::Timestamp),
+        "2000-01-01 00:00:01.000001"
+    );
+    assert_eq!(text(-1_000_000, &PgType::Timestamp), "1999-12-31 23:59:59");
+    assert_eq!(text(0, &PgType::Timestamptz), "2000-01-01 00:00:00+00");
+    let uuid = [
+        0x6f, 0x90, 0x97, 0xc1, 0x4c, 0x5a, 0x4b, 0x9f, 0x8a, 0x6e, 0x2d, 0x3f, 0x1b, 0x0c, 0x9e,
+        0x11,
+    ];
+    assert_eq!(
+        decode_binary_param(&uuid, &PgType::Uuid).unwrap(),
+        "6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11"
+    );
+    assert_eq!(
+        decode_binary_param(&[0, 1, 255], &PgType::Bytea).unwrap(),
+        "\\x0001ff"
+    );
+    assert_eq!(
+        decode_binary_param(&[1, b'{', b'}'], &PgType::Jsonb).unwrap(),
+        "{}"
+    );
+    assert!(decode_binary_param(&[0; 15], &PgType::Uuid).is_err());
+    assert!(decode_binary_param(&[0; 7], &PgType::Timestamp).is_err());
+}
+
+#[test]
 fn decode_binary_param_rejects_bad_width_and_unsupported() {
     // Wrong byte width is rejected rather than mis-decoded.
     assert!(decode_binary_param(&[0, 0, 0], &PgType::Int4).is_err());

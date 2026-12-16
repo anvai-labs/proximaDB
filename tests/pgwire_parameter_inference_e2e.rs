@@ -124,8 +124,17 @@ impl Msg {
         String::from_utf8_lossy(&self.1[..end]).into_owned()
     }
 
+    /// The `M` field of an ErrorResponse.
+    fn message(&self) -> String {
+        self.field(b'M')
+    }
+
     /// The SQLSTATE of an ErrorResponse.
     fn sqlstate(&self) -> String {
+        self.field(b'C')
+    }
+
+    fn field(&self, wanted: u8) -> String {
         let body = &self.1;
         let mut at = 0;
         while at < body.len() && body[at] != 0 {
@@ -840,7 +849,7 @@ async fn undeducible_parameters_are_refused_as_postgresql_refuses_them() {
         ),
     ] {
         let messages = wire.round_trip(&[parse(sql, &[]), describe(b'S')]).await;
-        let text = messages[0].text();
+        let text = messages[0].message();
         assert!(text.contains(message), "`{sql}`: {text}");
     }
 }
@@ -883,12 +892,9 @@ async fn open_parameters_bind_in_binary_and_text_by_their_reported_oid() {
             quote.as_bytes().to_vec(),
             quote.into(),
         ),
-        (
-            "SELECT $1::uuid",
-            UUID.as_bytes().to_vec(),
-            uuid_bytes(),
-            UUID.into(),
-        ),
+        // `SELECT $1::uuid` is not here: the engine refuses `'<uuid>'::uuid`
+        // (Utf8 -> FixedSizeBinary(16)) with or without a parameter; the
+        // comparison below is the path that binds a uuid today.
         ("SELECT 1 + $1", b"7".to_vec(), binary_int4(7), "8".into()),
         (
             "SELECT $1 + 1",
@@ -1038,11 +1044,21 @@ async fn open_parameters_bind_in_binary_and_text_by_their_reported_oid() {
 async fn describe_of_a_statement_without_a_result_is_no_data() {
     let server = PgServer::start().await.expect("server start");
     let mut wire = seeded(&server).await;
-    for (sql, complete) in [
-        ("SET application_name = 'probe'", b'C'),
-        ("SET client_encoding = 'UTF8'", b'C'),
-        ("CREATE TABLE nd_probe (id INT)", b'C'),
-        ("DROP TABLE nd_probe", b'C'),
+    for (sql, simple_sql, complete) in [
+        ("SET application_name = 'probe'", None, b'C'),
+        ("SET client_encoding = 'UTF8'", None, b'C'),
+        // The extended run leaves its table behind: the simple run makes and
+        // drops another.
+        (
+            "CREATE TABLE nd_probe (id INT)",
+            Some("CREATE TABLE nd_probe_simple (id INT)"),
+            b'C',
+        ),
+        (
+            "DROP TABLE nd_probe",
+            Some("DROP TABLE IF EXISTS nd_probe_simple"),
+            b'C',
+        ),
         ("INSERT INTO probe_types (id) VALUES (101)", b'C'),
         ("UPDATE probe_types SET name = 'x' WHERE id = 101", b'C'),
         ("DELETE FROM probe_types WHERE id = 101", b'C'),
@@ -1075,7 +1091,7 @@ async fn describe_of_a_statement_without_a_result_is_no_data() {
             messages.iter().any(|m| m.0 == complete),
             "`{sql}`: {messages:?}"
         );
-        let simple = wire.simple(sql).await;
+        let simple = wire.simple(simple_sql.unwrap_or(sql)).await;
         assert!(
             !simple.iter().any(|m| m.0 == b'T'),
             "`{sql}` simple: {simple:?}"
