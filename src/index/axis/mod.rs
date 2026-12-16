@@ -98,7 +98,7 @@ pub mod flush_integration_simple;
 pub mod index_factory;
 pub mod pattern_analyzer;
 /// Graph-tunneling predicate gate (LLD §4, GateANN arXiv 2603.21466).
-pub use proximadb_axis_tunnel::tunnel;
+pub mod tunnel;
 pub mod types;
 pub mod utils;
 pub mod zero_overhead_vector;
@@ -107,8 +107,6 @@ pub mod zero_overhead_vector;
 pub mod hmgi;
 
 // Test modules
-#[cfg(test)]
-pub mod annoy_index_tests;
 #[cfg(test)]
 pub mod flat_index_tests;
 #[cfg(test)]
@@ -149,22 +147,14 @@ pub use management::{
 pub use proximadb_vector::{DisentangledVectorProjection, TransformProjectionSpec};
 
 pub use indexes::{
-    AnnoyStats,
-    // Annoy
-    AxisAnnoyConfig,
-    AxisAnnoyIndex,
     // HNSW
     AxisHnswConfig,
     AxisHnswIndex,
-    // LSH
-    AxisLshConfig,
-    AxisLshIndex,
     CentroidConfig,
     // IVF
     ColdPathLoadPolicy,
     IvfServingState,
     IvfStats,
-    LshStats,
     PostingListConfig,
     SerializableIvfColdTier,
     SerializableIvfConfig,

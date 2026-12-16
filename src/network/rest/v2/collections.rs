@@ -792,16 +792,17 @@ async fn create_collection_v2_checked(
 
     // Validate engine if specified
     let engine = request.engine.as_deref().unwrap_or("auto");
-    // "viper" deliberately excluded (TD-VIPER-1 / ADR-093): the engine was
-    // removed at S3 and is no longer selectable. Reject it here with a proper
-    // 400 rather than letting it fall through to CollectionService's
+    // "viper" (ADR-093), "swift" (ADR-096 §3), and "cedar" (retired in favor of
+    // CanonicalDocumentStore) are deliberately excluded. Reject them here with a
+    // proper 400 rather than letting them fall through to CollectionService's
     // generic 500 (ApiError::Internal) three layers down.
-    let valid_engines = ["auto", "sst", "helix", "swift", "nova", "raptor", "tst"];
+    let valid_engines = ["auto", "sst", "helix", "nova", "raptor", "tst"];
     if !valid_engines.contains(&engine) {
-        let hint = if engine == "viper" {
-            " (VIPER was removed, ADR-093 — use sst/nova/helix instead)"
-        } else {
-            ""
+        let hint = match engine {
+            "viper" => " (VIPER was removed, ADR-093 — use sst/nova/helix instead)",
+            "swift" => " (SWIFT was retired, ADR-096 §3 — use sst/nova/helix instead)",
+            "cedar" => " (CEDAR was retired in favor of CanonicalDocumentStore)",
+            _ => "",
         };
         return Err(ApiError::InvalidArgument(format!(
             "Invalid storage engine '{}'{hint}. Valid engines: {:?}",

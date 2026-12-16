@@ -105,16 +105,13 @@ pub mod nova; // Phase 1: Moved from impls/nova/
 #[cfg(feature = "experimental-engines")]
 pub mod raptor; // Phase 1: Moved from impls/raptor/
 pub mod sst; // Phase 1: Moved from impls/sst/
-// SWIFT: deprecated, slated for removal at v1.0 (TD-152). Gated exactly like
-// RAPTOR — dead weight in every default build before this (compiled,
-// unlinted-against, and unroutable since the factory bails without the
-// feature).
-#[cfg(feature = "experimental-engines")]
-pub mod swift; // Phase 1: Moved from impls/swift/
+// SWIFT: retired per ADR-096 §3. The proto enum value and string conversions
+// remain for wire compatibility; the factory rejects it.
 // VIPER: removed (ADR-093 stage 3 / TD-VIPER-1 S3). The proto enum value and
 // string conversions remain for wire compatibility; the factory rejects it.
+// CEDAR: retired in favor of CanonicalDocumentStore. The proto enum value and
+// string conversions remain for wire compatibility; the factory rejects it.
 // Phase 2: Moved remaining specialized engines from impls/
-pub mod cedar; // CEDAR: Columnar Extensible Document Archive
 pub mod eventlog; // Event Sourcing Engine
 pub mod tst; // TST: Time-Series Storage
 
@@ -141,11 +138,7 @@ pub use nova::NovaEngine; // Phase 1: Moved from impls/
 pub use raptor::RaptorEngine; // Phase 1: Moved from impls/
 #[allow(deprecated)]
 pub use sst::SstEngine; // Phase 1: Moved from impls/
-#[cfg(feature = "experimental-engines")]
-#[allow(deprecated)]
-pub use swift::SwiftEngine; // Phase 1: Moved from impls/
 // Phase 2: Moved remaining specialized engines from impls/
-pub use cedar::CedarEngine;
 pub use eventlog::EventLogEngine;
 pub use tst::TimeSeriesEngine;
 

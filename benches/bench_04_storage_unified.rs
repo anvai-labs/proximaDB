@@ -297,7 +297,6 @@ fn bench_compression_with_search(c: &mut Criterion) {
         let mut engine_names = vec!["sst", "nova", "helix"];
         #[cfg(feature = "experimental-engines")]
         {
-            engine_names.push("swift");
             engine_names.push("raptor");
         }
 
@@ -308,8 +307,6 @@ fn bench_compression_with_search(c: &mut Criterion) {
                     "sst" => StorageEngineFactory::create_sst().unwrap(),
                     "nova" => StorageEngineFactory::create_nova().unwrap(),
                     "helix" => StorageEngineFactory::create_helix().unwrap(),
-                    #[cfg(feature = "experimental-engines")]
-                    "swift" => StorageEngineFactory::create_swift().unwrap(),
                     #[cfg(feature = "experimental-engines")]
                     "raptor" => StorageEngineFactory::create_raptor().unwrap(),
                     _ => continue,
@@ -839,7 +836,7 @@ fn bench_compression_with_search(c: &mut Criterion) {
             .get_filesystem(&format!("file://{}", base_path))
             .ok()?;
         // Remove all test directories
-        for engine in ["sst", "nova", "swift", "raptor", "helix"] {
+        for engine in ["sst", "nova", "raptor", "helix"] {
             for compression in ["none", "zstd", "lz4", "snappy"] {
                 let test_path = format!("{}/{}-{}", base_path, engine, compression);
                 let _ = fs.remove_dir_all(&test_path).await;
@@ -873,14 +870,6 @@ fn bench_engine_lifecycle(c: &mut Criterion) {
     group.bench_function("nova_create", |b| {
         b.iter(|| {
             let engine = StorageEngineFactory::create_nova();
-            black_box(engine)
-        })
-    });
-
-    #[cfg(feature = "experimental-engines")]
-    group.bench_function("swift_create", |b| {
-        b.iter(|| {
-            let engine = StorageEngineFactory::create_swift();
             black_box(engine)
         })
     });
@@ -958,7 +947,6 @@ fn bench_large_scale_search(c: &mut Criterion) {
         ];
         #[cfg(feature = "experimental-engines")]
         {
-            engines.push(("swift", StorageEngineFactory::create_swift().unwrap()));
             engines.push(("raptor", StorageEngineFactory::create_raptor().unwrap()));
         }
 
@@ -1118,7 +1106,7 @@ fn bench_large_scale_search(c: &mut Criterion) {
             .ok()?;
 
         // Clean up all {engine}-{compression}-{batchsize} directories
-        for engine in ["sst", "nova", "swift", "raptor", "helix"] {
+        for engine in ["sst", "nova", "raptor", "helix"] {
             for compression in ["none", "zstd", "lz4", "snappy", "gzip"] {
                 for batch_size in ["128", "512", "1024"] {
                     let test_path =
@@ -1148,18 +1136,13 @@ fn bench_insertion_performance(c: &mut Criterion) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
 
     // Test each engine - stateless engines get collection info from parameters
-    #[allow(unused_mut)]
-    let mut engines: Vec<(
+    let engines: Vec<(
         &str,
         std::sync::Arc<dyn proximadb::storage::traits::UnifiedStorageEngine>,
     )> = vec![
         ("sst", StorageEngineFactory::create_sst().unwrap()),
         ("nova", StorageEngineFactory::create_nova().unwrap()),
     ];
-    #[cfg(feature = "experimental-engines")]
-    {
-        engines.push(("swift", StorageEngineFactory::create_swift().unwrap()));
-    }
 
     for (engine_name, engine) in engines {
         group.bench_function(engine_name, |b| {

@@ -34,14 +34,12 @@ fn demonstrate_direct_engine_access() -> Result<(), Box<dyn std::error::Error>> 
     println!("      use proximadb::storage::engines::sst::SstEngine;");
     println!("      use proximadb::storage::engines::nova::NovaEngine;");
     println!("      use proximadb::storage::engines::nova::NovaEngine;");
-    println!("      use proximadb::storage::engines::swift::SwiftEngine;");
     println!("      use proximadb::storage::engines::raptor::RaptorEngine;");
     println!("      use proximadb::storage::engines::helix::HelixEngine;");
     println!();
 
     // Specialized Engines (Phase 2)
     println!("   🔧 Specialized Engines (Phase 2):");
-    println!("      use proximadb::storage::engines::cedar::CedarEngine;");
     println!("      use proximadb::storage::engines::eventlog::EventLogEngine;");
     println!("      use proximadb::storage::engines::tst::TimeSeriesEngine;");
     println!();

@@ -537,12 +537,8 @@ impl ExtractionFactory {
             StorageEngineType::SST => Arc::new(
                 crate::storage::engines::sst::extraction::SstExtractor::new(filesystem),
             ),
-            #[cfg(feature = "experimental-engines")]
-            StorageEngineType::SWIFT => Arc::new(
-                crate::storage::engines::swift::extraction::SwiftExtractor::new(filesystem),
-            ),
-            // SWIFT requires `experimental-engines`; unreachable without it.
-            #[cfg(not(feature = "experimental-engines"))]
+            // SWIFT was retired per ADR-096 §3; keep the match exhaustive by
+            // falling back to the SST extractor.
             StorageEngineType::SWIFT => Arc::new(
                 crate::storage::engines::sst::extraction::SstExtractor::new(filesystem),
             ),

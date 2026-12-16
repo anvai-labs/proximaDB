@@ -43,12 +43,6 @@
       "total": 0,
       "unwrap": 0
     },
-    "proximadb-axis-tunnel": {
-      "expect": 0,
-      "path": "crates/horizontal/proximadb-axis-tunnel",
-      "total": 0,
-      "unwrap": 0
-    },
     "proximadb-batch-group-cache": {
       "expect": 0,
       "path": "crates/query/proximadb-batch-group-cache",
@@ -299,12 +293,6 @@
       "expect": 4,
       "path": "crates/storage/proximadb-iceberg-engine",
       "total": 4,
-      "unwrap": 0
-    },
-    "proximadb-implicit-id-generator": {
-      "expect": 0,
-      "path": "crates/horizontal/proximadb-implicit-id-generator",
-      "total": 0,
       "unwrap": 0
     },
     "proximadb-index-storage": {
