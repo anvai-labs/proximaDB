@@ -158,6 +158,10 @@ pub(super) fn load(
 ) -> Result<BTreeMap<String, Enrollment>> {
     let spec: Spec = serde_json::from_slice(&read_input(path)?)?;
     spec.check_policy(grant.peer.is_some(), capture.is_some())?;
+    ensure!(
+        spec.coalesce || !capture.is_some_and(|c| c.wait_group),
+        "waiter trial requires shared ranges"
+    );
     let client: Client = serde_json::from_slice(&read_input(&spec.client)?)?;
     let port = client
         .endpoint
@@ -344,6 +348,10 @@ impl BoundInput for Input {
             .filter(|_| self.observe_waits)
             .map(ReaderCache::with_wait_meter);
         let (view, waits) = observed.unzip();
+        let observer = waits
+            .as_ref()
+            .filter(|_| self.capture.as_ref().is_some_and(|c| c.wait_group))
+            .cloned();
         let open = move |sink: &mut proximadb_anvai_reader::NativeRun| {
             if let Some(capture) = capture {
                 capture
@@ -448,6 +456,9 @@ impl BoundInput for Input {
         }
         if let (Some(capture), Some(scope)) = (&self.capture, scope) {
             source = capture.attach(source, scope, Some(seq))?;
+            if capture.wait_group {
+                capture.observe(scope.attempt_id, observer.ok_or("missing wait meter")?)?;
+            }
         }
         Ok(Box::new(source))
     }

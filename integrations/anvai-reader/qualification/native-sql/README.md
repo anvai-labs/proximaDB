@@ -800,3 +800,57 @@ request meter instead of inferring one from the other.
 `elapsed_us` sums retired wait intervals. Concurrent intervals overlap and
 short waits can round to zero. Keep this private diagnostic separate from
 query latency, grant accounting and physical GET charges.
+
+## Observe three simultaneous waiters
+
+Use the [active range setup](#interrupt-an-active-range-miss). Run the
+[paired control](#compare-two-cold-range-readers) separately. Give every
+trial a fresh output directory.
+
+```bash
+for sf in 1 10; do
+    PYTHONPATH="$tools" "$py" "$qualification/wait_group.py" \
+        "$run/tpcds" "$run/group-$sf" "$binary" "$STOCK19" "$sf"
+done
+```
+
+The private `--garage-waiters` host requires scan coverage, an attempt
+journal, two local grant slots, both caches and coalescing. It admits four
+recorded attempts instead of the usual two. The shared admission budget
+stays at four streams, eight batches and 64 MiB. Each client opens one
+scan. The host tests reject a fifth attempt before journal insertion and
+admit a fresh start after one attempt retires. Other modes keep the
+two-attempt control.
+
+1. Start one `reader_peer` query. Pause its first footer response after
+   the trailer. Launch three `postgres` clients and hold the responses to
+   their three independent prefix probes. Complete the footer. Hold half
+   of the producer's first 8 KiB ticket column response, then finish the
+   three probes. This stages the metadata work outside the reservation
+   interval. It does not measure uncoordinated client arrivals.
+2. Send `observe` to the host over its private stdin. Under a stable
+   set of active attempts, read all three follower meters twice. Each
+   must report exactly one cumulative join and one pending subscription
+   on both passes. The join count cannot decrease. A retired subscriber
+   would need a second join to be pending again. The three intervals
+   therefore overlap between passes.
+3. Release as soon as the host reports the three run and attempt IDs.
+   The controller releases on failure too. The five-second observation
+   limit leaves the reader's 250 ms deadline unchanged. A late sample
+   fails this test. Keep the origin trace even on a failed contrast.
+4. Require three independent metadata reads per object and three prefix
+   probes while the footer is held. Allow only the producer column
+   request until release. Reject
+   any further transfer overlapping the held bytes. Require every
+   admitted wait across each scan to retire by notification and hit on
+   recheck. This stricter control fails on timeout or independent fallback.
+5. Reconcile the four overlapping journal starts, live IDs, grant checks,
+   physical meters, native receipts, EOF and CSV results against Parquet.
+   Use `shared/waiting.json`, `shared/requests.json` and `verified.json`
+   with the per-attempt records. Never infer simultaneous admission from
+   the completed scans alone.
+
+The first column is the only contested interval at observation in this
+fixture. The reader meter does not export object keys. This test does
+not measure general scheduler fairness, a billing rate or isolation
+between authenticated tenants.
