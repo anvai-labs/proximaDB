@@ -1031,6 +1031,72 @@ async fn open_parameters_bind_in_binary_and_text_by_their_reported_oid() {
     }
 }
 
+/// A number parameter is written into the statement as a bare literal; a
+/// negative one after a minus (`0-$1` with -5) must not turn into `0--5`, a
+/// `--` comment that drops the rest of the statement. PostgreSQL 14.25 answers
+/// `DELETE 0` here and keeps both rows; written as `0--5 AND id = 999`, the
+/// DELETE would read `WHERE big > 0` and remove every row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_negative_number_parameter_never_comments_out_the_statement() {
+    let server = PgServer::start().await.expect("server start");
+    let mut wire = seeded(&server).await;
+    let messages = wire
+        .simple(&format!(
+            "INSERT INTO {TABLE} (id, big, fl, flag, name, ts, u) VALUES \
+             (8, 20, 1.5, false, 'second', '2024-01-02 03:04:05', '{UUID}')"
+        ))
+        .await;
+    assert!(messages.iter().all(|m| m.0 != b'E'), "{messages:?}");
+
+    for (sql, expected) in [
+        (
+            "SELECT id FROM probe_types WHERE big > 0-$1 AND id = $2",
+            "SELECT 0",
+        ),
+        (
+            "UPDATE probe_types SET name = 'gone' WHERE big > 0-$1 AND id = $2",
+            "UPDATE 0",
+        ),
+        (
+            "DELETE FROM probe_types WHERE big > 0-$1 AND id = $2",
+            "DELETE 0",
+        ),
+    ] {
+        for (label, values, format) in [
+            ("text", vec![Some(b"-5".to_vec()), Some(b"999".to_vec())], 0),
+            (
+                "binary",
+                vec![Some(binary_int4(-5)), Some(binary_int4(999))],
+                1,
+            ),
+        ] {
+            let messages = wire
+                .round_trip(&[parse(sql, &[]), bind(&values, format), execute()])
+                .await;
+            assert!(
+                !messages.iter().any(|m| m.0 == b'E'),
+                "`{sql}` ({label}): {messages:?}"
+            );
+            assert!(data_rows(&messages).is_empty(), "`{sql}` ({label})");
+            assert!(
+                messages.iter().any(|m| m.0 == b'C' && m.text() == expected),
+                "`{sql}` ({label}): {messages:?}"
+            );
+        }
+    }
+    let messages = wire
+        .simple(&format!("SELECT id, name FROM {TABLE} ORDER BY id"))
+        .await;
+    assert_eq!(
+        data_rows(&messages),
+        vec![
+            vec![Some("7".to_string()), Some("seed".to_string())],
+            vec![Some("8".to_string()), Some("second".to_string())],
+        ],
+        "{messages:?}"
+    );
+}
+
 /// A statement without a result is described as NoData, on the statement and
 /// on the portal, and the simple protocol sends only its CommandComplete
 /// (EmptyQueryResponse for the empty statement).
