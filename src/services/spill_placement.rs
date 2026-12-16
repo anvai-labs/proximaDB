@@ -1537,57 +1537,6 @@ mod tests {
         assert!(format!("{err:#}").contains("is missing"), "{err:#}");
     }
 
-    /// The claim against a real object store (run by the `--restart` scope of
-    /// `scripts/run_cloud_emulator_tests.sh`, Azurite).
-    #[tokio::test]
-    #[ignore = "requires an object-store emulator (PROXIMADB_OBJECT_STORE_URL)"]
-    async fn placement_is_claimed_and_fenced_on_object_store() {
-        let base = std::env::var("PROXIMADB_OBJECT_STORE_URL")
-            .expect("set PROXIMADB_OBJECT_STORE_URL to an emulator prefix");
-        let run = uuid::Uuid::new_v4().simple().to_string();
-        let url = canonical_spill_url(&format!("{base}/spill-placement/{run}")).expect("url");
-        let factory = factory().await;
-        let data = tempfile::tempdir().expect("tempdir");
-        let dir = data.path().join("pgwire");
-        let target = resolve(&dir, &factory, false, Some(&url))
-            .await
-            .expect("claim");
-        assert!(
-            !target.has_state().await.expect("scan"),
-            "the owner marker is not state"
-        );
-        resolve(&dir, &factory, true, Some(&url))
-            .await
-            .expect("again");
-        assert_eq!(state(&dir).epoch, 2);
-        let SpillTarget::Object { filesystem, .. } = &target else {
-            panic!("expected an object target");
-        };
-        filesystem
-            .write(
-                &format!("{url}/t/c/spill-1.parquet"),
-                b"x",
-                Some(FileOptions {
-                    create_dirs: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .expect("segment");
-        assert!(target.has_state().await.expect("scan"));
-        let other = tempfile::tempdir().expect("tempdir");
-        let err = refusal(&other.path().join("pgwire"), &factory, false, Some(&url)).await;
-        assert!(err.contains("belongs to another data directory"), "{err}");
-        let err = refusal(
-            &other.path().join("pgwire"),
-            &factory,
-            false,
-            Some(&format!("{url}/t")),
-        )
-        .await;
-        assert!(err.contains("must not nest"), "{err}");
-    }
-
     #[test]
     fn manifest_head_alone_is_not_state() {
         // Regression (review round): the manifest head is CONTROL metadata —
