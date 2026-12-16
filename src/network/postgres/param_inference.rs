@@ -1160,13 +1160,28 @@ impl<'a> Resolver<'a> {
                 Ok(Ty::Known(oid::TEXT))
             }
             Expr::Collate { expr, .. } => self.expr(expr),
+            // An open parameter before AT TIME ZONE is a timestamptz, as
+            // PostgreSQL types it; the result is a timestamp without one.
             Expr::AtTimeZone {
                 timestamp,
                 time_zone,
             } => {
-                self.coerce_to(timestamp, oid::TIMESTAMP)?;
+                self.coerce_to(timestamp, oid::TIMESTAMPTZ)?;
                 self.expr(time_zone)?;
-                Ok(Ty::Known(oid::TIMESTAMPTZ))
+                Ok(Ty::Known(oid::TIMESTAMP))
+            }
+            // `x = ANY (ARRAY[...])`: the array's element type types `x`.
+            Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+                let left_ty = self.expr(left)?;
+                let right_ty = match right.as_ref() {
+                    Expr::Array(array) if !array.elem.is_empty() => {
+                        let elements: Vec<&Expr> = array.elem.iter().collect();
+                        self.common(&elements)?
+                    }
+                    _ => self.expr(right)?,
+                };
+                self.unify(left, left_ty, right, right_ty, oid::TEXT)?;
+                Ok(Ty::Known(oid::BOOL))
             }
             Expr::Convert { expr, .. } | Expr::Prefixed { value: expr, .. } => self.expr(expr),
             Expr::Named { expr, .. } | Expr::JsonAccess { value: expr, .. } => self.expr(expr),
