@@ -657,12 +657,16 @@ impl IcebergRestService {
     }
 
     /// The entry at `identifier` when it exists and `tenant` may see it (a
-    /// collection entry only when the collection is visible to the tenant).
+    /// collection entry only when the collection is visible to the tenant;
+    /// internal `__graph_collections` descriptors are never visible here).
     async fn visible_entry(
         catalog: &dyn crate::Catalog,
         identifier: &TableIdentifier,
         tenant: &str,
     ) -> Result<Option<CatalogTableSchema>> {
+        if crate::is_internal_graph_namespace(&identifier.namespace) {
+            return Ok(None);
+        }
         if !catalog.table_exists(identifier).await? {
             return Ok(None);
         }
@@ -698,6 +702,15 @@ impl IcebergRestService {
         )
     }
 
+    /// Internal `__graph_collections` namespaces are owned by
+    /// `GraphCollectionService` and are never addressable via Iceberg REST.
+    fn refuse_internal_namespace(namespace: &[String]) -> anyhow::Error {
+        anyhow::anyhow!(
+            "Bad request: namespace '{}' is reserved for internal system metadata",
+            namespace.join(".")
+        )
+    }
+
     // ---- Namespaces ----
 
     pub async fn list_namespaces(
@@ -714,7 +727,11 @@ impl IcebergRestService {
                 levels.iter().all(|part| !part.is_empty()),
                 "Bad request: invalid namespace parent"
             );
-            Self::scoped_namespace(tenant, &levels)
+            let scoped = Self::scoped_namespace(tenant, &levels);
+            if crate::is_internal_graph_namespace(&scoped) {
+                return Err(Self::missing_namespace(&levels));
+            }
+            scoped
         } else {
             vec![tenant.to_owned()]
         };
@@ -723,6 +740,9 @@ impl IcebergRestService {
         // Stored multipart namespaces can outlive an explicit parent record.
         // Expose their intermediate levels when navigating the hierarchy.
         for namespace in catalog.list_namespaces(None).await? {
+            if crate::is_internal_graph_namespace(&namespace.levels) {
+                continue;
+            }
             if let Some(rest) = namespace.levels.strip_prefix(parent.as_slice()) {
                 parent_exists = true;
                 let child_len = if rest.is_empty() {
@@ -763,6 +783,9 @@ impl IcebergRestService {
         )?;
         let catalog = self.catalog_manager.default_catalog().await?;
         let scoped = Self::scoped_namespace(tenant, &req.namespace);
+        if crate::is_internal_graph_namespace(&scoped) {
+            return Err(Self::refuse_internal_namespace(&req.namespace));
+        }
         catalog
             .create_namespace_for_tenant(&scoped, req.properties.clone(), Some(tenant))
             .await?;
@@ -793,6 +816,9 @@ impl IcebergRestService {
         catalog: &dyn crate::Catalog,
         scoped: &[String],
     ) -> Result<Option<HashMap<String, String>>> {
+        if crate::is_internal_graph_namespace(scoped) {
+            return Ok(None);
+        }
         if catalog.namespace_exists(scoped).await? {
             return Ok(Some(catalog.get_namespace(scoped).await?.properties));
         }
@@ -802,6 +828,7 @@ impl IcebergRestService {
             .list_namespaces(None)
             .await?
             .iter()
+            .filter(|entry| !crate::is_internal_graph_namespace(&entry.levels))
             .any(|entry| entry.levels.len() > scoped.len() && entry.levels.starts_with(scoped));
         Ok(implied.then(HashMap::new))
     }
@@ -817,6 +844,9 @@ impl IcebergRestService {
     pub async fn drop_namespace(&self, tenant: &str, namespace: Vec<String>) -> Result<bool> {
         let catalog = self.catalog_manager.default_catalog().await?;
         let scoped = Self::scoped_namespace(tenant, &namespace);
+        if crate::is_internal_graph_namespace(&scoped) {
+            return Ok(false);
+        }
         if !catalog.namespace_exists(&scoped).await? {
             return Ok(false);
         }
@@ -831,7 +861,8 @@ impl IcebergRestService {
     ) -> Result<IcebergUpdateNamespacePropertiesResponse> {
         let catalog = self.catalog_manager.default_catalog().await?;
         let scoped = Self::scoped_namespace(tenant, &namespace);
-        if !catalog.namespace_exists(&scoped).await? {
+        if crate::is_internal_graph_namespace(&scoped) || !catalog.namespace_exists(&scoped).await?
+        {
             return Err(Self::missing_namespace(&namespace));
         }
         // A namespace that also holds entries this tenant cannot see is not the
@@ -927,8 +958,11 @@ impl IcebergRestService {
         );
         let catalog = self.catalog_manager.default_catalog().await?;
 
-        let identifier =
-            TableIdentifier::new(Self::scoped_namespace(tenant, &namespace), req.name.clone());
+        let scoped = Self::scoped_namespace(tenant, &namespace);
+        if crate::is_internal_graph_namespace(&scoped) {
+            return Err(Self::refuse_internal_namespace(&namespace));
+        }
+        let identifier = TableIdentifier::new(scoped, req.name.clone());
         if catalog.table_exists(&identifier).await? {
             return Err(anyhow::anyhow!("Table '{}' already exists", req.name));
         }
@@ -2121,5 +2155,108 @@ mod tests {
         let (snaps2, _) =
             build_snapshot_chain("uuid-x", 0, 2, 9999, "http://h/manifests", HashMap::new());
         assert_eq!(snaps[1].snapshot_id, snaps2[1].snapshot_id);
+    }
+
+    #[tokio::test]
+    async fn internal_graph_collections_namespace_is_hidden_and_immutable_via_iceberg_rest() {
+        use crate::CatalogColumn;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(CatalogManager::new());
+        manager
+            .create_native_catalog("default", dir.path().to_str().unwrap())
+            .await
+            .unwrap();
+        manager.set_default_catalog("default").await.unwrap();
+        let catalog = manager.get_catalog("default").await.unwrap();
+
+        let graph_ns = vec![
+            "acme".to_string(),
+            crate::GRAPH_COLLECTIONS_NAMESPACE.to_string(),
+        ];
+        catalog
+            .create_namespace_for_tenant(&graph_ns, HashMap::new(), Some("acme"))
+            .await
+            .unwrap();
+        let graph_tid = TableIdentifier::new(graph_ns.clone(), "social");
+        let mut graph_schema = CatalogTableSchema::new("social")
+            .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false));
+        graph_schema
+            .properties
+            .insert("asset.kind".into(), "graph_collection".into());
+        catalog
+            .create_table(&graph_tid, graph_schema)
+            .await
+            .unwrap();
+
+        let svc = IcebergRestService::new(
+            manager.clone(),
+            "wh",
+            "grpc://localhost:5680",
+            "http://localhost:5678/iceberg/v1",
+        );
+
+        // Listing namespaces hides `__graph_collections`.
+        let ns_list = svc.list_namespaces("acme", None).await.unwrap();
+        assert!(
+            !ns_list
+                .namespaces
+                .iter()
+                .any(|ns| crate::is_internal_graph_namespace(ns)),
+            "internal graph namespace leaked into Iceberg list_namespaces: {:?}",
+            ns_list.namespaces
+        );
+
+        // Namespace/table reads treat `__graph_collections` as missing.
+        assert!(
+            !svc.namespace_exists("acme", vec![crate::GRAPH_COLLECTIONS_NAMESPACE.to_string()],)
+                .await
+                .unwrap()
+        );
+        assert!(
+            svc.list_tables("acme", vec![crate::GRAPH_COLLECTIONS_NAMESPACE.to_string()],)
+                .await
+                .is_err()
+        );
+        assert!(
+            svc.load_table(
+                "acme",
+                vec![crate::GRAPH_COLLECTIONS_NAMESPACE.to_string()],
+                "social".to_string(),
+            )
+            .await
+            .is_err()
+        );
+
+        // Mutating operations cannot create or drop internal graph descriptors.
+        assert!(
+            !svc.drop_table(
+                "acme",
+                vec![crate::GRAPH_COLLECTIONS_NAMESPACE.to_string()],
+                "social".to_string(),
+                true,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !svc.drop_namespace("acme", vec![crate::GRAPH_COLLECTIONS_NAMESPACE.to_string()],)
+                .await
+                .unwrap()
+        );
+        assert!(
+            svc.create_namespace(
+                "acme",
+                IcebergCreateNamespaceRequest {
+                    namespace: vec![crate::GRAPH_COLLECTIONS_NAMESPACE.to_string()],
+                    properties: HashMap::new(),
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            catalog.table_exists(&graph_tid).await.unwrap(),
+            "internal graph descriptor must remain intact after Iceberg REST calls"
+        );
     }
 }

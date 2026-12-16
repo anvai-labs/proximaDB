@@ -29,7 +29,7 @@ pub const CREATED_BY_PROPERTY: &str = "created_by";
 
 /// Key prefixes reserved for system-written table properties.
 pub const RESERVED_TABLE_PROPERTY_PREFIXES: &[&str] =
-    &["asset.", "collection.", "vector.", "stats."];
+    &["asset.", "collection.", "graph.", "vector.", "stats."];
 /// Exact keys reserved for system-written table properties.
 pub const RESERVED_TABLE_PROPERTY_KEYS: &[&str] = &["owner", "tags", CREATED_BY_PROPERTY];
 
@@ -117,6 +117,9 @@ mod tests {
             "Asset.Capability.Vector",
             "collection.id",
             COLLECTION_PROVENANCE_PROPERTY,
+            "graph.id",
+            "graph.metadata_json",
+            "Graph.Metadata_Json",
             "vector.dimension",
             "stats.row_count",
             "owner",

@@ -828,6 +828,65 @@ impl FlowControlState {
     }
 }
 
+/// Tenant-scoped catalog `schema_fingerprint` lookup for gRPC v2 PAX
+/// write-through. Never falls back to an unscoped global catalog walk and
+/// enforces tenant ownership visibility on numeric `collection_id` lookups so
+/// a cross-tenant request (or `TableNotVisible` error) always receives the
+/// legacy `0` sentinel rather than another tenant's schema fingerprint.
+async fn resolve_schema_fingerprint_for_tenant(
+    catalog_manager: &Option<Arc<crate::catalog::CatalogManager>>,
+    tenant_id: &str,
+    collection_id: &str,
+) -> u64 {
+    let Some(catalog_manager) = catalog_manager else {
+        return proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL;
+    };
+    let Ok((catalog, table_id)) = catalog_manager
+        .resolve_table_scoped(collection_id, Some(tenant_id))
+        .await
+    else {
+        return proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL;
+    };
+    let resolved_tenant = proximadb_tenant::resolve_request_tenant(Some(tenant_id));
+    let is_visible = |id: &proximadb_catalog::TableIdentifier,
+                      schema: &proximadb_catalog::CatalogTableSchema| {
+        if proximadb_catalog::is_internal_graph_namespace(&id.namespace) {
+            return false;
+        }
+        if schema.properties.contains_key("collection.id") {
+            proximadb_tenant::collection_entry_visible_to(
+                schema.properties.get("owner").map(String::as_str),
+                schema.properties.get("tags").map(String::as_str),
+                Some(tenant_id),
+            )
+        } else {
+            id.namespace.first().map(String::as_str) == Some(resolved_tenant.as_str())
+        }
+    };
+    if let Ok(schema) = catalog.get_table(&table_id).await
+        && is_visible(&table_id, &schema)
+    {
+        return schema.effective_fingerprint();
+    }
+    if !collection_id.contains('.') {
+        let coll_key =
+            proximadb_catalog::collection_keys::collection_key(collection_id, &resolved_tenant);
+        if let Ok(schema) = catalog.get_table(&coll_key).await
+            && is_visible(&coll_key, &schema)
+        {
+            return schema.effective_fingerprint();
+        }
+    }
+    if let Ok(object_id) = collection_id.parse::<u64>()
+        && let Ok(Some(by_id)) = catalog.get_table_by_collection_id(object_id).await
+        && let Ok(schema) = catalog.get_table(&by_id).await
+        && is_visible(&by_id, &schema)
+    {
+        return schema.effective_fingerprint();
+    }
+    proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL
+}
+
 impl ProximaRecordServiceImpl {
     /// Create a new ProximaRecordServiceImpl
     pub fn new(
@@ -884,29 +943,10 @@ impl ProximaRecordServiceImpl {
 
     /// Resolve the deterministic 64-bit `schema_fingerprint` for `(tenant_id,
     /// collection_id)` from the catalog, falling back to the legacy `0`
-    /// sentinel when no catalog schema exists.
+    /// sentinel when no catalog schema exists or the target is not visible to
+    /// `tenant_id`.
     async fn resolve_schema_fingerprint(&self, tenant_id: &str, collection_id: &str) -> u64 {
-        if let Some(catalog_manager) = &self.catalog_manager
-            && let Ok((catalog, table_id)) = catalog_manager
-                .resolve_table_scoped(collection_id, Some(tenant_id))
-                .await
-        {
-            if let Ok(schema) = catalog.get_table(&table_id).await {
-                return schema.effective_fingerprint();
-            }
-            if let Ok(object_id) = collection_id.parse::<u64>()
-                && let Ok(Some(by_id)) = catalog.get_table_by_collection_id(object_id).await
-                && let Ok(schema) = catalog.get_table(&by_id).await
-            {
-                return schema.effective_fingerprint();
-            }
-        }
-        crate::storage::persistence::write_ahead_log::resolve_collection_meta_by_id_from_catalog(
-            collection_id,
-        )
-        .await
-        .map(|meta| meta.schema_fingerprint)
-        .unwrap_or(proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL)
+        resolve_schema_fingerprint_for_tenant(&self.catalog_manager, tenant_id, collection_id).await
     }
 
     /// Spawn a background PAX write for the given records and register the resulting
@@ -3445,5 +3485,87 @@ mod tests {
         // And the original combination still rejects, to prove the
         // first two passes aren't a global "gate always allows" bug.
         assert!(check_primary_pod_gate(&g, "tenant-a", "coll-1").is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_schema_fingerprint_enforces_tenant_isolation_on_name_and_numeric_id() {
+        use proximadb_catalog::{
+            Catalog, CatalogColumn, CatalogManager, CatalogTableSchema, TableIdentifier,
+        };
+        use proximadb_data_model::ProximaType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let syscat: Arc<dyn Catalog> = Arc::new(
+            crate::services::system_catalog::SystemCatalog::open(
+                "default",
+                dir.path().join("cat.wal"),
+            )
+            .await
+            .unwrap(),
+        );
+        let manager = Arc::new(CatalogManager::new());
+        manager.register(syscat.clone()).await.unwrap();
+        manager.set_default_catalog("default").await.unwrap();
+
+        let tenant_a_ns = vec!["tenant_a".to_string(), "default".to_string()];
+        syscat
+            .create_namespace_for_tenant(
+                &tenant_a_ns,
+                std::collections::HashMap::new(),
+                Some("tenant_a"),
+            )
+            .await
+            .unwrap();
+
+        let tid = TableIdentifier::new(tenant_a_ns, "secrets");
+        let mut schema = CatalogTableSchema::new("secrets")
+            .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false))
+            .with_primary_key(vec!["id".to_string()]);
+        schema.object_id = Some(42);
+        schema
+            .properties
+            .insert("asset.kind".into(), "collection".into());
+        schema
+            .properties
+            .insert("collection.id".into(), "42".into());
+        schema.properties.insert("owner".into(), "tenant_a".into());
+        schema
+            .properties
+            .insert("tags".into(), "tenant:tenant_a,tenant_isolated:true".into());
+        let created = syscat.create_table(&tid, schema).await.unwrap();
+        assert_ne!(created.fingerprint, 0);
+
+        let mgr_opt = Some(manager);
+
+        // Tenant A resolves its own collection by both name and numeric id.
+        assert_eq!(
+            resolve_schema_fingerprint_for_tenant(&mgr_opt, "tenant_a", "secrets").await,
+            created.fingerprint
+        );
+        assert_eq!(
+            resolve_schema_fingerprint_for_tenant(&mgr_opt, "tenant_a", "42").await,
+            created.fingerprint
+        );
+
+        // Tenant B MUST NOT leak Tenant A's fingerprint via numeric id, bare name, or FQN.
+        assert_eq!(
+            resolve_schema_fingerprint_for_tenant(&mgr_opt, "tenant_b", "42").await,
+            proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL
+        );
+        assert_eq!(
+            resolve_schema_fingerprint_for_tenant(&mgr_opt, "tenant_b", "secrets").await,
+            proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL
+        );
+        assert_eq!(
+            resolve_schema_fingerprint_for_tenant(&mgr_opt, "tenant_b", "tenant_a.default.secrets")
+                .await,
+            proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL
+        );
+
+        // Missing catalog_manager fails closed to 0 without falling back to global state.
+        assert_eq!(
+            resolve_schema_fingerprint_for_tenant(&None, "tenant_b", "42").await,
+            proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL
+        );
     }
 }

@@ -2562,6 +2562,22 @@ pub(crate) fn validate_contract_digest(value: &str) -> anyhow::Result<()> {
 /// persisted schemas written before deterministic fingerprinting carry `0`).
 pub const LEGACY_SCHEMA_FINGERPRINT_SENTINEL: u64 = 0;
 
+/// Internal catalog namespace leaf holding `GraphCollectionService` descriptors
+/// (ADR-098 L0). Tenant-scoped graphs live under `[tenant, "__graph_collections"]`;
+/// untenanted/default-tenant graphs live under `["__graph_collections"]`.
+/// Never user-addressable through SQL DDL, Iceberg REST, or catalog introspection.
+pub const GRAPH_COLLECTIONS_NAMESPACE: &str = "__graph_collections";
+
+/// True when any segment of `levels` names [`GRAPH_COLLECTIONS_NAMESPACE`]
+/// (case-insensitively). Used by SQL DDL, Iceberg REST, and catalog
+/// introspection to keep internal graph-collection descriptors hidden and
+/// unmodifiable by user table/namespace operations.
+pub fn is_internal_graph_namespace(levels: &[String]) -> bool {
+    levels
+        .iter()
+        .any(|seg| seg.eq_ignore_ascii_case(GRAPH_COLLECTIONS_NAMESPACE))
+}
+
 /// Cross-platform deterministic 64-bit FNV-1a hasher with length-prefixed
 /// framing. Unlike `std::collections::hash_map::DefaultHasher`, this produces
 /// identical digests across Rust releases, architectures, and OSes.

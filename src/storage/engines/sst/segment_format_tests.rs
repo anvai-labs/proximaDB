@@ -6592,3 +6592,97 @@ fn pax_segment_stamps_catalog_schema_fingerprint_and_preserves_legacy_zero_fallb
     let legacy_header = BlockHeader::from_bytes(&legacy_bytes[..HEADER_SIZE]).unwrap();
     assert_eq!(legacy_header.schema_fingerprint, 0);
 }
+
+#[tokio::test]
+async fn compaction_fingerprint_resolution_uses_bounded_reads_and_never_stamps_stale_on_conflict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let records: Vec<ProximaRecord> = (0..12)
+        .map(|i| {
+            let vec: Vec<f32> = (0..16).map(|d| (i * 16 + d) as f32 * 0.01).collect();
+            ProximaRecord {
+                oid: format!("rec-{i}"),
+                embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
+                    "embedding",
+                    "dense",
+                    16,
+                    vec,
+                )],
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    let fp_a = 0xaaaa_1111_2222_3333_u64;
+    let fp_b = 0xbbbb_4444_5555_6666_u64;
+
+    // Pure agreement helper semantics.
+    assert_eq!(merge_input_schema_fingerprints([0, 0]), Some(0));
+    assert_eq!(merge_input_schema_fingerprints([fp_a, 0, fp_a]), Some(fp_a));
+    assert_eq!(merge_input_schema_fingerprints([fp_a, fp_b]), None);
+
+    let seg_a1 = tmp.path().join("seg_a1.pax");
+    let seg_a2 = tmp.path().join("seg_a2.pax");
+    let seg_b = tmp.path().join("seg_b.pax");
+
+    for (path, fp) in [(&seg_a1, fp_a), (&seg_a2, fp_a), (&seg_b, fp_b)] {
+        write_pax_segment_full_with_layout_and_fingerprint(
+            path,
+            &records,
+            "99999999",
+            fp,
+            1,
+            VectorQuant::RawF32,
+            VectorQuant::Sq8,
+            false,
+            None,
+            false,
+            &[],
+            None,
+        )
+        .unwrap();
+    }
+
+    let factory = std::sync::Arc::new(
+        crate::storage::persistence::filesystem::FilesystemFactory::create(Default::default())
+            .await
+            .unwrap(),
+    );
+    let port: std::sync::Arc<dyn proximadb_storage_ports::FilesystemPort> = factory;
+
+    // Bounded ranged header probe reads each segment's exact fingerprint.
+    assert_eq!(
+        read_pax_schema_fingerprint_bounded(&port, seg_a1.to_str().unwrap())
+            .await
+            .unwrap(),
+        fp_a
+    );
+    assert_eq!(
+        read_pax_schema_fingerprint_bounded(&port, seg_b.to_str().unwrap())
+            .await
+            .unwrap(),
+        fp_b
+    );
+
+    // Unanimous inputs preserve fp_a.
+    assert_eq!(
+        resolve_compaction_schema_fingerprint_bounded(
+            &port,
+            &[seg_a1.clone(), seg_a2.clone()],
+            "nonexistent_collection_for_test",
+        )
+        .await,
+        fp_a
+    );
+
+    // Conflicting evolved inputs [fp_a, fp_b] MUST NOT stamp stale fp_a (falls back to 0).
+    let conflicted = resolve_compaction_schema_fingerprint_bounded(
+        &port,
+        &[seg_a1, seg_b],
+        "nonexistent_collection_for_test",
+    )
+    .await;
+    assert_eq!(
+        conflicted, 0,
+        "conflicting evolved inputs must not stamp stale fp_a"
+    );
+}

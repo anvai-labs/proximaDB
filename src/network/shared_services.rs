@@ -2075,10 +2075,13 @@ impl SharedServices {
             Ok(svc) => Arc::new(svc),
             Err(e) => {
                 warn!(
-                    "Failed to create GraphCollectionService with recovery at {}: {}. Using non-persistent service.",
+                    "Failed to create GraphCollectionService with recovery at {}: {}. \
+                     Continuing with catalog-backed service.",
                     graph_metadata_url, e
                 );
-                Arc::new(crate::services::GraphCollectionService::new())
+                Arc::new(crate::services::GraphCollectionService::new_with_catalog(
+                    catalog_manager.clone(),
+                ))
             }
         };
         debug!(

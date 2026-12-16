@@ -3126,11 +3126,15 @@ impl Compaction {
             };
             // TD-PAXRG-1 / TD-READFID-2: the exact tier was resolved by the
             // spill entry from the inputs (intersection rule, port reads).
-            let (_, schema_fingerprint) = Self::extract_shred_spec_and_fingerprint_from_inputs(
-                &self.filesystem_port(),
-                &task.input_files,
-            )
-            .await;
+            // Resolve schema_fingerprint via catalog lookup or bounded 64-byte
+            // ranged header reads (NEVER full-object read_object_bytes in spill).
+            let schema_fingerprint =
+                crate::storage::engines::sst::segment_format::resolve_compaction_schema_fingerprint_bounded(
+                    &self.filesystem_port(),
+                    &task.input_files,
+                    &collection_id,
+                )
+                .await;
             let mut writer =
                 crate::storage::engines::sst::segment_format::pax_spill_compaction_writer(
                     Path::new(staged.local_path()),
@@ -3827,6 +3831,7 @@ impl Compaction {
                         Self::extract_shred_spec_and_fingerprint_from_inputs(
                             &self.filesystem_port(),
                             &task.input_files,
+                            &collection_id,
                         )
                         .await;
                     // TD-PAXDIR-1 D3: classify with the collection's shared
@@ -4018,6 +4023,7 @@ impl Compaction {
                         Self::extract_shred_spec_and_fingerprint_from_inputs(
                             &self.filesystem_port(),
                             &task.input_files,
+                            &collection_id,
                         )
                         .await;
                     // TD-PAXDIR-1 D3: classify with the collection's shared
@@ -4370,38 +4376,18 @@ impl Compaction {
     async fn extract_shred_spec_and_fingerprint_from_inputs(
         factory: &Arc<dyn proximadb_storage_ports::FilesystemPort>,
         input_files: &[PathBuf],
+        collection_id: &str,
     ) -> (Vec<proximadb_block_format::ShredColumn>, u64) {
-        use proximadb_block_format::{BlockHeader, HEADER_SIZE};
-        use proximadb_storage_common::segment_layout::SegmentFooterIndex;
+        use crate::storage::engines::sst::segment_format::{
+            merge_input_schema_fingerprints, read_coalesced_segment_footer,
+            read_pax_schema_fingerprint_bounded,
+        };
         let mut shred_spec = Vec::new();
-        let mut schema_fingerprint = 0_u64;
+        let mut fingerprints = Vec::with_capacity(input_files.len());
         for input in input_files {
             let url = input.to_string_lossy();
-            let Ok(bytes) =
-                crate::storage::engines::sst::staged_write::read_object_bytes(factory, &url).await
-            else {
-                continue;
-            };
-            let footer_opt = SegmentFooterIndex::locate_in_segment(&bytes).ok().flatten();
-            if schema_fingerprint == 0 {
-                // Coalesced PAX carries its first block at `footer.blocks[0].offset`;
-                // non-coalesced PAX starts directly with BlockHeader at offset 0.
-                let block_offset = footer_opt
-                    .as_ref()
-                    .and_then(|f| f.blocks.first())
-                    .and_then(|b| usize::try_from(b.offset).ok())
-                    .unwrap_or(0);
-                if let Some(header_slice) = bytes
-                    .get(block_offset..)
-                    .and_then(|rest| rest.get(..HEADER_SIZE))
-                    && let Ok(header) = BlockHeader::from_bytes(header_slice)
-                    && header.schema_fingerprint != 0
-                {
-                    schema_fingerprint = header.schema_fingerprint;
-                }
-            }
             if shred_spec.is_empty()
-                && let Some(footer) = footer_opt
+                && let Ok(Some(footer)) = read_coalesced_segment_footer(factory, &url).await
                 && !footer.shred_field_map.is_empty()
             {
                 // TD-FPRUNE-1 P5 slice 3: the v2 field-map carries the
@@ -4411,10 +4397,24 @@ impl Compaction {
                 // untyped columns — the conservative complete-tail rewrite.
                 shred_spec = footer.shred_field_map;
             }
-            if !shred_spec.is_empty() && schema_fingerprint != 0 {
-                break;
+            if let Ok(fp) = read_pax_schema_fingerprint_bounded(factory, &url).await {
+                fingerprints.push(fp);
             }
         }
+        // Inspect ALL inputs for agreement: if evolved inputs carry differing
+        // non-zero fingerprints, resolve the authoritative fingerprint from the
+        // catalog or fall back to 0 (never stamp an older stale fingerprint).
+        let schema_fingerprint = match merge_input_schema_fingerprints(fingerprints) {
+            Some(fp) => fp,
+            None => {
+                crate::storage::persistence::write_ahead_log::resolve_collection_meta_by_id_from_catalog(
+                    collection_id,
+                )
+                .await
+                .map(|meta| meta.schema_fingerprint)
+                .unwrap_or(0)
+            }
+        };
         (shred_spec, schema_fingerprint)
     }
 

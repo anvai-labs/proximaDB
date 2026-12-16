@@ -1177,6 +1177,105 @@ pub(crate) async fn read_coalesced_segment_footer(
         .map_err(|e| anyhow::anyhow!("footer parse for {url}: {e}"))
 }
 
+/// Read ONLY a PAX segment's `BlockHeader.schema_fingerprint` using bounded
+/// ranged reads (never loading the full segment into RAM).
+///
+/// - Coalesced PAX: reads header prefix + footer via
+///   [`read_coalesced_segment_footer`], then fetches `HEADER_SIZE` (64 B) at
+///   `footer.blocks[0].offset`.
+/// - Non-coalesced PAX: fetches `HEADER_SIZE` (64 B) at offset `0`.
+/// - Returns `Ok(0)` for non-PAX / legacy `0` / empty inputs.
+pub(crate) async fn read_pax_schema_fingerprint_bounded(
+    port: &std::sync::Arc<dyn proximadb_storage_ports::FilesystemPort>,
+    url: &str,
+) -> anyhow::Result<u64> {
+    use proximadb_block_format::{BlockHeader, HEADER_SIZE};
+
+    let fs = port
+        .get_filesystem(url)
+        .map_err(|e| anyhow::anyhow!("filesystem for {url}: {e}"))?;
+    let block_offset = match read_coalesced_segment_footer(port, url).await {
+        Ok(Some(footer)) => match footer.blocks.first() {
+            Some(first) => first.offset,
+            None => return Ok(0),
+        },
+        Ok(None) | Err(_) => 0,
+    };
+    let header_bytes = fs
+        .read_range_resident(url, block_offset, HEADER_SIZE as u64)
+        .await
+        .map_err(|e| anyhow::anyhow!("block header read for {url}: {e}"))?;
+    if header_bytes.len() < HEADER_SIZE {
+        return Ok(0);
+    }
+    match BlockHeader::from_bytes(&header_bytes[..HEADER_SIZE]) {
+        Ok(header) => Ok(header.schema_fingerprint),
+        Err(_) => Ok(0),
+    }
+}
+
+/// Merge input segment `schema_fingerprint` values across a compaction batch:
+/// - All zero (legacy) → `Some(0)`.
+/// - All non-zero values identical → `Some(fp)`.
+/// - Any two non-zero values differ (mixed-schema compaction after schema
+///   evolution) → `None`, signaling the caller to resolve the current
+///   authoritative fingerprint from the catalog or fall back to `0` rather than
+///   stamping an older stale fingerprint.
+pub(crate) fn merge_input_schema_fingerprints<I: IntoIterator<Item = u64>>(
+    fingerprints: I,
+) -> Option<u64> {
+    let mut agreed: Option<u64> = None;
+    for fp in fingerprints {
+        if fp == 0 {
+            continue;
+        }
+        match agreed {
+            None => agreed = Some(fp),
+            Some(existing) if existing == fp => {}
+            Some(_) => return None,
+        }
+    }
+    Some(agreed.unwrap_or(0))
+}
+
+/// Resolve the authoritative output `schema_fingerprint` for a compaction batch
+/// using ONLY catalog lookup + bounded ranged header reads (never full-object
+/// reads, preserving local-spill compaction's bounded-memory guarantee).
+///
+/// Precedence:
+/// 1. Authoritative catalog schema fingerprint for `collection_id` (zero segment I/O).
+/// 2. Unanimous non-zero `schema_fingerprint` across all `.pax` inputs (via bounded
+///    ranged header reads).
+/// 3. `0` (`LEGACY_SCHEMA_FINGERPRINT_SENTINEL`) when inputs are legacy or carry
+///    conflicting evolved fingerprints with no catalog override.
+pub(crate) async fn resolve_compaction_schema_fingerprint_bounded(
+    port: &std::sync::Arc<dyn proximadb_storage_ports::FilesystemPort>,
+    input_files: &[std::path::PathBuf],
+    collection_id: &str,
+) -> u64 {
+    if let Some(meta) =
+        crate::storage::persistence::write_ahead_log::resolve_collection_meta_by_id_from_catalog(
+            collection_id,
+        )
+        .await
+        && meta.schema_fingerprint != 0
+    {
+        return meta.schema_fingerprint;
+    }
+
+    let mut probed = Vec::with_capacity(input_files.len());
+    for input in input_files {
+        if input.extension().and_then(|e| e.to_str()) != Some("pax") {
+            continue;
+        }
+        let url = input.to_string_lossy();
+        if let Ok(fp) = read_pax_schema_fingerprint_bounded(port, &url).await {
+            probed.push(fp);
+        }
+    }
+    merge_input_schema_fingerprints(probed).unwrap_or(0)
+}
+
 /// Verify both copies of the coalesced footer extent before using complete
 /// bytes for route admission. An overflowing extent cannot authorize a scan.
 pub(super) fn checked_complete_footer(

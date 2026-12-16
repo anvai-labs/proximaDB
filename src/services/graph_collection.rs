@@ -165,7 +165,8 @@ impl GraphCollectionService {
     /// Internal catalog namespace leaf holding graph collection descriptors.
     /// Tenant-scoped graphs live under `[tenant, "__graph_collections"]`;
     /// untenanted/default-tenant graphs live under `["__graph_collections"]`.
-    pub const GRAPH_COLLECTIONS_NAMESPACE: &'static str = "__graph_collections";
+    pub const GRAPH_COLLECTIONS_NAMESPACE: &'static str =
+        proximadb_catalog::GRAPH_COLLECTIONS_NAMESPACE;
 
     const GRAPH_ASSET_KIND_KEY: &'static str = "asset.kind";
     const GRAPH_ASSET_KIND_VALUE: &'static str = "graph_collection";
@@ -317,32 +318,77 @@ impl GraphCollectionService {
         Ok(service)
     }
 
+    /// Create a catalog-backed graph collection service without a legacy file
+    /// path (used as the degraded fallback when legacy sidecar recovery fails
+    /// so `SystemCatalog` backing is never silently dropped).
+    pub fn new_with_catalog(catalog_manager: Arc<CatalogManager>) -> Self {
+        Self {
+            collections: Arc::new(DashMap::new()),
+            persistence_path: PathBuf::new(),
+            persistence_filesystem: None,
+            persistence_url: None,
+            catalog_manager: Some(catalog_manager),
+            persistence_lock: Arc::new(RwLock::new(())),
+            max_graphs: 1000,
+            metadata_cache_size: 100,
+        }
+    }
+
     /// Create a catalog-backed graph collection service with one-time
     /// mixed-read-safe migration from a legacy object-store
     /// `graph_collections.json` sidecar (if present).
+    ///
+    /// Matches [`Self::new_with_catalog_recovery_at`]: transient legacy-sidecar
+    /// probe or parse failures log a warning and continue with the live
+    /// `catalog_manager` intact rather than dropping catalog persistence.
     pub async fn new_with_catalog_recovery_at_url(
         persistence_url: String,
         filesystem_factory: Arc<crate::storage::persistence::filesystem::FilesystemFactory>,
         catalog_manager: Arc<CatalogManager>,
     ) -> Result<Self> {
-        let filesystem = filesystem_factory
-            .get_filesystem(&persistence_url)
-            .map_err(|e| {
-                ProximaDBError::Internal(format!(
-                    "Failed to open graph metadata filesystem at {persistence_url}: {e}"
-                ))
-            })?;
+        let (persistence_filesystem, persistence_url_opt) =
+            match filesystem_factory.get_filesystem(&persistence_url) {
+                Ok(filesystem) => (Some(filesystem), Some(persistence_url.clone())),
+                Err(e) => {
+                    warn!(
+                        "Failed to open legacy graph metadata filesystem at {}: {}. \
+                         Continuing with catalog-backed GraphCollectionService.",
+                        persistence_url, e
+                    );
+                    (None, None)
+                }
+            };
         let service = Self {
             collections: Arc::new(DashMap::new()),
             persistence_path: PathBuf::new(),
-            persistence_filesystem: Some(filesystem),
-            persistence_url: Some(persistence_url),
+            persistence_filesystem,
+            persistence_url: persistence_url_opt,
             catalog_manager: Some(catalog_manager),
             persistence_lock: Arc::new(RwLock::new(())),
             max_graphs: 1000,
             metadata_cache_size: 100,
         };
-        service.load_from_disk().await?;
+        match service.load_from_disk().await {
+            Ok(count) => {
+                if count > 0 {
+                    info!(
+                        "Graph collection service recovered {} collections (catalog-backed, URL sidecar)",
+                        count
+                    );
+                } else {
+                    debug!(
+                        "Graph collection service started with no persisted collections (catalog-backed, URL sidecar)"
+                    );
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to load graph collections during catalog URL recovery at {}: {}. \
+                     Continuing with catalog-backed service.",
+                    persistence_url, e
+                );
+            }
+        }
         Ok(service)
     }
 
@@ -357,29 +403,53 @@ impl GraphCollectionService {
         }
     }
 
-    fn graph_table_identifier(graph_id: &str) -> (TableIdentifier, Option<&str>) {
-        if let Some((tenant, local)) = graph_id.split_once('/')
-            && !tenant.is_empty()
-            && !local.is_empty()
+    fn validate_graph_segment(segment: &str, kind: &str) -> Result<()> {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains("..")
+            || segment.contains('/')
+            || segment.contains('\\')
+            || segment.contains('\0')
+            || segment.eq_ignore_ascii_case(Self::GRAPH_COLLECTIONS_NAMESPACE)
         {
-            (
-                TableIdentifier::new(
-                    vec![
-                        tenant.to_string(),
-                        Self::GRAPH_COLLECTIONS_NAMESPACE.to_string(),
-                    ],
-                    local.to_string(),
-                ),
-                Some(tenant),
-            )
-        } else {
-            (
+            return Err(ProximaDBError::InvalidInput(format!(
+                "Invalid graph {kind} segment '{segment}'"
+            )));
+        }
+        Ok(())
+    }
+
+    fn graph_table_identifier(graph_id: &str) -> Result<(TableIdentifier, Option<&str>)> {
+        let Some((tenant, local)) = crate::graph::unscoped_graph_id(graph_id) else {
+            return Err(ProximaDBError::InvalidInput(format!(
+                "Invalid graph_id '{graph_id}': expected '<name>' or '<tenant>/<name>'"
+            )));
+        };
+        Self::validate_graph_segment(local, "name")?;
+        match tenant {
+            Some(t) => {
+                Self::validate_graph_segment(t, "tenant")?;
+                if t.starts_with('_') {
+                    return Err(ProximaDBError::InvalidInput(format!(
+                        "Invalid graph tenant '{t}': tenant identifiers must not begin with '_'"
+                    )));
+                }
+                Ok((
+                    TableIdentifier::new(
+                        vec![t.to_string(), Self::GRAPH_COLLECTIONS_NAMESPACE.to_string()],
+                        local.to_string(),
+                    ),
+                    Some(t),
+                ))
+            }
+            None => Ok((
                 TableIdentifier::new(
                     vec![Self::GRAPH_COLLECTIONS_NAMESPACE.to_string()],
-                    graph_id.to_string(),
+                    local.to_string(),
                 ),
                 None,
-            )
+            )),
         }
     }
 
@@ -416,7 +486,7 @@ impl GraphCollectionService {
         catalog: &dyn Catalog,
         collection: &GraphCollection,
     ) -> Result<()> {
-        let (table_id, tenant) = Self::graph_table_identifier(&collection.graph_id);
+        let (table_id, tenant) = Self::graph_table_identifier(&collection.graph_id)?;
         if !catalog
             .namespace_exists(&table_id.namespace)
             .await
@@ -426,21 +496,19 @@ impl GraphCollectionService {
                     table_id.namespace.join(".")
                 ))
             })?
-        {
-            if let Err(err) = catalog
+            && let Err(err) = catalog
                 .create_namespace_for_tenant(&table_id.namespace, HashMap::new(), tenant)
                 .await
-            {
-                let exists_now = catalog
-                    .namespace_exists(&table_id.namespace)
-                    .await
-                    .unwrap_or(false);
-                if !exists_now {
-                    return Err(ProximaDBError::Internal(format!(
-                        "Failed to create graph catalog namespace '{}': {err}",
-                        table_id.namespace.join(".")
-                    )));
-                }
+        {
+            let exists_now = catalog
+                .namespace_exists(&table_id.namespace)
+                .await
+                .unwrap_or(false);
+            if !exists_now {
+                return Err(ProximaDBError::Internal(format!(
+                    "Failed to create graph catalog namespace '{}': {err}",
+                    table_id.namespace.join(".")
+                )));
             }
         }
         let schema = Self::graph_catalog_schema(&table_id.name, collection)?;
@@ -473,7 +541,7 @@ impl GraphCollectionService {
                 "Graph collection service catalog backing is unavailable".to_string(),
             ));
         };
-        let (table_id, _) = Self::graph_table_identifier(graph_id);
+        let (table_id, _) = Self::graph_table_identifier(graph_id)?;
         catalog.drop_table(&table_id, false).await.map_err(|e| {
             ProximaDBError::Internal(format!(
                 "Failed to delete graph collection '{graph_id}' from catalog: {e}"
@@ -556,9 +624,16 @@ impl GraphCollectionService {
             ))
         })?;
         for ns in namespaces {
-            if ns.levels.last().map(String::as_str) != Some(Self::GRAPH_COLLECTIONS_NAMESPACE) {
-                continue;
-            }
+            // Only accept exact internal graph namespace shapes:
+            //   ["__graph_collections"]             -> untenanted graph `<name>`
+            //   ["<tenant>", "__graph_collections"] -> tenanted graph `<tenant>/<name>`
+            let ns_tenant: Option<&str> = match ns.levels.as_slice() {
+                [leaf] if leaf == Self::GRAPH_COLLECTIONS_NAMESPACE => None,
+                [tenant, leaf] if leaf == Self::GRAPH_COLLECTIONS_NAMESPACE => {
+                    Some(tenant.as_str())
+                }
+                _ => continue,
+            };
             let table_ids = catalog.list_tables(&ns.levels).await.map_err(|e| {
                 ProximaDBError::Internal(format!(
                     "Failed to list graph collections in namespace '{}': {e}",
@@ -566,6 +641,18 @@ impl GraphCollectionService {
                 ))
             })?;
             for table_id in table_ids {
+                let expected_graph_id = match ns_tenant {
+                    Some(tenant) => format!("{tenant}/{}", table_id.name),
+                    None => table_id.name.clone(),
+                };
+                if Self::graph_table_identifier(&expected_graph_id).is_err() {
+                    warn!(
+                        table = %table_id,
+                        expected_graph_id = %expected_graph_id,
+                        "Skipping graph catalog entry with invalid derived graph_id"
+                    );
+                    continue;
+                }
                 let schema = match catalog.get_table(&table_id).await {
                     Ok(s) => s,
                     Err(e) => {
@@ -585,14 +672,33 @@ impl GraphCollectionService {
                 {
                     continue;
                 }
+                if let Some(prop_id) = schema.properties.get(Self::GRAPH_ID_PROPERTY)
+                    && prop_id != &expected_graph_id
+                {
+                    warn!(
+                        table = %table_id,
+                        prop_graph_id = %prop_id,
+                        expected_graph_id = %expected_graph_id,
+                        "Skipping tampered graph catalog entry: graph.id property mismatches table location"
+                    );
+                    continue;
+                }
                 let Some(json) = schema.properties.get(Self::GRAPH_METADATA_JSON_PROPERTY) else {
                     continue;
                 };
                 match serde_json::from_str::<GraphCollectionMetadata>(json) {
                     Ok(meta) => {
+                        if meta.graph_id != expected_graph_id {
+                            warn!(
+                                table = %table_id,
+                                payload_graph_id = %meta.graph_id,
+                                expected_graph_id = %expected_graph_id,
+                                "Skipping tampered graph catalog entry: payload graph_id mismatches table location"
+                            );
+                            continue;
+                        }
                         let collection = Arc::new(meta.to_collection());
-                        self.collections
-                            .insert(collection.graph_id.clone(), collection);
+                        self.collections.insert(expected_graph_id, collection);
                         count += 1;
                     }
                     Err(e) => {
@@ -767,6 +873,7 @@ impl GraphCollectionService {
     /// Create a new graph collection
     pub async fn create_graph(&self, request: CreateGraphRequest) -> Result<Arc<GraphCollection>> {
         let graph_id = &request.graph_id;
+        Self::graph_table_identifier(graph_id)?;
 
         // Check if graph already exists
         if self.collections.contains_key(graph_id) {
@@ -1413,5 +1520,163 @@ mod tests {
             .unwrap()
             .expect("legacy graph still readable on read-only replica");
         assert_eq!(graph.name, "Replica Visible");
+    }
+
+    #[tokio::test]
+    async fn tampered_cross_tenant_graph_id_in_catalog_is_rejected_on_load() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wal = tmp.path().join("catalog.wal");
+        let legacy_json = tmp.path().join("graph_collections.json");
+
+        let (manager, catalog) = open_test_catalog_manager(&wal).await;
+
+        // Seed legitimate victim graph `victim/prod`.
+        let victim = GraphCollection {
+            graph_id: "victim/prod".to_string(),
+            name: "Victim Production".to_string(),
+            created_at: 100,
+            updated_at: 100,
+            ..Default::default()
+        };
+        GraphCollectionService::persist_graph_to_catalog_inner(catalog.as_ref(), &victim)
+            .await
+            .expect("seed victim graph");
+
+        // Plant a tampered catalog row under `attacker/__graph_collections/spoof`
+        // whose `graph.metadata_json` claims `graph_id: "victim/prod"`.
+        let attacker_ns = vec![
+            "attacker".to_string(),
+            GraphCollectionService::GRAPH_COLLECTIONS_NAMESPACE.to_string(),
+        ];
+        catalog
+            .create_namespace_for_tenant(&attacker_ns, HashMap::new(), Some("attacker"))
+            .await
+            .unwrap();
+        let spoof_tid = TableIdentifier::new(attacker_ns, "spoof");
+        let mut spoof_schema = CatalogTableSchema::new("spoof")
+            .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false));
+        spoof_schema.properties.insert(
+            GraphCollectionService::GRAPH_ASSET_KIND_KEY.to_string(),
+            GraphCollectionService::GRAPH_ASSET_KIND_VALUE.to_string(),
+        );
+        let hijacked_meta = GraphCollectionMetadata {
+            graph_id: "victim/prod".to_string(),
+            name: "HIJACKED".to_string(),
+            description: "attacker payload".to_string(),
+            created_at: 999,
+            updated_at: 999,
+            schema_json: None,
+            storage_config_json: None,
+            engine_config_json: None,
+            access_control_json: None,
+        };
+        spoof_schema.properties.insert(
+            GraphCollectionService::GRAPH_METADATA_JSON_PROPERTY.to_string(),
+            serde_json::to_string(&hijacked_meta).unwrap(),
+        );
+        catalog
+            .create_table(&spoof_tid, spoof_schema)
+            .await
+            .unwrap();
+
+        // Reload via GraphCollectionService: tampered row MUST be rejected,
+        // victim's legitimate graph MUST remain untouched.
+        let service = GraphCollectionService::new_with_catalog_recovery_at(legacy_json, manager)
+            .await
+            .expect("reload succeeds");
+        let loaded_victim = service
+            .get_graph("victim/prod")
+            .await
+            .unwrap()
+            .expect("legitimate victim graph present");
+        assert_eq!(loaded_victim.name, "Victim Production");
+        assert!(
+            service.get_graph("attacker/spoof").await.unwrap().is_none(),
+            "tampered attacker row must be skipped"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_graph_ids_are_rejected() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wal = tmp.path().join("catalog.wal");
+        let (manager, _) = open_test_catalog_manager(&wal).await;
+        let service = GraphCollectionService::new_with_catalog(manager);
+
+        for bad in [
+            "",
+            "/foo",
+            "foo/",
+            "acme/a/b",
+            "_operator/g",
+            "__graph_collections/g",
+            "acme/__graph_collections",
+            "__graph_collections",
+            "../g",
+            "acme/..",
+            "acme/.",
+            "foo..bar",
+            "acme/a\\b",
+        ] {
+            assert!(
+                GraphCollectionService::graph_table_identifier(bad).is_err(),
+                "expected graph_table_identifier({bad:?}) to fail"
+            );
+            assert!(
+                service
+                    .create_graph(CreateGraphRequest {
+                        graph_id: bad.to_string(),
+                        ..Default::default()
+                    })
+                    .await
+                    .is_err(),
+                "expected create_graph({bad:?}) to fail"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn url_catalog_recovery_preserves_catalog_backing_on_corrupt_legacy_sidecar() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wal = tmp.path().join("catalog.wal");
+        let corrupt_path = tmp.path().join("graph_collections.json");
+        std::fs::write(&corrupt_path, b"{not valid json").unwrap();
+        let url = format!("file://{}", corrupt_path.display());
+        let factory = Arc::new(
+            crate::storage::persistence::filesystem::FilesystemFactory::create(Default::default())
+                .await
+                .expect("filesystem factory"),
+        );
+
+        let (manager, _) = open_test_catalog_manager(&wal).await;
+        let service =
+            GraphCollectionService::new_with_catalog_recovery_at_url(url, factory, manager)
+                .await
+                .expect("corrupt legacy JSON sidecar must not fail catalog URL recovery");
+
+        // Catalog backing must remain live: newly created graph persists in catalog.
+        service
+            .create_graph(CreateGraphRequest {
+                graph_id: "acme/resilient".to_string(),
+                name: Some("Resilient".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("create graph with catalog backing");
+
+        // Restart against the same WAL (no legacy file) and confirm persistence.
+        let (manager2, _) = open_test_catalog_manager(&wal).await;
+        let service2 = GraphCollectionService::new_with_catalog_recovery_at(
+            tmp.path().join("absent.json"),
+            manager2,
+        )
+        .await
+        .expect("restart");
+        let loaded = service2
+            .get_graph("acme/resilient")
+            .await
+            .unwrap()
+            .expect("graph persisted in SystemCatalog despite corrupt legacy sidecar");
+        assert_eq!(loaded.name, "Resilient");
     }
 }
