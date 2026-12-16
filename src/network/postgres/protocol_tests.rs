@@ -564,6 +564,27 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
         out,
         "INSERT INTO t (a, b, c, d, e) VALUES (true, -7, 'O''Reilly', NULL, '1 OR 1=1')"
     );
+    // A negative number after a minus must not become a `--` comment that
+    // swallows the rest of the statement: `n > 0-$1 AND id = $2` with -5
+    // would read `n > 0--5 AND id = 999`, i.e. `n > 0`, and a DELETE or
+    // UPDATE with it would touch every row.
+    let out = substitute_placeholders_with(
+        "DELETE FROM t WHERE n > 0-$1 AND id = $2",
+        &[Some("-5".to_string()), Some("999".to_string())],
+        &[],
+        &[true, true],
+    )
+    .unwrap();
+    assert!(!out.contains("--"), "{out}");
+    assert_eq!(out, "DELETE FROM t WHERE n > 0- -5 AND id = 999");
+    let out = substitute_placeholders_with(
+        "SELECT 1-$1, 1 -$1, ($1), f(-$1)",
+        &[Some("-5".to_string())],
+        &[],
+        &[true],
+    )
+    .unwrap();
+    assert!(!out.contains("--"), "{out}");
     // With a cast the quoted form stays: the cast needs a string.
     let out = substitute_placeholders_with("SELECT $1", &rendered[..1], &[Some("BOOLEAN")], &plain)
         .unwrap();
