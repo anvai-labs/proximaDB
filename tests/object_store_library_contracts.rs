@@ -247,10 +247,8 @@ async fn cold_graph_record_store_round_trips_on_real_azure() -> Result<()> {
         "the cold-graph QA contract requires Azurite"
     );
     let url = "az://proximadb-test";
-    assert_eq!(
-        ProximaObjectStore::from_url(url)?.backend(),
-        ObjectBackendKind::Azure
-    );
+    let azure = ProximaObjectStore::from_url(url)?;
+    assert_eq!(azure.backend(), ObjectBackendKind::Azure);
     let store = ColdGraphRecordStore::from_storage_root(url, ObjectAccessTier::Cool)?;
     let oid = format!("graph/azure_e2e/node/{}", uuid::Uuid::new_v4().simple());
     let key = RecordKey::new(&oid);
@@ -261,6 +259,10 @@ async fn cold_graph_record_store_round_trips_on_real_azure() -> Result<()> {
             ..ProximaRecord::default()
         })
         .await?;
+    // Verify the production writer persisted bytes to Azure independently
+    // of its own get path.
+    let object = azure.head(&ColdGraphRecordStore::key_for(&oid)).await?;
+    assert!(object.size > 0);
     let record = store
         .get_record(&key)
         .await?
