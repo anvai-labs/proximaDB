@@ -3826,43 +3826,18 @@ impl PostgresProtocol {
         let mut replayed_bytes = 0usize;
         for (index, entry) in entries.iter().enumerate() {
             replayed_bytes = replayed_bytes.saturating_add(entry.approx_bytes);
-            let replay = match timeout_ms {
-                Some(ms) => match tokio::time::timeout(
-                    std::time::Duration::from_millis(ms),
-                    dml_service.execute_scoped(entry.statement.clone(), entry.tenant_ctx.as_ref()),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(anyhow!(
-                        "canceling statement due to statement timeout (transaction replay)"
-                    )),
-                },
-                None => {
-                    dml_service
-                        .execute_scoped(entry.statement.clone(), entry.tenant_ctx.as_ref())
-                        .await
-                }
-            };
+            let replay = Box::pin(dml_service.replay_legacy_statement(
+                entry.statement.clone(),
+                entry.tenant_ctx.clone(),
+                entry.write_tenant.clone(),
+                timeout_ms.map(std::time::Duration::from_millis),
+            ))
+            .await;
             match replay {
-                Ok(_) => {
-                    // Mandate #16b: same tenant-scoped OLAP result-cache
-                    // invalidation the direct write path runs — replay is a
-                    // real write, not a cache-transparent one.
-                    super::relational_pipeline::invalidate_olap_result_cache_for(
-                        &entry.write_tenant,
-                        &entry.table,
-                    )
-                    .await;
-                }
+                Ok(_) => {}
                 Err(e) if crate::services::atomic_txn::is_commit_outcome_unknown(&e) => {
                     self.transaction_buffer.clear();
                     self.session.write().await.fail_transaction();
-                    super::relational_pipeline::invalidate_olap_result_cache_for(
-                        &entry.write_tenant,
-                        &entry.table,
-                    )
-                    .await;
                     let message = format!("{e:#}");
                     self.send_error("FATAL", "08007", &message).await?;
                     return Err(AtomicCommitFatal(message).into());

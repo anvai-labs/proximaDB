@@ -182,6 +182,8 @@ pub struct FramedTableWalAppender {
     fence: Arc<WriterFence>,
     #[cfg(test)]
     after_sync: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    before_ack: Option<Box<dyn Fn() + Send + Sync>>,
     /// Set when an append cannot be safely acknowledged
     /// (see [`WalAppendIndeterminate`]). Every later append is refused.
     poisoned: AtomicBool,
@@ -1166,6 +1168,8 @@ impl FramedTableWalAppender {
             fence: WriterFence::global(),
             #[cfg(test)]
             after_sync: None,
+            #[cfg(test)]
+            before_ack: None,
             poisoned: AtomicBool::new(false),
             collection_max: parking_lot::Mutex::new(recovery.collection_max),
             segment_bytes: AtomicU64::new(0),
@@ -1807,6 +1811,11 @@ impl FramedTableWalAppender {
             drop(file);
             self.rotate_active().await?;
         }
+        #[cfg(test)]
+        if let Some(before_ack) = &self.before_ack {
+            before_ack();
+        }
+        self.ensure_pending_append_authority()?;
 
         Ok(entries)
     }
@@ -3201,6 +3210,33 @@ mod tests {
         let entries = reopened.read_entries().await?;
         assert_eq!(entries.len(), 2);
         assert_eq!(reopened.last_sequence(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_fenced_at_ack_preserves_durable_frames_without_success() -> Result<()> {
+        for rotates in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("fenced-at-ack.wal");
+            let fence = Arc::new(WriterFence::default());
+            let mut appender = FramedTableWalAppender::open(&path)
+                .await?
+                .with_writer_fence(fence.clone());
+            if rotates {
+                appender.enable_segment_rotation(1);
+            }
+            appender.before_ack = Some(Box::new(move || fence.mark_lost()));
+
+            let error = appender
+                .append_operations(vec![upsert_operation("t", "durable")], None)
+                .await
+                .expect_err("writer loss at acknowledgment must be indeterminate");
+            assert!(error.is::<WalAppendIndeterminate>());
+            assert!(appender.poisoned.load(Ordering::SeqCst));
+            drop(appender);
+            let reopened = FramedTableWalAppender::open(&path).await?;
+            assert_eq!(reopened.read_entries().await?.len(), 1);
+        }
         Ok(())
     }
 
