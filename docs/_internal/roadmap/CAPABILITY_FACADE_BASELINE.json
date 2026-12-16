@@ -231,7 +231,7 @@
     "src/network/grpc/v2/record_service.rs": 2,
     "src/network/multi_server.rs": 1,
     "src/network/postgres/pgvector_params.rs": 1,
-    "src/network/postgres/protocol.rs": 6,
+    "src/network/postgres/protocol.rs": 7,
     "src/network/postgres/relational_pipeline.rs": 3,
     "src/network/rest/canonical/analytics.rs": 1,
     "src/network/rest/canonical/catalog.rs": 1,
