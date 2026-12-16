@@ -9003,11 +9003,9 @@ impl PostgresProtocol {
         declared: &[i32],
     ) -> std::result::Result<Vec<i32>, super::param_inference::InferenceError> {
         use super::param_inference::{ColumnTypes, plan, resolve};
-        let Some(highest) =
-            crate::network::postgres::pgvector_params::highest_parameter_index(query)
-        else {
+        if crate::network::postgres::pgvector_params::highest_parameter_index(query).is_none() {
             return Ok(declared.to_vec());
-        };
+        }
         let Some(plan) = plan(query) else {
             let legacy = crate::network::postgres::pgvector_params::infer_param_types(query);
             let mut oids = declared.to_vec();
@@ -10676,7 +10674,8 @@ fn decode_binary_param(bytes: &[u8], ty: &PgType) -> std::result::Result<String,
                     .try_into()
                     .map_err(|_| "timestamp parameter expects 8 bytes".to_string())?,
             );
-            let base = chrono::NaiveDateTime::from_timestamp_opt(946_684_800, 0)
+            let base = chrono::DateTime::from_timestamp(946_684_800, 0)
+                .map(|stamp| stamp.naive_utc())
                 .ok_or_else(|| "timestamp parameter is out of range".to_string())?;
             let stamp = base
                 .checked_add_signed(chrono::TimeDelta::microseconds(micros))

@@ -91,7 +91,7 @@ pub(crate) fn plan(query: &str) -> Option<ParameterPlan> {
     }
     let statement = statements.pop()?;
     let mut tables = Vec::new();
-    visit_relations(&statement, |name: &ObjectName| {
+    let _ = visit_relations(&statement, |name: &ObjectName| {
         let written = relation_name(name);
         if !written.is_empty() && !tables.contains(&written) {
             tables.push(written);
@@ -736,6 +736,9 @@ impl<'a> Resolver<'a> {
                 Ok(columns)
             }
             SetExpr::Query(inner) => self.query(inner).map(|_| Vec::new()),
+            SetExpr::SetOperation { .. } => {
+                self.query(&bare_query(operand.clone())).map(|_| Vec::new())
+            }
             SetExpr::Values(values) => {
                 let mut deferred = Vec::new();
                 self.values(values, &mut deferred)?;
@@ -754,7 +757,8 @@ impl<'a> Resolver<'a> {
     fn insert_source_select(&mut self, select: &Select, source: &Query) -> Inferred<Vec<Expr>> {
         let mut deferred = Vec::new();
         let mut cells = Vec::new();
-        self.push_scope(self.from_scope(&select.from)?);
+        let relations = self.from_scope(&select.from)?;
+        self.push_scope(relations);
         for item in &select.projection {
             if let SelectItem::UnnamedExpr(expr)
             | SelectItem::ExprWithAlias { expr, .. }
@@ -844,7 +848,7 @@ impl<'a> Resolver<'a> {
                 self.boolean(selection)?;
             }
         }
-        for item in returning.iter().flatten() {
+        for item in returning.as_deref().unwrap_or(&[]) {
             self.select_item(item, &mut deferred)?;
         }
         self.resolve_deferred(&deferred)?;
@@ -876,7 +880,7 @@ impl<'a> Resolver<'a> {
         if let Some(selection) = selection {
             self.boolean(selection)?;
         }
-        for item in returning.iter().flatten() {
+        for item in returning.unwrap_or(&[]) {
             self.select_item(item, &mut deferred)?;
         }
         for assignment in assignments {
@@ -923,7 +927,7 @@ impl<'a> Resolver<'a> {
         if let Some(selection) = selection {
             self.boolean(selection)?;
         }
-        for item in returning.iter().flatten() {
+        for item in returning.unwrap_or(&[]) {
             self.select_item(item, &mut deferred)?;
         }
         self.resolve_deferred(&deferred)?;
@@ -1260,7 +1264,7 @@ impl<'a> Resolver<'a> {
         let left_ty = self.expr(left)?;
         let right_ty = self.expr(right)?;
         if is_comparison(op) {
-            self.unify(left, left_ty, right, right_ty, oid::TEXT);
+            self.unify(left, left_ty, right, right_ty, oid::TEXT)?;
             return Ok(Ty::Known(oid::BOOL));
         }
         let operator = operator_symbol(op);
@@ -1441,6 +1445,22 @@ impl<'a> Resolver<'a> {
     }
 }
 
+/// A query with no clauses around its body, to walk a nested set operation.
+fn bare_query(body: SetExpr) -> Query {
+    Query {
+        with: None,
+        body: Box::new(body),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    }
+}
+
 /// Functions whose text argument an open parameter takes (`lower($1)` is text).
 const STRING_FUNCTIONS: &[&str] = &[
     "lower",
@@ -1515,7 +1535,7 @@ fn direct_parameter(expr: &Expr) -> Option<usize> {
 
 /// Every `$N` in an expression, in order, without coercing anything.
 fn collect_parameters(expr: &Expr, parameters: &mut Vec<usize>) {
-    visit_expressions(expr, |inner: &Expr| {
+    let _ = visit_expressions(expr, |inner: &Expr| {
         if let Some(parameter) = direct_parameter(inner) {
             parameters.push(parameter);
         }

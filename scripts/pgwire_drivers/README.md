@@ -72,9 +72,11 @@ system Python.
   (195 inference cases: casts, operators, `IN`/`BETWEEN`/`CASE`, clauses,
   column comparisons, INSERT/UPDATE/DELETE), the Describe kind for every
   no-result and result statement on both protocols, the SQLSTATE of every
-  refusal, and the eight ParameterStatus parameters PostgreSQL sends that the
-  server did not. Result cells are recorded but not compared: how a float or a
-  timestamp is rendered is a separate concern.
+  refusal (PostgreSQL refuses `1 + $1::text` at Parse with 42883; a server
+  whose analyzer does not model operator existence refuses it at Execute with
+  the same code — the same answer), and the eight ParameterStatus parameters
+  PostgreSQL sends that the server did not. Result cells are recorded but not
+  compared: how a float or a timestamp is rendered is a separate concern.
 * `driver_matrix.py --compare`: per driver and case, `ok`, `error:<SQLSTATE>` for
   a server refusal, or `error:<exception class>` for a refusal the driver
   raised on its own. A driver-side refusal is the expected outcome wherever

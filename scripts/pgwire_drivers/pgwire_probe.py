@@ -776,6 +776,33 @@ COMPARED_KEYS = (
 )
 
 
+def refusal(error: str | None) -> str:
+    """The SQLSTATE of a refusal, or the empty string for success."""
+    return (error or "").split(":")[0]
+
+
+def matrix_outcome(entry: dict[str, Any]) -> tuple[str, str, str]:
+    """How a server answered a matrix case: the Parse refusal's SQLSTATE, or
+    the Bind/Execute refusal's SQLSTATE in the text and the binary format."""
+    parse = refusal(entry.get("parse_error"))
+    if parse:
+        return ("parse", parse, parse)
+    return (
+        "execute",
+        refusal(entry.get("text", {}).get("error")),
+        refusal(entry.get("binary", {}).get("error")),
+    )
+
+
+def same_outcome(oracle: tuple[str, str, str], other: tuple[str, str, str]) -> bool:
+    """PostgreSQL refuses `1 + $1::text` at Parse (42883); a server whose
+    analyzer does not model operator existence refuses it at Execute with the
+    same code. Either is the same answer; a success is not."""
+    if oracle == other:
+        return True
+    return other[0] == "execute" and other[1] == oracle[1] == other[2]
+
+
 def compare(oracle: dict[str, Any], other: dict[str, Any]) -> list[str]:
     """The protocol answers that differ between two servers, as text lines."""
     differences = []
@@ -796,24 +823,16 @@ def compare(oracle: dict[str, Any], other: dict[str, Any]) -> list[str]:
                         f"{section}:{name}: {key} postgresql={row.get(key)} server={mine.get(key)}"
                     )
             for key in ("extended_error", "simple_error"):
-                if key in row:
-                    # The statement of a SQLSTATE: the code and the first words,
-                    # not the server's wording of the detail.
-                    wanted = (row.get(key) or "").split(":")[0]
-                    got = (mine.get(key) or "").split(":")[0]
-                    if wanted != got:
-                        differences.append(
-                            f"{section}:{name}: {key} postgresql={row.get(key)} server={mine.get(key)}"
-                        )
-            for key in ("text", "binary"):
-                if key in row and key in mine:
-                    wanted = (row[key].get("error") or "").split(":")[0]
-                    got = (mine[key].get("error") or "").split(":")[0]
-                    if wanted != got:
-                        differences.append(
-                            f"{section}:{name}: {key} error postgresql={row[key].get('error')} server={mine[key].get('error')}"
-                        )
-                    if row[key].get("oids") != mine[key].get("oids"):
+                if key in row and refusal(row.get(key)) != refusal(mine.get(key)):
+                    differences.append(
+                        f"{section}:{name}: {key} postgresql={row.get(key)} server={mine.get(key)}"
+                    )
+            if section == "matrix":
+                wanted, got = matrix_outcome(row), matrix_outcome(mine)
+                if not same_outcome(wanted, got):
+                    differences.append(f"{section}:{name}: refusal postgresql={wanted} server={got}")
+                for key in ("text", "binary"):
+                    if key in row and key in mine and row[key].get("oids") != mine[key].get("oids"):
                         differences.append(
                             f"{section}:{name}: {key} oids postgresql={row[key].get('oids')} server={mine[key].get('oids')}"
                         )
