@@ -15,11 +15,12 @@
 
 PR #2680 admits SQL text before anything parses it, on every surface that takes
 it. The corpus recorded in TD-PGWIRE-PARITY-2 section 6 stopped the server with
-no statement. Of its 345 probes, 313 reached the server (the other 32 were gRPC
-probes that failed inside the probe client); after every refusal that left the
-connection open the next statement was answered; and the 64 oversize pgwire
-frames closed their connection by design, after each of which, in the shape
-corpus, the next statement on a new connection was served. The same
+no statement. Of its 345 probes, 312 reached the server's socket, 64 of them
+oversize pgwire frames it closed unread; one, 50 MiB over gRPC, was refused by
+the client library, and 32 were gRPC probes that failed inside the probe
+client. After every refusal that left the connection open the next statement
+was answered; and after each oversize frame in the shape corpus the next
+statement on a new connection was served. The same
 verification measured what a refusal costs, what an accepted statement costs,
 which routes read a body in full before refusing it, and which tests pin any of
 this. None of it is a crash. Whether any of it changed with #2680 is not
@@ -50,7 +51,7 @@ figures are in TD-PGWIRE-PARITY-2 section 6. Across a series it adds up:
 | 20 refused statements, pgwire simple, a new connection each | +1,134 MB | 297 MB to 1,431 MB
 | then 20 on `POST /api/v2/sql`, the same server | +632 MB | 1,431 MB to 2,063 MB (peak 2,262 MB)
 | then 20 on `POST /api/v2/query`, the same server | +1,130 MB | 2,063 MB to 3,193 MB
-| 50 refused statements, one pgwire connection, a second apart (another run) | +1,370 MB at the 20th, +992 MB at the 50th | +67, +134, +335 and +693 MB after 1, 2, 5 and 10 statements; +1,306, +1,193 and +992 MB at the 30th, 40th and 50th; still +992 MB five seconds after the connection closed
+| 50 refused statements, one pgwire connection, a second apart (another run of the probe, on the same server) | +1,370 MB at the 20th, +992 MB at the 50th | +67, +134, +335 and +693 MB after 1, 2, 5 and 10 statements; +1,306, +1,193 and +992 MB at the 30th, 40th and 50th; still +992 MB five seconds after the connection closed
 |===
 
 What was observed: the three 20-statement series, run one after the other on
