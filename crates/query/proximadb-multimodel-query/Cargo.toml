@@ -17,12 +17,9 @@ proximadb-data-model = { path = "../../foundation/proximadb-data-model" }
 proximadb-document-query = { path = "../proximadb-document-query" }
 proximadb-graph-query = { path = "../proximadb-graph-query" }
 proximadb-observability-query = { path = "../proximadb-observability-query" }
-proximadb-query-clauses = { path = "../proximadb-query-clauses" }
+proximadb-query-filter = { path = "../proximadb-query-filter" }
 proximadb-query-fusion = { path = "../proximadb-query-fusion" }
 proximadb-vector-query = { path = "../proximadb-vector-query" }
-
-[dev-dependencies]
-proximadb-query-filter = { path = "../proximadb-query-filter" }
 
 [lints]
 workspace = true

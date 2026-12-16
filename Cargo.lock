@@ -6563,7 +6563,6 @@ dependencies = [
  "proximadb-graph-engine-traits",
  "proximadb-graph-model",
  "proximadb-graph-query",
- "proximadb-graph-subset",
  "proximadb-hardware",
  "proximadb-hardware-caps",
  "proximadb-iceberg-engine",
@@ -6571,12 +6570,10 @@ dependencies = [
  "proximadb-index-storage",
  "proximadb-index-traits",
  "proximadb-index-types",
- "proximadb-interner",
  "proximadb-kafka-config",
  "proximadb-kafka-deserializer",
  "proximadb-kernel",
  "proximadb-ledger",
- "proximadb-llm-config",
  "proximadb-mcp",
  "proximadb-metrics",
  "proximadb-mongodb-parser",
@@ -6592,7 +6589,6 @@ dependencies = [
  "proximadb-observability-query",
  "proximadb-orion-engine",
  "proximadb-pgwire-translator",
- "proximadb-pipeline-operator",
  "proximadb-proto",
  "proximadb-pushdown",
  "proximadb-quantization-kernel",
@@ -6601,7 +6597,6 @@ dependencies = [
  "proximadb-query",
  "proximadb-query-cache",
  "proximadb-query-capability",
- "proximadb-query-clauses",
  "proximadb-query-filter",
  "proximadb-query-fusion",
  "proximadb-queue",
@@ -6634,7 +6629,6 @@ dependencies = [
  "proximadb-storage-common",
  "proximadb-storage-encryption",
  "proximadb-storage-filesystem-types",
- "proximadb-storage-kv",
  "proximadb-storage-operations",
  "proximadb-storage-optimization",
  "proximadb-storage-ports",
@@ -7098,8 +7092,9 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "arrow-schema",
+ "dashmap",
  "prost-types",
- "proximadb-interner",
+ "proximadb-kernel",
  "proximadb-proto",
  "rmp-serde",
  "serde",
@@ -7408,14 +7403,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proximadb-graph-subset"
-version = "0.7.0"
-dependencies = [
- "proximadb-query",
- "tokio",
-]
-
-[[package]]
 name = "proximadb-hardware"
 version = "0.7.0"
 dependencies = [
@@ -7506,14 +7493,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proximadb-interner"
-version = "0.7.0"
-dependencies = [
- "dashmap",
- "proximadb-kernel",
-]
-
-[[package]]
 name = "proximadb-kafka-config"
 version = "0.7.0"
 dependencies = [
@@ -7551,13 +7530,6 @@ dependencies = [
  "bincode",
  "serde",
  "tempfile",
-]
-
-[[package]]
-name = "proximadb-llm-config"
-version = "0.7.0"
-dependencies = [
- "proximadb-config",
 ]
 
 [[package]]
@@ -7650,7 +7622,6 @@ dependencies = [
  "chrono",
  "proximadb-data-model",
  "proximadb-filter-expression",
- "proximadb-pipeline-operator",
  "serde",
  "serde_json",
  "tracing",
@@ -7665,7 +7636,6 @@ dependencies = [
  "proximadb-document-query",
  "proximadb-graph-query",
  "proximadb-observability-query",
- "proximadb-query-clauses",
  "proximadb-query-filter",
  "proximadb-query-fusion",
  "proximadb-vector-query",
@@ -7832,14 +7802,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proximadb-pipeline-operator"
-version = "0.7.0"
-dependencies = [
- "proximadb-filter-expression",
- "serde_json",
-]
-
-[[package]]
 name = "proximadb-proto"
 version = "0.7.0"
 dependencies = [
@@ -7953,13 +7915,6 @@ name = "proximadb-query-capability"
 version = "0.7.0"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "proximadb-query-clauses"
-version = "0.7.0"
-dependencies = [
- "proximadb-query-filter",
 ]
 
 [[package]]
@@ -8558,16 +8513,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proximadb-storage-kv"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "proximadb-storage-operations"
 version = "0.7.0"
 dependencies = [
@@ -8756,7 +8701,6 @@ dependencies = [
  "proximadb-graph-query",
  "proximadb-multimodel-query",
  "proximadb-observability-query",
- "proximadb-query-clauses",
  "proximadb-query-filter",
  "proximadb-query-fusion",
  "proximadb-vector-query",

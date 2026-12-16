@@ -18,9 +18,8 @@
 //!
 //! [`StringInterner`] — a concurrent string deduplication cache keyed by XxHash64,
 //! returning canonical `Arc<str>` handles so many metadata entries can share one
-//! allocation. Extracted from the root crate's `storage::cache::orchestrator`
-//! during the root-crate decomposition track (it was a recurring root-internal
-//! dependency of the metadata layer).
+//! allocation. Consolidated from the former `proximadb-interner` foundation micro-crate
+//! into `proximadb-data-model`.
 
 use dashmap::DashMap;
 use proximadb_kernel::hash::XxHash64;

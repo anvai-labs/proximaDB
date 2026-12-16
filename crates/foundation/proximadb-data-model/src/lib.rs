@@ -24,6 +24,11 @@ use arrow_schema::{
 };
 use std::sync::Arc;
 
+/// Concurrent string interner deduplicating repeated metadata strings into
+/// canonical `Arc<str>` handles.
+pub mod interner;
+pub use interner::StringInterner;
+
 // Strongly-typed metadata value/container (moved from the root crate's
 // `core::metadata_types` during the root-crate decomposition — see
 // `src/core/metadata_types.rs` re-export shim). Foundation-tier home for the

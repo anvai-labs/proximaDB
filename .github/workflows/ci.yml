@@ -643,7 +643,6 @@ jobs:
               - 'src/network/rest/**'
               - 'crates/foundation/proximadb-records/**'
               - 'crates/storage/proximadb-storage-common/**'
-              - 'crates/storage/proximadb-storage-kv/**'
               - 'crates/storage/proximadb-storage-ports/**'
               - 'crates/storage/proximadb-storage-traits/**'
               - 'crates/storage/proximadb-storage-tenant/**'

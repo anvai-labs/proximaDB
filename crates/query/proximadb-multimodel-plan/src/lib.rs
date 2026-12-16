@@ -49,9 +49,12 @@
 //! 4. **Extensible**: Easy to add new operators and optimizations
 //! 5. **Serializable**: Plans can be serialized for distributed execution
 
+pub mod pipeline_operator;
+pub use pipeline_operator::PipelineOperator;
+
 use anyhow::Result;
+use pipeline_operator::PipelineOperator as ComputeOperator;
 use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
-use proximadb_pipeline_operator::PipelineOperator as ComputeOperator;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tracing::{debug, trace};

@@ -283,12 +283,6 @@
       "total": 1,
       "unwrap": 0
     },
-    "proximadb-graph-subset": {
-      "expect": 0,
-      "path": "crates/query/proximadb-graph-subset",
-      "total": 0,
-      "unwrap": 0
-    },
     "proximadb-hardware": {
       "expect": 0,
       "path": "crates/foundation/proximadb-hardware",
@@ -331,12 +325,6 @@
       "total": 0,
       "unwrap": 0
     },
-    "proximadb-interner": {
-      "expect": 0,
-      "path": "crates/foundation/proximadb-interner",
-      "total": 0,
-      "unwrap": 0
-    },
     "proximadb-kafka-config": {
       "expect": 0,
       "path": "crates/horizontal/proximadb-kafka-config",
@@ -358,12 +346,6 @@
     "proximadb-ledger": {
       "expect": 0,
       "path": "crates/modalities/proximadb-ledger",
-      "total": 0,
-      "unwrap": 0
-    },
-    "proximadb-llm-config": {
-      "expect": 0,
-      "path": "crates/horizontal/proximadb-llm-config",
       "total": 0,
       "unwrap": 0
     },
@@ -475,12 +457,6 @@
       "total": 0,
       "unwrap": 0
     },
-    "proximadb-pipeline-operator": {
-      "expect": 0,
-      "path": "crates/foundation/proximadb-pipeline-operator",
-      "total": 0,
-      "unwrap": 0
-    },
     "proximadb-proto": {
       "expect": 10,
       "path": "crates/foundation/proximadb-proto",
@@ -527,12 +503,6 @@
       "expect": 4,
       "path": "crates/query/proximadb-query-capability",
       "total": 4,
-      "unwrap": 0
-    },
-    "proximadb-query-clauses": {
-      "expect": 0,
-      "path": "crates/query/proximadb-query-clauses",
-      "total": 0,
       "unwrap": 0
     },
     "proximadb-query-filter": {
@@ -736,12 +706,6 @@
     "proximadb-storage-filesystem-types": {
       "expect": 0,
       "path": "crates/storage/proximadb-storage-filesystem-types",
-      "total": 0,
-      "unwrap": 0
-    },
-    "proximadb-storage-kv": {
-      "expect": 0,
-      "path": "crates/storage/proximadb-storage-kv",
       "total": 0,
       "unwrap": 0
     },

@@ -25,7 +25,6 @@ on:
       - 'crates/query/proximadb-relational-algebra/src/lib.rs'
       - 'crates/query/proximadb-relational-planner/src/lib.rs'
       - 'crates/foundation/proximadb-data-model/**'
-      - 'crates/foundation/proximadb-interner/**'
       - 'crates/foundation/proximadb-kernel/**'
       - 'crates/foundation/proximadb-proto/**'
       - 'crates/foundation/proximadb-relational-types/**'

@@ -20,7 +20,6 @@ proximadb-document-query = { path = "../proximadb-document-query" }
 proximadb-graph-query = { path = "../proximadb-graph-query" }
 proximadb-multimodel-query = { path = "../proximadb-multimodel-query" }
 proximadb-observability-query = { path = "../proximadb-observability-query" }
-proximadb-query-clauses = { path = "../proximadb-query-clauses" }
 proximadb-query-filter = { path = "../proximadb-query-filter" }
 proximadb-query-fusion = { path = "../proximadb-query-fusion" }
 proximadb-vector-query = { path = "../proximadb-vector-query" }
