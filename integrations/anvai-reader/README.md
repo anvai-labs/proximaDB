@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at abbc2f6eeeb262151d12ed08aded9ada6e81d2b3. It builds
+pins pgdatalake-core at 8ec3954597fffdb7a4f3a876a90b3e92d0e5e635. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -230,7 +230,7 @@ provider abort latency or safe replay of an already published result.
 
 ## Recovering a recorded S3 validator sidecar
 
-A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/abbc2f6eeeb262151d12ed08aded9ada6e81d2b3/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/8ec3954597fffdb7a4f3a876a90b3e92d0e5e635/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
 on either REST or identified direct S3. On publication, persist the
 encoded bytes before committing their SHA-256 with the winning run and
 alias, principal, route, generation and policy in the trusted run store.
@@ -287,7 +287,7 @@ to a cache owner. Only an enrollment that enforces immutable keys can
 omit the requirement. Never infer that policy from an absent map.
 
 Use the reader's
-[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/abbc2f6eeeb262151d12ed08aded9ada6e81d2b3/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
+[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/8ec3954597fffdb7a4f3a876a90b3e92d0e5e635/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
 The host authenticates the proof independently at publication, budgets
 its file map and keeps it across restarts. Never reconstruct it from a
 fresh HEAD or the cache. Bound acquisition and decoding before building
@@ -329,6 +329,11 @@ pointer, list, validated child manifests, the expected schema and a fresh
 grant. The reader reapplies predicates and loads deletes for each scan.
 A smaller manifest count reduces validation requests. Reusing decoded
 tasks can reduce metadata payload at the same request count.
+The [cold window comparison](qualification/native-sql/README.md#compare-cold-manifest-windows-on-garage)
+uses a separate opt-in host setting for whole child reads on an
+inventory miss. Configure the window before cloning the inventory so
+all its scans share one budget. Normal cold reads remain serial.
+
 The [Garage SQL drill](qualification/native-sql/README.md#garage-qualification)
 varies packing and reuse separately and records signed request counts
 and stream-open time. The upstream reader trial measures body bytes.

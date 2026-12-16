@@ -981,10 +981,10 @@ link:../../integrations/anvai-reader/README.md#sharing-reader-capacity-and-obser
 
 Make direct authority checks and metadata reuse available before planning
 the recorded read. At the
-https://github.com/anvai-labs/pgdatalake/blob/abbc2f6eeeb262151d12ed08aded9ada6e81d2b3/src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs#L456-L544[current pin],
+https://github.com/anvai-labs/pgdatalake/blob/8ec3954597fffdb7a4f3a876a90b3e92d0e5e635/src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs#L456-L544[current pin],
 `plan_recorded` precedes `set_recorded_cache`. Enlarging the Parquet
 cache cannot remove those planning calls. The separate
-https://github.com/anvai-labs/pgdatalake/blob/abbc2f6eeeb262151d12ed08aded9ada6e81d2b3/specs/lakehouse/modules/23a-published-inventory.md[inventory owner]
+https://github.com/anvai-labs/pgdatalake/blob/8ec3954597fffdb7a4f3a876a90b3e92d0e5e635/specs/lakehouse/modules/23a-published-inventory.md[inventory owner]
 retains unpruned tasks. Every new assignment still checks the current
 grant, resolves the pointer, verifies the list witness and validates each
 child. A cache hit reduces decoding work. Reducing the number of child
@@ -1000,6 +1000,14 @@ It must never retain a parallel path index or pass a cached authorization
 decision to a later scan. On an inventory hit the reader still checks the
 list digest and reopens each child under the new handle. If the paths
 cannot fit the inventory budget, the normal uncached scan remains valid.
+
+For cold inventory misses the qualification host can opt into a
+reader-owned window. Bound concurrent children and declared payload
+across clones of the same inventory. Preserve manifest order, the
+serial path for oversized children and independent warm validation.
+Do not introduce a second SQL-side queue. Compare stream-open time
+and statement time at fixed request counts and scan coverage before
+considering automatic selection.
 
 Take the qualification reader revision from the adapter's explicit Cargo
 dependency. Verify both locked builds against it and keep the reviewed
@@ -1032,7 +1040,7 @@ link:../../integrations/anvai-reader/README.md#binding-an-s3-publication-to-the-
 
 link:../../integrations/anvai-reader/qualification/native-sql/README.md#garage-qualification[Compare both effects]
 on the same files and keep the range budget independent. The
-https://github.com/anvai-labs/pgdatalake/blob/abbc2f6eeeb262151d12ed08aded9ada6e81d2b3/src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs[reader owner]
+https://github.com/anvai-labs/pgdatalake/blob/8ec3954597fffdb7a4f3a876a90b3e92d0e5e635/src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs[reader owner]
 can promote a disk hit while retaining cold coverage.
 link:adr/ADR-085-persistent-pax-warm-tier.adoc[PAX's persistent tier]
 has its own integrity and restart contract. Measure both before sharing

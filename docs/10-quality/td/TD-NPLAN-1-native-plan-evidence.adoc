@@ -311,6 +311,11 @@ both source openings separately. Matching aggregate output alone cannot
 establish pruning. Require unchanged file selection, row-group counts and
 Parquet traffic across widths. A denied bind must perform no origin GET.
 
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#compare-cold-manifest-windows-on-garage[cold window qualification]
+pairs both settings on every layout. Treat the per-open setting as
+configuration evidence only. Require observed overlap, memory pressure
+and tail latency under competing readers before changing the default.
+
 * Compare manifest rewrite amplification, cold admission memory and
   cache pressure before selecting a width. Keep validation and live
   grants independent for every opening.

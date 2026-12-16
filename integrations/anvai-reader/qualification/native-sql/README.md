@@ -463,7 +463,7 @@ publication. They are separate from the inventory, range and Arrow budgets.
 Larger deployments must budget their own publications and concurrency.
 
 Start from the shell used above after preparing both DS scales. Use the
-[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/abbc2f6eeeb262151d12ed08aded9ada6e81d2b3/scripts/perf/published_inventory)
+[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/8ec3954597fffdb7a4f3a876a90b3e92d0e5e635/scripts/perf/published_inventory)
 at the locked revision. It requires Docker and a bridge outside
 `192.168.1.0/24`. Use a private directory and keep the credentials, raw
 host logs and server inputs local. Run inside a subshell so the disposable
@@ -534,10 +534,45 @@ the client measures end-to-end time, and only the separate reader trial
 measures transferred payload bytes. Do not convert the timings into cloud
 latency or billing claims.
 
+### Compare cold manifest windows on Garage
+
+After publishing each scale in the loop above, run this command with a
+fresh output directory while the same Garage instance is available.
+
+```sh
+"$py" "$qualification/garage_pg.py" "$run/tpcds" "$trial" \
+    "$binary" "$STOCK19" "$trial/windows-$sf" "$sf" \
+    --scan-coverage --compare-cold-window
+```
+
+Use every published layout, with 13, 4 and 1 manifests at SF1 and
+123, 31, 8, 2 and 1 at SF10. The host always enables both caches.
+For each layout run four fresh processes in serial, window, window,
+serial order. Only the reader's cold manifest setting changes. A shared
+window permits up to four whole child reads and 1 MiB of declared
+payload per inventory owner. The reader falls back to serial demand
+when fewer than two fit. Warm validation has its own limit of four.
+The optional meter field `cold_manifest_window` records the configured
+limits. It cannot tell how many requests overlapped.
+
+Require all five answers, six scan meters and one denied bind per host.
+Check the journal and compare each repetition with the first for the
+same snapshot, CSV digests, native receipts, scan coverage and metadata
+and data request counts. The validator mismatch control runs once per
+scale. Smoke mode cannot establish this comparison.
+
+Only a complete pass writes `cold-windows.json`. Compare `cold_open_us`
+for the first stream separately from `cold_seconds` for the first SQL
+statement. The `gets` total covers the five successful statements.
+Cold refers to a fresh reader process. Garage and OS caches can remain
+warm. Two observations per setting are a regression check. A default
+policy still needs repeated measurements under contention.
+
 ### Match each Garage meter to its SQL attempt
 
-Append `--scan-coverage` to the `garage_pg.py` invocation above for a
-separate, serial experiment. Keep all raw files private. The caller
+For a separate serial experiment, append `--scan-coverage` to the
+original `measure-$sf` command in the [Garage qualification loop](#garage-qualification).
+Keep all raw files private. The caller
 supplies the same two isolated Python environments. This mode enables
 the local journal and reader budget described under
 [physical scan coverage](#verify-physical-scan-coverage). Journal writes

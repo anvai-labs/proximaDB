@@ -4,8 +4,8 @@ from collections import Counter
 from hashlib import sha256
 
 from active_origin import RangeGate, origin
-from evidence import csv_rows, route, same_json, sha
-from garage_pg import GarageServer, denied, freeze_fixture, independent, validate_meters
+from evidence import csv_rows, route, sha
+from garage_pg import GarageServer, check_layouts, denied, freeze_fixture, independent, validate_meters
 from garage_publish import read_input
 from garage_proof import check_runs, check_serial
 from report import check_sql, require
@@ -20,15 +20,6 @@ class RecordingGate(RangeGate):
         with self.lock:
             self.requests.append((path, start, stop))
         return False
-
-
-def check_layouts(scale, files, layouts):
-    widths = {1: (1, 4, 13), 10: (1, 4, 16, 64, 123)}[scale]
-    expected = [(i, w, (files+w-1)//w) for i, w in enumerate(widths, 1)]
-    require(files == widths[-1] and same_json(expected, [
-        (layout["pin"], layout["width"], layout["manifests"]) for layout in layouts
-    ]) and len({layout["list_sha256"] for layout in layouts}) == len(widths),
-            "incomplete or changed publication matrix")
 
 
 def metadata_lengths(folder, fixture, layout):

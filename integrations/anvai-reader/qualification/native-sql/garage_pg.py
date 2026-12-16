@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from controls import toggle
 from derive_fee import snapshot_reader
-from evidence import csv_rows, route, sha
+from evidence import csv_rows, route, same_json, sha
 from garage_proof import check_arm, match_scans
 from garage_publish import MAX_DATA_FILES, distinct_keys, read_input
 from pg_schema import connection
@@ -85,6 +85,15 @@ def publication(raw):
     return fixture
 
 
+def check_layouts(scale, files, layouts):
+    widths = {1: (1, 4, 13), 10: (1, 4, 16, 64, 123)}[scale]
+    expected = [(i, w, (files+w-1)//w) for i, w in enumerate(widths, 1)]
+    require(files == widths[-1] and same_json(expected, [
+        (layout["pin"], layout["width"], layout["manifests"]) for layout in layouts
+    ]) and len({layout["list_sha256"] for layout in layouts}) == len(widths),
+            "incomplete or changed publication matrix")
+
+
 def freeze_fixture(path, out):
     raw = read_input(path)
     fixture = publication(raw)
@@ -120,7 +129,10 @@ class GarageServer(Server):
         *,
         coalesce=False,
         wait_group=False,
+        cold_window=False,
     ):
+        require(not cold_window or (inventory and ranges and scan_coverage and not paired),
+                "cold window requires a single subject, both caches and scan evidence")
         require(not wait_group or (paired and scan_coverage and coalesce),
                 "waiter trial requires paired grants, scan coverage and shared ranges")
         self.wait_group = wait_group
@@ -148,6 +160,7 @@ class GarageServer(Server):
                 "pin": layout["pin"],
                 "inventory": inventory,
                 "ranges": ranges,
+                **({"cold_window": True} if cold_window else {}),
                 **({"coalesce": True} if coalesce else {}),
             },
         )
@@ -314,12 +327,35 @@ def mismatch(root, folder, binary, stock, scale, out, fixture, layout):
     )
 
 
-def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False):
+def trial_settings(compare_cold_window, smoke, scan_coverage):
+    """Inventory, ranges and whole-manifest overlap for each fresh host."""
+    if compare_cold_window:
+        require(scan_coverage and not smoke, "window comparison needs complete scan evidence")
+        return [(True, True, enabled) for enabled in (False, True, True, False)]
+    return [(True, True, False), (False, True, False), (True, False, False), (False, False, False)]
+
+
+def comparable(results):
+    """Ignore elapsed time, attempt IDs and interleaving of sibling meters."""
+    return [
+        [r["key"], r["pin"], r["fixture_sha256"], r["list_sha256"], r["csv"],
+         r["metadata_requests"], r["data_requests"], r["native"]["receipt"],
+         r["native"]["scan_coverage"]]
+        for r in results
+    ]
+
+
+def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False,
+        compare_cold_window=False):
+    trials = trial_settings(compare_cold_window, smoke, scan_coverage)
     folder = folder.resolve()
     fresh(out)
     f, digest = freeze_fixture(folder / f"layout-{scale}a" / "fixture.json", out)
     cases = list(independent(root, f, scale))
     layouts = [f["layouts"][0], f["layouts"][-1]]
+    if compare_cold_window:
+        layouts = f["layouts"]
+        check_layouts(scale, f["files"], layouts)
     program = sha(binary)
     write_json(
         out / "identity.json",
@@ -328,6 +364,7 @@ def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False):
             "tickets": f["digest"],
             "scale": scale,
             "smoke": smoke,
+            **({"compare_cold_window": True} if compare_cold_window else {}),
             "scan_coverage": scan_coverage,
             "fixture_sha256": digest,
             "table_uuid": f["table_uuid"],
@@ -338,21 +375,20 @@ def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False):
         },
     )
     mismatch(root, folder, binary, stock, scale, out, f, layouts[-1])
+    observations = []
     for layout in layouts:
         need = layout["manifests"] + 2
-        for reuse, ranges in [
-            (True, True),
-            (False, True),
-            (True, False),
-            (False, False),
-        ]:
+        reference = None
+        for index, (reuse, ranges, cold_window) in enumerate(trials):
             label = f"pin-{layout['pin']}-inventory-{int(reuse)}-ranges-{int(ranges)}"
+            if compare_cold_window:
+                label += f"-trial-{index}-window-{int(cold_window)}"
             arm = out / label
             fresh(arm)
             require(sha(binary) == program, "qualification binary changed")
             host = GarageServer(
                 root, arm, binary, scale, stock, folder, digest, layout, reuse, ranges,
-                scan_coverage=scan_coverage,
+                scan_coverage=scan_coverage, cold_window=cold_window,
             )
             results = []
             with host.running() as child, host.meters.open() as log:
@@ -394,7 +430,7 @@ def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False):
                     first += scans
                     gets = sum(m["whole"] + m["ranges"] for m in meters)
                     if scan_coverage:
-                        match_scans(ev, meters, key, scale)
+                        match_scans(ev, meters, key, scale, cold_window=cold_window)
                     results.append(
                         {
                             "arm": label,
@@ -419,10 +455,24 @@ def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False):
             )
             if scan_coverage:
                 check_arm(host, results)
+            if compare_cold_window:
+                workload = comparable(results)
+                if reference is None:
+                    reference = workload
+                require(same_json(reference, workload), "window comparison changed work or answers")
+                observations.append(dict(
+                    arm=label, pin=layout["pin"], manifests=layout["manifests"],
+                    window=cold_window, cold_open_us=results[0]["meters"][0]["open_us"],
+                    cold_seconds=results[0]["seconds"], gets=sum(r["requests"] for r in results),
+                ))
             for result in results:
                 append(out / "summary.jsonl", result)
             if smoke:
                 return
+    if compare_cold_window:
+        write_json(out / "cold-windows.json", dict(
+            scale=scale, program=program, fixture_sha256=digest, observations=observations,
+        ))
 
 
 if __name__ == "__main__":
@@ -432,4 +482,5 @@ if __name__ == "__main__":
     parser.add_argument("scale", type=int, choices=(1, 10))
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--scan-coverage", action="store_true")
+    parser.add_argument("--compare-cold-window", action="store_true")
     run(**vars(parser.parse_args()))

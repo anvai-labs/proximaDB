@@ -33,6 +33,9 @@ use std::{
 
 // Limits for the two fixed Garage publications. Keep them independent
 // of the counts, paths and tags recovered from an input file.
+// Limits are fixed by the qualification host, never by a SQL client.
+const COLD_SLOTS: usize = 4;
+const COLD_BYTES: u64 = 1 << 20;
 const MAX_ENCODED_BYTES: usize = 64 << 10;
 const REQUIRED: S3DataValidatorLimits = S3DataValidatorLimits {
     max_files: 256,
@@ -90,10 +93,16 @@ struct Spec {
     ranges: bool,
     #[serde(default)]
     coalesce: bool,
+    #[serde(default)]
+    cold_window: bool,
 }
 
 impl Spec {
     fn check_policy(&self, paired: bool, coverage: bool) -> Result<()> {
+        ensure!(
+            !self.cold_window || (self.inventory && self.ranges && !paired && coverage),
+            "cold window comparison requires one subject, both caches and coverage"
+        );
         ensure!(
             !self.coalesce || (self.inventory && self.ranges && paired && coverage),
             "shared misses require paired grants, coverage and both caches"
@@ -138,6 +147,7 @@ struct Input {
     meters: Arc<Mutex<File>>,
     capture: Option<Arc<super::scan_proof::Capture>>,
     inventory: Option<InventoryCache>,
+    cold_window: bool,
     ranges: Option<ReaderCache>,
     observe_waits: bool,
 }
@@ -226,10 +236,20 @@ pub(super) fn load(
         meters: Arc::new(Mutex::new(File::create_new(
             report.with_file_name("meters.jsonl"),
         )?)),
+        cold_window: spec.cold_window,
         inventory: spec.inventory.then(|| {
-            InventoryCache::new_with_probe(32 << 20, probe).with_validation_concurrency(
-                std::num::NonZeroUsize::new(4).expect("positive concurrency"),
-            )
+            let cache = InventoryCache::new_with_probe(32 << 20, probe)
+                .with_validation_concurrency(
+                    std::num::NonZeroUsize::new(4).expect("positive concurrency"),
+                );
+            if spec.cold_window {
+                cache.with_cold_manifest_window(
+                    std::num::NonZeroUsize::new(COLD_SLOTS).expect("positive window"),
+                    COLD_BYTES,
+                )
+            } else {
+                cache
+            }
         }),
         observe_waits: spec.coalesce,
         ranges: spec.ranges.then(|| {
@@ -340,6 +360,7 @@ impl BoundInput for Input {
         let capture = self.capture.clone();
         let attempt = scope.map(|s| s.attempt_id);
         let inventory = self.inventory.clone();
+        let cold_window = self.cold_window;
         // Only the cache pool is shared between openings. Mint the meter
         // here, after the live grant check, and give this view to the scan.
         let observed = self
@@ -418,6 +439,10 @@ impl BoundInput for Input {
                 "open_ranges":before.range_get.http_2xx,
                 "ranges":ranges,"bad":bad,"range_4xx":stats.range_get.http_4xx,
                 "hit":retained.hits,"fill":retained.fills,"ok":result.is_ok()});
+            if cold_window {
+                // Configuration evidence only. This is not an observed concurrency count.
+                row["cold_manifest_window"] = json!({"slots": COLD_SLOTS, "bytes": COLD_BYTES});
+            }
             // Keep the pinned reader diagnostic private. Never classify
             // arbitrary SQL text or change the public PGWire error here.
             if let Some(sample) = capture.as_ref().and_then(|probe| {
@@ -478,6 +503,27 @@ impl BoundInput for Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_window_only_accepts_explicit_serial_comparisons() {
+        let mut input = json!({"fixture":"f","fixture_sha256":"h","client":"c","pin":1,
+                               "inventory":true,"ranges":true});
+        let original: Spec = serde_json::from_value(input.clone()).unwrap();
+        assert!(!original.cold_window);
+        assert!(original.check_policy(false, false).is_ok());
+        input["cold_window"] = json!(1);
+        assert!(serde_json::from_value::<Spec>(input.clone()).is_err());
+        input["cold_window"] = json!(true);
+        let mut spec: Spec = serde_json::from_value(input).unwrap();
+        assert!(spec.check_policy(false, true).is_ok());
+        assert!(spec.check_policy(false, false).is_err());
+        assert!(spec.check_policy(true, true).is_err());
+        spec.inventory = false;
+        assert!(spec.check_policy(false, true).is_err());
+        spec.inventory = true;
+        spec.ranges = false;
+        assert!(spec.check_policy(false, true).is_err());
+    }
 
     #[test]
     fn sharing_requires_explicit_observable_paired_reads() {
