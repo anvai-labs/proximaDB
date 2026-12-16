@@ -4,10 +4,11 @@
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use proximadb::observability::io_trace::instrument_with_stable_tenant;
 use proximadb::services::record_spill::SPILL_MAX_RESIDENT_ENV;
 use proximadb::services::spill_placement::{
-    PLACEMENT_MARKER, SPILL_ADOPT_ENV, SPILL_URL_ENV, SpillPlacementRefused, SpillTarget,
-    canonical_spill_url, resolve_spill_target,
+    PLACEMENT_MARKER, SpillPlacementRefused, SpillPlacementSettings, SpillTarget,
+    canonical_spill_url, resolve_spill_target_with_settings,
 };
 use proximadb::services::{DirectWalTableRecordStore, MemoryTableWalAppender, TableRecordStore};
 use proximadb::storage::engines::sst::core::set_warm_tier_caches;
@@ -42,19 +43,24 @@ async fn warm_manifest_round_trips_on_object_store() -> Result<()> {
     };
     let factory = Arc::new(FilesystemFactory::create_default().await?);
     let cache = Arc::new(SurvivorRangeCache::new(1024 * 1024));
-    cache
-        .get_or_fetch(CacheKind::QuantizedCodes, "seg1.pax", 128, 4096, || async {
+    instrument_with_stable_tenant(
+        Some("tenant-a".to_owned()),
+        Some(7),
+        "azure.warm_manifest_contract",
+        cache.get_or_fetch(CacheKind::QuantizedCodes, "seg1.pax", 128, 4096, || async {
             Ok(vec![0; 4096])
-        })
-        .await?;
+        }),
+    )
+    .await?;
     let scopes = cache.warm_set(1);
     let [(scope, _)] = scopes.as_slice() else {
         return Err(anyhow!("expected exactly one warm manifest scope"));
     };
+    assert_eq!(scope, "7", "warm manifest must be tenant-scoped");
     set_warm_tier_caches(Arc::new(SegmentInvariantsCache::new(1024 * 1024)), cache);
     assert_eq!(emit_warm_manifests(&factory, &base).await, 1);
 
-    let tenant = DrPathBuilder::build_tenant_system(None, scope)
+    let tenant = DrPathBuilder::build_tenant_system(None, "7")
         .map_err(|error| anyhow!("warm manifest scope: {error}"))?;
     let url = format!(
         "{}/{}warm_cache.json",
@@ -88,8 +94,11 @@ async fn a_missing_object_is_not_found_on_object_store() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires an object-store emulator (PROXIMADB_OBJECT_STORE_URL)"]
 async fn spill_segments_round_trip_on_object_store() -> Result<()> {
-    // The contract runner uses a fresh process for each test.
-    unsafe { std::env::set_var(SPILL_MAX_RESIDENT_ENV, "4") };
+    assert_eq!(
+        std::env::var(SPILL_MAX_RESIDENT_ENV).as_deref(),
+        Ok("4"),
+        "the Azure runner must configure a four-row spill threshold"
+    );
     let url = emulator_prefix("spill-round-trip")?;
     let factory = FilesystemFactory::create_default().await?;
     let filesystem = factory.get_filesystem(&url)?;
@@ -160,21 +169,27 @@ async fn spill_segments_round_trip_on_object_store() -> Result<()> {
 #[ignore = "requires an object-store emulator (PROXIMADB_OBJECT_STORE_URL)"]
 async fn placement_is_claimed_and_fenced_on_object_store() -> Result<()> {
     let url = canonical_spill_url(&emulator_prefix("spill-placement")?)?;
-    // The contract runner uses a fresh process for each test.
-    unsafe {
-        std::env::set_var(SPILL_MAX_RESIDENT_ENV, "4");
-        std::env::set_var(SPILL_URL_ENV, &url);
-        std::env::remove_var(SPILL_ADOPT_ENV);
-    }
+    let settings = SpillPlacementSettings {
+        url: Some(&url),
+        spill_on: true,
+        adopt: false,
+    };
     let factory = FilesystemFactory::create_default().await?;
     let data = tempfile::tempdir()?;
     let dir = data.path().join("pgwire");
-    let target = resolve_spill_target(&dir, &factory, false).await?;
+    let target = resolve_spill_target_with_settings(&dir, &factory, false, settings).await?;
     assert!(!target.has_state().await?, "the owner marker is not state");
-    resolve_spill_target(&dir, &factory, true).await?;
+    resolve_spill_target_with_settings(&dir, &factory, true, settings).await?;
     let marker: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join(PLACEMENT_MARKER))?)?;
     assert_eq!(marker["epoch"], 2);
+    assert_eq!(marker["placement"], url);
+    assert!(
+        marker["instance"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert!(marker["pending"].is_null());
     let SpillTarget::Object { filesystem, .. } = &target else {
         return Err(anyhow!("expected an object spill target"));
     };
@@ -192,7 +207,7 @@ async fn placement_is_claimed_and_fenced_on_object_store() -> Result<()> {
 
     let other = tempfile::tempdir()?;
     let other_dir = other.path().join("pgwire");
-    let error = resolve_spill_target(&other_dir, &factory, false)
+    let error = resolve_spill_target_with_settings(&other_dir, &factory, false, settings)
         .await
         .err()
         .ok_or_else(|| anyhow!("another data directory must be refused"))?;
@@ -201,8 +216,12 @@ async fn placement_is_claimed_and_fenced_on_object_store() -> Result<()> {
         format!("{error:#}").contains("belongs to another data directory"),
         "{error:#}"
     );
-    unsafe { std::env::set_var(SPILL_URL_ENV, format!("{url}/t")) };
-    let error = resolve_spill_target(&other_dir, &factory, false)
+    let nested = format!("{url}/t");
+    let nested_settings = SpillPlacementSettings {
+        url: Some(&nested),
+        ..settings
+    };
+    let error = resolve_spill_target_with_settings(&other_dir, &factory, false, nested_settings)
         .await
         .err()
         .ok_or_else(|| anyhow!("a nested object prefix must be refused"))?;

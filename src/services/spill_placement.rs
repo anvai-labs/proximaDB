@@ -694,7 +694,7 @@ pub async fn resolve_spill_target(
     wal_truncated: bool,
 ) -> Result<SpillTarget> {
     let url = configured_spill_url()?;
-    let settings = Settings {
+    let settings = SpillPlacementSettings {
         url: url.as_deref(),
         spill_on: crate::services::record_spill::configured_flush_threshold().is_some(),
         adopt: std::env::var(SPILL_ADOPT_ENV).is_ok_and(|v| {
@@ -707,23 +707,42 @@ pub async fn resolve_spill_target(
     resolve_spill_target_for(dir, factory, wal_truncated, settings).await
 }
 
-/// What boot asked for.
+/// Server spill placement settings, supplied independently of process environment.
 #[derive(Clone, Copy, Default)]
-struct Settings<'a> {
-    /// Canonical [`SPILL_URL_ENV`]; `None` is local.
-    url: Option<&'a str>,
-    /// Whether the spill is on.
-    spill_on: bool,
-    /// [`SPILL_ADOPT_ENV`]: a placement change may adopt the segments already
-    /// at the new placement (the operator moved them there).
-    adopt: bool,
+pub struct SpillPlacementSettings<'a> {
+    /// The object-store URL. `None` selects the local data directory.
+    pub url: Option<&'a str>,
+    /// Whether spilling is enabled.
+    pub spill_on: bool,
+    /// A placement change can adopt segments already at the new placement.
+    pub adopt: bool,
+}
+
+/// Resolve and record placement using explicit server settings.
+pub async fn resolve_spill_target_with_settings(
+    dir: &Path,
+    factory: &FilesystemFactory,
+    wal_truncated: bool,
+    settings: SpillPlacementSettings<'_>,
+) -> Result<SpillTarget> {
+    let url = settings.url.map(canonical_spill_url).transpose()?;
+    resolve_spill_target_for(
+        dir,
+        factory,
+        wal_truncated,
+        SpillPlacementSettings {
+            url: url.as_deref(),
+            ..settings
+        },
+    )
+    .await
 }
 
 async fn resolve_spill_target_for(
     dir: &Path,
     factory: &FilesystemFactory,
     wal_truncated: bool,
-    settings: Settings<'_>,
+    settings: SpillPlacementSettings<'_>,
 ) -> Result<SpillTarget> {
     let local_root = dir.join("record-spill");
     let recorded = read_placement(dir)?;
@@ -1121,7 +1140,7 @@ mod tests {
         wal_truncated: bool,
         url: Option<&str>,
     ) -> Result<SpillTarget> {
-        let settings = Settings {
+        let settings = SpillPlacementSettings {
             url,
             spill_on: true,
             adopt: false,
@@ -1275,7 +1294,7 @@ mod tests {
         let (_data, bucket, dir, url, factory) = fixture().await;
         resolve(&dir, &factory, false, None).await.expect("local");
         segment(&dir.join("record-spill"), "spill-0.parquet");
-        let adopting = Settings {
+        let adopting = SpillPlacementSettings {
             url: Some(&url),
             spill_on: true,
             adopt: true,
@@ -1333,7 +1352,7 @@ mod tests {
             .await
             .expect("to an empty prefix, WAL intact");
         segment(&bucket.path().join("other"), "spill-5.parquet");
-        let back = Settings {
+        let back = SpillPlacementSettings {
             url: Some(&url),
             spill_on: true,
             adopt: true,
@@ -1511,7 +1530,7 @@ mod tests {
     #[tokio::test]
     async fn with_the_spill_off_nothing_is_claimed_or_recorded() {
         let (_data, bucket, dir, url, factory) = fixture().await;
-        let off = |url| Settings {
+        let off = |url| SpillPlacementSettings {
             url,
             spill_on: false,
             adopt: false,

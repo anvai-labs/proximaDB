@@ -211,7 +211,8 @@ restart_test() {
       ;;
     library)
       echo "==> TD-CACHE-7 and spill: object-store contracts over Azurite (adls://)"
-      cargo nextest run "${run_args[@]}" --binaries-metadata "$RESTART_STATE/library.json" \
+      PROXIMADB_RELATIONAL_SPILL_MAX_RESIDENT=4 \
+        cargo nextest run "${run_args[@]}" --binaries-metadata "$RESTART_STATE/library.json" \
         -E 'test(=warm_manifest_round_trips_on_object_store)
           | test(=a_missing_object_is_not_found_on_object_store)
           | test(=spill_segments_round_trip_on_object_store)
@@ -229,7 +230,7 @@ restart_cleanup() {
 }
 
 if [ "$SCOPE" = "restart" ]; then
-  # The server integration test and root lib-test are separate codegen targets.
+  # The two integration targets compile the server and Azure library fixtures.
   # Serialize by default for the hosted runner's memory budget.
   export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
   case "$RESTART_PHASE" in
@@ -456,6 +457,7 @@ if [ "$SCOPE" = "qa" ]; then
   # Keep the four contract cases on the same Azure endpoint and feature set
   # as the PR tier. A focused integration target links the production library.
   echo "==> QA tier: TD-CACHE-7/spill object-store library contracts (azure)"
+  PROXIMADB_RELATIONAL_SPILL_MAX_RESIDENT=4 \
   PROXIMADB_OBJECT_STORE_URL="adls://$CONTAINER_BUCKET/qa-restart-azure" \
     CARGO_BUILD_JOBS=1 cargo nextest run -p proximadb --features azure \
     --test object_store_library_contracts \

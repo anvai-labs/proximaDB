@@ -512,9 +512,6 @@ mod tests {
         }
     }
 
-    /// TD-CACHE-7: full warm-manifest ROUND-TRIP through the FilesystemFactory
-    /// against a real object-store backend — the boundary that kept regressing
-    /// with ZERO coverage. Emit → write (create_dirs) → read → deserialize.
     /// TD-CACHE-1 S4: notice parsers — Azure fires only on lifecycle-ending
     /// event types; GCP on the TRUE flag; malformed input never fires.
     #[test]
