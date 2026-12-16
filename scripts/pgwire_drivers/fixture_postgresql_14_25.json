@@ -433,6 +433,27 @@
    ]
   },
   {
+   "name": "cast_bpchar",
+   "sql": "SELECT $1::bpchar",
+   "oids": [
+    1042
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "bpchar"
+    ]
+   ],
+   "column_oids": [
+    [
+     1042
+    ]
+   ]
+  },
+  {
    "name": "cast_timestamp",
    "sql": "SELECT $1::timestamp",
    "oids": [
@@ -2442,6 +2463,27 @@
   {
    "name": "offset_param",
    "sql": "SELECT 1 OFFSET $1",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "limit_offset_same_param",
+   "sql": "SELECT 1 LIMIT $1 OFFSET $1",
    "oids": [
     20
    ],
@@ -6587,19 +6629,19 @@
     "n",
     "2",
     "n",
-    "E",
+    "C",
     "Z"
    ],
    "extended_describe": [
     "n",
     "n"
    ],
-   "extended_error": "42P01: table \"nd_ext\" does not exist",
+   "extended_error": null,
    "simple_tags": [
-    "E",
+    "C",
     "Z"
    ],
-   "simple_error": "42P01: table \"nd_simple\" does not exist"
+   "simple_error": null
   },
   {
    "name": "insert_literal",

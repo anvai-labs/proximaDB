@@ -1689,6 +1689,36 @@ fn data_type_oid(data_type: &DataType) -> Option<i32> {
         DataType::Interval { .. } => oid::INTERVAL,
         DataType::JSON => oid::JSON,
         DataType::JSONB => oid::JSONB,
+        // A name the parser keeps as a custom type (`bpchar`, PostgreSQL's
+        // internal name for `char`): the type it names in PostgreSQL.
+        DataType::Custom(name, _) => {
+            return last_part(name).and_then(|name| named_type(&name));
+        }
+        _ => return None,
+    })
+}
+
+/// The PostgreSQL type a type name the parser does not classify names.
+fn named_type(name: &str) -> Option<i32> {
+    Some(match name {
+        "bpchar" | "char" | "character" => oid::BPCHAR,
+        "varchar" | "character varying" | "char varying" => oid::VARCHAR,
+        "int2" | "smallint" => oid::INT2,
+        "int4" | "int" | "integer" => oid::INT4,
+        "int8" | "bigint" => oid::INT8,
+        "bool" | "boolean" => oid::BOOL,
+        "text" => oid::TEXT,
+        "float4" | "real" => oid::FLOAT4,
+        "float8" | "double precision" => oid::FLOAT8,
+        "numeric" | "decimal" | "dec" => oid::NUMERIC,
+        "timestamptz" => oid::TIMESTAMPTZ,
+        "timetz" => oid::TIMETZ,
+        "date" => oid::DATE,
+        "uuid" => oid::UUID,
+        "bytea" => oid::BYTEA,
+        "json" => oid::JSON,
+        "jsonb" => oid::JSONB,
+        "interval" => oid::INTERVAL,
         _ => return None,
     })
 }
@@ -1957,7 +1987,7 @@ mod tests {
             ("SELECT 1 LIMIT $1", &[20]),
             ("SELECT 1 OFFSET $1", &[20]),
             ("SELECT 1 LIMIT $1::int", &[23]),
-            ("SELECT 1 LIMIT $1 OFFSET $1", &[20, 20]),
+            ("SELECT 1 LIMIT $1 OFFSET $1", &[20]),
             ("VALUES ($1)", &[25]),
             ("VALUES (1), ($1)", &[23]),
             ("VALUES ('a'), ($1)", &[25]),
@@ -2028,7 +2058,7 @@ mod tests {
                 vec![23, 20],
             ),
             ("SELECT id FROM {T} WHERE id = $1 LIMIT $2", vec![23, 20]),
-            ("SELECT id FROM {T} WHERE id = $1 LIMIT $1 OFFSET $1", vec![23, 23]),
+            ("SELECT id FROM {T} WHERE id = $1 LIMIT $1 OFFSET $1", vec![23]),
             ("SELECT id FROM {T} WHERE big = $1 + 1", vec![23]),
             ("SELECT id FROM {T} WHERE big = $1 + 1::bigint", vec![20]),
             ("SELECT id FROM {T} WHERE id = $1 AND $1::bigint = 1", vec![23]),
@@ -2104,13 +2134,14 @@ mod tests {
 
     #[test]
     fn a_table_the_catalog_does_not_know_types_nothing() {
+        // The column cannot be typed, so the comparison falls to its
+        // both-unknown rule (text); the engine reports the missing table.
         let columns = ColumnTypes::default();
         let plan = plan("SELECT id FROM nowhere WHERE id = $1").unwrap();
-        assert_eq!(
-            resolve(&plan, &[], &columns).unwrap_err().message(),
-            "could not determine data type of parameter $1"
-        );
+        assert_eq!(resolve(&plan, &[], &columns), Ok(vec![TEXT]));
         assert_eq!(plan.tables, ["nowhere"]);
+        let plan = plan("SELECT id FROM nowhere WHERE id = $1 + 1").unwrap();
+        assert_eq!(resolve(&plan, &[], &columns), Ok(vec![INT4]));
     }
 
     #[test]

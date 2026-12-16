@@ -428,6 +428,7 @@ fn postgresql_cases() -> Vec<(&'static str, Vec<i32>)> {
         ("SELECT $1::varchar", vec![VARCHAR]),
         ("SELECT $1::varchar(10)", vec![VARCHAR]),
         ("SELECT $1::char", vec![BPCHAR]),
+        ("SELECT $1::bpchar", vec![BPCHAR]),
         ("SELECT $1::timestamp", vec![TIMESTAMP]),
         ("SELECT $1::timestamptz", vec![TIMESTAMPTZ]),
         ("SELECT $1::date", vec![DATE]),
@@ -559,7 +560,7 @@ fn postgresql_cases() -> Vec<(&'static str, Vec<i32>)> {
         ("SELECT 1 LIMIT $1", vec![INT8]),
         ("SELECT 1 OFFSET $1", vec![INT8]),
         ("SELECT 1 LIMIT $1::int", vec![INT4]),
-        ("SELECT 1 LIMIT $1 OFFSET $1", vec![INT8, INT8]),
+        ("SELECT 1 LIMIT $1 OFFSET $1", vec![INT8]),
         // A column types the parameter it is compared with.
         ("SELECT id FROM probe_types WHERE id = $1", vec![INT4]),
         ("SELECT id FROM probe_types WHERE id = $1::int4", vec![INT4]),
@@ -615,7 +616,7 @@ fn postgresql_cases() -> Vec<(&'static str, Vec<i32>)> {
         ),
         (
             "SELECT id FROM probe_types WHERE id = $1 LIMIT $1 OFFSET $1",
-            vec![INT4, INT4],
+            vec![INT4],
         ),
         ("SELECT id FROM probe_types WHERE big = $1 + 1", vec![INT4]),
         (
