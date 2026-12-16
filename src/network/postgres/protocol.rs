@@ -2750,10 +2750,7 @@ impl PostgresProtocol {
             .await?;
         self.send_parameter_status("client_encoding", "UTF8")
             .await?;
-        let application_name = params
-            .get("application_name")
-            .cloned()
-            .unwrap_or_default();
+        let application_name = params.get("application_name").cloned().unwrap_or_default();
         self.send_parameter_status("application_name", &application_name)
             .await?;
         self.send_parameter_status("default_transaction_read_only", "off")
@@ -2763,7 +2760,8 @@ impl PostgresProtocol {
         self.send_parameter_status("session_authorization", &session_user)
             .await?;
         self.send_parameter_status("DateStyle", "ISO, MDY").await?;
-        self.send_parameter_status("IntervalStyle", "postgres").await?;
+        self.send_parameter_status("IntervalStyle", "postgres")
+            .await?;
         self.send_parameter_status("TimeZone", "UTC").await?;
         self.send_parameter_status("integer_datetimes", "on")
             .await?;
@@ -4003,7 +4001,8 @@ impl PostgresProtocol {
         // PostgreSQL reports a changed application_name to the client; the
         // server keeps it for the session and reports it the same way.
         if normalized_name == "application_name" {
-            self.send_parameter_status("application_name", &value).await?;
+            self.send_parameter_status("application_name", &value)
+                .await?;
         }
         self.send_command_complete("SET").await
     }
@@ -9004,7 +9003,8 @@ impl PostgresProtocol {
         declared: &[i32],
     ) -> std::result::Result<Vec<i32>, super::param_inference::InferenceError> {
         use super::param_inference::{ColumnTypes, plan, resolve};
-        let Some(highest) = crate::network::postgres::pgvector_params::highest_parameter_index(query)
+        let Some(highest) =
+            crate::network::postgres::pgvector_params::highest_parameter_index(query)
         else {
             return Ok(declared.to_vec());
         };
@@ -9027,7 +9027,8 @@ impl PostgresProtocol {
                             .map(|column| {
                                 (
                                     column.name.to_ascii_lowercase(),
-                                    super::relational_pipeline::pg_type_for(&column.data_type).oid(),
+                                    super::relational_pipeline::pg_type_for(&column.data_type)
+                                        .oid(),
                                 )
                             })
                             .collect::<Vec<_>>()
@@ -10659,7 +10660,10 @@ fn decode_binary_param(bytes: &[u8], ty: &PgType) -> std::result::Result<String,
         // SQL layer reads, is the hex-escaped `\x...`.
         PgType::Bytea => Ok(format!(
             "\\x{}",
-            bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
         )),
         // Microseconds since 2000-01-01: the text form the engine reads, with
         // the offset for timestamptz.
@@ -10667,9 +10671,11 @@ fn decode_binary_param(bytes: &[u8], ty: &PgType) -> std::result::Result<String,
             use chrono::Timelike;
 
             fixed(8)?;
-            let micros = i64::from_be_bytes(bytes.try_into().map_err(|_| {
-                "timestamp parameter expects 8 bytes".to_string()
-            })?);
+            let micros = i64::from_be_bytes(
+                bytes
+                    .try_into()
+                    .map_err(|_| "timestamp parameter expects 8 bytes".to_string())?,
+            );
             let base = chrono::NaiveDateTime::from_timestamp_opt(946_684_800, 0)
                 .ok_or_else(|| "timestamp parameter is out of range".to_string())?;
             let stamp = base

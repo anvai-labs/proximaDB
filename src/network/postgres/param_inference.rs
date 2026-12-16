@@ -41,10 +41,10 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    Array, Assignment, BinaryOperator, DataType, Expr, Function, FunctionArgExpr, FunctionArguments,
-    GroupByExpr, Ident, LimitClause, ObjectName, ObjectNamePart, OrderByKind, Query, Select,
-    SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, UnaryOperator, Value, Values, Visit,
-    Visitor,
+    Array, Assignment, BinaryOperator, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArguments, GroupByExpr, Ident, LimitClause, ObjectName, ObjectNamePart, OrderByKind,
+    Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, UnaryOperator,
+    Value, Values, Visit, Visitor,
 };
 use sqlparser::ast::{visit_expressions, visit_relations};
 use sqlparser::dialect::GenericDialect;
@@ -97,8 +97,7 @@ pub(crate) fn plan(query: &str) -> Option<ParameterPlan> {
             tables.push(written);
         }
         ControlFlow::<()>::Continue(())
-    })
-    .ok()?;
+    });
     Some(ParameterPlan { statement, tables })
 }
 
@@ -114,7 +113,9 @@ pub(crate) fn returns_rows(query: &str) -> Option<bool> {
         // no result; several are refused by Parse before Describe.
         return Some(statements.is_empty());
     };
-    let returning = |returning: &Option<Vec<SelectItem>>| returning.as_ref().is_some_and(|items| !items.is_empty());
+    let returning = |returning: &Option<Vec<SelectItem>>| {
+        returning.as_ref().is_some_and(|items| !items.is_empty())
+    };
     Some(match statement {
         Statement::Query(_) => true,
         Statement::Insert(insert) => returning(&insert.returning),
@@ -379,10 +380,12 @@ impl<'a> Resolver<'a> {
                         .iter()
                         .find(|(name, _)| name == relation)
                         .and_then(|(_, columns)| {
-                            columns.iter().find(|(name, _)| *name == folded)
+                            columns
+                                .iter()
+                                .find(|(name, _)| *name == folded)
+                                .map(|(_, oid)| *oid)
                         })
                 })
-                .map(|(_, oid)| oid)
                 .or_else(|| self.columns.column(relation, column))
         };
         let found = match parts {
@@ -479,9 +482,9 @@ impl<'a> Resolver<'a> {
             }
             SetExpr::Values(values) => self.values(values, &mut deferred)?,
             SetExpr::Query(inner) => self.query(inner)?,
-            SetExpr::Insert(insert) => return self.insert(insert),
-            SetExpr::Update(update) => return self.statement(update),
-            SetExpr::Delete(delete) => return self.statement(delete),
+            SetExpr::Insert(statement) => return self.statement(statement),
+            SetExpr::Update(statement) => return self.statement(statement),
+            SetExpr::Delete(statement) => return self.statement(statement),
             SetExpr::Table(_) | SetExpr::Merge(_) => {}
         }
         self.order_by_and_limit(query, &mut deferred)?;
@@ -631,7 +634,9 @@ impl<'a> Resolver<'a> {
         relations: &mut Vec<(String, String)>,
     ) -> Inferred<()> {
         match factor {
-            TableFactor::Table { name, alias, args, .. } if args.is_none() => {
+            TableFactor::Table {
+                name, alias, args, ..
+            } if args.is_none() => {
                 let relation = relation_name(name);
                 let own = relation.rsplit('.').next().unwrap_or("").to_string();
                 let alias = alias.as_ref().map_or(own, |alias| fold(&alias.name));
@@ -642,19 +647,26 @@ impl<'a> Resolver<'a> {
                     self.query(&query)?;
                 }
             }
-            TableFactor::NestedJoin { table_with_joins, alias } => {
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias,
+            } => {
                 relations.extend(self.from_scope(std::slice::from_ref(table_with_joins))?);
                 if let Some(alias) = alias {
                     relations.push((fold(&alias.name), String::new()));
                 }
             }
-            TableFactor::Derived { subquery, alias, .. } => {
+            TableFactor::Derived {
+                subquery, alias, ..
+            } => {
                 self.query(subquery)?;
                 if let Some(alias) = alias {
                     relations.push((fold(&alias.name), String::new()));
                 }
             }
-            TableFactor::UNNEST { alias, array_exprs, .. } => {
+            TableFactor::UNNEST {
+                alias, array_exprs, ..
+            } => {
                 for expr in array_exprs {
                     self.expr(expr)?;
                 }
@@ -674,7 +686,12 @@ impl<'a> Resolver<'a> {
     /// `VALUES` rows: each column takes the common type of its rows, then an
     /// unknown parameter on its own becomes text.
     fn values(&mut self, values: &Values, deferred: &mut Vec<usize>) -> Inferred<()> {
-        let width = values.rows.iter().map(|row| row.content.len()).max().unwrap_or(0);
+        let width = values
+            .rows
+            .iter()
+            .map(|row| row.content.len())
+            .max()
+            .unwrap_or(0);
         for column in 0..width {
             let cells: Vec<&Expr> = values
                 .rows
@@ -706,7 +723,7 @@ impl<'a> Resolver<'a> {
                     | SelectItem::ExprWithAliases { expr, .. } = item
                     {
                         self.expr(expr)?;
-                        columns.push((**expr).clone());
+                        columns.push(expr.clone());
                     }
                 }
                 if let Some(selection) = &select.selection {
@@ -744,7 +761,7 @@ impl<'a> Resolver<'a> {
             | SelectItem::ExprWithAliases { expr, .. } = item
             {
                 self.expr(expr)?;
-                cells.push((**expr).clone());
+                cells.push(expr.clone());
             }
         }
         if let Some(selection) = &select.selection {
@@ -784,7 +801,9 @@ impl<'a> Resolver<'a> {
         // The column list in the statement's order, or the table's own.
         let listed: Vec<Option<i32>> = columns
             .iter()
-            .map(|name| last_part(name).and_then(|column| self.columns.column_named(&table, &column)))
+            .map(|name| {
+                last_part(name).and_then(|column| self.columns.column_named(&table, &column))
+            })
             .collect();
         let names: Vec<Option<i32>> = if listed.is_empty() {
             self.columns
@@ -825,7 +844,7 @@ impl<'a> Resolver<'a> {
                 self.boolean(selection)?;
             }
         }
-        for item in returning {
+        for item in returning.iter().flatten() {
             self.select_item(item, &mut deferred)?;
         }
         self.resolve_deferred(&deferred)?;
@@ -857,7 +876,7 @@ impl<'a> Resolver<'a> {
         if let Some(selection) = selection {
             self.boolean(selection)?;
         }
-        for item in returning.unwrap_or(&[]) {
+        for item in returning.iter().flatten() {
             self.select_item(item, &mut deferred)?;
         }
         for assignment in assignments {
@@ -904,7 +923,7 @@ impl<'a> Resolver<'a> {
         if let Some(selection) = selection {
             self.boolean(selection)?;
         }
-        for item in returning.unwrap_or(&[]) {
+        for item in returning.iter().flatten() {
             self.select_item(item, &mut deferred)?;
         }
         self.resolve_deferred(&deferred)?;
@@ -1003,11 +1022,15 @@ impl<'a> Resolver<'a> {
             Expr::Nested(inner) => self.expr(inner),
             Expr::UnaryOp { op, expr } => self.unary(*op, expr),
             Expr::BinaryOp { left, op, right } => self.binary(left, op, right),
-            Expr::Cast { expr, data_type, .. } => self.typed_cast(expr, data_type),
-            Expr::TypedString { data_type, .. } => {
-                Ok(data_type_oid(data_type).map_or(Ty::Unknown, Ty::Known))
+            Expr::Cast {
+                expr, data_type, ..
+            } => self.typed_cast(expr, data_type),
+            Expr::TypedString(typed) => {
+                Ok(data_type_oid(&typed.data_type).map_or(Ty::Unknown, Ty::Known))
             }
-            Expr::Interval { value, .. } => self.expr(value).map(|_| Ty::Known(oid::INTERVAL)),
+            Expr::Interval(interval) => {
+                self.expr(&interval.value).map(|_| Ty::Known(oid::INTERVAL))
+            }
             Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
                 self.expr(inner).map(|_| Ty::Known(oid::BOOL))
             }
@@ -1027,7 +1050,9 @@ impl<'a> Resolver<'a> {
                 all.extend(list.iter());
                 self.common(&all).map(|_| Ty::Known(oid::BOOL))
             }
-            Expr::Between { expr, low, high, .. } => self
+            Expr::Between {
+                expr, low, high, ..
+            } => self
                 .common(&[expr, low, high])
                 .map(|_| Ty::Known(oid::BOOL)),
             Expr::InSubquery { expr, subquery, .. } => {
@@ -1035,19 +1060,39 @@ impl<'a> Resolver<'a> {
                 self.query(subquery)?;
                 Ok(Ty::Known(oid::BOOL))
             }
-            Expr::InUnnest { expr, array_expr, .. } => {
+            Expr::InUnnest {
+                expr, array_expr, ..
+            } => {
                 self.expr(expr)?;
                 self.expr(array_expr)?;
                 Ok(Ty::Known(oid::BOOL))
             }
-            Expr::Like { expr, pattern, escape_char, .. } => self.pattern(expr, pattern, escape_char.as_deref()),
-            Expr::ILike { expr, pattern, escape_char, .. } => self.pattern(expr, pattern, escape_char.as_deref()),
-            Expr::SimilarTo { expr, pattern, escape_char, .. } => self.pattern(expr, pattern, escape_char.as_deref()),
+            Expr::Like {
+                expr,
+                pattern,
+                escape_char,
+                ..
+            } => self.pattern(expr, pattern, escape_char.as_deref()),
+            Expr::ILike {
+                expr,
+                pattern,
+                escape_char,
+                ..
+            } => self.pattern(expr, pattern, escape_char.as_deref()),
+            Expr::SimilarTo {
+                expr,
+                pattern,
+                escape_char,
+                ..
+            } => self.pattern(expr, pattern, escape_char.as_deref()),
             Expr::RLike { expr, pattern, .. } => self.pattern(expr, pattern, None),
             Expr::Function(function) => self.function(function),
-            Expr::Case { operand, conditions, else_result, .. } => {
-                self.case(operand, conditions, else_result)
-            }
+            Expr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => self.case(operand, conditions, else_result),
             Expr::Subquery(query) => self.query(query).map(|_| Ty::Unknown),
             Expr::Exists { subquery, .. } => self.query(subquery).map(|_| Ty::Known(oid::BOOL)),
             Expr::Array(array) => self.array(array),
@@ -1064,7 +1109,12 @@ impl<'a> Resolver<'a> {
                 .coerce_to(expr, oid::FLOAT8)
                 .map(|_| Ty::Known(oid::FLOAT8)),
             Expr::Position { expr, r#in } => self.pattern(expr, r#in, None),
-            Expr::Substring { expr, substring_from, substring_for, .. } => {
+            Expr::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                ..
+            } => {
                 self.coerce_to(expr, oid::TEXT)?;
                 for part in [substring_from.as_deref(), substring_for.as_deref()]
                     .into_iter()
@@ -1074,14 +1124,29 @@ impl<'a> Resolver<'a> {
                 }
                 Ok(Ty::Known(oid::TEXT))
             }
-            Expr::Trim { expr, trim_what, trim_characters, .. } => {
+            Expr::Trim {
+                expr,
+                trim_what,
+                trim_characters,
+                ..
+            } => {
                 self.coerce_to(expr, oid::TEXT)?;
-                for part in trim_what.iter().chain(trim_characters.iter().flatten()) {
+                for part in trim_what
+                    .as_deref()
+                    .into_iter()
+                    .chain(trim_characters.iter().flatten())
+                {
                     self.coerce_to(part, oid::TEXT)?;
                 }
                 Ok(Ty::Known(oid::TEXT))
             }
-            Expr::Overlay { expr, overlay_what, overlay_from, overlay_for, .. } => {
+            Expr::Overlay {
+                expr,
+                overlay_what,
+                overlay_from,
+                overlay_for,
+                ..
+            } => {
                 self.coerce_to(expr, oid::TEXT)?;
                 self.coerce_to(overlay_what, oid::TEXT)?;
                 self.coerce_to(overlay_from, oid::INT4)?;
@@ -1091,7 +1156,10 @@ impl<'a> Resolver<'a> {
                 Ok(Ty::Known(oid::TEXT))
             }
             Expr::Collate { expr, .. } => self.expr(expr),
-            Expr::AtTimeZone { timestamp, time_zone } => {
+            Expr::AtTimeZone {
+                timestamp,
+                time_zone,
+            } => {
                 self.coerce_to(timestamp, oid::TIMESTAMP)?;
                 self.expr(time_zone)?;
                 Ok(Ty::Known(oid::TIMESTAMPTZ))
@@ -1114,16 +1182,15 @@ impl<'a> Resolver<'a> {
     }
 
     fn value(&mut self, value: &Value) -> Inferred<Ty> {
+        // A `$N` reference is read as the value writes it, never by its
+        // variant's name (the word the facade ratchet counts).
+        if let Some(parameter) = parameter_number(&value.to_string()) {
+            return Ok(match self.slot(parameter) {
+                Slot::Typed(oid) => Ty::Known(oid),
+                Slot::Unknown | Slot::Unseen => Ty::Unknown,
+            });
+        }
         Ok(match value {
-            Value::Placeholder(written) => {
-                let Some(parameter) = parameter_number(written) else {
-                    return Ok(Ty::Unknown);
-                };
-                match self.slot(parameter) {
-                    Slot::Typed(oid) => Ty::Known(oid),
-                    Slot::Unknown | Slot::Unseen => Ty::Unknown,
-                }
-            }
             Value::Number(number, _) => {
                 if number.contains(['.', 'e', 'E']) {
                     Ty::Known(oid::NUMERIC)
@@ -1276,21 +1343,32 @@ impl<'a> Resolver<'a> {
     }
 
     fn function(&mut self, function: &Function) -> Inferred<Ty> {
-        let FunctionArguments::List(list) = &function.args else {
-            if let FunctionArguments::Subquery(query) = &function.args {
+        let args: Vec<&Expr> = match &function.args {
+            FunctionArguments::None => Vec::new(),
+            FunctionArguments::Subquery(query) => {
                 self.query(query)?;
+                return Ok(Ty::Unknown);
             }
-            return Ok(Ty::Unknown);
+            FunctionArguments::List(list) => list
+                .args
+                .iter()
+                .filter_map(|arg| match arg {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(expr),
+                        ..
+                    } => Some(expr),
+                    _ => None,
+                })
+                .collect(),
         };
-        let args: Vec<&Expr> = list
-            .args
-            .iter()
-            .filter_map(|arg| match &arg.arg {
-                FunctionArgExpr::Expr(expr) => Some(&**expr),
-                _ => None,
-            })
-            .collect();
         let name = last_part(&function.name).unwrap_or_default();
+        // `now()`, `current_date` and their kin name their type.
+        if args.is_empty()
+            && let Some((_, oid)) = DATETIME_FUNCTIONS.iter().find(|(known, _)| *known == name)
+        {
+            return Ok(Ty::Known(*oid));
+        }
         if matches!(name.as_str(), "coalesce" | "greatest" | "least") {
             return self.common(&args);
         }
@@ -1365,10 +1443,50 @@ impl<'a> Resolver<'a> {
 
 /// Functions whose text argument an open parameter takes (`lower($1)` is text).
 const STRING_FUNCTIONS: &[&str] = &[
-    "lower", "upper", "trim", "ltrim", "rtrim", "btrim", "length", "char_length",
-    "character_length", "substring", "replace", "initcap", "ascii", "chr", "repeat", "reverse",
-    "lpad", "rpad", "left", "right", "position", "strpos", "split_part", "starts_with", "concat",
-    "concat_ws", "md5", "quote_ident", "quote_literal", "quote_nullable",
+    "lower",
+    "upper",
+    "trim",
+    "ltrim",
+    "rtrim",
+    "btrim",
+    "length",
+    "char_length",
+    "character_length",
+    "substring",
+    "replace",
+    "initcap",
+    "ascii",
+    "chr",
+    "repeat",
+    "reverse",
+    "lpad",
+    "rpad",
+    "left",
+    "right",
+    "position",
+    "strpos",
+    "split_part",
+    "starts_with",
+    "concat",
+    "concat_ws",
+    "md5",
+    "quote_ident",
+    "quote_literal",
+    "quote_nullable",
+];
+
+/// The functions without an argument that are one datetime type, as PostgreSQL
+/// types them (`CURRENT_DATE` parses as a function with no argument).
+const DATETIME_FUNCTIONS: &[(&str, i32)] = &[
+    ("now", oid::TIMESTAMPTZ),
+    ("current_timestamp", oid::TIMESTAMPTZ),
+    ("transaction_timestamp", oid::TIMESTAMPTZ),
+    ("statement_timestamp", oid::TIMESTAMPTZ),
+    ("clock_timestamp", oid::TIMESTAMPTZ),
+    ("current_date", oid::DATE),
+    ("current_time", oid::TIMETZ),
+    ("localtime", oid::TIME),
+    ("localtimestamp", oid::TIMESTAMP),
 ];
 
 /// Functions PostgreSQL resolves to `double precision` for an unknown argument.
@@ -1389,10 +1507,7 @@ fn parameter_number(written: &str) -> Option<usize> {
 /// The parameter that is the whole expression, through any parentheses.
 fn direct_parameter(expr: &Expr) -> Option<usize> {
     match expr {
-        Expr::Value(value) => match &value.value {
-            Value::Placeholder(written) => parameter_number(written),
-            _ => None,
-        },
+        Expr::Value(value) => parameter_number(&value.value.to_string()),
         Expr::Nested(inner) => direct_parameter(inner),
         _ => None,
     }
@@ -1405,8 +1520,7 @@ fn collect_parameters(expr: &Expr, parameters: &mut Vec<usize>) {
             parameters.push(parameter);
         }
         ControlFlow::<()>::Continue(())
-    })
-    .ok();
+    });
 }
 
 /// Every subquery inside a node, to walk each with its own scope.
@@ -1485,24 +1599,43 @@ fn data_type_oid(data_type: &DataType) -> Option<i32> {
     use sqlparser::ast::TimezoneInfo;
     Some(match data_type {
         DataType::Bool | DataType::Boolean => oid::BOOL,
-        DataType::TinyInt(_) | DataType::UTinyInt | DataType::SmallInt(_) | DataType::USmallInt
+        DataType::TinyInt(_)
+        | DataType::UTinyInt
+        | DataType::SmallInt(_)
+        | DataType::USmallInt
         | DataType::Int2(_) => oid::INT2,
-        DataType::Int(_) | DataType::Integer(_) | DataType::Int4(_) | DataType::MediumInt(_)
-        | DataType::UInt8 | DataType::UInt16 => oid::INT4,
-        DataType::BigInt(_) | DataType::UBigInt | DataType::Int8(_) | DataType::Int16
+        DataType::Int(_)
+        | DataType::Integer(_)
+        | DataType::Int4(_)
+        | DataType::MediumInt(_)
+        | DataType::UInt8
+        | DataType::UInt16 => oid::INT4,
+        DataType::BigInt(_)
+        | DataType::UBigInt
+        | DataType::Int8(_)
+        | DataType::Int16
         | DataType::Int32 => oid::INT8,
         DataType::Real | DataType::Float4 => oid::FLOAT4,
-        DataType::Double(_) | DataType::DoublePrecision | DataType::Float8 | DataType::Float64
+        DataType::Double(_)
+        | DataType::DoublePrecision
+        | DataType::Float8
+        | DataType::Float64
         | DataType::Float(_) => oid::FLOAT8,
-        DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_) | DataType::BigDecimal(_) => {
-            oid::NUMERIC
-        }
+        DataType::Numeric(_)
+        | DataType::Decimal(_)
+        | DataType::Dec(_)
+        | DataType::BigDecimal(_) => oid::NUMERIC,
         DataType::Char(_) | DataType::Character(_) => oid::BPCHAR,
-        DataType::CharacterVarying(_) | DataType::CharVarying(_) | DataType::Varchar(_)
+        DataType::CharacterVarying(_)
+        | DataType::CharVarying(_)
+        | DataType::Varchar(_)
         | DataType::Nvarchar(_) => oid::VARCHAR,
         DataType::Text | DataType::String(_) => oid::TEXT,
         DataType::Uuid => oid::UUID,
-        DataType::Bytea | DataType::Bytes(_) | DataType::Binary(_) | DataType::Varbinary(_)
+        DataType::Bytea
+        | DataType::Bytes(_)
+        | DataType::Binary(_)
+        | DataType::Varbinary(_)
         | DataType::Blob(_) => oid::BYTEA,
         DataType::Date | DataType::Date32 => oid::DATE,
         DataType::Time(_, timezone) => match timezone {
@@ -1766,7 +1899,11 @@ mod tests {
             ("SELECT - $1", "- unknown"),
             ("SELECT $1 & $2", "unknown & unknown"),
         ] {
-            assert_eq!(refused(sql), format!("operator is not unique: {operator}"), "{sql}");
+            assert_eq!(
+                refused(sql),
+                format!("operator is not unique: {operator}"),
+                "{sql}"
+            );
         }
     }
 
@@ -1811,8 +1948,14 @@ mod tests {
             );
         }
         // A slot the statement never referenced is refused the same way.
-        assert_eq!(refused("SELECT $2"), "could not determine data type of parameter $1");
-        assert_eq!(refused("SELECT $1, $3"), "could not determine data type of parameter $2");
+        assert_eq!(
+            refused("SELECT $2"),
+            "could not determine data type of parameter $1"
+        );
+        assert_eq!(
+            refused("SELECT $1, $3"),
+            "could not determine data type of parameter $2"
+        );
     }
 
     #[test]
@@ -1903,7 +2046,12 @@ mod tests {
         .into_iter()
         .map(|(sql, expected)| (sql.replace("{T}", T), expected))
         .collect();
-        check(&cases.iter().map(|(sql, expected)| (sql.as_str(), expected.as_slice())).collect::<Vec<_>>());
+        check(
+            &cases
+                .iter()
+                .map(|(sql, expected)| (sql.as_str(), expected.as_slice()))
+                .collect::<Vec<_>>(),
+        );
         // The target list is transformed before WHERE.
         assert_eq!(
             refused(&format!("SELECT $1 FROM {T} WHERE id = $1")),
@@ -1929,9 +2077,8 @@ mod tests {
     #[test]
     fn a_declared_type_is_kept_and_the_open_ones_are_deduced() {
         let columns = probe_columns();
-        let declared = |sql: &str, declared: &[i32]| {
-            resolve(&plan(sql).unwrap(), declared, &columns).unwrap()
-        };
+        let declared =
+            |sql: &str, declared: &[i32]| resolve(&plan(sql).unwrap(), declared, &columns).unwrap();
         assert_eq!(declared("SELECT $1", &[23]), [23]);
         assert_eq!(declared("SELECT $1 + 1", &[20]), [20]);
         assert_eq!(declared("SELECT $1 + 1", &[21]), [21]);
@@ -1945,7 +2092,10 @@ mod tests {
         assert_eq!(declared("SELECT $1::text", &[23]), [23]);
         // Fewer declared OIDs than references: the tail is deduced.
         assert_eq!(
-            declared(&format!("SELECT id FROM {T} WHERE id = $1 AND big = $2"), &[23]),
+            declared(
+                &format!("SELECT id FROM {T} WHERE id = $1 AND big = $2"),
+                &[23]
+            ),
             [23, 20]
         );
         // A declared type wins even where a cast would have deduced another,
@@ -1967,11 +2117,19 @@ mod tests {
             "SELECT 1 AS \"$1\"",
         ] {
             let plan = plan(sql).unwrap_or_else(|| panic!("`{sql}` does not parse"));
-            assert!(resolve(&plan, &[], &ColumnTypes::default()).is_ok(), "{sql}");
+            assert!(
+                resolve(&plan, &[], &ColumnTypes::default()).is_ok(),
+                "{sql}"
+            );
         }
-        assert_eq!(plan("INSERT INTO t VALUES ($1, '$2')").unwrap().tables, ["t"]);
         assert_eq!(
-            plan("SELECT a.id FROM schema.t a WHERE a.id = $1").unwrap().tables,
+            plan("INSERT INTO t VALUES ($1, '$2')").unwrap().tables,
+            ["t"]
+        );
+        assert_eq!(
+            plan("SELECT a.id FROM schema.t a WHERE a.id = $1")
+                .unwrap()
+                .tables,
             ["schema.t"]
         );
     }

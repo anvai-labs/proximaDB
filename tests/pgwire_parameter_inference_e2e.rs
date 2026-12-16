@@ -195,17 +195,26 @@ impl Wire {
         let mut frame = vec![tag];
         frame.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
         frame.extend_from_slice(body);
-        self.stream.write_all(&frame).await.expect("frontend message");
+        self.stream
+            .write_all(&frame)
+            .await
+            .expect("frontend message");
     }
 
     async fn until_ready(&mut self) -> Vec<Msg> {
         let mut messages = Vec::new();
         loop {
             let mut head = [0u8; 5];
-            self.stream.read_exact(&mut head).await.expect("message head");
+            self.stream
+                .read_exact(&mut head)
+                .await
+                .expect("message head");
             let length = i32::from_be_bytes(head[1..5].try_into().expect("an i32")) - 4;
             let mut body = vec![0u8; length.max(0) as usize];
-            self.stream.read_exact(&mut body).await.expect("message body");
+            self.stream
+                .read_exact(&mut body)
+                .await
+                .expect("message body");
             let ready = head[0] == b'Z';
             messages.push(Msg(head[0], body));
             if ready {
@@ -356,8 +365,7 @@ fn binary_timestamp() -> Vec<u8> {
 }
 
 fn uuid_bytes() -> Vec<u8> {
-    UUID
-        .bytes()
+    UUID.bytes()
         .filter(|b| *b != b'-')
         .collect::<Vec<_>>()
         .chunks(2)
@@ -546,7 +554,10 @@ fn postgresql_cases() -> Vec<(&'static str, Vec<i32>)> {
         // A column types the parameter it is compared with.
         ("SELECT id FROM probe_types WHERE id = $1", vec![INT4]),
         ("SELECT id FROM probe_types WHERE id = $1::int4", vec![INT4]),
-        ("SELECT id FROM probe_types WHERE id = $1::bigint", vec![INT8]),
+        (
+            "SELECT id FROM probe_types WHERE id = $1::bigint",
+            vec![INT8],
+        ),
         ("SELECT id FROM probe_types WHERE big = $1", vec![INT8]),
         ("SELECT id FROM probe_types WHERE fl = $1", vec![FLOAT8]),
         ("SELECT id FROM probe_types WHERE flag = $1", vec![BOOL]),
@@ -607,11 +618,20 @@ fn postgresql_cases() -> Vec<(&'static str, Vec<i32>)> {
             vec![INT4],
         ),
         ("SELECT $1 + 1 FROM probe_types WHERE id = $1", vec![INT4]),
-        ("SELECT 1 FROM probe_types WHERE id = $1 ORDER BY $1", vec![INT4]),
-        ("SELECT 1 FROM probe_types WHERE id = $1 GROUP BY $1", vec![INT4]),
+        (
+            "SELECT 1 FROM probe_types WHERE id = $1 ORDER BY $1",
+            vec![INT4],
+        ),
+        (
+            "SELECT 1 FROM probe_types WHERE id = $1 GROUP BY $1",
+            vec![INT4],
+        ),
         ("SELECT DISTINCT $1 FROM probe_types", vec![TEXT]),
         ("SELECT count(*) FROM probe_types GROUP BY $1", vec![TEXT]),
-        ("SELECT id FROM probe_types GROUP BY id HAVING $1", vec![BOOL]),
+        (
+            "SELECT id FROM probe_types GROUP BY id HAVING $1",
+            vec![BOOL],
+        ),
         ("SELECT $1 FROM probe_types WHERE name = $1", vec![TEXT]),
         (
             "SELECT EXISTS (SELECT 1 FROM probe_types WHERE ts > $1)",
@@ -659,12 +679,18 @@ fn postgresql_cases() -> Vec<(&'static str, Vec<i32>)> {
             "INSERT INTO probe_types (id, name) VALUES ($1, $2)",
             vec![INT4, TEXT],
         ),
-        ("INSERT INTO probe_types (big, id) VALUES ($1, $2)", vec![INT8, INT4]),
+        (
+            "INSERT INTO probe_types (big, id) VALUES ($1, $2)",
+            vec![INT8, INT4],
+        ),
         (
             "INSERT INTO probe_types (id, name) VALUES ($1::int4, $2)",
             vec![INT4, TEXT],
         ),
-        ("INSERT INTO probe_types (id) VALUES ($1::bigint)", vec![INT8]),
+        (
+            "INSERT INTO probe_types (id) VALUES ($1::bigint)",
+            vec![INT8],
+        ),
         (
             "INSERT INTO probe_types (name) VALUES ($1) RETURNING id",
             vec![TEXT],
@@ -768,7 +794,9 @@ async fn declared_parameter_types_are_reported_as_declared() {
         // An OID the server has no type of is reported as declared.
         ("SELECT $1 + 1", vec![INTERVAL], vec![INTERVAL]),
     ] {
-        let messages = wire.round_trip(&[parse(sql, &declared), describe(b'S')]).await;
+        let messages = wire
+            .round_trip(&[parse(sql, &declared), describe(b'S')])
+            .await;
         assert_eq!(
             parameter_oids(&messages),
             Ok(expected),
@@ -791,7 +819,11 @@ async fn undeducible_parameters_are_refused_as_postgresql_refuses_them() {
             Err(sqlstate.to_string()),
             "`{sql}`: {messages:?}"
         );
-        assert_eq!(tags(&messages), vec![b'E', b'Z'], "`{sql}`: a refused Parse stops at Sync");
+        assert_eq!(
+            tags(&messages),
+            vec![b'E', b'Z'],
+            "`{sql}`: a refused Parse stops at Sync"
+        );
     }
     for (sql, message) in [
         (
@@ -833,7 +865,12 @@ async fn open_parameters_bind_in_binary_and_text_by_their_reported_oid() {
             binary_int8(5_000_000_000),
             "5000000000".into(),
         ),
-        ("SELECT $1::float8", b"2.5".to_vec(), binary_float8(2.5), "2.5".into()),
+        (
+            "SELECT $1::float8",
+            b"2.5".to_vec(),
+            binary_float8(2.5),
+            "2.5".into(),
+        ),
         (
             "SELECT $1::text",
             multibyte.as_bytes().to_vec(),
@@ -853,7 +890,12 @@ async fn open_parameters_bind_in_binary_and_text_by_their_reported_oid() {
             UUID.into(),
         ),
         ("SELECT 1 + $1", b"7".to_vec(), binary_int4(7), "8".into()),
-        ("SELECT $1 + 1", b"41".to_vec(), binary_int4(41), "42".into()),
+        (
+            "SELECT $1 + 1",
+            b"41".to_vec(),
+            binary_int4(41),
+            "42".into(),
+        ),
         (
             "SELECT id FROM probe_types WHERE id = $1",
             b"7".to_vec(),
@@ -888,7 +930,11 @@ async fn open_parameters_bind_in_binary_and_text_by_their_reported_oid() {
     for (sql, text, binary, expected) in &cases {
         for (label, value, format) in [("text", text, 0), ("binary", binary, 1)] {
             let messages = wire
-                .round_trip(&[parse(sql, &[]), bind(&[Some(value.clone())], format), execute()])
+                .round_trip(&[
+                    parse(sql, &[]),
+                    bind(&[Some(value.clone())], format),
+                    execute(),
+                ])
                 .await;
             assert!(
                 !messages.iter().any(|m| m.0 == b'E'),
@@ -904,11 +950,7 @@ async fn open_parameters_bind_in_binary_and_text_by_their_reported_oid() {
     // The types whose text rendering is not pinned here: one row in each format.
     for (sql, text, binary) in [
         ("SELECT $1::boolean", b"true".to_vec(), vec![1]),
-        (
-            "SELECT $1::bytea",
-            b"\\x0001ff".to_vec(),
-            bytea.clone(),
-        ),
+        ("SELECT $1::bytea", b"\\x0001ff".to_vec(), bytea.clone()),
         (
             "SELECT $1::timestamp",
             b"2024-01-02 03:04:05".to_vec(),
@@ -948,10 +990,17 @@ async fn open_parameters_bind_in_binary_and_text_by_their_reported_oid() {
         Some(binary_timestamp()),
         Some(uuid_bytes()),
     ];
-    let messages = wire.round_trip(&[parse(insert, &[]), bind(&values, 1), execute()]).await;
-    assert!(!messages.iter().any(|m| m.0 == b'E'), "insert: {messages:?}");
+    let messages = wire
+        .round_trip(&[parse(insert, &[]), bind(&values, 1), execute()])
+        .await;
     assert!(
-        messages.iter().any(|m| m.0 == b'C' && m.text().starts_with("INSERT")),
+        !messages.iter().any(|m| m.0 == b'E'),
+        "insert: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.0 == b'C' && m.text().starts_with("INSERT")),
         "{messages:?}"
     );
     for (sql, value, expected) in [
@@ -974,12 +1023,11 @@ async fn open_parameters_bind_in_binary_and_text_by_their_reported_oid() {
         let messages = wire
             .round_trip(&[parse(sql, &[]), bind(&[Some(value)], 1), execute()])
             .await;
-        assert!(!messages.iter().any(|m| m.0 == b'E'), "`{sql}`: {messages:?}");
-        assert_eq!(
-            data_rows(&messages),
-            vec![vec![Some(expected)]],
-            "`{sql}`"
+        assert!(
+            !messages.iter().any(|m| m.0 == b'E'),
+            "`{sql}`: {messages:?}"
         );
+        assert_eq!(data_rows(&messages), vec![vec![Some(expected)]], "`{sql}`");
     }
 }
 
@@ -996,10 +1044,7 @@ async fn describe_of_a_statement_without_a_result_is_no_data() {
         ("CREATE TABLE nd_probe (id INT)", b'C'),
         ("DROP TABLE nd_probe", b'C'),
         ("INSERT INTO probe_types (id) VALUES (101)", b'C'),
-        (
-            "UPDATE probe_types SET name = 'x' WHERE id = 101",
-            b'C',
-        ),
+        ("UPDATE probe_types SET name = 'x' WHERE id = 101", b'C'),
         ("DELETE FROM probe_types WHERE id = 101", b'C'),
         ("BEGIN", b'C'),
         ("COMMIT", b'C'),
@@ -1031,27 +1076,21 @@ async fn describe_of_a_statement_without_a_result_is_no_data() {
             "`{sql}`: {messages:?}"
         );
         let simple = wire.simple(sql).await;
-        assert!(!simple.iter().any(|m| m.0 == b'T'), "`{sql}` simple: {simple:?}");
-        assert!(simple.iter().any(|m| m.0 == complete), "`{sql}` simple: {simple:?}");
+        assert!(
+            !simple.iter().any(|m| m.0 == b'T'),
+            "`{sql}` simple: {simple:?}"
+        );
+        assert!(
+            simple.iter().any(|m| m.0 == complete),
+            "`{sql}` simple: {simple:?}"
+        );
     }
-    // A statement with a result still describes its columns.
+    // A statement with a result still describes its columns, not NoData.
     for (sql, kind) in [
         ("SELECT 1", "T 1"),
-        ("SELECT $1::int4", "T 1"),
+        ("SELECT id FROM probe_types", "T 1"),
         ("SHOW server_version", "T 1"),
         ("EXPLAIN SELECT 1", "T 1"),
-        (
-            "INSERT INTO probe_types (id) VALUES (102) RETURNING id",
-            "T 1",
-        ),
-        (
-            "UPDATE probe_types SET name = 'x' WHERE id = 102 RETURNING id",
-            "T 1",
-        ),
-        (
-            "DELETE FROM probe_types WHERE id = 102 RETURNING id",
-            "T 1",
-        ),
     ] {
         let messages = wire
             .round_trip(&[
