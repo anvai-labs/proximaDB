@@ -1,0 +1,140 @@
+"""Compare two cold PGWire clients with and without validated range sharing."""
+import argparse
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+
+from active_origin import origin, publication_keys
+from attempts import events
+from concurrent_proof import check_pair, owner
+from evidence import csv_rows, lines, sha
+from garage_pg import GarageServer, freeze_fixture, independent
+from report import require
+from runner import fresh, psql, write_json
+
+SUBJECTS = ("reader_peer", "postgres")
+
+
+def verify(journal, receipts, meters, sql, scale, rows, files):
+    samples = sorted((dict(m) for m in meters), key=lambda m: m["run"])
+    require(len(samples) == 2 and [j[1] for j in journal[:2]] == list(map(owner, SUBJECTS)),
+            "wrong launch order")
+    owners = {}
+    for i, (meter, subject) in enumerate(zip(samples, SUBJECTS, strict=True)):
+        slot = meter.pop("slot", None)
+        require(type(slot) is int and slot == 1-i and meter["run"] == i+1
+                and meter["open_whole"] == (0 if i else files)
+                and meter["fill"] == meter["hit"] == 1, "wrong subject or inventory")
+        owners[meter["attempt_id"]] = owner(subject)
+    check_pair(journal, receipts, samples, sql, scale, rows, files+2, offset=0, owners=owners)
+    return [m["ranges"] + m["whole"] for m in samples]
+
+
+def check_requests(phases, held, chunk, scale, files, shared, gets):
+    """While the first transfer is blocked, new requests belong to the follower."""
+    data, metadata = publication_keys(scale, files)
+    first, blocked, after = phases
+    path, start, stop = held
+    require(path in data and 0 < chunk[0] <= start < stop <= chunk[1]
+            and stop-start == 8192 and first and first[-1] == held, "wrong held column range")
+    for requests in (first, blocked):
+        require(Counter(p for p, _, _ in requests if p not in data) == Counter(metadata),
+                "missing independent metadata reads")
+    require(len(first) == len(metadata) + 3 and len(blocked) > len(metadata)
+            and all(p in metadata and a == 0 and b > 0
+                    for phase in (first, blocked) for p, a, b in phase[:len(metadata)]),
+            "unexpected metadata order")
+    trailer, footer = first[-3:-1]
+    require(trailer[0] == footer[0] == path and trailer[2] - trailer[1] == 8
+            and stop <= footer[1] < footer[2] == trailer[1], "missing cold footer")
+    require(blocked[len(metadata)] == (path, 0, 2048), "missing initial follower probe")
+    # A widened or split read can fetch the same bytes under different keys.
+    for phase, expected in zip(phases, ([held], [] if shared else [held], []), strict=True):
+        overlaps = [r for r in phase if r[0] == path and r[1] < stop and start < r[2]]
+        require(overlaps == expected, "unexpected transfer of held bytes")
+    require(all(p in data for p, _, _ in after) and len(first) <= gets[0]
+            and len(blocked) <= gets[1] and sum(map(len, phases)) == sum(gets),
+            "unattributed origin traffic")
+
+
+@contextmanager
+def trace(arm, gate):
+    phases = []
+    verified = False
+    try:
+        yield phases
+        verified = True
+    finally:
+        chunk = gate.chunks[gate.held[0]] if gate.held else None
+        write_json(arm / "requests.json", dict(
+            verified=verified, phases=phases, held=gate.held, chunk=chunk,
+            unassigned=[] if verified else gate.take_requests(), expired=gate.expired.is_set(),
+        ))
+
+
+def overlap(host, gate, stock, sql, want, phases):
+    def query(subject):
+        status, data, _, _ = psql(stock, host.port, sql, 1800, user=subject)
+        require(status == 0, "client failed")
+        path = host.path / f"{subject}.csv"
+        path.write_bytes(data)
+        require(csv_rows(path)[1] == [[str(v) for v in want]], "wrong aggregate")
+
+    with host.running(), ThreadPoolExecutor(max_workers=2) as pool:
+        peer = pool.submit(query, SUBJECTS[0])
+        try:
+            require(gate.partial.wait(30), "missing cold range")
+            phases.append(gate.take_requests())
+            other = pool.submit(query, SUBJECTS[1])
+            require(gate.probed.wait(10), "no independent file validation")
+            # Same observation window in both arms. Scheduling or bounded
+            # fallback can miss it. Never infer an internal wait from timing.
+            time.sleep(0.1)
+            phases.append(gate.take_requests())
+        finally:
+            gate.release.set()
+        peer.result()
+        other.result()
+    require(not gate.expired.is_set(), "origin timed out")
+    phases.append(gate.take_requests())
+
+
+def run(root, output, binary, stock, scale):
+    output = output.resolve()
+    fresh(output)
+    program = sha(binary)
+    results = {}
+    with origin(root, output, scale) as gate:
+        fixture, digest = freeze_fixture(output / f"layout-{scale}a/fixture.json", output)
+        _, sql, want, _ = next(independent(root, fixture, scale))
+        for label, shared in (("probe", False), ("shared", True)):
+            arm = output / label
+            fresh(arm)
+            gate.arm_pair()
+            host = GarageServer(root, arm, binary, scale, stock, output, digest,
+                                fixture["layouts"][0], True, True, scan_coverage=True,
+                                paired=True, coalesce=shared)
+            with trace(arm, gate) as phases:
+                overlap(host, gate, stock, sql, want, phases)
+                chunk = gate.chunks[gate.held[0]]
+                gets = verify(events(arm / "attempts.db"), lines(host.receipts), lines(host.meters),
+                              sql, scale, fixture["rows"], fixture["files"])
+                check_requests(phases, gate.held, chunk, scale, fixture["files"], shared, gets)
+            results[label] = dict(gets=gets, held=gate.held,
+                                  held_gets=sum(phase.count(gate.held) for phase in phases))
+        require(results["probe"]["held"] == results["shared"]["held"]
+                and not gate.take_requests(), "different ranges or late traffic")
+    require(program == sha(binary) and sha(output / "fixture.json") == digest,
+            "program or publication changed")
+    write_json(output / "verified.json", dict(scale=scale, rows=fixture["rows"], program=program,
+                                             fixture_sha256=digest, arms=results))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("root", "output", "binary", "stock"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("scale", type=int, choices=(1, 10))
+    run(**vars(parser.parse_args()))

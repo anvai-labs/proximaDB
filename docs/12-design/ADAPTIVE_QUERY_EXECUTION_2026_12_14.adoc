@@ -377,6 +377,13 @@ and reconcile the journal, receipts and independent request meters after
 shutdown. A shared cache reports host totals. Do not allocate those totals
 to clients by arrival time.
 
+For a link:../../integrations/anvai-reader/qualification/native-sql/README.md#compare-two-cold-range-readers[cold pair],
+let the pinned reader own in-flight ranges. Never share a grant, metadata
+resolution or an unvalidated handle. Preserve each opening's validation and
+meter. A matching range can join a bounded read after validation. Keep
+fallback reads visible even when the result matches. Retain independent
+reads as the default until producer loss and pressure are qualified.
+
 Before parallelizing a statement, assign opening IDs under each plan occurrence and
 task attempt. Join observations to those IDs, including retries. Attribute
 physical IO separately through ADR-100. Neither SQL success nor a low
@@ -970,10 +977,10 @@ link:../../integrations/anvai-reader/README.md#sharing-reader-capacity-and-obser
 
 Make direct authority checks and metadata reuse available before planning
 the recorded read. At the
-https://github.com/anvai-labs/pgdatalake/blob/e68d49bbdd518ca3fa5fa893feac9573771d479d/src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs#L456-L544[current pin],
+https://github.com/anvai-labs/pgdatalake/blob/d07c46bd88ad877d11c7aec868766608f97f4a33/src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs#L456-L544[current pin],
 `plan_recorded` precedes `set_recorded_cache`. Enlarging the Parquet
 cache cannot remove those planning calls. The separate
-https://github.com/anvai-labs/pgdatalake/blob/e68d49bbdd518ca3fa5fa893feac9573771d479d/specs/lakehouse/modules/23a-published-inventory.md[inventory owner]
+https://github.com/anvai-labs/pgdatalake/blob/d07c46bd88ad877d11c7aec868766608f97f4a33/specs/lakehouse/modules/23a-published-inventory.md[inventory owner]
 retains unpruned tasks. Every new assignment still checks the current
 grant, resolves the pointer, verifies the list witness and validates each
 child. A cache hit reduces decoding work. Reducing the number of child
@@ -1005,7 +1012,7 @@ link:../../integrations/anvai-reader/README.md#binding-an-s3-publication-to-the-
 
 link:../../integrations/anvai-reader/qualification/native-sql/README.md#garage-qualification[Compare both effects]
 on the same files and keep the range budget independent. The
-https://github.com/anvai-labs/pgdatalake/blob/e68d49bbdd518ca3fa5fa893feac9573771d479d/src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs[reader owner]
+https://github.com/anvai-labs/pgdatalake/blob/d07c46bd88ad877d11c7aec868766608f97f4a33/src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs[reader owner]
 can promote a disk hit while retaining cold coverage.
 link:adr/ADR-085-persistent-pax-warm-tier.adoc[PAX's persistent tier]
 has its own integrity and restart contract. Measure both before sharing

@@ -170,3 +170,28 @@ class OverlapTest(unittest.TestCase):
             change(*data)
             with self.assertRaises(ValueError):
                 check(*data)
+
+    def test_cold_pair_binds_each_meter_to_its_own_attempt_and_grant(self):
+        from concurrent_proof import owner
+        from shared_miss import verify
+
+        j, r, m = self.data
+        for i in range(4):
+            subject = "reader_peer" if i in (0, 3) else "postgres"
+            j[i] = (j[i][0], owner(subject), *j[i][2:])
+        m[0].update(slot=0)
+        m[1].update(slot=1, hit=1)
+        self.assertEqual(verify(j, r, m, "query", 1, 3, 13), [43, 28])
+        for mutate in (
+            lambda j, r, m: m[0].update(slot=False),
+            lambda j, r, m: m[1].update(slot=0),
+            lambda j, r, m: m[0].update(hit=0),
+            lambda j, r, m: m[0].update(grants=1),
+            lambda j, r, m: m[1].update(whole=0, open_whole=0, open_ranges=15),
+            lambda j, r, m: j.__setitem__(2, (3, j[0][1], *j[2][2:])),
+            lambda j, r, m: r[0].update(route="fallback"),
+        ):
+            data = deepcopy(self.data)
+            mutate(*data)
+            with self.assertRaises(ValueError):
+                verify(*data, "query", 1, 3, 13)
