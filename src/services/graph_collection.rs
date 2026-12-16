@@ -411,6 +411,7 @@ impl GraphCollectionService {
             || segment.contains('/')
             || segment.contains('\\')
             || segment.contains('\0')
+            || segment.chars().any(|c| c.is_whitespace() || c.is_control())
             || segment.eq_ignore_ascii_case(Self::GRAPH_COLLECTIONS_NAMESPACE)
         {
             return Err(ProximaDBError::InvalidInput(format!(
@@ -435,6 +436,9 @@ impl GraphCollectionService {
                         "Invalid graph tenant '{t}': tenant identifiers must not begin with '_'"
                     )));
                 }
+                proximadb_catalog::collection_keys::validate_collection_tenant(t).map_err(|e| {
+                    ProximaDBError::InvalidInput(format!("Invalid graph tenant '{t}': {e}"))
+                })?;
                 Ok((
                     TableIdentifier::new(
                         vec![t.to_string(), Self::GRAPH_COLLECTIONS_NAMESPACE.to_string()],
@@ -741,12 +745,39 @@ impl GraphCollectionService {
             if self.collections.contains_key(&graph_id) {
                 continue;
             }
+            // Permanent validation failures in legacy JSON entries (mismatched key
+            // or malformed/reserved `graph_id`) must be skipped cleanly rather than
+            // tripping `write_blocked`, which would suppress the completion marker
+            // and resurrect deleted legacy graphs on every subsequent restart.
+            if metadata.graph_id != graph_id {
+                warn!(
+                    map_key = %graph_id,
+                    metadata_graph_id = %metadata.graph_id,
+                    "Skipping malformed legacy graph collection entry whose map key disagrees with metadata.graph_id"
+                );
+                continue;
+            }
+            if let Err(e) = Self::graph_table_identifier(&graph_id) {
+                warn!(
+                    graph_id = %graph_id,
+                    error = %e,
+                    "Skipping malformed legacy graph collection entry during migration"
+                );
+                continue;
+            }
             let collection = Arc::new(metadata.to_collection());
             match Self::persist_graph_to_catalog_inner(catalog, &collection).await {
                 Ok(()) => {
                     self.collections.insert(graph_id, collection);
                     count += 1;
                     imported += 1;
+                }
+                Err(ProximaDBError::InvalidInput(e)) => {
+                    warn!(
+                        graph_id = %graph_id,
+                        error = %e,
+                        "Skipping invalid legacy graph collection entry during migration"
+                    );
                 }
                 Err(e) => {
                     warn!(
@@ -1617,6 +1648,10 @@ mod tests {
             "acme/.",
             "foo..bar",
             "acme/a\\b",
+            "acme.corp/g",
+            "acme/g name",
+            "acme/\tg",
+            "acme\n/g",
         ] {
             assert!(
                 GraphCollectionService::graph_table_identifier(bad).is_err(),
@@ -1678,5 +1713,88 @@ mod tests {
             .unwrap()
             .expect("graph persisted in SystemCatalog despite corrupt legacy sidecar");
         assert_eq!(loaded.name, "Resilient");
+    }
+
+    #[tokio::test]
+    async fn legacy_migration_skips_malformed_entries_and_still_stamps_marker() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wal = tmp.path().join("catalog.wal");
+        let legacy_json = tmp.path().join("graph_collections.json");
+
+        // Pre-upgrade legacy JSON containing one valid graph and two malformed
+        // entries (multi-slash id and mismatched key/graph_id).
+        let now = chrono::Utc::now().timestamp();
+        let mut collections = HashMap::new();
+        collections.insert(
+            "acme/good".to_string(),
+            GraphCollectionMetadata {
+                graph_id: "acme/good".to_string(),
+                name: "Good Graph".to_string(),
+                description: String::new(),
+                created_at: now,
+                updated_at: now,
+                schema_json: None,
+                storage_config_json: None,
+                engine_config_json: None,
+                access_control_json: None,
+            },
+        );
+        collections.insert(
+            "acme/a/b".to_string(),
+            GraphCollectionMetadata {
+                graph_id: "acme/a/b".to_string(),
+                name: "Bad Slash".to_string(),
+                description: String::new(),
+                created_at: now,
+                updated_at: now,
+                schema_json: None,
+                storage_config_json: None,
+                engine_config_json: None,
+                access_control_json: None,
+            },
+        );
+        collections.insert(
+            "acme/key_a".to_string(),
+            GraphCollectionMetadata {
+                graph_id: "victim/spoof".to_string(),
+                name: "Mismatched".to_string(),
+                description: String::new(),
+                created_at: now,
+                updated_at: now,
+                schema_json: None,
+                storage_config_json: None,
+                engine_config_json: None,
+                access_control_json: None,
+            },
+        );
+        let store = GraphMetadataStore {
+            version: 1,
+            collections,
+        };
+        std::fs::write(&legacy_json, serde_json::to_vec(&store).unwrap()).unwrap();
+
+        // Boot 1: imports acme/good, skips malformed entries, stamps marker.
+        let (manager1, _) = open_test_catalog_manager(&wal).await;
+        let service1 =
+            GraphCollectionService::new_with_catalog_recovery_at(legacy_json.clone(), manager1)
+                .await
+                .expect("boot 1 recovery");
+        assert!(service1.get_graph("acme/good").await.unwrap().is_some());
+        assert!(service1.get_graph("acme/a/b").await.unwrap().is_none());
+        assert!(service1.get_graph("acme/key_a").await.unwrap().is_none());
+        assert!(service1.get_graph("victim/spoof").await.unwrap().is_none());
+
+        // Delete acme/good while legacy_json remains on disk.
+        service1.delete_graph("acme/good").await.unwrap();
+
+        // Boot 2: marker was stamped, so acme/good MUST NOT resurrect.
+        let (manager2, _) = open_test_catalog_manager(&wal).await;
+        let service2 = GraphCollectionService::new_with_catalog_recovery_at(legacy_json, manager2)
+            .await
+            .expect("boot 2 recovery");
+        assert!(
+            service2.get_graph("acme/good").await.unwrap().is_none(),
+            "deleted legacy graph must not resurrect after malformed sibling entry was skipped"
+        );
     }
 }

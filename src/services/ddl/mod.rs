@@ -820,6 +820,8 @@ impl DdlService {
                 self.alter_table(&table_name, changes, tenant).await
             }
             DdlStatement::CompactTable { name, full } => {
+                let parsed = proximadb_catalog::TableIdentifier::parse(&name);
+                Self::ensure_not_internal_graph_namespace(&parsed.namespace)?;
                 self.check_lease_for_write(tenant, &name).await?;
                 let compactor = self.collection_compactor.as_ref().ok_or_else(|| {
                     anyhow!(
@@ -866,6 +868,8 @@ impl DdlService {
                 )))
             }
             DdlStatement::MaterializeTable { name } => {
+                let parsed = proximadb_catalog::TableIdentifier::parse(&name);
+                Self::ensure_not_internal_graph_namespace(&parsed.namespace)?;
                 self.check_lease_for_write(tenant, &name).await?;
                 let materializer = self.materializer.as_ref().ok_or_else(|| {
                     anyhow!(

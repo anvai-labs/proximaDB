@@ -926,6 +926,17 @@ impl CatalogManager {
             }
             _ => id,
         };
+        // Internal graph collection descriptors live in `__graph_collections`
+        // namespaces and are owned exclusively by `GraphCollectionService`.
+        // Reject them at the canonical SQL/DML/DDL table-resolution boundary so
+        // `SELECT`, DML, and `ALTER TABLE ... MATERIALIZE` cannot read or mutate
+        // internal registry rows.
+        if crate::is_internal_graph_namespace(&id.namespace) {
+            return Err(TableNotVisible {
+                table: fqn.to_string(),
+            }
+            .into());
+        }
         // TD-OLAP-18 fold-on-miss (see doc comment). `table_exists` is a
         // CatalogCache hit on every path that would succeed exactly, so the
         // common case pays one cached lookup, not a listing.
@@ -1426,5 +1437,58 @@ mod tests {
             proximadb_tenant::TenantDeploymentMode::single_tenant_default()
         ));
         assert!(manager.tenant_deployment_mode().is_multi_tenant());
+    }
+
+    #[tokio::test]
+    async fn resolve_table_scoped_rejects_internal_graph_collections_namespace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = super::CatalogManager::new();
+        let catalog = Arc::new(
+            crate::native::NativeCatalog::new(
+                "default".to_string(),
+                crate::native::NativeCatalogConfig {
+                    storage_url: format!("file://{}", tmp.path().display()),
+                    ..Default::default()
+                },
+                Arc::new(crate::cache::CatalogCache::default_cache()),
+            )
+            .await
+            .unwrap(),
+        );
+        manager.register(catalog.clone()).await.unwrap();
+        manager.set_default_catalog("default").await.unwrap();
+
+        let graph_ns = vec![
+            "acme".to_string(),
+            crate::GRAPH_COLLECTIONS_NAMESPACE.to_string(),
+        ];
+        catalog
+            .create_namespace(&graph_ns, HashMap::new())
+            .await
+            .unwrap();
+        let tid = TableIdentifier::new(graph_ns, "social");
+        let schema = CatalogTableSchema::new("social").with_column(
+            crate::CatalogColumn::new(1, "id", proximadb_data_model::ProximaType::String)
+                .nullable(false),
+        );
+        catalog.create_table(&tid, schema).await.unwrap();
+
+        for (fqn, tenant) in [
+            ("__graph_collections.social", Some("acme")),
+            ("default.__graph_collections.social", Some("acme")),
+            ("default.acme.__graph_collections.social", Some("acme")),
+            ("__graph_collections.social", None),
+            ("__GRAPH_COLLECTIONS.social", Some("acme")),
+        ] {
+            let err = manager
+                .resolve_table_scoped(fqn, tenant)
+                .await
+                .err()
+                .expect("internal __graph_collections must not resolve via SQL/DML");
+            assert!(
+                err.downcast_ref::<super::TableNotVisible>().is_some(),
+                "fqn={fqn} tenant={tenant:?}: expected TableNotVisible, got {err:?}"
+            );
+        }
     }
 }
