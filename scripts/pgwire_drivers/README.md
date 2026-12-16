@@ -86,11 +86,37 @@ system Python.
 
 ## Known differences from PostgreSQL 14.25 on this server
 
+Measured with `pgwire_probe.py --compare` and `driver_matrix.py --compare`
+(the parameter OIDs match in every case; what remains is elsewhere in the server):
+
+* The older single-table read path refuses a CAST in WHERE (`WHERE fl = $1::float8`,
+  `WHERE u = $1::uuid`): `0A000: legacy single-table SELECT cannot serve this CAST
+  in WHERE`. The same shapes without a cast (`WHERE fl = $1`) answer as PostgreSQL.
+* The engine refuses `'<uuid>'::uuid` (`0A000: Unsupported CAST from Utf8 to
+  FixedSizeBinary(16)`), with or without a parameter, so `SELECT $1::uuid` fails
+  after the parameter is typed 2950 and bound; `WHERE u = $1` works.
+* The analyzer does not model operator existence: `1 + $1::text` is refused at
+  Execute with the same 42883 PostgreSQL refuses at Parse, and `WHERE id = 'x'`
+  (psycopg2 interpolation) answers no rows where PostgreSQL refuses 22P02.
+* `INSERT … RETURNING` and `SELECT sum(id) FROM t` are described with zero columns
+  on the write and legacy paths (`T 0`; PostgreSQL `T 1`).
+* `VALUES (…)`, `DECLARE … CURSOR`, a JOIN, a CTE or a subquery are refused or
+  described with zero columns; `CLOSE` of a cursor that does not exist is accepted.
 * `CREATE TABLE` refuses a `BYTEA` column, so `bytes` is exercised through the
   `SELECT` shapes only; the shared table `probe_types` has seven columns.
+* DDL inside a transaction is refused (`0A000: transactional DDL is not supported
+  yet (ADR-018 P2.D)`), so the psycopg drivers run the matrix setup in autocommit.
 * A cast to a type the server has no `PgType` for (`char`, `time`, `interval`)
   reports PostgreSQL's OID and binds the value as text; the engine refuses the
   cast itself.
 * A parameter whose type only an array, `ANY($1)` or a function with several
   overloads (`date_trunc`, `extract`) would name is left open and refused with
   42P18 where PostgreSQL deduces `int4[]` or 42725.
+* SQLAlchemy 2.0 with psycopg 2 and `use_native_hstore=False`: `inspect.get_columns`
+  raises `TypeError: INTEGER() takes no arguments`. The inspector's `pg_attribute`
+  query (saved by `--compare` runs; see the PR) is answered with `''` in `name`,
+  `table_name`, `comment`, `default` and `collation` where PostgreSQL gives values
+  or NULL, with each column twice and in type order instead of `attnum` order —
+  the catalog read path (`psql_shaped_columns` in
+  `crates/binding/proximadb-catalog-introspection`), where SQLAlchemy builds
+  `INTEGER(collation='')` from the empty string.
