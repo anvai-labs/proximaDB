@@ -2137,11 +2137,11 @@ mod tests {
         // The column cannot be typed, so the comparison falls to its
         // both-unknown rule (text); the engine reports the missing table.
         let columns = ColumnTypes::default();
-        let plan = plan("SELECT id FROM nowhere WHERE id = $1").unwrap();
-        assert_eq!(resolve(&plan, &[], &columns), Ok(vec![TEXT]));
-        assert_eq!(plan.tables, ["nowhere"]);
-        let plan = plan("SELECT id FROM nowhere WHERE id = $1 + 1").unwrap();
-        assert_eq!(resolve(&plan, &[], &columns), Ok(vec![INT4]));
+        let analyzed = plan("SELECT id FROM nowhere WHERE id = $1").unwrap();
+        assert_eq!(resolve(&analyzed, &[], &columns), Ok(vec![oid::TEXT]));
+        assert_eq!(analyzed.tables, ["nowhere"]);
+        let analyzed = plan("SELECT id FROM nowhere WHERE id = $1 + 1").unwrap();
+        assert_eq!(resolve(&analyzed, &[], &columns), Ok(vec![oid::INT4]));
     }
 
     #[test]
