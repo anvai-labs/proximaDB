@@ -1465,17 +1465,14 @@ async fn cdc_change_feed_reports_ops_since_lsn() {
     );
 }
 
-#[tokio::test]
-async fn insert_rejects_duplicate_primary_key() {
-    // TD-110 Slice B: a second INSERT with the same primary key (and a duplicate within one
-    // INSERT) is rejected; a distinct key still succeeds.
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let temp_dir = tempfile::tempdir().expect("tempdir");
+async fn native_catalog_with_table(
+    path: &std::path::Path,
+    parser: &crate::query::sql_frontend::SqlFrontendParser,
+    create_table: &str,
+) -> Arc<CatalogManager> {
     let manager = Arc::new(CatalogManager::new());
     manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
+        .create_native_catalog("native", path.to_string_lossy().as_ref())
         .await
         .expect("native catalog");
     let ddl = DdlService::new(manager.clone());
@@ -1486,12 +1483,29 @@ async fn insert_rejects_duplicate_primary_key() {
     })
     .await
     .expect("create namespace");
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE users (id TEXT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (id));")
+    let statement = parser
+        .parse_ddl(create_table)
         .expect("parse create")
         .expect("ddl");
-    ddl.execute(ddl_stmt).await.expect("create table");
+    ddl.execute(statement).await.expect("create table");
+    manager
+}
+
+#[tokio::test]
+async fn insert_rejects_duplicate_primary_key() {
+    // TD-110 Slice B: a second INSERT with the same primary key (and a duplicate within one
+    // INSERT) is rejected; a distinct key still succeeds.
+    use crate::services::record_store::DirectWalTableRecordStore;
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
+
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+    let manager = native_catalog_with_table(
+        temp_dir.path(),
+        &parser,
+        "CREATE TABLE users (id TEXT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (id));",
+    )
+    .await;
 
     let wal_appender = Arc::new(
         FramedTableWalAppender::open(temp_dir.path().join("pk.wal"))
@@ -9189,25 +9203,13 @@ async fn transaction_fork_defers_statistics_until_commit() {
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE txn_stats (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
+    let manager = native_catalog_with_table(
+        temp_dir.path(),
+        &parser,
+        "CREATE TABLE txn_stats (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));",
+    )
+    .await;
 
     let wal = Arc::new(
         FramedTableWalAppender::open(temp_dir.path().join("txn-stats.wal"))
@@ -9294,25 +9296,13 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
     use crate::services::{FramedTableWalAppender, MemoryTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE leased (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
+    let manager = native_catalog_with_table(
+        temp_dir.path(),
+        &parser,
+        "CREATE TABLE leased (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));",
+    )
+    .await;
 
     let lease_url = format!("file://{}", temp_dir.path().join("leases").display());
     let lease_manager = Arc::new(PartitionLeaseManager::new(
