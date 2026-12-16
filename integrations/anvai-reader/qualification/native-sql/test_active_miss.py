@@ -140,6 +140,7 @@ class ActiveMissTest(unittest.TestCase):
                         with request(url, tag) as response:
                             self.assertEqual(response.status, error)
                             response.read()
+                    self.assertEqual(gate.get_count, 2)
                     self.assertFalse(gate.partial.is_set())
                     with request("/one.parquet", '"test"') as response:
                         self.assertEqual(response.status, 206)

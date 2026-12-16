@@ -41,11 +41,17 @@ def check_runs(event, samples, runs, expected):
 def check_arm(host, results):
     """Verify the complete private arm after shutdown, including the denied attempt."""
     require([r["key"] for r in results] == list(RUNS), "wrong statement sequence")
+    check_serial(host, results)
+
+
+def check_serial(host, results):
+    """Both serial fixtures deny one bind immediately before the restored scan."""
+    require([r["key"] for r in results] in (list(RUNS), list(RUNS)[2:]), "wrong probe sequence")
     receipts = [r["native"] for r in results]
     meters = [m for r in results for m in r["meters"]]
     require(same_json(lines(host.receipts), receipts)
             and same_json(lines(host.meters), meters), "late or altered evidence")
-    modes = ["select"] * 4 + ["denied", "select"]
+    modes = ["select"] * (len(results) - 1) + ["denied", "select"]
     pairs = attempt_pairs(events(host.path / "attempts.db"), [], modes)
     successes = []
     for identifier, mode, terminal in pairs:

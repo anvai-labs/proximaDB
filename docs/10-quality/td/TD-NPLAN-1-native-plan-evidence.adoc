@@ -293,8 +293,17 @@ The reader owns slot selection and projection-aware growth. The planner
 may describe expected consumption and enforce an upper bound. Never
 infer permission, freshness or a completed scan from a cache hit.
 
-* Hold data and residuals constant. Vary manifest packing independently.
-  Compare requests, consumed bytes and memory at equal answer quality.
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#compare-selective-reads-across-manifest-layouts[selective manifest sweep]
+holds the Parquet objects, SQL residuals and reader policy constant.
+Use one fresh host per snapshot to isolate the cold admission cost from
+warm validation. Count the self-join once per SQL statement and attribute
+both source openings separately. Matching aggregate output alone cannot
+establish pruning. Require unchanged file selection, row-group counts and
+Parquet traffic across widths. A denied bind must perform no origin GET.
+
+* Compare manifest rewrite amplification, cold admission memory and
+  cache pressure before selecting a width. Keep validation and live
+  grants independent for every opening.
 * Attribute future bytes by attempt, task and opening before allowing
   multiple active statements per process. Process snapshots only support
   serial statements. A self-join needs one aggregate delta across siblings.
