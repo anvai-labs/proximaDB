@@ -12,6 +12,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
 
 use crate::query::sql_frontend::admission::parse_admitted;
+use crate::query::sql_frontend::parser::ExactPredicateCast;
 
 #[derive(Debug, thiserror::Error)]
 #[error("legacy single-table SELECT cannot serve {0}")]
@@ -21,6 +22,7 @@ pub(super) struct LegacySelect {
     pub(super) columns: Vec<String>,
     pub(super) order_by: Vec<LegacyOrder>,
     pub(super) quoted_predicate_columns: Vec<String>,
+    pub(super) requires_where_ast: bool,
     aliases: Vec<Option<String>>,
     quoted_columns: Vec<bool>,
     limit: Option<Expr>,
@@ -292,6 +294,7 @@ impl LegacySelect {
         };
 
         let mut quoted_predicate_columns = Vec::new();
+        let mut requires_where_ast = false;
         if let Some(predicate) = &select.selection
             && let ControlFlow::Break(reason) = visit_expressions(predicate, |expr| match expr {
                 Expr::AnyOp { .. } | Expr::AllOp { .. } => {
@@ -300,6 +303,13 @@ impl LegacySelect {
                 Expr::Like {
                     any, escape_char, ..
                 } if *any || escape_char.is_some() => ControlFlow::Break("this LIKE modifier"),
+                Expr::Cast { .. } if ExactPredicateCast::from_expr(expr).is_none() => {
+                    ControlFlow::Break("this CAST in WHERE")
+                }
+                Expr::Cast { .. } => {
+                    requires_where_ast = true;
+                    ControlFlow::Continue(())
+                }
                 Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {
                     ControlFlow::Break("subqueries in WHERE")
                 }
@@ -367,6 +377,7 @@ impl LegacySelect {
         }
         Ok(Self {
             quoted_predicate_columns,
+            requires_where_ast,
             columns,
             order_by,
             aliases,

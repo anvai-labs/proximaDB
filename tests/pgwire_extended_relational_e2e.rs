@@ -242,6 +242,121 @@ async fn legacy_select_refuses_shapes_it_cannot_execute_e2e() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bigint_predicates_distinguish_adjacent_keys_e2e() {
+    let server = PgServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    client
+        .batch_execute(
+            "CREATE TABLE large_keys (id BIGINT PRIMARY KEY, label TEXT);\n\
+             INSERT INTO large_keys VALUES (9007199254740992, 'low'), (9007199254740993, 'high')",
+        )
+        .await
+        .expect("seed adjacent BIGINT keys");
+
+    for predicate in [
+        "id = 9007199254740992",
+        "id = '09007199254740992'",
+        "id = 9007199254740992.0::numeric",
+        "id = 9007199254740992::bigint",
+        "id = -(-9007199254740992.0)",
+        "id IN (9007199254740992)",
+        "id < 9007199254740993",
+        "id BETWEEN 9007199254740991.9 AND 9007199254740992.1",
+    ] {
+        let sql = format!("SELECT id FROM large_keys WHERE {predicate}");
+        let messages = client
+            .simple_query(&sql)
+            .await
+            .expect("simple BIGINT query");
+        let ids: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["9007199254740992"], "{sql}");
+    }
+
+    let visible = client
+        .query_one(
+            "SELECT count(*) FROM large_keys WHERE id < 'Infinity'::numeric",
+            &[],
+        )
+        .await
+        .expect("explicit NUMERIC infinity is ordered above both BIGINT keys");
+    assert_eq!(visible.get::<_, i64>(0), 2);
+    client
+        .simple_query("SELECT id FROM large_keys WHERE id < 'NaN'")
+        .await
+        .expect_err("an untyped NaN is invalid for a BIGINT predicate");
+
+    let statement = client
+        .prepare_typed(
+            "SELECT id FROM large_keys WHERE id = $1::bigint",
+            &[tokio_postgres::types::Type::INT8],
+        )
+        .await
+        .expect("prepare BIGINT comparison");
+    let row = client
+        .query_one(&statement, &[&9_007_199_254_740_993_i64])
+        .await
+        .expect("one adjacent key via extended Bind");
+    assert_eq!(row.get::<_, i64>(0), 9_007_199_254_740_993);
+
+    let changed = client
+        .execute(
+            "UPDATE large_keys SET label = 'selected' WHERE id = '09007199254740992'",
+            &[],
+        )
+        .await
+        .expect("update only the matching BIGINT key");
+    assert_eq!(changed, 1);
+    let surviving = client
+        .query_one(
+            "SELECT label FROM large_keys WHERE id = 9007199254740993",
+            &[],
+        )
+        .await
+        .expect("adjacent key remains readable");
+    assert_eq!(surviving.get::<_, &str>(0), "high");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_float_and_decimal_predicates_do_not_merge_keys_e2e() {
+    let server = PgServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    for (name, data_type, low, high, predicate) in [
+        ("float_keys", "DOUBLE PRECISION", "0", "1e-17", "id = 0"),
+        (
+            "decimal_keys",
+            "DECIMAL(20,2)",
+            "'9007199254740992'",
+            "'9007199254740993'",
+            "id < 9007199254740992.1",
+        ),
+    ] {
+        let sql = format!("CREATE TABLE {name} (id {data_type} PRIMARY KEY, label TEXT)");
+        client
+            .simple_query(&sql)
+            .await
+            .expect("create numeric test table");
+        let sql = format!("INSERT INTO {name} VALUES ({low}, 'low'), ({high}, 'high')");
+        client
+            .simple_query(&sql)
+            .await
+            .expect("seed close numeric keys");
+
+        let sql = format!("SELECT label FROM {name} WHERE {predicate}");
+        let row = client
+            .query_one(&sql, &[])
+            .await
+            .expect("one matching numeric key");
+        assert_eq!(row.get::<_, &str>(0), "low", "{sql}");
+    }
+}
+
 /// Clients that send parameter OIDs at Parse (JDBC, Npgsql, psycopg 3,
 /// `prepare_typed`) get the same description, and bound parameters work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -59,6 +59,7 @@ use tracing::{debug, info, warn};
 
 use crate::catalog::CatalogManager;
 use crate::cluster::partition_lease::{DmlLockGuard, DmlLockScope, DmlLockService, LockIntent};
+use crate::core::numeric_order::{DecimalRef, cmp_decimal_ref, float_order};
 use crate::query::execution::ExecutionControls;
 use crate::query::table_write_executor::{
     DataFusionTableWriteExecutor, NativeTableWriteExecutor, ParentTableResolver,
@@ -458,6 +459,19 @@ fn literal_to_json(literal: &str) -> serde_json::Value {
     }
 }
 
+/// Only pass numeric literals to storage when its filter can represent the
+/// comparison faithfully. Decimal and real comparisons use different
+/// precision from the generic JSON-valued zone-map filter.
+fn numeric_filter_literal(data_type: &ProximaType, literal: &str) -> Option<serde_json::Value> {
+    match data_type {
+        ProximaType::Int8 | ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64 => {
+            literal.parse::<i64>().ok().map(serde_json::Value::from)
+        }
+        ProximaType::Float32 | ProximaType::Float64 | ProximaType::Decimal { .. } => None,
+        _ => Some(literal_to_json(literal)),
+    }
+}
+
 /// Lower a resolved [`RelationalPredicateTree`] to a canonical `FilterExpression`
 /// for **block/row-group pushdown** in the object-store vector store. Only the
 /// operators the zone-map pruner can use are converted; the row-exact closure
@@ -489,7 +503,7 @@ fn predicate_tree_to_filter_expression(
                     Some(Fx::Comparison {
                         field,
                         operator: op,
-                        value: literal_to_json(literal),
+                        value: numeric_filter_literal(&pred.column.data_type, literal)?,
                     })
                 }
                 RelationalSelectPredicateCondition::In {
@@ -499,7 +513,10 @@ fn predicate_tree_to_filter_expression(
                     field,
                     operator: FxOp::In,
                     value: serde_json::Value::Array(
-                        literals.iter().map(|l| literal_to_json(l)).collect(),
+                        literals
+                            .iter()
+                            .map(|literal| numeric_filter_literal(&pred.column.data_type, literal))
+                            .collect::<Option<Vec<_>>>()?,
                     ),
                 }),
                 _ => None,
@@ -749,6 +766,8 @@ pub enum SqlValueLiteral {
     Integer(i64),
     /// Float literal
     Float(f64),
+    /// Exact numeric token, kept until a predicate's column type is known.
+    NumericText(String),
     /// String literal
     String(String),
     /// Binary data (hex or base64 encoded)
@@ -5490,38 +5509,39 @@ impl DmlService {
         operator: RelationalSelectPredicateOperator,
         data_type: &ProximaType,
     ) -> bool {
-        match data_type {
-            ProximaType::Boolean => {
-                let left = Self::normalize_bool_literal(value);
-                let right = Self::normalize_bool_literal(literal);
-                Self::compare_ordered_values(left, right, operator)
-            }
-            ProximaType::Int8
-            | ProximaType::Int16
-            | ProximaType::Int32
-            | ProximaType::Int64
-            | ProximaType::Float32
-            | ProximaType::Float64
-            | ProximaType::Decimal { .. } => {
-                let Ok(left) = value.parse::<f64>() else {
-                    return false;
-                };
-                let Ok(right) = literal.parse::<f64>() else {
-                    return false;
-                };
-                match operator {
-                    RelationalSelectPredicateOperator::Equal => (left - right).abs() < f64::EPSILON,
-                    RelationalSelectPredicateOperator::NotEqual => {
-                        (left - right).abs() >= f64::EPSILON
-                    }
-                    RelationalSelectPredicateOperator::LessThan => left < right,
-                    RelationalSelectPredicateOperator::LessThanOrEqual => left <= right,
-                    RelationalSelectPredicateOperator::GreaterThan => left > right,
-                    RelationalSelectPredicateOperator::GreaterThanOrEqual => left >= right,
+        use std::cmp::Ordering;
+
+        let ordering = match data_type {
+            ProximaType::Boolean => Some(
+                Self::normalize_bool_literal(value).cmp(&Self::normalize_bool_literal(literal)),
+            ),
+            ProximaType::Int8 | ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64 => {
+                match (value.parse::<i64>(), literal.parse::<i64>()) {
+                    (Ok(left), Ok(right)) => Some(left.cmp(&right)),
+                    _ => DecimalRef::parse(value)
+                        .zip(DecimalRef::parse(literal))
+                        .map(|(left, right)| cmp_decimal_ref(left, right)),
                 }
             }
-            _ => Self::compare_ordered_values(value.to_string(), literal.to_string(), operator),
-        }
+            ProximaType::Decimal { .. } => DecimalRef::parse(value)
+                .zip(DecimalRef::parse(literal))
+                .map(|(left, right)| cmp_decimal_ref(left, right)),
+            ProximaType::Float32 | ProximaType::Float64 => value
+                .parse::<f64>()
+                .ok()
+                .zip(literal.parse::<f64>().ok())
+                .map(|(left, right)| float_order(left, right)),
+            _ => Some(value.cmp(literal)),
+        };
+
+        ordering.is_some_and(|ordering| match operator {
+            RelationalSelectPredicateOperator::Equal => ordering == Ordering::Equal,
+            RelationalSelectPredicateOperator::NotEqual => ordering != Ordering::Equal,
+            RelationalSelectPredicateOperator::LessThan => ordering.is_lt(),
+            RelationalSelectPredicateOperator::LessThanOrEqual => ordering.is_le(),
+            RelationalSelectPredicateOperator::GreaterThan => ordering.is_gt(),
+            RelationalSelectPredicateOperator::GreaterThanOrEqual => ordering.is_ge(),
+        })
     }
 
     fn normalize_bool_literal(value: &str) -> String {
@@ -5529,21 +5549,6 @@ impl DmlService {
             "t" | "true" | "1" | "yes" | "on" => "t".to_string(),
             "f" | "false" | "0" | "no" | "off" => "f".to_string(),
             other => other.to_string(),
-        }
-    }
-
-    fn compare_ordered_values(
-        left: String,
-        right: String,
-        operator: RelationalSelectPredicateOperator,
-    ) -> bool {
-        match operator {
-            RelationalSelectPredicateOperator::Equal => left == right,
-            RelationalSelectPredicateOperator::NotEqual => left != right,
-            RelationalSelectPredicateOperator::LessThan => left < right,
-            RelationalSelectPredicateOperator::LessThanOrEqual => left <= right,
-            RelationalSelectPredicateOperator::GreaterThan => left > right,
-            RelationalSelectPredicateOperator::GreaterThanOrEqual => left >= right,
         }
     }
 
@@ -9908,11 +9913,11 @@ impl DmlService {
                         .filter(|value| value.to_string() == *text),
                     _ => None,
                 };
-                canonical.is_some_and(|value| value.unsigned_abs() < (1 << 53))
+                canonical.is_some()
             }
             ProximaType::Float32 | ProximaType::Float64 | ProximaType::Decimal { .. } => false,
             ProximaType::Boolean => matches!(value, SqlValueLiteral::Boolean(_)),
-            _ => !Self::literal_is_null(value),
+            _ => !matches!(value, SqlValueLiteral::NumericText(_)) && !Self::literal_is_null(value),
         }
     }
 
@@ -9964,6 +9969,21 @@ impl DmlService {
         condition: &Condition,
         table_schema: &CatalogTableSchema,
     ) -> Result<RelationalPredicateTree> {
+        let literal_text = |column: &str, literal: &SqlValueLiteral| -> Result<String> {
+            if let SqlValueLiteral::String(text) = literal
+                && DecimalRef::parse(text).is_some_and(|number| !number.is_finite())
+                && matches!(
+                    Self::resolve_select_column(table_schema, column)?.data_type,
+                    ProximaType::Int8
+                        | ProximaType::Int16
+                        | ProximaType::Int32
+                        | ProximaType::Int64
+                )
+            {
+                return Err(anyhow!("invalid integer predicate operand: {text}"));
+            }
+            self.literal_to_string(literal)
+        };
         // Resolve a single column-leaf condition into a tree `Leaf`.
         let leaf = |column: &str,
                     cond: RelationalSelectPredicateCondition|
@@ -9991,7 +10011,7 @@ impl DmlService {
                 column,
                 RelationalSelectPredicateCondition::Comparison {
                     operator: Self::map_comparison_operator(*operator),
-                    literal: self.literal_to_string(value)?,
+                    literal: literal_text(column, value)?,
                 },
             ),
             Condition::In {
@@ -10001,7 +10021,7 @@ impl DmlService {
             } => {
                 let literals = values
                     .iter()
-                    .map(|value| self.literal_to_string(value))
+                    .map(|value| literal_text(column, value))
                     .collect::<Result<Vec<_>>>()?;
                 leaf(
                     column,
@@ -10037,14 +10057,14 @@ impl DmlService {
                     column,
                     RelationalSelectPredicateCondition::Comparison {
                         operator: RelationalSelectPredicateOperator::GreaterThanOrEqual,
-                        literal: self.literal_to_string(low)?,
+                        literal: literal_text(column, low)?,
                     },
                 )?;
                 let le = leaf(
                     column,
                     RelationalSelectPredicateCondition::Comparison {
                         operator: RelationalSelectPredicateOperator::LessThanOrEqual,
-                        literal: self.literal_to_string(high)?,
+                        literal: literal_text(column, high)?,
                     },
                 )?;
                 let between = RelationalPredicateTree::And(vec![ge, le]);
@@ -10181,7 +10201,7 @@ impl DmlService {
     /// Convert SqlValueLiteral to string
     fn literal_to_string(&self, val: &SqlValueLiteral) -> Result<String> {
         match val {
-            SqlValueLiteral::String(s) => Ok(s.clone()),
+            SqlValueLiteral::String(s) | SqlValueLiteral::NumericText(s) => Ok(s.clone()),
             SqlValueLiteral::Integer(i) => Ok(i.to_string()),
             SqlValueLiteral::Float(f) => Ok(f.to_string()),
             SqlValueLiteral::Boolean(b) => Ok(b.to_string()),
@@ -10451,6 +10471,7 @@ impl DmlService {
             SqlValueLiteral::Boolean(value) => Ok(ProximaValue::Boolean(*value)),
             SqlValueLiteral::Integer(value) => Ok(ProximaValue::Int64(*value)),
             SqlValueLiteral::Float(value) => Ok(ProximaValue::Float64(*value)),
+            SqlValueLiteral::NumericText(value) => Ok(ProximaValue::Decimal(value.clone())),
             SqlValueLiteral::String(value) => Ok(ProximaValue::String(value.clone())),
             SqlValueLiteral::Binary(value) => Ok(ProximaValue::Binary(value.clone())),
             SqlValueLiteral::Json(value) => Ok(ProximaValue::Json(value.clone())),

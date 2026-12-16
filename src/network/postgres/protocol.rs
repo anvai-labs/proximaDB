@@ -6129,6 +6129,9 @@ impl PostgresProtocol {
                     )
                     .await?
             }
+            Err(_) if legacy.requires_where_ast => {
+                return Err(LegacySelectUnsupported("this CAST in WHERE").into());
+            }
             Err(_) => {
                 if !legacy.quoted_predicate_columns.is_empty() {
                     return Err(LegacySelectUnsupported("this quoted WHERE predicate").into());

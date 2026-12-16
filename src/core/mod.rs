@@ -56,6 +56,8 @@ pub mod index;
 /// Metadata query parsing and execution
 pub mod metadata_query;
 
+pub(crate) mod numeric_order;
+
 /// Stable-ID type system + path encoding (ADR-031 completion).
 pub mod stable_id;
 

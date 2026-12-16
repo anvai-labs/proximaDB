@@ -451,6 +451,13 @@ This preserves correctness during the typed-execution work. Verify those
 refusals, the result label, bound LIMIT including zero, and continued use of
 the point-lookup path across both protocols.
 
+Signed integer predicates retain full 64-bit precision in both the scan and
+point-lookup paths. Decimal predicates compare their exact numeric tokens,
+including a sign or exponent. Floating-point equality in the legacy scan
+compares the parsed stored values without an epsilon. The legacy WHERE parser
+handles unbounded NUMERIC and checked integral literal casts. Other casts
+require the typed route.
+
 == Original fix proposal
 
 Describe every SELECT with its real row description and parameter types. Add end-to-end tests with

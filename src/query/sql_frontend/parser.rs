@@ -250,6 +250,39 @@ pub struct SqlFrontendParser {
     dialect: GenericDialect,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ExactPredicateCast {
+    Numeric,
+    SmallInt,
+    Integer,
+    BigInt,
+}
+
+impl ExactPredicateCast {
+    pub(crate) fn from_expr(expression: &SqlExpr) -> Option<Self> {
+        use sqlparser::ast::{CastKind, DataType, ExactNumberInfo};
+
+        let SqlExpr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            data_type,
+            format: None,
+            ..
+        } = expression
+        else {
+            return None;
+        };
+        match data_type {
+            DataType::Numeric(ExactNumberInfo::None) | DataType::Decimal(ExactNumberInfo::None) => {
+                Some(Self::Numeric)
+            }
+            DataType::SmallInt(None) => Some(Self::SmallInt),
+            DataType::Int(None) | DataType::Integer(None) => Some(Self::Integer),
+            DataType::BigInt(None) => Some(Self::BigInt),
+            _ => None,
+        }
+    }
+}
+
 impl SqlFrontendParser {
     /// Create a new SQL frontend parser.
     pub fn new() -> Self {
@@ -1802,6 +1835,78 @@ impl SqlFrontendParser {
         }
     }
 
+    /// Keep the numeric token until the predicate is resolved to its column
+    /// type. Converting it to a float here can change an integer or decimal comparison.
+    fn convert_predicate_literal(&self, expression: &SqlExpr) -> Result<SqlValueLiteral> {
+        use crate::core::numeric_order::DecimalRef;
+
+        let mut operand = expression;
+        let mut negative = false;
+        loop {
+            match operand {
+                SqlExpr::Nested(expr) => operand = expr,
+                SqlExpr::UnaryOp {
+                    op: UnaryOperator::Minus,
+                    expr,
+                } => {
+                    operand = expr;
+                    negative = !negative;
+                }
+                SqlExpr::UnaryOp {
+                    op: UnaryOperator::Plus,
+                    expr,
+                } => {
+                    operand = expr;
+                }
+                _ => break,
+            }
+        }
+
+        let (lexical, is_integral_token) = match operand {
+            SqlExpr::Value(value) => match &value.value {
+                Value::Number(number, _) => (number.clone(), true),
+                _ => return self.convert_expr_to_dml_literal(expression),
+            },
+            SqlExpr::Cast { expr, .. } => {
+                let target = ExactPredicateCast::from_expr(operand)
+                    .ok_or_else(|| anyhow!("unsupported cast in WHERE predicate"))?;
+                let lexical = match self.convert_predicate_literal(expr)? {
+                    SqlValueLiteral::Integer(number) => number.to_string(),
+                    SqlValueLiteral::NumericText(text) | SqlValueLiteral::String(text) => text,
+                    _ => return Err(anyhow!("unsupported numeric predicate operand")),
+                };
+                let text = lexical.trim();
+                let integer = match target {
+                    ExactPredicateCast::SmallInt => Some(i64::from(text.parse::<i16>()?)),
+                    ExactPredicateCast::Integer => Some(i64::from(text.parse::<i32>()?)),
+                    ExactPredicateCast::BigInt => Some(text.parse::<i64>()?),
+                    ExactPredicateCast::Numeric if DecimalRef::parse(text).is_some() => None,
+                    ExactPredicateCast::Numeric => {
+                        return Err(anyhow!("invalid NUMERIC predicate operand"));
+                    }
+                };
+                match integer {
+                    Some(integer) => (integer.to_string(), true),
+                    None => (lexical, false),
+                }
+            }
+            _ => return self.convert_expr_to_dml_literal(expression),
+        };
+        let lexical = if negative {
+            let lexical = lexical.trim();
+            match lexical.strip_prefix('-') {
+                Some(magnitude) => magnitude.to_string(),
+                None => format!("-{}", lexical.strip_prefix('+').unwrap_or(lexical)),
+            }
+        } else {
+            lexical
+        };
+        if is_integral_token && let Ok(integer) = lexical.parse::<i64>() {
+            return Ok(SqlValueLiteral::Integer(integer));
+        }
+        Ok(SqlValueLiteral::NumericText(lexical))
+    }
+
     /// Convert one `SqlExpr` into a single `Condition` — a `Nested` node for an
     /// AND/OR subtree, a leaf otherwise.
     fn expr_to_condition_dml(&self, expr: &SqlExpr) -> Result<Condition> {
@@ -1824,7 +1929,7 @@ impl SqlFrontendParser {
             SqlExpr::BinaryOp { left, op, right } => {
                 let column = self.expr_to_column_name_dml(left)?;
                 let operator = self.convert_comparison_op_dml(op)?;
-                let value = self.convert_expr_to_dml_literal(right)?;
+                let value = self.convert_predicate_literal(right)?;
                 Ok(Condition::Comparison {
                     column,
                     operator,
@@ -1839,7 +1944,7 @@ impl SqlFrontendParser {
                 let column = self.expr_to_column_name_dml(expr)?;
                 let values = list
                     .iter()
-                    .map(|e| self.convert_expr_to_dml_literal(e))
+                    .map(|e| self.convert_predicate_literal(e))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Condition::In {
                     column,
@@ -1856,8 +1961,8 @@ impl SqlFrontendParser {
                 let column = self.expr_to_column_name_dml(expr)?;
                 Ok(Condition::Between {
                     column,
-                    low: self.convert_expr_to_dml_literal(low)?,
-                    high: self.convert_expr_to_dml_literal(high)?,
+                    low: self.convert_predicate_literal(low)?,
+                    high: self.convert_predicate_literal(high)?,
                     negated: *negated,
                 })
             }
