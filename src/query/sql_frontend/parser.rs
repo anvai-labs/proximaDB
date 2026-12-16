@@ -275,9 +275,11 @@ impl ExactPredicateCast {
             DataType::Numeric(ExactNumberInfo::None) | DataType::Decimal(ExactNumberInfo::None) => {
                 Some(Self::Numeric)
             }
-            DataType::SmallInt(None) => Some(Self::SmallInt),
-            DataType::Int(None) | DataType::Integer(None) => Some(Self::Integer),
-            DataType::BigInt(None) => Some(Self::BigInt),
+            DataType::Int2(None) | DataType::SmallInt(None) => Some(Self::SmallInt),
+            DataType::Int4(None) | DataType::Int(None) | DataType::Integer(None) => {
+                Some(Self::Integer)
+            }
+            DataType::Int8(None) | DataType::BigInt(None) => Some(Self::BigInt),
             _ => None,
         }
     }
@@ -1842,6 +1844,7 @@ impl SqlFrontendParser {
 
         let mut operand = expression;
         let mut negative = false;
+        let mut contains_negation = false;
         loop {
             match operand {
                 SqlExpr::Nested(expr) => operand = expr,
@@ -1851,6 +1854,7 @@ impl SqlFrontendParser {
                 } => {
                     operand = expr;
                     negative = !negative;
+                    contains_negation = true;
                 }
                 SqlExpr::UnaryOp {
                     op: UnaryOperator::Plus,
@@ -1877,16 +1881,25 @@ impl SqlFrontendParser {
                 };
                 let text = lexical.trim();
                 let integer = match target {
-                    ExactPredicateCast::SmallInt => Some(i64::from(text.parse::<i16>()?)),
-                    ExactPredicateCast::Integer => Some(i64::from(text.parse::<i32>()?)),
-                    ExactPredicateCast::BigInt => Some(text.parse::<i64>()?),
+                    ExactPredicateCast::SmallInt => {
+                        Some((i64::from(text.parse::<i16>()?), i64::from(i16::MIN)))
+                    }
+                    ExactPredicateCast::Integer => {
+                        Some((i64::from(text.parse::<i32>()?), i64::from(i32::MIN)))
+                    }
+                    ExactPredicateCast::BigInt => Some((text.parse::<i64>()?, i64::MIN)),
                     ExactPredicateCast::Numeric if DecimalRef::parse(text).is_some() => None,
                     ExactPredicateCast::Numeric => {
                         return Err(anyhow!("invalid NUMERIC predicate operand"));
                     }
                 };
                 match integer {
-                    Some(integer) => (integer.to_string(), true),
+                    Some((integer, min)) => {
+                        if contains_negation && integer == min {
+                            return Err(anyhow!("integer predicate negation out of range"));
+                        }
+                        (integer.to_string(), true)
+                    }
                     None => (lexical, false),
                 }
             }

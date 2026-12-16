@@ -259,6 +259,7 @@ async fn bigint_predicates_distinguish_adjacent_keys_e2e() {
         "id = '09007199254740992'",
         "id = 9007199254740992.0::numeric",
         "id = 9007199254740992::bigint",
+        "id = 9007199254740992::int8",
         "id = -(-9007199254740992.0)",
         "id IN (9007199254740992)",
         "id < 9007199254740993",
@@ -280,21 +281,30 @@ async fn bigint_predicates_distinguish_adjacent_keys_e2e() {
     }
 
     let visible = client
-        .query_one(
-            "SELECT count(*) FROM large_keys WHERE id < 'Infinity'::numeric",
+        .query(
+            "SELECT id FROM large_keys WHERE id < 'Infinity'::numeric ORDER BY id",
             &[],
         )
         .await
         .expect("explicit NUMERIC infinity is ordered above both BIGINT keys");
-    assert_eq!(visible.get::<_, i64>(0), 2);
-    client
-        .simple_query("SELECT id FROM large_keys WHERE id < 'NaN'")
-        .await
-        .expect_err("an untyped NaN is invalid for a BIGINT predicate");
+    assert_eq!(
+        visible
+            .iter()
+            .map(|row| row.get::<_, i64>(0))
+            .collect::<Vec<_>>(),
+        [9_007_199_254_740_992, 9_007_199_254_740_993],
+    );
+    for sql in [
+        "SELECT id FROM large_keys WHERE id < 'NaN'",
+        "SELECT id FROM large_keys WHERE id > -('-32768'::int2)",
+        "SELECT id FROM large_keys WHERE id > -('-9223372036854775808'::int8)",
+    ] {
+        client.simple_query(sql).await.expect_err(sql);
+    }
 
     let statement = client
         .prepare_typed(
-            "SELECT id FROM large_keys WHERE id = $1::bigint",
+            "SELECT id FROM large_keys WHERE id = $1::int8",
             &[tokio_postgres::types::Type::INT8],
         )
         .await
