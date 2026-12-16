@@ -996,10 +996,9 @@ enum RowWriteConstraintMode<'a> {
     },
 }
 
-mod legacy_replay;
+pub(crate) mod legacy_replay;
 
 /// DML Service for executing DML statements
-#[derive(Clone)]
 pub struct DmlService {
     /// Catalog manager for metadata operations
     catalog_manager: Arc<CatalogManager>,
@@ -1042,7 +1041,6 @@ pub struct DmlService {
     /// durable write, preserving the TD-110 guarantee that a cascade's child
     /// leases are held across the parent's write. `None` ⇒ release immediately.
     retained_dml_guards: Option<Arc<parking_lot::Mutex<Vec<DmlLockGuard>>>>,
-    legacy_replay_writes: Option<Arc<legacy_replay::ReplayWrites>>,
 }
 
 /// One write statement's effect on its table's catalog statistics: every
@@ -1500,7 +1498,6 @@ impl DmlService {
             held_op_locks: None,
             deferred_stats: None,
             retained_dml_guards: None,
-            legacy_replay_writes: None,
         }
     }
 
@@ -1527,7 +1524,6 @@ impl DmlService {
             held_op_locks: Some(Arc::new(held_op_locks)),
             deferred_stats: Some(Arc::new(parking_lot::Mutex::new(Vec::new()))),
             retained_dml_guards: Some(Arc::new(parking_lot::Mutex::new(Vec::new()))),
-            legacy_replay_writes: None,
         }
     }
 
@@ -1911,23 +1907,21 @@ impl DmlService {
         self.abac_enforcer.is_some()
     }
 
-    fn begin_replay_write(&self, table: &str) -> Result<()> {
-        if let Some(replay) = &self.legacy_replay_writes {
-            replay.begin(table)?;
-        }
-        Ok(())
-    }
-
     async fn write_record_mutations(
         &self,
         table_schema: &CatalogTableSchema,
         mutations: Vec<TableRecordMutation>,
         tenant_context: Option<&TenantContext>,
     ) -> Result<crate::services::record_store::TableRecordWriteResult> {
-        self.begin_replay_write(&table_schema.name)?;
-        self.record_store
+        legacy_replay::begin_write(&table_schema.name)?;
+        let result = self
+            .record_store
             .write_mutations(table_schema, mutations, tenant_context)
-            .await
+            .await?;
+        if result.success && !result.record_ids.is_empty() {
+            legacy_replay::record_applied_write();
+        }
+        Ok(result)
     }
 
     /// Execute a DML statement (single-tenant / unscoped).
@@ -4899,7 +4893,6 @@ impl DmlService {
             warehouse_prefix = Some(prefix);
         }
 
-        self.begin_replay_write(&table_schema.name)?;
         let execution = self
             .table_write_executor
             .execute(TableWriteExecutionRequest {
@@ -8683,7 +8676,7 @@ impl DmlService {
                         &table_schema.name,
                         &pk_values,
                     )?;
-                    self.begin_replay_write(&table_schema.name)?;
+                    legacy_replay::begin_write(&table_schema.name)?;
                     match cks
                         .put_if_absent(&id, &Oid(key.to_string()), Generation(0))
                         .await?
