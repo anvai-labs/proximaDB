@@ -4,7 +4,7 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
-use super::datafusion_engine::{arrow_schema_to_relational, record_batch_to_rows};
+use super::arrow_rows::{arrow_schema_to_relational, record_batch_to_rows};
 use super::pinned_source::PinnedBatchSource;
 use super::{ExecutionControls, ExecutionError, ExecutionPipelineResult, RowLimitMode};
 use crate::observability::io_trace;

@@ -203,7 +203,7 @@ fn run_duckdb(
     let batches: Vec<arrow_array::RecordBatch> = arrow.collect();
     let compute_ms = started.elapsed().as_millis() as u64;
     let schema = batches.first().map_or(empty_schema, |batch| batch.schema());
-    let result = super::native_engine::record_batches_to_pipeline_result(&schema, &batches);
+    let result = super::arrow_rows::record_batches_to_pipeline_result(&schema, &batches);
     Ok((result, compute_ms))
 }
 
