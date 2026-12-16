@@ -55,6 +55,14 @@ refuse loudly, never misread). The interrupted-seal window (trailer synced,
 rename not) is closed at boot by completing the rotation — the seal's bytes
 were durable.
 
+Under link:TD-PGOLTP-2-durable-volume-epoch-fencing-reattach.adoc[writer-epoch lease enforcement],
+the writer seals synced frames directly. An owner whose lease expires during
+rotation may leave recovery to its successor. Keeping the segment at a frame
+boundary allows that successor to decode it without truncating an optional
+trailer written by the previous owner. Existing segments with trailers still
+use the suffix-read path. The default-on trailer setting applies to the
+standalone writer.
+
 == Superseded candidate text (sidecars — kept for the record)
 
 * **Sidecar summaries** (for cost 1): persist each segment's `SegmentSummary` beside the

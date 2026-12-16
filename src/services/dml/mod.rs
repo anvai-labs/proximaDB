@@ -996,6 +996,8 @@ enum RowWriteConstraintMode<'a> {
     },
 }
 
+pub(crate) mod legacy_replay;
+
 /// DML Service for executing DML statements
 pub struct DmlService {
     /// Catalog manager for metadata operations
@@ -1905,6 +1907,23 @@ impl DmlService {
         self.abac_enforcer.is_some()
     }
 
+    async fn write_record_mutations(
+        &self,
+        table_schema: &CatalogTableSchema,
+        mutations: Vec<TableRecordMutation>,
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<crate::services::record_store::TableRecordWriteResult> {
+        legacy_replay::begin_write(&table_schema.name)?;
+        let result = self
+            .record_store
+            .write_mutations(table_schema, mutations, tenant_context)
+            .await?;
+        if result.success && !result.record_ids.is_empty() {
+            legacy_replay::record_possible_durable_write();
+        }
+        Ok(result)
+    }
+
     /// Execute a DML statement (single-tenant / unscoped).
     pub async fn execute(&self, statement: DmlStatement) -> Result<DmlResult> {
         self.execute_scoped(statement, None).await
@@ -2002,15 +2021,36 @@ impl DmlService {
             table_name: table_id.name.clone(),
         };
 
-        let guard = lock_service
-            .acquire_dml_lock_guard_with_clock(
-                tenant_id,
-                Some(namespace_id.as_str()),
-                scope,
-                intent,
-                Self::now_unix_ms,
-            )
-            .await;
+        let guard = if legacy_replay::active() {
+            // A replay deadline can drop this wait. Keep the durable lease
+            // acquisition owned through registration and guard construction.
+            // A completed guard with no waiting caller releases on drop.
+            let lock_service = lock_service.clone();
+            let tenant_id = tenant_id.to_string();
+            let namespace_id = namespace_id.clone();
+            legacy_replay::spawn_in_request_scope(async move {
+                lock_service
+                    .acquire_dml_lock_guard_with_clock(
+                        &tenant_id,
+                        Some(namespace_id.as_str()),
+                        scope,
+                        intent,
+                        Self::now_unix_ms,
+                    )
+                    .await
+            })
+            .await?
+        } else {
+            lock_service
+                .acquire_dml_lock_guard_with_clock(
+                    tenant_id,
+                    Some(namespace_id.as_str()),
+                    scope,
+                    intent,
+                    Self::now_unix_ms,
+                )
+                .await
+        };
         match guard {
             Ok(g) => Ok(Some(g)),
             Err(e) => {
@@ -5744,8 +5784,7 @@ impl DmlService {
         // the next claim of the key, or by the startup sweep, once the durable
         // log provably lacks the row.
         let batch_result = match self
-            .record_store
-            .write_mutations(&table_schema, mutations, tenant_context)
+            .write_record_mutations(&table_schema, mutations, tenant_context)
             .await
         {
             Ok(batch_result) => batch_result,
@@ -5939,8 +5978,7 @@ impl DmlService {
             .map(|record| TableRecordMutation::new(TableRecordMutationKind::Update, record))
             .collect::<Vec<_>>();
         let batch_result = self
-            .record_store
-            .write_mutations(&table_schema, mutations, tenant_context)
+            .write_record_mutations(&table_schema, mutations, tenant_context)
             .await?;
         if !batch_result.success {
             return Err(anyhow!(
@@ -6812,8 +6850,7 @@ impl DmlService {
             .map(|record| TableRecordMutation::new(TableRecordMutationKind::Delete, record))
             .collect::<Vec<_>>();
         let batch_result = self
-            .record_store
-            .write_mutations(&table_schema, mutations, tenant_context)
+            .write_record_mutations(&table_schema, mutations, tenant_context)
             .await?;
         if !batch_result.success {
             return Err(anyhow!(
@@ -7130,8 +7167,7 @@ impl DmlService {
         // the next claim of the key, or by the startup sweep, once the durable
         // log provably lacks the row.
         let batch_result = match self
-            .record_store
-            .write_mutations(&table_schema, mutations, tenant_context)
+            .write_record_mutations(&table_schema, mutations, tenant_context)
             .await
         {
             Ok(batch_result) => batch_result,
@@ -8661,6 +8697,7 @@ impl DmlService {
                         &table_schema.name,
                         &pk_values,
                     )?;
+                    legacy_replay::begin_write(&table_schema.name)?;
                     match cks
                         .put_if_absent(&id, &Oid(key.to_string()), Generation(0))
                         .await?
@@ -9418,8 +9455,7 @@ impl DmlService {
                         })
                         .collect::<Vec<_>>();
                     let result = self
-                        .record_store
-                        .write_mutations(&child_schema, mutations, tenant_context)
+                        .write_record_mutations(&child_schema, mutations, tenant_context)
                         .await?;
                     if !result.success {
                         return Err(anyhow!(
@@ -9494,8 +9530,7 @@ impl DmlService {
                         })
                         .collect::<Vec<_>>();
                     let result = self
-                        .record_store
-                        .write_mutations(&child_schema, mutations, tenant_context)
+                        .write_record_mutations(&child_schema, mutations, tenant_context)
                         .await?;
                     if !result.success {
                         return Err(anyhow!(

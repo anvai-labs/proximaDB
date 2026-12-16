@@ -54,7 +54,16 @@
    fsyncs the file and its directory). Boot refuses if the file already holds an equal or newer
    epoch.
 8. **Ownership lease** (`WriterFence`).
-   * The canonical WAL refuses appends unless the lease is unexpired.
+   * The canonical WAL checks ownership before writing, after write and sync,
+     and after segment rotation. Direct record writes and atomic commits
+     check the same authority before and after applying each record batch.
+   * Loss observed before writing is a definite refusal. After bytes may
+     have reached the WAL, loss leaves the frame to recovery. The record store
+     rejects new reads, writes and snapshot positions until recovery. PgWire
+     reports `08007`, including on legacy transaction replay.
+   * Lease-enforced rotation seals complete frames directly. Reopen decodes
+     those segments and still accepts summary sections in older segments.
+     The standalone WAL can write optional summary trailers as before.
    * The lease is `2 × interval`, stamped from the **start** of the claim, and renewed only by a
      check in which **both** the fence file and the authority were read and neither names a newer
      epoch.
@@ -70,8 +79,10 @@
     `std::process::exit(75)`. That skips graceful shutdown, so the fenced writer never flushes.
 11. **Metric.** `proximadb_writer_epoch` (0 = no volume configured).
 
-**What the lease does not cover until S3.** It gates only the canonical (pgwire) WAL appender.
-Flush, compaction, spill, the vector/collection WAL and the catalog WAL are not yet fenced; S3
+**Remaining storage fences in S3.** Process checks gate the canonical WAL and direct record
+apply. Exclusive-volume ownership or a storage-enforced condition is still required to
+exclude a previous writer's in-flight I/O. Flush, compaction, spill, the vector/collection
+WAL and the catalog WAL remain outside this authority check. S3
 (epoch stamped into frames and manifest commits, with lower epochs rejected) closes that.
 Single-attach volumes block a detached writer's I/O at the cloud layer. On multi-attach volumes
 and NFS, these other writers are the remaining exposure.

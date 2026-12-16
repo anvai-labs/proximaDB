@@ -124,10 +124,10 @@ pub(crate) fn torn_tail_path(path: &Path, offset: u64) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// An append failed after bytes may have reached the WAL and they could not be
-/// proven rolled back (or `sync_data` itself failed). The write may or may not
-/// be durable; the appender is poisoned and refuses further appends until a
-/// restart re-reads the file. Callers must report "outcome unknown" (08007),
+/// An append could not be safely acknowledged after bytes may have reached
+/// the WAL. The write may or may not be durable. The appender is poisoned
+/// and refuses further appends until restart re-reads the file.
+/// Callers must report "outcome unknown" (08007),
 /// never "nothing was committed".
 #[derive(Debug)]
 pub struct WalAppendIndeterminate(pub String);
@@ -178,10 +178,14 @@ pub struct FramedTableWalAppender {
     /// ADR-095 M5: per-appender, so only the shared pgwire canonical WAL opts in.
     /// When set, a multi-operation `append_operations` is one group frame.
     atomic_groups: AtomicBool,
-    /// Checked before every append; tripped by the writer-epoch watchdog.
+    /// Checked at append and apply boundaries. The writer-epoch watchdog drives it.
     fence: Arc<WriterFence>,
-    /// Set when an append failed in a way whose durability cannot be proven
-    /// (see [`WalAppendIndeterminate`]); every later append is refused.
+    #[cfg(test)]
+    after_sync: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    before_ack: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Set when an append cannot be safely acknowledged
+    /// (see [`WalAppendIndeterminate`]). Every later append is refused.
     poisoned: AtomicBool,
     /// TD-OLAP-17: per-collection high-water sequence_number, bumped atomically
     /// under `append_lock` on every append, AND seeded from the recovered entries
@@ -800,7 +804,11 @@ fn trim_summary_section(bytes: &[u8]) -> &[u8] {
 /// the seal rename — the rotation seqlock is odd and the append lock is
 /// held, so no append can interleave. Best-effort: on failure the segment
 /// seals without a section and every boot simply decodes it.
-async fn append_summary_trailer(active_path: &Path, summary: &SegmentSummary) {
+async fn append_summary_trailer(
+    active_path: &Path,
+    summary: &SegmentSummary,
+    fence: &WriterFence,
+) -> Result<bool> {
     let bytes = match encode_summary_trailer(summary) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -809,49 +817,59 @@ async fn append_summary_trailer(active_path: &Path, summary: &SegmentSummary) {
                 error = %err,
                 "canonical WAL: summary section not written; boot will decode this segment"
             );
-            return;
+            return Ok(false);
         }
     };
     use tokio::io::AsyncWriteExt;
     // Rollback-safe (review round 1): a partial section write or a failed
     // sync leaves bytes in the active file that the frame decoder would
     // hard-fail on — the pre-feature format tore gracefully (an incomplete
-    // FRAME header is quarantined). On ANY error the file is rolled back to
-    // its pre-section length so the next seal simply tries again on a clean
-    // frame boundary.
-    let result: Result<u64, (std::io::Error, u64)> = async {
+    // FRAME header is quarantined). Only roll back a write we attempted,
+    // using its already-open file and known pre-section length.
+    let opened = async {
         let file = tokio::fs::OpenOptions::new()
             .append(true)
             .open(active_path)
-            .await
-            .map_err(|err| (err, 0))?;
-        let pre_len = file.metadata().await.map_err(|err| (err, 0))?.len();
-        let mut file = file;
-        let write_result = file.write_all(&bytes).await;
-        match write_result {
-            Ok(()) => file
-                .sync_data()
-                .await
-                .map(|_| pre_len)
-                .map_err(|err| (err, pre_len)),
-            Err(err) => Err((err, pre_len)),
-        }
+            .await?;
+        let pre_len = file.metadata().await?.len();
+        Ok::<_, std::io::Error>((file, pre_len))
     }
     .await;
-    match result {
-        Ok(_) => {}
-        Err((err, pre_len)) => {
-            // Roll the file back: the section bytes must not survive.
-            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(active_path) {
-                let _ = f.set_len(pre_len);
-            }
+    let (mut file, pre_len) = match opened {
+        Ok(opened) => opened,
+        Err(err) => {
             tracing::warn!(
                 segment = %active_path.display(),
                 error = %err,
-                "canonical WAL: summary section write FAILED and was rolled back;                  boot will decode this segment"
+                "canonical WAL: could not prepare the summary section"
             );
+            return Ok(false);
         }
+    };
+    fence.ensure_owner()?;
+    let written = file.write_all(&bytes).await;
+    fence.ensure_owner()?;
+    let synced = match written {
+        Ok(()) => file.sync_data().await,
+        Err(err) => Err(err),
+    };
+    fence.ensure_owner()?;
+    if let Err(err) = synced {
+        file.set_len(pre_len)
+            .await
+            .context("rolling back an incomplete WAL summary section")?;
+        fence.ensure_owner()?;
+        file.sync_data()
+            .await
+            .context("syncing WAL summary rollback")?;
+        tracing::warn!(
+            segment = %active_path.display(),
+            error = %err,
+            "canonical WAL: summary section failed and was rolled back"
+        );
+        return Ok(false);
     }
+    Ok(true)
 }
 
 /// TD-WALBOOT-1 instrumentation (measurement-first): the two costs the TD
@@ -1148,6 +1166,10 @@ impl FramedTableWalAppender {
             append_lock: Mutex::new(()),
             atomic_groups: AtomicBool::new(false),
             fence: WriterFence::global(),
+            #[cfg(test)]
+            after_sync: None,
+            #[cfg(test)]
+            before_ack: None,
             poisoned: AtomicBool::new(false),
             collection_max: parking_lot::Mutex::new(recovery.collection_max),
             segment_bytes: AtomicU64::new(0),
@@ -1294,6 +1316,7 @@ impl FramedTableWalAppender {
         snapshot_lsn: &(dyn Fn(u64) -> u64 + Send + Sync),
     ) -> Result<(u64, WalHistoryPin)> {
         let _guard = self.append_lock.lock().await;
+        self.ensure_unpoisoned()?;
         let head = self.last_sequence();
         let lsn = snapshot_lsn(head).min(head);
         let retained_from = self.retained_from();
@@ -1337,6 +1360,8 @@ impl FramedTableWalAppender {
     /// list stable while victims are chosen.
     pub async fn truncate_below(&self, floor: u64) -> Result<WalTruncation> {
         let _guard = self.append_lock.lock().await;
+        self.ensure_unpoisoned()?;
+        self.fence.ensure_owner()?;
         let _hold = HoldTimer::start(&wal_cost_metrics().truncate_hold);
         let floor = self
             .pins
@@ -1432,19 +1457,18 @@ impl FramedTableWalAppender {
 
     /// Seal the active file: rename it to `{path}.{first_seq:020}.seg`. Called
     /// under the append lock after a synced append, so the sealed segment holds
-    /// only acknowledged, complete frames. A failed rename leaves everything in
-    /// the active file (nothing is lost; rotation is retried on the next append).
-    async fn rotate_active(&self) {
+    /// complete frames. An interrupted seal with a trailer is recovered at boot.
+    async fn rotate_active(&self) -> Result<()> {
         let _hold = HoldTimer::start(&wal_cost_metrics().rotate_hold);
         let summary = {
             let active = self.active.lock();
             if active.first_seq.is_none() {
-                return;
+                return Ok(());
             }
             active.clone()
         };
         let Some(first_seq) = summary.first_seq else {
-            return;
+            return Ok(());
         };
         let sealed_path = sealed_segment_path(&self.path, first_seq);
         // Odd generation FIRST — the seqlock exists for READERS: an even
@@ -1452,10 +1476,25 @@ impl FramedTableWalAppender {
         // lets a concurrent change-feed poll hard-fail on them (the same
         // discipline truncate_below follows: odd before touching disk).
         self.rotations.fetch_add(1, Ordering::SeqCst);
+        let result = self
+            .seal_active(summary, sealed_path)
+            .await
+            .and_then(|()| self.fence.ensure_owner())
+            .map_err(|error| self.indeterminate_append(error));
+        self.rotations.fetch_add(1, Ordering::SeqCst);
+        result
+    }
+
+    async fn seal_active(&self, summary: SegmentSummary, sealed_path: PathBuf) -> Result<()> {
         // TD-WALBOOT-1: the summary section rides inside the segment (one
         // object, one suffix read at boot). The format marker rises to 4
         // (WAL_SECTION_FORMAT) before the FIRST section a directory sees.
-        if summary_trailer_enabled() {
+        self.fence.ensure_owner()?;
+        // A torn trailer has no frame header. Lease-enforced writers seal
+        // synced frames directly, so their successor can recover the segment
+        // even when the lease expires during a rotation operation.
+        let mut trailer_written = false;
+        if summary_trailer_enabled() && !self.fence.enforces_lease() {
             if !self.trailer_format_raised.swap(true, Ordering::SeqCst)
                 && let Some(dir) = self.path.parent()
                 && crate::services::storage_format::raise_data_format(
@@ -1469,20 +1508,25 @@ impl FramedTableWalAppender {
                 );
                 self.trailer_format_raised.store(false, Ordering::SeqCst);
             } else {
-                append_summary_trailer(&self.path, &summary).await;
+                trailer_written = append_summary_trailer(&self.path, &summary, &self.fence).await?;
             }
         }
+        self.fence.ensure_owner()?;
         if let Err(err) = tokio::fs::rename(&self.path, &sealed_path).await {
-            self.rotations.fetch_add(1, Ordering::SeqCst);
+            if trailer_written {
+                return Err(err).context("sealing a WAL file with a synced summary section");
+            }
             tracing::warn!(
                 wal = %self.path.display(),
                 segment = %sealed_path.display(),
                 error = %err,
                 "canonical WAL: segment rotation failed; continuing on the active file"
             );
-            return;
+            return Ok(());
         }
-        if let Some(dir) = self.path.parent()
+        let ownership = self.fence.ensure_owner();
+        if ownership.is_ok()
+            && let Some(dir) = self.path.parent()
             && let Ok(handle) = std::fs::File::open(dir)
         {
             let _ = handle.sync_all();
@@ -1491,9 +1535,8 @@ impl FramedTableWalAppender {
         sealed_summary.path = sealed_path;
         self.sealed.write().push(sealed_summary);
         *self.active.lock() = SegmentSummary::new(self.path.clone());
-        // Even again: the segment list and active summary agree with the disk.
-        self.rotations.fetch_add(1, Ordering::SeqCst);
         SEGMENT_ROTATIONS.inc();
+        ownership
     }
 
     /// Entries with `sequence_number > since` from every segment that can hold
@@ -1506,6 +1549,7 @@ impl FramedTableWalAppender {
         collection_id: &str,
         since: u64,
     ) -> Result<Vec<CanonicalWalEntry>> {
+        self.ensure_unpoisoned()?;
         for _ in 0..MAX_ROTATION_RETRIES {
             let generation = self.rotations.load(Ordering::SeqCst);
             if generation % 2 == 1 {
@@ -1515,6 +1559,7 @@ impl FramedTableWalAppender {
             }
             let out = self.read_entries_since_once(collection_id, since).await;
             if self.rotations.load(Ordering::SeqCst) == generation {
+                self.ensure_unpoisoned()?;
                 return out;
             }
             // The segment set changed under the read (rotation or truncation),
@@ -1526,6 +1571,7 @@ impl FramedTableWalAppender {
         // one read taken under it is stable — guaranteed progress, at the cost
         // of holding appends for one read.
         let _stable = self.append_lock.lock().await;
+        self.ensure_unpoisoned()?;
         self.read_entries_since_once(collection_id, since).await
     }
 
@@ -1576,6 +1622,26 @@ impl FramedTableWalAppender {
         self
     }
 
+    /// Once bytes may have reached the WAL, lost ownership leaves the
+    /// outcome to recovery. A former writer must never truncate the frame.
+    fn ensure_pending_append_authority(&self) -> Result<()> {
+        self.fence
+            .ensure_owner()
+            .map_err(|error| self.indeterminate_append(error))
+    }
+
+    fn indeterminate_append(&self, error: anyhow::Error) -> anyhow::Error {
+        self.poisoned.store(true, Ordering::SeqCst);
+        WalAppendIndeterminate(format!("{error:#}")).into()
+    }
+
+    fn ensure_unpoisoned(&self) -> Result<()> {
+        if self.poisoned.load(Ordering::SeqCst) {
+            bail!(WalAppenderPoisoned);
+        }
+        Ok(())
+    }
+
     /// Assign sequences, encode, write, `sync_data`, then publish the new
     /// sequence floor and per-collection high-water marks. `group` writes one
     /// version-2 frame; otherwise one version-1 frame per entry. Fault hooks run
@@ -1592,10 +1658,8 @@ impl FramedTableWalAppender {
 
         let _guard = self.append_lock.lock().await;
         // Checked under the append lock so no write races past a tripped fence.
+        self.ensure_unpoisoned()?;
         self.fence.ensure_owner()?;
-        if self.poisoned.load(Ordering::SeqCst) {
-            bail!(WalAppenderPoisoned);
-        }
         // Test seams only exist in debug builds: a release server can never be
         // aborted through an environment variable.
         let fault = if fault_hooks && cfg!(debug_assertions) {
@@ -1643,6 +1707,7 @@ impl FramedTableWalAppender {
             .await
             .with_context(|| format!("sizing canonical WAL {}", self.path.display()))?
             .len();
+        self.fence.ensure_owner()?;
         let written = async {
             file.write_all(&frames[..write_len])
                 .await
@@ -1656,6 +1721,7 @@ impl FramedTableWalAppender {
             Ok::<(), anyhow::Error>(())
         }
         .await;
+        self.ensure_pending_append_authority()?;
         // (error, failed_at_sync): which stage failed decides whether a
         // rollback can make the outcome determinate.
         let failure = match written {
@@ -1672,6 +1738,15 @@ impl FramedTableWalAppender {
                 )),
             },
         };
+        #[cfg(test)]
+        if failure.is_none()
+            && let Some(after_sync) = &self.after_sync
+        {
+            after_sync();
+        }
+        // The filesystem awaits may outlast the ownership lease. This check
+        // precedes rollback, watermark publication and segment rotation.
+        self.ensure_pending_append_authority()?;
         if let Some((err, failed_at_sync)) = failure {
             // Bytes may have reached the file. Roll the file back to its
             // pre-append length (still under the append lock) so a partial frame
@@ -1683,6 +1758,7 @@ impl FramedTableWalAppender {
                 file.sync_data().await
             }
             .await;
+            self.ensure_pending_append_authority()?;
             if rolled_back.is_err() || failed_at_sync {
                 self.poisoned.store(true, Ordering::SeqCst);
                 tracing::error!(
@@ -1733,8 +1809,13 @@ impl FramedTableWalAppender {
         let segment_bytes = self.segment_bytes.load(Ordering::SeqCst);
         if segment_bytes > 0 && pre_len + frames.len() as u64 >= segment_bytes {
             drop(file);
-            self.rotate_active().await;
+            self.rotate_active().await?;
         }
+        #[cfg(test)]
+        if let Some(before_ack) = &self.before_ack {
+            before_ack();
+        }
+        self.ensure_pending_append_authority()?;
 
         Ok(entries)
     }
@@ -1795,6 +1876,14 @@ impl proximadb_storage_ports::CanonicalWalReaderPort for CanonicalWalReaderBridg
 
 #[async_trait]
 impl TableWalAppender for FramedTableWalAppender {
+    fn ensure_writer_authority(&self) -> Result<()> {
+        self.fence.ensure_owner()
+    }
+
+    fn ensure_wal_readable(&self) -> Result<()> {
+        self.ensure_unpoisoned()
+    }
+
     fn has_readable_log(&self) -> bool {
         true
     }
@@ -2753,7 +2842,7 @@ mod tests {
             summary.observe(entry);
         }
         summary.first_seq = Some(3); // entries 1,2 are sealed; the active file holds 3,4
-        append_summary_trailer(&wal_path, &summary).await;
+        assert!(append_summary_trailer(&wal_path, &summary, &WriterFence::default()).await?);
         // Boot: the interrupted rotation completes; three sealed segments now
         // exist and every entry is recoverable.
         let summaries = recovered_summaries(&wal_path).await;
@@ -3090,6 +3179,93 @@ mod tests {
             assert!(err.contains("writer fenced"), "got: {err}");
         }
         assert_eq!(appender.read_entries().await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_fenced_after_sync_leaves_the_unacknowledged_group_for_replay() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fenced.wal");
+        let fence = Arc::new(WriterFence::default());
+        let mut appender = FramedTableWalAppender::open(&path)
+            .await?
+            .with_writer_fence(fence.clone());
+        appender.after_sync = Some(Box::new(move || fence.mark_lost()));
+        appender.enable_segment_rotation(1);
+
+        let error = appender
+            .append_operations_atomic(vec![tenant_op("t", "a", "x"), tenant_op("t", "b", "x")])
+            .await
+            .expect_err("lost ownership must prevent acknowledgement");
+        assert!(error.downcast_ref::<WalAppendIndeterminate>().is_some());
+        assert!(appender.poisoned.load(Ordering::SeqCst));
+        assert_eq!(appender.last_sequence(), 0);
+        assert!(path.exists(), "loss is detected before segment rotation");
+        assert!(appender.pin_history(&|head| head).await.is_err());
+        assert!(appender.read_entries_since("t", 0).await.is_err());
+        assert!(appender.truncate_below(3).await.is_err());
+
+        drop(appender);
+        let reopened = FramedTableWalAppender::open(&path).await?;
+        let entries = reopened.read_entries().await?;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(reopened.last_sequence(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_fenced_at_ack_preserves_durable_frames_without_success() -> Result<()> {
+        for rotates in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("fenced-at-ack.wal");
+            let fence = Arc::new(WriterFence::default());
+            let mut appender = FramedTableWalAppender::open(&path)
+                .await?
+                .with_writer_fence(fence.clone());
+            if rotates {
+                appender.enable_segment_rotation(1);
+            }
+            appender.before_ack = Some(Box::new(move || fence.mark_lost()));
+
+            let error = appender
+                .append_operations(vec![upsert_operation("t", "durable")], None)
+                .await
+                .expect_err("writer loss at acknowledgment must be indeterminate");
+            assert!(error.is::<WalAppendIndeterminate>());
+            assert!(appender.poisoned.load(Ordering::SeqCst));
+            drop(appender);
+            let reopened = FramedTableWalAppender::open(&path).await?;
+            assert_eq!(reopened.read_entries().await?.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_lease_seals_complete_frames_for_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("leased.wal");
+        let fence = Arc::new(WriterFence::default());
+        fence.enforce_lease(
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+        );
+        let appender = FramedTableWalAppender::open(&path)
+            .await?
+            .with_writer_fence(fence);
+        appender.enable_segment_rotation(1);
+        appender
+            .append_operations_atomic(vec![tenant_op("t", "a", "x"), tenant_op("t", "b", "x")])
+            .await?;
+        let sealed = sealed_segment_path(&path, 1);
+        let bytes = tokio::fs::read(&sealed).await?;
+        let scanned = scan_wal_bytes(&bytes, &sealed)?;
+        assert_eq!(scanned.valid_len, bytes.len());
+        assert_eq!(scanned.entries.len(), 2);
+        drop(appender);
+        assert_eq!(
+            FramedTableWalAppender::open(&path).await?.last_sequence(),
+            2
+        );
         Ok(())
     }
 
