@@ -1,13 +1,27 @@
 """Execution and metadata boundaries for the live single-pass harness."""
+import argparse
 import tempfile
 import unittest
 from pathlib import Path
 
-from runner import commands, fresh, port_environment, qualification_sql
+from runner import commands, fresh, port_environment, publication_parser, qualification_sql
 from report import descriptions, metadata_result, summary_status
 
 
 class TransportTest(unittest.TestCase):
+    def test_publication_arguments_preserve_paths_and_scale(self):
+        for output in ("out", "output"):
+            parser = publication_parser("check", output)
+            paths = ["tables", "new run", "host", "stock19"]
+            for scale in (1, 10):
+                args = parser.parse_args([*paths, str(scale)])
+                self.assertEqual(vars(args), {"root": Path(paths[0]), output: Path(paths[1]),
+                                              "binary": Path(paths[2]), "stock": Path(paths[3]),
+                                              "scale": scale})
+            parser.exit_on_error = False
+            with self.assertRaises(argparse.ArgumentError):
+                parser.parse_args([*paths, "100"])
+
     def test_psql_receives_one_unmodified_query_without_a_user_profile(self):
         statement = "SELECT 'x;y' FROM t\n"
         cmd = commands(Path("/local"), statement)

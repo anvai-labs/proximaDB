@@ -1,10 +1,8 @@
 """Compare two cold PGWire clients with and without validated range sharing."""
-import argparse
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from pathlib import Path
 
 from active_origin import origin, publication_keys
 from attempts import events
@@ -12,7 +10,7 @@ from concurrent_proof import check_overlapping, owner
 from evidence import csv_rows, lines, sha
 from garage_pg import GarageServer, freeze_fixture, independent
 from report import require
-from runner import fresh, psql, write_json
+from runner import fresh, publication_parser, psql, write_json
 
 SUBJECTS = ("reader_peer", "postgres")
 
@@ -178,8 +176,5 @@ def run(root, output, binary, stock, scale):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("root", "output", "binary", "stock"):
-        parser.add_argument(name, type=Path)
-    parser.add_argument("scale", type=int, choices=(1, 10))
+    parser = publication_parser(__doc__)
     run(**vars(parser.parse_args()))

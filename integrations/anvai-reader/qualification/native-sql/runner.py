@@ -27,6 +27,15 @@ from report import (
 )
 
 
+def publication_parser(description, output="output"):
+    """Parse the common paths and scale for native publication trials."""
+    parser = argparse.ArgumentParser(description=description)
+    for name in ("root", output, "binary", "stock"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("scale", type=int, choices=(1, 10))
+    return parser
+
+
 def fresh(directory):
     directory.mkdir(parents=True, mode=0o700, exist_ok=False)
 

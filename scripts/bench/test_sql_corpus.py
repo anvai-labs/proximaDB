@@ -11,6 +11,21 @@ import sql_corpus as c
 
 
 class CorpusTests(unittest.TestCase):
+    def test_evidence_requires_embedded_reader_at_a_full_revision(self):
+        revision = "b" * 40
+        spec = {"git": "https://github.com/anvai-labs/pgdatalake.git",
+                "rev": revision, "default-features": False}
+        self.assertEqual(c.reader_revision(spec), revision)
+        for change in ({"rev": "develop"}, {"rev": "b" * 7}, {"rev": None},
+                       {"git": "https://example.org/another.git"},
+                       {"default-features": True}, {"features": ["host-integration"]},
+                       {"features": ["default"]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                c.reader_revision({**spec, **change})
+        del spec["default-features"]
+        with self.assertRaises(ValueError):
+            c.reader_revision(spec)
+
     def test_inventory_and_both_native_builds_share_one_reader(self):
         adapter = Path(__file__).resolve().parents[2] / "integrations/anvai-reader"
         dependency = tomllib.loads((adapter / "Cargo.toml").read_text())["dependencies"]["pgdatalake-core"]

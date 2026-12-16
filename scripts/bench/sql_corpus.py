@@ -10,10 +10,25 @@ import argparse
 import csv
 import hashlib
 import json
+import re
+import tomllib
 from pathlib import Path
 
+
+def reader_revision(dependency):
+    """Report the revision requested by the native adapter. CI checks both locked builds."""
+    rev = dependency.get("rev")
+    if (dependency.get("git") != "https://github.com/anvai-labs/pgdatalake.git"
+            or dependency.get("default-features") is not False
+            or {"default", "host-integration"}.intersection(dependency.get("features", ()))
+            or not isinstance(rev, str) or not re.fullmatch("[0-9a-f]{40}", rev)):
+        raise ValueError("expected the embedded pgdatalake-core dependency at a full revision")
+    return rev
+
+
 DUCKDB = "1.4.4"
-READER = "fd70b9dd05efaa903395e43455f14fe4164757b3"
+ADAPTER = Path(__file__).resolve().parents[2] / "integrations/anvai-reader/Cargo.toml"
+READER = reader_revision(tomllib.loads(ADAPTER.read_text())["dependencies"]["pgdatalake-core"])
 SETS = {"h22": ("tpch", 22), "px99": ("tpcds", 99), "pg103": ("tpcds", 99)}
 SPLITS = {14, 23, 24, 39}
 LOCK = Path(__file__).with_name("sql_corpus.lock.json")

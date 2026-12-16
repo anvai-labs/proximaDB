@@ -1,10 +1,8 @@
 """Four PGWire attempts, three live first waits, one held Parquet interval."""
-import argparse
 import json
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from threading import Barrier, Event
 from uuid import UUID
 
@@ -15,7 +13,7 @@ from concurrent_proof import check_completed, check_overlapping, collect_termina
 from evidence import csv_rows, lines, sha
 from garage_pg import GarageServer, freeze_fixture, independent
 from report import require
-from runner import fresh, psql, write_json
+from runner import fresh, publication_parser, psql, write_json
 from shared_miss import check_traffic, take_waits, trace
 
 
@@ -274,9 +272,6 @@ def run(root, output, binary, stock, scale, mode=None):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("root", "output", "binary", "stock"):
-        parser.add_argument(name, type=Path)
-    parser.add_argument("scale", type=int, choices=(1, 10))
+    parser = publication_parser(__doc__)
     parser.add_argument("--mode", choices=("cancel", "revoke"))
     run(**vars(parser.parse_args()))
