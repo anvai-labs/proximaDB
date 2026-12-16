@@ -17,11 +17,29 @@ from runner import fresh, psql, write_json
 SUBJECTS = ("reader_peer", "postgres")
 
 
-def verify(journal, receipts, meters, sql, scale, rows, files):
+WAIT_FIELDS = {"joined", "pending", "notified", "timed_out", "abandoned", "elapsed_us",
+               "expired", "limited", "recheck_hits", "recheck_misses"}
+
+
+def take_waits(sample):
+    """Only for the fixed fixture. Successful reads drain every admitted wait."""
+    w = sample.pop("range_waits", None)
+    require(type(w) is dict and set(w) == WAIT_FIELDS
+            and all(type(n) is int and 0 <= n < 2**64 for n in w.values()),
+            "missing or malformed range wait counters")
+    require(w["pending"] == w["abandoned"] == w["limited"] == 0
+            and w["joined"] == w["notified"] + w["timed_out"]
+            and w["joined"] == w["recheck_hits"] + w["recheck_misses"]
+            and (w["joined"] or not w["elapsed_us"]), "unbalanced range waits")
+    return w
+
+
+def verify(journal, receipts, meters, sql, scale, rows, files, *, shared=False):
     samples = sorted((dict(m) for m in meters), key=lambda m: m["run"])
     require(len(samples) == 2 and [j[1] for j in journal[:2]] == list(map(owner, SUBJECTS)),
             "wrong launch order")
     owners = {}
+    waits = [take_waits(m) for m in samples] if shared else []
     for i, (meter, subject) in enumerate(zip(samples, SUBJECTS, strict=True)):
         slot = meter.pop("slot", None)
         require(type(slot) is int and slot == 1-i and meter["run"] == i+1
@@ -29,6 +47,13 @@ def verify(journal, receipts, meters, sql, scale, rows, files):
                 and meter["fill"] == meter["hit"] == 1, "wrong subject or inventory")
         owners[meter["attempt_id"]] = owner(subject)
     check_pair(journal, receipts, samples, sql, scale, rows, files+2, offset=0, owners=owners)
+    if shared:
+        require(waits[1]["recheck_hits"] > 0, "no follower reuse after waiting")
+        # Each handle validates the file once before joining any reservation.
+        # In a drained scan every missed recheck then issues its own GET.
+        for meter, w in zip(samples, waits, strict=True):
+            available = meter["ranges"] - meter["open_ranges"] - files
+            require(w["recheck_misses"] <= available, "recheck misses exceed possible GETs")
     return [m["ranges"] + m["whole"] for m in samples]
 
 
@@ -128,7 +153,7 @@ def run(root, output, binary, stock, scale):
                 overlap(host, gate, stock, sql, want, phases)
                 chunk = gate.chunks[gate.held[0]]
                 gets = verify(events(arm / "attempts.db"), lines(host.receipts), lines(host.meters),
-                              sql, scale, fixture["rows"], fixture["files"])
+                              sql, scale, fixture["rows"], fixture["files"], shared=shared)
                 check_requests(phases, gate.held, chunk, scale, fixture["files"], shared, gets)
             results[label] = dict(gets=gets, held=gate.held,
                                   held_gets=sum(phase.count(gate.held) for phase in phases))

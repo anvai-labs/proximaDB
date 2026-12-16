@@ -12,6 +12,12 @@ from scan_proof import drained
 from test_evidence import native
 
 
+def counters(**values):
+    zero = dict(joined=0, pending=0, notified=0, timed_out=0, abandoned=0,
+                elapsed_us=0, expired=0, limited=0, recheck_hits=0, recheck_misses=0)
+    return dict(zero, **values)
+
+
 def evidence():
     journal, receipts, meters = [], [], []
     for run in range(1, 4):
@@ -171,9 +177,12 @@ class ActiveMissTest(unittest.TestCase):
         j, r, m = evidence()
         j[1], j[2] = (2, *j[2][1:]), (3, *j[1][1:])
         m[0]["hit"] = 1
-        verify(j, r, m, "query", 1, 3, concurrent=True)
+        for sample in m:
+            sample["range_waits"] = counters()
+        m[1]["range_waits"] = counters(joined=1, notified=1, recheck_misses=1)
+        verify(j, r, m, "query", 1, 3, overlap="probe")
         with self.assertRaises(ValueError):
-            verify(*evidence(), "query", 1, 3, concurrent=True)
+            verify(*evidence(), "query", 1, 3, overlap="probe")
         with self.assertRaises(ValueError):
             verify(j, r, m, "query", 1, 3)
         for mutate in (
@@ -190,7 +199,7 @@ class ActiveMissTest(unittest.TestCase):
             data = deepcopy((j, r, m))
             mutate(*data)
             with self.assertRaises(ValueError):
-                verify(*data, "query", 1, 3, concurrent=True)
+                verify(*data, "query", 1, 3, overlap="probe")
 
     def test_retry_requires_the_right_file_and_phase_and_a_warm_repeat(self):
         from active_miss import check_overlap
