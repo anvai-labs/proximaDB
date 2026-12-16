@@ -9,6 +9,11 @@ spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
   {{- end }}
+  {{- if .Values.proximadb.storage.objectStoreUrl }}
+  # The replacement must acquire the same volume's exclusive writer lease.
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "proximadb.selectorLabels" . | nindent 6 }}
@@ -85,7 +90,7 @@ spec:
             - name: PROXIMADB_WAL_DURABILITY_MODE
               value: {{ . | quote }}
             {{- end }}
-            {{- if and .Values.proximadb.storage.objectStoreUrl (eq .Values.proximadb.storage.durabilityMode "local_volume") }}
+            {{- if .Values.proximadb.storage.objectStoreUrl }}
             # The WAL volume: the data volume, already mounted at the data
             # directory. Its root is the mount point; data_dir lies beneath it.
             - name: PROXIMADB_OLTP_DURABLE_VOLUME
