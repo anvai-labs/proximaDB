@@ -48,6 +48,8 @@ class GroupLoss(unittest.TestCase):
             lambda j, r, m, w: w.pop(),
             lambda j, r, m, w: w[2].__setitem__(1, m[0]["attempt_id"]),
             lambda j, r, m, w: m[-1].update(grants=9),
+            lambda j, r, m, w: m[-1].update(resolutions=0),
+            lambda j, r, m, w: m[-1].update(resolutions=2),
             lambda j, r, m, w: m[-1].update(ok=True),
             lambda j, r, m, w: m[-1].update(range_waits=counters(expired=1)),
             lambda j, r, m, w: m[2].update(slot=1),

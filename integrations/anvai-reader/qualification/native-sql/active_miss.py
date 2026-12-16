@@ -87,7 +87,8 @@ def check_failed_producer(terminal, meter, files):
             and meter["run"] == 1 and meter["bad"] == meter["range_4xx"] == 0
             and meter["open_whole"] == meter["whole"] == files
             and meter["open_ranges"] == 2 and meter["ranges"] == 5
-            and meter["grants"] == 8, "missing interrupted cold scan")
+            and meter["grants"] == 8 and meter["resolutions"] == 1,
+            "missing interrupted cold scan")
 
 
 def verify(journal, receipts, meters, sql, scale, rows, *, overlap=None):
