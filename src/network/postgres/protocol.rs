@@ -9002,8 +9002,14 @@ impl PostgresProtocol {
         query: &str,
         declared: &[i32],
     ) -> std::result::Result<Vec<i32>, super::param_inference::InferenceError> {
-        use super::param_inference::{ColumnTypes, plan, resolve};
+        use super::param_inference::{ColumnTypes, plan, resolve, unreferenced_open_slot};
         if crate::network::postgres::pgvector_params::highest_parameter_index(query).is_none() {
+            // No parameter to deduce: a slot the client declared open has
+            // nothing to type it, and PostgreSQL refuses it (42P18) rather
+            // than report OID 0.
+            if let Some(error) = unreferenced_open_slot(declared) {
+                return Err(error);
+            }
             return Ok(declared.to_vec());
         }
         let Some(plan) = plan(query) else {

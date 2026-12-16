@@ -182,12 +182,9 @@ pub(crate) enum InferenceError {
     /// 42P18: a referenced parameter nothing typed, or a slot the statement
     /// never referenced.
     Indeterminate { parameter: usize },
-    /// 42P08: two determinations of one parameter disagree.
-    Inconsistent {
-        parameter: usize,
-        deduced: i32,
-        wanted: i32,
-    },
+    /// 42P08: two determinations of one parameter disagree. The message is
+    /// PostgreSQL's (`parse_param.c` names the parameter, not the types).
+    Inconsistent { parameter: usize },
     /// 42725: an operator with no operand of a known type.
     OperatorNotUnique { operator: String },
 }
@@ -206,20 +203,27 @@ impl InferenceError {
             InferenceError::Indeterminate { parameter } => {
                 format!("could not determine data type of parameter ${parameter}")
             }
-            InferenceError::Inconsistent {
-                parameter,
-                deduced,
-                wanted,
-            } => format!(
-                "inconsistent types deduced for parameter ${parameter} ({} versus {})",
-                type_name(*deduced),
-                type_name(*wanted)
-            ),
+            InferenceError::Inconsistent { parameter } => {
+                format!("inconsistent types deduced for parameter ${parameter}")
+            }
             InferenceError::OperatorNotUnique { operator } => {
                 format!("operator is not unique: {operator}")
             }
         }
     }
+}
+
+/// A Parse that leaves a slot open (OID 0) although its statement names no
+/// parameter: PostgreSQL refuses it as it refuses any slot nothing typed
+/// (42P18) instead of reporting OID 0. `None` when every declared slot has a
+/// type.
+pub(crate) fn unreferenced_open_slot(declared: &[i32]) -> Option<InferenceError> {
+    declared
+        .iter()
+        .position(|oid| *oid == 0)
+        .map(|index| InferenceError::Indeterminate {
+            parameter: index + 1,
+        })
 }
 
 /// The ParameterDescription OIDs of a plan's parameters: the client's declared
@@ -344,11 +348,7 @@ impl<'a> Resolver<'a> {
                 Ok(())
             }
             Slot::Typed(current) if current == oid => Ok(()),
-            Slot::Typed(deduced) => Err(InferenceError::Inconsistent {
-                parameter,
-                deduced,
-                wanted: oid,
-            }),
+            Slot::Typed(_) => Err(InferenceError::Inconsistent { parameter }),
         }
     }
 
@@ -1739,33 +1739,6 @@ fn named_type(name: &str) -> Option<i32> {
     })
 }
 
-/// A PostgreSQL type name for a message, as `format_type_be` writes it.
-fn type_name(oid: i32) -> String {
-    match oid {
-        oid::BOOL => "boolean".into(),
-        oid::BYTEA => "bytea".into(),
-        oid::INT8 => "bigint".into(),
-        oid::INT2 => "smallint".into(),
-        oid::INT4 => "integer".into(),
-        oid::TEXT => "text".into(),
-        oid::JSON => "json".into(),
-        oid::BPCHAR => "character".into(),
-        oid::VARCHAR => "character varying".into(),
-        oid::FLOAT4 => "real".into(),
-        oid::FLOAT8 => "double precision".into(),
-        oid::DATE => "date".into(),
-        oid::TIME => "time without time zone".into(),
-        oid::TIMETZ => "time with time zone".into(),
-        oid::TIMESTAMP => "timestamp without time zone".into(),
-        oid::TIMESTAMPTZ => "timestamp with time zone".into(),
-        oid::INTERVAL => "interval".into(),
-        oid::NUMERIC => "numeric".into(),
-        oid::UUID => "uuid".into(),
-        oid::JSONB => "jsonb".into(),
-        other => format!("type {other}"),
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::too_many_lines)]
 mod tests {
@@ -1897,9 +1870,10 @@ mod tests {
                 "{sql}"
             );
         }
+        // PostgreSQL 14.25 names the parameter alone (no types in the message).
         assert_eq!(
             refused("SELECT $1, $1::int4"),
-            "inconsistent types deduced for parameter $1 (integer versus text)"
+            "inconsistent types deduced for parameter $1"
         );
     }
 
@@ -2156,11 +2130,34 @@ mod tests {
         // The target list is transformed before WHERE.
         assert_eq!(
             refused(&format!("SELECT $1 FROM {T} WHERE id = $1")),
-            "inconsistent types deduced for parameter $1 (integer versus text)"
+            "inconsistent types deduced for parameter $1"
         );
         assert_eq!(
             refused(&format!("SELECT $1, id FROM {T} WHERE id = $1")),
-            "inconsistent types deduced for parameter $1 (integer versus text)"
+            "inconsistent types deduced for parameter $1"
+        );
+    }
+
+    /// A slot left open for a statement that names no parameter is refused
+    /// as PostgreSQL refuses it (42P18 on the first open slot), never
+    /// reported as OID 0; a typed slot, or none, is left alone.
+    #[test]
+    fn an_open_slot_no_statement_references_is_refused() {
+        use super::unreferenced_open_slot;
+        assert_eq!(unreferenced_open_slot(&[]), None);
+        assert_eq!(unreferenced_open_slot(&[23]), None);
+        assert_eq!(unreferenced_open_slot(&[23, 20]), None);
+        assert_eq!(
+            unreferenced_open_slot(&[0]),
+            Some(InferenceError::Indeterminate { parameter: 1 })
+        );
+        assert_eq!(
+            unreferenced_open_slot(&[23, 0]),
+            Some(InferenceError::Indeterminate { parameter: 2 })
+        );
+        assert_eq!(
+            unreferenced_open_slot(&[23, 0]).map(|error| error.message()),
+            Some("could not determine data type of parameter $2".to_string())
         );
     }
 

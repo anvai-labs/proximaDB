@@ -799,6 +799,9 @@ async fn declared_parameter_types_are_reported_as_declared() {
         ("SELECT $1, $1::int4", vec![INT4], vec![INT4]),
         // An OID the server has no type of is reported as declared.
         ("SELECT $1 + 1", vec![INTERVAL], vec![INTERVAL]),
+        // A statement without a parameter reports what was declared for it.
+        ("SELECT 1", vec![INT4], vec![INT4]),
+        ("SELECT 1", vec![], vec![]),
     ] {
         let messages = wire
             .round_trip(&[parse(sql, &declared), describe(b'S')])
@@ -831,6 +834,8 @@ async fn undeducible_parameters_are_refused_as_postgresql_refuses_them() {
             "`{sql}`: a refused Parse stops at Sync"
         );
     }
+    // The messages are PostgreSQL 14.25's, verbatim (it names the parameter
+    // of a 42P08, never the two types).
     for (sql, message) in [
         (
             "SELECT $1 + $2",
@@ -846,8 +851,32 @@ async fn undeducible_parameters_are_refused_as_postgresql_refuses_them() {
         ),
     ] {
         let messages = wire.round_trip(&[parse(sql, &[]), describe(b'S')]).await;
-        let text = messages[0].message();
-        assert!(text.contains(message), "`{sql}`: {text}");
+        assert_eq!(messages[0].message(), message, "`{sql}`: {messages:?}");
+    }
+    // A slot declared open for a statement that names no parameter has
+    // nothing to type it: PostgreSQL refuses it as any open slot, at the
+    // first open one, and never reports OID 0.
+    for (declared, message) in [
+        (vec![0], "could not determine data type of parameter $1"),
+        (
+            vec![0, INT4],
+            "could not determine data type of parameter $1",
+        ),
+        (
+            vec![INT4, 0],
+            "could not determine data type of parameter $2",
+        ),
+    ] {
+        let messages = wire
+            .round_trip(&[parse("SELECT 1", &declared), describe(b'S')])
+            .await;
+        assert_eq!(
+            messages[0].0, b'E',
+            "SELECT 1 declared {declared:?}: {messages:?}"
+        );
+        assert_eq!(messages[0].sqlstate(), "42P18", "{messages:?}");
+        assert_eq!(messages[0].message(), message, "{messages:?}");
+        assert_eq!(tags(&messages), vec![b'E', b'Z'], "{messages:?}");
     }
 }
 
