@@ -9286,9 +9286,12 @@ async fn transaction_fork_defers_statistics_until_commit() {
 /// pod could write between staging and commit (TD-110 S1 guarantee).
 #[tokio::test]
 async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
-    use crate::services::record_store::DirectWalTableRecordStore;
+    use crate::services::atomic_txn::{AtomicStatement, execute_atomically};
+    use crate::services::record_store::{
+        CatalogRoutingTableRecordStore, DirectWalTableRecordStore,
+    };
     use crate::services::txn_staging::StagingTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
+    use crate::services::{FramedTableWalAppender, MemoryTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let manager = Arc::new(CatalogManager::new());
@@ -9336,7 +9339,7 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         base.clone(),
         Arc::new(PlannedOnlyTableWriteExecutor::new()),
     )
-    .with_dml_lock_service(lock_service);
+    .with_dml_lock_service(lock_service.clone());
     let (_, table_id) = manager.resolve_table("leased").await.expect("resolve");
 
     let locks = dml
@@ -9348,7 +9351,7 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         .parse_dml("INSERT INTO leased (id, val) VALUES ('a', 'v');")
         .expect("parse insert")
         .expect("dml stmt");
-    fork.execute(insert).await.expect("staged insert");
+    fork.execute(insert.clone()).await.expect("staged insert");
 
     let retained = fork.take_retained_dml_guards();
     assert!(
@@ -9394,6 +9397,41 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         .await?
         .expect("the other pod gets the lease once it is released");
     after.release().await;
+
+    // Volatile WAL accepts ordinary atomic units, but cannot check retained
+    // generations. A lease-enabled commit must keep its guards through both
+    // the coordinator and catalog router, and refuse before append here.
+    let volatile_wal = Arc::new(MemoryTableWalAppender::new());
+    let direct: Arc<dyn TableRecordStore> = Arc::new(DirectWalTableRecordStore::new(
+        Arc::new(MemtableRecordStorage::new()),
+        volatile_wal.clone(),
+    ));
+    let router = Arc::new(CatalogRoutingTableRecordStore::new(
+        direct.clone(),
+        direct.clone(),
+        direct,
+    ));
+    let statement = [AtomicStatement {
+        statement: insert,
+        tenant: None,
+        table: "leased".to_string(),
+    }];
+    let guarded = Arc::new(
+        DmlService::with_record_store(manager.clone(), router.clone())
+            .with_dml_lock_service(lock_service),
+    );
+    let error = execute_atomically(&guarded, &statement, None)
+        .await
+        .err()
+        .expect("the guarded commit must refuse the volatile WAL");
+    assert_eq!(error.sqlstate("XX000"), "0A000");
+    assert!(volatile_wal.entries().await.is_empty());
+
+    let unguarded = Arc::new(DmlService::with_record_store(manager, router));
+    execute_atomically(&unguarded, &statement, None)
+        .await
+        .expect("the same router and WAL accept a transaction without leases");
+    assert_eq!(volatile_wal.entries().await.len(), 1);
     Ok(())
 }
 
