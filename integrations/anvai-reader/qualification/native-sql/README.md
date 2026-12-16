@@ -570,8 +570,9 @@ policy still needs repeated measurements under contention.
 
 ### Match each Garage meter to its SQL attempt
 
-Append `--scan-coverage` to the `garage_pg.py` invocation above for a
-separate, serial experiment. Keep all raw files private. The caller
+For a separate serial experiment, append `--scan-coverage` to the
+original `measure-$sf` command in the [Garage qualification loop](#garage-qualification).
+Keep all raw files private. The caller
 supplies the same two isolated Python environments. This mode enables
 the local journal and reader budget described under
 [physical scan coverage](#verify-physical-scan-coverage). Journal writes
