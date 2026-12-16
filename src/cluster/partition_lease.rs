@@ -3369,7 +3369,6 @@ impl DmlReleaseTask {
             let mut locks = self.manager.dml_locks.write().await;
             // From here the registry update is synchronous. Cancellation
             // before this point leaves the request owned by Drop.
-            let request = self.request.as_mut().expect("release request");
             let registration = locks.get_mut(&request.scope).filter(|registration| {
                 registration.lock.pod_id == request.holder && registration.identity == identity
             });
@@ -3394,7 +3393,9 @@ impl DmlReleaseTask {
             })
             .flatten()
         };
-        let request = self.request.take().expect("release request");
+        let Some(request) = self.request.take() else {
+            return;
+        };
         if request.durable
             && allow_durable
             && let Some(released) = released
