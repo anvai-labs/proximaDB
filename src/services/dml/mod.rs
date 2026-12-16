@@ -2027,6 +2027,7 @@ impl DmlService {
             // A completed guard with no waiting caller releases on drop.
             let lock_service = lock_service.clone();
             let tenant_id = tenant_id.to_string();
+            let namespace_id = namespace_id.clone();
             legacy_replay::spawn_in_request_scope(async move {
                 lock_service
                     .acquire_dml_lock_guard_with_clock(
