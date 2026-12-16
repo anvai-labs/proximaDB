@@ -201,6 +201,7 @@ async fn legacy_select_refuses_shapes_it_cannot_execute_e2e() {
         "SELECT id FROM menu_items WHERE wrong.id = 2",
         "SELECT id FROM menu_items FOR UPDATE",
         "SELECT id FROM menu_items TABLESAMPLE BERNOULLI (0)",
+        "SELECT id FROM ONLY menu_items",
         r#"SELECT t."Score" FROM order_case t ORDER BY t.score"#,
     ] {
         let error = client

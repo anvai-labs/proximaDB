@@ -4,9 +4,9 @@ use std::{borrow::Cow, ops::ControlFlow};
 
 use anyhow::Result;
 use sqlparser::ast::{
-    Distinct, Expr, GroupByExpr, Ident, LimitClause, OrderByKind, OrderBySort, Query, Select,
-    SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor,
-    UnaryOperator, Value, WildcardAdditionalOptions, visit_expressions,
+    Distinct, Expr, GroupByExpr, Ident, LimitClause, ObjectName, OrderByKind, OrderBySort, Query,
+    Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
+    TableFactor, UnaryOperator, Value, WildcardAdditionalOptions, visit_expressions,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 
@@ -39,6 +39,17 @@ fn identifier(ident: &Ident) -> Cow<'_, str> {
     } else {
         Cow::Owned(ident.value.to_ascii_lowercase())
     }
+}
+
+// sqlparser 0.63 can read PostgreSQL's `FROM ONLY t` as a table named
+// ONLY with an implicit alias. The legacy reader has no inheritance mode.
+fn is_unquoted_only(name: &ObjectName) -> bool {
+    name.0
+        .first()
+        .and_then(|part| part.as_ident())
+        .is_some_and(|ident| {
+            ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("only")
+        })
 }
 
 fn column_ref<'a>(
@@ -111,6 +122,9 @@ impl LegacySelect {
         else {
             return Some(Err("a derived relation or table function"));
         };
+        if is_unquoted_only(name) {
+            return Some(Err("FROM ONLY"));
+        }
         Some(
             name.0
                 .iter()
@@ -147,6 +161,9 @@ impl LegacySelect {
         else {
             return Err(LegacySelectUnsupported("a non-table relation").into());
         };
+        if is_unquoted_only(name) {
+            return Err(LegacySelectUnsupported("FROM ONLY").into());
+        }
         if !with_hints.is_empty() || !partitions.is_empty() || !index_hints.is_empty() {
             return Err(LegacySelectUnsupported("table modifiers").into());
         }
@@ -473,6 +490,19 @@ mod tests {
         assert!(LegacySelect::parse("SELECT id FROM t ORDER BY").is_err());
         assert!(LegacySelect::parse("SELECT id FROM t ORDER BY wrong.id").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn postgres_only_never_routes_to_the_quoted_only_table() {
+        let only = "SELECT id FROM ONLY t";
+        assert!(matches!(LegacySelect::source_table(only), Some(Err(_))));
+        assert!(LegacySelect::parse(only).is_err());
+        let quoted = r#"SELECT id FROM "ONLY" AS t"#;
+        assert_eq!(
+            LegacySelect::source_table(quoted),
+            Some(Ok(Some("ONLY".to_string())))
+        );
+        assert!(LegacySelect::parse(quoted).is_ok());
     }
 
     #[test]

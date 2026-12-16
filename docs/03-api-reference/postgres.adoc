@@ -78,6 +78,9 @@ line below names the test that proves it.
   `WITH (canonical_embedding_precision = 'fp16')`; `DROP TABLE IF EXISTS`; `ALTER TABLE …
   MATERIALIZE` to publish a Parquet-backed copy that analytical queries route to DataFusion.
 * **Queries** — ANSI `SELECT` with joins, aggregates, `GROUP BY`, `ORDER BY` and subqueries.
+  Use PostgreSQL double quotes for quoted identifiers. The legacy single-table
+  reader supports PostgreSQL identifier syntax and refuses `FROM ONLY`, which
+  requires inheritance semantics.
   TPC-H (22) and TPC-DS run over pgwire as counted ratchets (`tests/tpch_pgwire_e2e.rs`,
   `tests/tpcds_pgwire_e2e.rs`).
 * **Writes** — single- and multi-row `INSERT … VALUES` (`tests/pgwire_fk_referential_actions_e2e.rs`);

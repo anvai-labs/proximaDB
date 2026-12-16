@@ -6084,11 +6084,8 @@ impl PostgresProtocol {
         // ORDER BY the planner keeps the limit pushdown.
         let scan_limit = limit.filter(|&limit| limit == 0 || order_by.is_empty());
 
-        // Prefer the faithful boolean WHERE tree (OR / mixed-AND-OR / grouped
-        // predicates push into the scan, reusing the UPDATE/DELETE tree
-        // machinery). If sqlparser can't parse the query (pg-specific syntax)
-        // or its WHERE has an unsupported expression, fall back to the legacy
-        // string-predicate path — over-inclusive full scan, never empty.
+        // Resolve the boolean WHERE tree through the record reader. A
+        // fallback predicate must still be parsed before it can narrow a scan.
         // TD-ABAC-10c (ADR-087): this LEGACY fallback has no row-filter wiring,
         // so under an armed enforcer + a client subject it would serve
         // unenforced rows — the bypass this closes. It fails CLOSED instead of
@@ -6131,7 +6128,10 @@ impl PostgresProtocol {
                 // The aware gate distinguishes a WHERE-less query from a
                 // present but unsupported predicate. The latter must fail
                 // closed instead of becoming an unfiltered legacy scan.
-                let predicates = Self::extract_legacy_select_predicates(query)?;
+                let mut predicates = Self::extract_legacy_select_predicates(query)?;
+                for predicate in &mut predicates {
+                    predicate.column_name.make_ascii_lowercase();
+                }
                 dml_service
                     .select_table_records_with_projection(
                         table_name,

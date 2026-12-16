@@ -2216,15 +2216,7 @@ impl DmlService {
             .resolve_select_table(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
             .await?;
         for name in quoted_predicate_columns {
-            // The predicate tree receives plain strings. Verify that its folded
-            // lookup can only resolve the exact quoted catalog spelling.
-            let mut matches = table_schema
-                .columns
-                .iter()
-                .filter(|column| column.name.eq_ignore_ascii_case(name));
-            if !matches.next().is_some_and(|column| column.name == *name)
-                || matches.next().is_some()
-            {
+            if Self::select_column_index(&table_schema.columns, name, false).is_none() {
                 return Err(anyhow!(
                     "Column '{}' does not exist in table '{}'",
                     name,
@@ -2238,14 +2230,16 @@ impl DmlService {
 
         let (access_path, records, predicate_count) = match where_clause {
             Some(where_clause) => {
-                let tree = self.where_clause_to_predicate_tree(where_clause, &table_schema)?;
+                let mut where_clause = where_clause.clone();
+                Self::resolve_select_where_columns(&table_schema, &mut where_clause.conditions)?;
+                let tree = self.where_clause_to_predicate_tree(&where_clause, &table_schema)?;
                 let predicate_count = tree.leaf_count();
                 let (access_path, records) = self
                     .select_table_records_with_tree(
                         &table_schema,
                         &table_id_name,
                         limit,
-                        where_clause,
+                        &where_clause,
                         &tree,
                         tenant_context,
                     )
@@ -5152,6 +5146,22 @@ impl DmlService {
         }
     }
 
+    fn resolve_select_column<'a>(
+        table_schema: &'a CatalogTableSchema,
+        name: &str,
+    ) -> Result<&'a CatalogColumn> {
+        let bare = Self::unqualified_column(name);
+        Self::select_column_index(&table_schema.columns, bare, true)
+            .map(|index| &table_schema.columns[index])
+            .ok_or_else(|| {
+                anyhow!(
+                    "Column '{}' does not exist in table '{}'",
+                    name,
+                    table_schema.name
+                )
+            })
+    }
+
     fn resolve_select_predicates(
         table_schema: &CatalogTableSchema,
         predicates: &[RelationalSelectPredicateInput],
@@ -5159,25 +5169,37 @@ impl DmlService {
         predicates
             .iter()
             .map(|predicate| {
-                let bare = Self::unqualified_column(&predicate.column_name);
-                let column = table_schema
-                    .columns
-                    .iter()
-                    .find(|column| column.name.eq_ignore_ascii_case(bare))
-                    .cloned()
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Column '{}' does not exist in table '{}'",
-                            predicate.column_name,
-                            table_schema.name
-                        )
-                    })?;
                 Ok(RelationalSelectPredicate {
-                    column,
+                    column: Self::resolve_select_column(table_schema, &predicate.column_name)?
+                        .clone(),
                     condition: predicate.condition.clone(),
                 })
             })
             .collect()
+    }
+
+    /// Use the same exact catalog names for row matching and index probes.
+    fn resolve_select_where_columns(
+        table_schema: &CatalogTableSchema,
+        conditions: &mut [Condition],
+    ) -> Result<()> {
+        for condition in conditions {
+            let column = match condition {
+                Condition::Comparison { column, .. }
+                | Condition::In { column, .. }
+                | Condition::Between { column, .. }
+                | Condition::IsNull { column, .. }
+                | Condition::Like { column, .. } => column,
+                Condition::Nested { conditions, .. } => {
+                    Self::resolve_select_where_columns(table_schema, conditions)?;
+                    continue;
+                }
+            };
+            *column = Self::resolve_select_column(table_schema, column)?
+                .name
+                .clone();
+        }
+        Ok(())
     }
 
     /// Resolve a selected catalog name exactly, then allow a unique folded
@@ -5211,18 +5233,7 @@ impl DmlService {
 
         projection_column_names
             .iter()
-            .map(|column_name| {
-                let bare = Self::unqualified_column(column_name);
-                Self::select_column_index(&table_schema.columns, bare, true)
-                    .map(|index| table_schema.columns[index].clone())
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Column '{}' does not exist in table '{}'",
-                            column_name,
-                            table_schema.name
-                        )
-                    })
-            })
+            .map(|column_name| Self::resolve_select_column(table_schema, column_name).cloned())
             .collect()
     }
 
@@ -5285,7 +5296,7 @@ impl DmlService {
     ) -> Option<String> {
         let primary_key = table_schema.primary_key.first()?;
         predicates.iter().find_map(|predicate| {
-            if !predicate.column.name.eq_ignore_ascii_case(primary_key) {
+            if predicate.column.name.as_str() != primary_key {
                 return None;
             }
             let RelationalSelectPredicateCondition::Comparison {
@@ -5369,7 +5380,7 @@ impl DmlService {
         {
             return Ok(value.clone());
         }
-        if primary_key.is_some_and(|primary_key| column.name.eq_ignore_ascii_case(primary_key)) {
+        if primary_key.is_some_and(|primary_key| column.name == primary_key) {
             return Self::primary_key_string_to_proxima_value(
                 &column.name,
                 &record.oid,
@@ -5481,7 +5492,7 @@ impl DmlService {
         {
             return Self::proxima_value_to_predicate_text(value);
         }
-        if primary_key.is_some_and(|primary_key| column.name.eq_ignore_ascii_case(primary_key)) {
+        if primary_key.is_some_and(|primary_key| column.name == primary_key) {
             return record.oid.clone();
         }
         // Vector-typed columns are not meaningfully comparable via SQL scalar
@@ -9889,6 +9900,8 @@ impl DmlService {
                 _ => {}
             }
         }
+        ids.sort_unstable();
+        ids.dedup();
         Ok(ids)
     }
 

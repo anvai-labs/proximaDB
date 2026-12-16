@@ -1211,9 +1211,9 @@ impl SqlFrontendParser {
     ///
     /// Returns `Ok(None)` when the statement is a well-formed SELECT with no
     /// `WHERE`. Returns `Err` when the text is not a single SELECT, fails to
-    /// parse, or its `WHERE` contains an expression the DML converter rejects;
-    /// the caller treats `Err` as "fall back to the legacy string-predicate
-    /// path" (over-inclusive full scan), NOT as a query error.
+    /// parse, or its `WHERE` contains an expression the DML converter rejects.
+    /// Fold unquoted predicate columns using the same rules as the PgWire
+    /// projection parser. Quoted column spelling is preserved.
     pub fn parse_select_where_clause(&self, sql: &str) -> Result<Option<WhereClause>> {
         let statements = parse_admitted(sql, &self.dialect)?;
         let [statement] = statements.as_slice() else {
@@ -1228,10 +1228,23 @@ impl SqlFrontendParser {
         let SetExpr::Select(select) = &*query.body else {
             return Err(anyhow!("query body is not a simple SELECT"));
         };
-        match &select.selection {
-            None => Ok(None),
-            Some(expr) => Ok(Some(self.convert_where_clause_dml(expr)?)),
-        }
+        let Some(mut predicate) = select.selection.clone() else {
+            return Ok(None);
+        };
+        let _ = sqlparser::ast::visit_expressions_mut(&mut predicate, |expr| {
+            let column = match expr {
+                SqlExpr::Identifier(column) => Some(column),
+                SqlExpr::CompoundIdentifier(parts) => parts.last_mut(),
+                _ => None,
+            };
+            if let Some(column) = column
+                && column.quote_style.is_none()
+            {
+                column.value.make_ascii_lowercase();
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        self.convert_where_clause_dml(&predicate).map(Some)
     }
 
     /// Try to convert a statement to DML, returning None for SELECT queries
@@ -2617,6 +2630,26 @@ mod tests {
             }
             other => panic!("expected nested OR subtree, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn postgres_select_where_keeps_quoted_case_and_folds_unquoted_columns() -> Result<()> {
+        let parser = SqlFrontendParser::new();
+        let clause = parser
+            .parse_select_where_clause(
+                r#"SELECT t.score FROM t WHERE t.SCORE = 3 AND "Score" = 7"#,
+            )?
+            .ok_or_else(|| anyhow!("expected a WHERE clause"))?;
+        let [
+            Condition::Comparison { column: folded, .. },
+            Condition::Comparison { column: quoted, .. },
+        ] = clause.conditions.as_slice()
+        else {
+            panic!("expected two predicates");
+        };
+        assert_eq!(folded, "t.score");
+        assert_eq!(quoted, "Score");
+        Ok(())
     }
 
     #[test]

@@ -419,6 +419,35 @@ fn test_resolve_select_projection_uses_catalog_columns() {
 }
 
 #[test]
+fn select_predicates_use_the_same_catalog_names_as_projection() -> Result<()> {
+    let schema = CatalogTableSchema::new("scores")
+        .with_column(CatalogColumn::new(1, "Score", ProximaType::Int32))
+        .with_column(CatalogColumn::new(2, "score", ProximaType::Int32))
+        .with_column(CatalogColumn::new(3, "Weight", ProximaType::Int32));
+    let predicate = |name: &str| RelationalSelectPredicateInput {
+        column_name: name.to_string(),
+        condition: RelationalSelectPredicateCondition::Comparison {
+            operator: RelationalSelectPredicateOperator::Equal,
+            literal: "7".to_string(),
+        },
+    };
+
+    for (input, expected) in [
+        ("t.score", "score"),
+        ("Score", "Score"),
+        ("weight", "Weight"),
+    ] {
+        let resolved = DmlService::resolve_select_predicates(&schema, &[predicate(input)])?;
+        let [predicate] = resolved.as_slice() else {
+            panic!("expected one predicate");
+        };
+        assert_eq!(predicate.column.name, expected);
+    }
+    assert!(DmlService::resolve_select_predicates(&schema, &[predicate("SCORE")]).is_err());
+    Ok(())
+}
+
+#[test]
 fn test_project_select_rows_uses_catalog_primary_key_props_and_vectors() {
     let schema = CatalogTableSchema::new("items")
         .with_column(CatalogColumn::new(1, "id", ProximaType::Int32))
