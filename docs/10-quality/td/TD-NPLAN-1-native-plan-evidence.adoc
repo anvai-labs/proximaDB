@@ -215,7 +215,17 @@ while the origin holds the producer. Require the same attempts to be
 pending in both collections, independent file validations and one
 transfer of the held bytes. Cross-check each terminal against its own
 native receipt and physical meter. A successful probe under a fixed
-budget leaves starvation, cache churn and producer loss under fan-out open.
+budget leaves starvation and cache churn open.
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interrupt-a-producer-with-three-waiters[producer loss control]
+requires all three subscriptions before signalling cancellation or grant
+revocation. Hold the three retries until the failed opening is metered.
+Require one notified miss per survivor, exact replacement reads, independent
+native completions and a fifth warm attempt. The forced barrier exposes
+duplicate work. Before changing reader policy, measure uncoordinated
+arrivals and compare a bounded replacement producer against direct retries.
+Retain independent access decisions, account for all attempted reads,
+and prevent a second producer failure from starving remaining clients.
 
 == Gate C controls and remaining proof
 
@@ -289,7 +299,7 @@ infer permission, freshness or a completed scan from a cache hit.
   multiple active statements per process. Process snapshots only support
   serial statements. A self-join needs one aggregate delta across siblings.
 * Extend local interruption controls to authenticated principals across tenants,
-  producer loss with several waiters, constrained cache space and restart.
+  repeated producer loss, constrained cache space and restart.
   Require release of reservations and no partial fill served as complete.
 * Compare tails and fairness under a fixed host budget. Record pressure,
   cache occupancy and grant-check cost apart from decoded Arrow buffers.

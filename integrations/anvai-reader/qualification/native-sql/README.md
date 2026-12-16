@@ -860,3 +860,51 @@ The first column is the only contested interval at observation in this
 fixture. The reader meter does not export object keys. This test does
 not measure general scheduler fairness, a billing rate or isolation
 between authenticated tenants.
+
+## Interrupt a producer with three waiters
+
+Use the [four-client setup](#observe-three-simultaneous-waiters). Keep the
+healthy run as a separate control. The optional mode selects the same
+live PGWire intervention as the [single survivor](#interrupt-a-shared-producer).
+
+```bash
+for sf in 1 10; do
+    for mode in revoke cancel; do
+        PYTHONPATH="$tools" "$py" "$qualification/wait_group.py" \
+            "$run/tpcds" "$run/loss-$mode-$sf" "$binary" "$STOCK19" "$sf" \
+            --mode "$mode"
+    done
+done
+```
+
+The producer uses a libpq connection so the controller can revoke its
+local grant or cancel the query. Each survivor and the warm repeat use
+stock psql. Stage the three independent file probes and observe all three
+pending subscriptions exactly as in the healthy trial. Keep the original
+response incomplete. Require SQLSTATE `57014`, a failed producer meter and
+an execution cancellation in the journal. The producer must have no
+successful conversion. Its partial transfer remains a physical request.
+
+The pinned reader wakes subscribers when the producer retires. Each
+subscriber rechecks the validated cache. Hold every retry until all three
+have arrived and the producer failure is visible. This deliberately prevents
+one retry from filling the cache before another subscriber rechecks.
+Each follower must record one miss after notification. Require every
+other admitted wait to hit on recheck, with no timeout or bypass.
+
+The seven chronological phases in `shared/requests.json` are the cold
+metadata and footer, three sets of metadata and prefix probes, the held
+column, an empty observation window, three exact retries, remaining
+survivor traffic and the fresh warm scan. Reject partial or widened retries.
+Check the three complete retry body writes against `retry_writes` in
+`verified.json`. The first file has four independent initial validations.
+Only the three survivors validate later files before the warm scan.
+Charge each successful attempt its own provider total. The interleaved
+origin log alone cannot assign a retry to a client.
+
+Launch the fifth query after all three survivors finish. Require another
+grant sequence, distinct attempt and full scan. The warm scan must check
+the same metadata ranges and one 2 KiB prefix per file without another
+column read. Compare all four surviving CSV outputs with Parquet. This
+test measures forced contention in one tenant. It does not estimate the
+prevalence of duplicate retries or prove fairness under pressure.

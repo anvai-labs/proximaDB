@@ -29,10 +29,15 @@ def check_grants(samples, rows):
 
 
 def check_overlapping(journal, receipts, meters, sql, scale, rows, metadata, *, offset, owners, width=2):
-    # All starts must commit before any terminal. Never infer overlap
-    # from client processes or require their completions in launch order.
-    require(width in (2, 4) and len(journal) == 2*width and len(receipts) == len(meters) == width,
-            "incomplete overlap")
+    require(width in (2, 4) and len(receipts) == len(meters) == width, "incomplete overlap")
+    terminals = collect_terminals(journal, offset=offset, owners=owners, width=width)
+    return check_completed(terminals, receipts, meters, sql, scale, rows, metadata,
+                           first_run=offset // 2 + 1)
+
+
+def collect_terminals(journal, *, offset, owners, width):
+    # All starts must commit before any terminal. Completion order is free.
+    require(len(journal) == 2*width, "wrong journal size")
     principal = journal[0][1]
     require(type(principal) is bytes and len(principal) == 32, "invalid principal")
     pending = set()
@@ -41,7 +46,8 @@ def check_overlapping(journal, receipts, meters, sql, scale, rows, metadata, *, 
         n, owner, key, step, body, _ = row
         identifier = str(UUID(bytes=key))
         expected_owner = principal if owners is None else owners.get(identifier)
-        require(n == seq + offset and owner == expected_owner and step == int(seq > width),
+        require(expected_owner is not None and n == seq + offset
+                and owner == expected_owner and step == int(seq > width),
                 "wrong owner or no overlap")
         if step == 0:
             require(identifier not in pending and json.loads(body) ==
@@ -52,7 +58,12 @@ def check_overlapping(journal, receipts, meters, sql, scale, rows, metadata, *, 
             pending.remove(identifier)
             terminals[identifier] = json.loads(body)
 
-    runs = set(range(offset // 2 + 1, offset // 2 + 1 + width))
+    return terminals
+
+
+def check_completed(terminals, receipts, meters, sql, scale, rows, metadata, *, first_run):
+    require(len(terminals) == len(receipts) == len(meters) > 0, "incomplete conversions")
+    runs = set(range(first_run, first_run + len(meters)))
     files, groups = {1: (13, 49), 10: (123, 490)}[scale]
     require(metadata == files + 2, "expected the fragmented snapshot")
     expected = drained(None, groups, 0)
