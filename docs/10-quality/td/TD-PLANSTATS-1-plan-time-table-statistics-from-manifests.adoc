@@ -1,14 +1,14 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
 = TD-PLANSTATS-1: plan-time table statistics do not come from manifests or the segment directory
-:status: Open
+:status: Partial
 :dim: D4
 :pillar: PERF
 
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open** (filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G6).
+| Status | **Partial (2026-12-16, develop `d17830003`).** Parquet/Iceberg delivered by #2700 (`21de88b51`); PAX open. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G6. See "Status (2026-12-16)".
 | Priority | **P2.** Results stay correct, but the planner and the route chooser plan blind on cold tables and on tables whose filters prune files.
 | Component | Parquet/Iceberg: `ObjectStoreParquetTable::statistics()` in `src/datafusion/engine_adapters/object_store_parquet_reader.rs` (:2255) and `statistics_from_splits` in `src/datafusion/schema_inference.rs`; manifest per-file `ColumnFileStats` in `crates/storage/proximadb-iceberg-engine/src/iceberg.rs`. PAX: `ProximaDBTableProvider` / `ProximaDataFusionTable` in `src/datafusion/table_provider.rs` (`with_statistics`); directory entries in `crates/storage/proximadb-storage-common/src/centroid_directory.rs`. Statistics envelope: `src/core/statistics/`.
 | Authority | link:../../12-design/adr/ADR-050-statistics-fed-datafusion-route-selection.adoc[ADR-050] D2 (as amended 2026-11-19 and corrected 2026-11-25); link:../../12-design/adr/ADR-042-canonical-segment-statistics-contract.adoc[ADR-042]; link:../../12-design/adr/ADR-037-statistics-substrate-and-reference-mcp.adoc[ADR-037]; link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D2, D4.3 and Completion ledger G6.
@@ -34,6 +34,23 @@ Neither is built. Verified on develop @ `ea77dea50`:
   the write path (`observe_flush_into_statistics` in `src/storage/engines/sst/flush/mod.rs` at
   PAX flush, and the MATERIALIZE observer in `src/services/dml/mod.rs`), and separately by the REST v2 statistics GET in `src/network/rest/v2/collections.rs`, a read-path handler that overlays the L0 catalog counters, schema, vector and graph facts and can create the summary before any flush. It never reads L1
   directory entries or manifests.
+
+== Status (2026-12-16)
+
+Verified on develop `d17830003` by reading the code; no test was run for this note.
+
+* *Parquet/Iceberg: delivered by #2700 (`21de88b51`).* While footers are incomplete,
+  `ObjectStoreParquetTable::statistics()` returns whole-table statistics built from the cached
+  `FileManifestStats` (`src/datafusion/engine_adapters/object_store_parquet_reader.rs:2286`,
+  `statistics_from_manifest_files` in `src/datafusion/engine_adapters/manifest_plan_cache.rs:582`).
+  It returns `None` for a `StatsTrust::Untrusted` table or when any file lacks manifest stats, and
+  `AbacTableProvider` still returns `None`. The unit test
+  `td_planstats_1_lazy_manifest_statistics_trust_and_abac` (same file) asserts zero
+  `parquet_footer_reads` and zero bytes read during the call. It also asserts an exact row count and
+  the per-column null counts and bounds. Not checked for this note: the TD-SPINE-4 truncation rule
+  and the route-decision acceptance test.
+* *PAX: open.* `with_statistics` on both PAX providers (`src/datafusion/table_provider.rs:138`,
+  `:404`) still has no caller.
 
 == Fix
 
