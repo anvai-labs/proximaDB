@@ -5,10 +5,10 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-12-11).** Each statement below was run on PR #2617's head and on PostgreSQL 14.25; both answers are recorded with it. Resource admission is tracked in section 6.
-| Priority | **MEDIUM.** The first two are wrong answers in a success: a wrapped integer, and a column name that carries the statement's own text. The rest are errors where PostgreSQL answers, engine-internal text in a message, and one family of aborts.
-| Component | `src/query/execution/datafusion_engine.rs` (`constant_select`), `src/network/postgres/protocol.rs`, `src/network/rest/v2/sql.rs`
-| Relates to | link:TD-PGEXT-1-extended-protocol-select-describes-no-columns.adoc[TD-PGEXT-1] (the fix that evaluates a SELECT without FROM, with a remaining list of its own), PR #2617
+| Status | **Open (filed 2026-12-11).** Each statement below was run on PR #2617's head and on PostgreSQL 14.25; both answers are recorded with it. Resource admission is tracked in section 6, with its verification on develop `21de88b51` (2026-12-16): no statement aborts the server; what that verification leaves is filed as TD-PGWIRE-PARITY-3.
+| Priority | **MEDIUM.** The first two are wrong answers in a success: a wrapped integer, and a column name that carries the statement's own text. The rest are errors where PostgreSQL answers, engine-internal text in a message, and one family of aborts (closed: section 6).
+| Component | `src/query/execution/datafusion_engine.rs` (`constant_select`), `src/network/postgres/protocol.rs`, `src/network/rest/v2/sql.rs`, `src/query/sql_frontend/admission.rs`
+| Relates to | link:TD-PGEXT-1-extended-protocol-select-describes-no-columns.adoc[TD-PGEXT-1] (the fix that evaluates a SELECT without FROM, with a remaining list of its own), link:TD-PGWIRE-PARITY-3-sql-admission-cost-and-coverage.adoc[TD-PGWIRE-PARITY-3] (what the admission of section 6 still costs and does not test), PR #2617, PR #2680
 |===
 
 == Where this comes from
@@ -167,6 +167,94 @@ Qualify the frame checks on real transports, ordinary SQL after a refusal,
 a Bind with a repeated value, and continued support for small statements and
 opaque SQL literals. Check the pinned native SQL lane as it describes typed
 Bind templates.
+
+=== Verification of #2680 on develop `21de88b51` (2026-12-16)
+
+The frame checks above were replayed against a server built from unmodified
+develop `21de88b51` (`cargo build -p proximadb-server --bin proximadb-server`,
+the dev profile, the server's 32 MiB workers, on Apple silicon), on the night
+of 15–16 December 2026. Every figure in this subsection is from that build and
+that commit. A client written on the raw wire protocols sent each statement to
+a fresh server; the resident size (`ps -o rss`) was sampled every 4 ms while a
+statement was being handled and read 0.2 s after it.
+
+[cols="1,5", options="header"]
+|===
+| | What was sent
+
+| Shapes | A sum `1 + 1 + …`, a concatenation `'a' \|\| 'a' \|\| …`, an `AND` chain `(1 = 1) AND (1 = 1) …` and a cast chain `1::int::int …`, each under `FROM`, in a `WHERE`, in `INSERT INTO t VALUES (…)` and under `EXPLAIN`; a `UNION ALL` of 10,000 operands and a `VALUES (1) UNION ALL VALUES (1) …` chain of 10,000; parentheses 200,000 deep; `CASE`, function calls and subqueries each nested 20,000 deep; an `IN` list of 100,000; a batch of 300 `SELECT 1;`; an `UPDATE` of 1,100 assignments; a `SELECT` followed by blanks to 2, 10, 30 and 50 MiB; one `COPY` frame of 2 MiB
+| Sizes | Chains of 200,000 and 1,000,000 terms
+| Surfaces | The pgwire simple and extended protocols, `POST /api/v2/sql`, `POST /api/v2/query` (uql and federated), gRPC `ProximaRecordService.ExecuteQuery`
+| Series | 20 refused statements in a row on pgwire simple, on `/api/v2/sql` and on `/api/v2/query`; 50 on one pgwire connection, a second apart
+| Largest accepted | A 1 MiB literal; 1 MiB of blanks; an `IN` list of 16,000; an `INSERT` of 5,000 rows; a chain of 1,024 operators; a `UNION ALL` of 256 bodies
+| Probes | 345
+|===
+
+**No abort.** The server answered every statement, was still running at the
+end of each series, and answered `SELECT 1 + 1 AS two` after every refusal.
+
+[cols="2,2,4", options="header"]
+|===
+| Statement | Surface | Answer
+
+| Past the budget, within 1 MiB | pgwire, both protocols | `ERROR` 54001 `SQL exceeds the resource budget (32768 tokens, 256 set operands, 1024 operators, 256 recursive clause keywords, or 256 levels of grouping)`; ReadyForQuery or Sync follows, and the session goes on
+| Past the budget, within 1 MiB | `POST /api/v2/sql` | HTTP 400 `invalid_argument`, the same message with `(SQLSTATE 54001)`
+| Past the budget, within 1 MiB | `POST /api/v2/query` | HTTP 400 `Query rejected: … (SQLSTATE 54001)`
+| Past the budget, within 1 MiB | gRPC `ExecuteQuery` | `INVALID_ARGUMENT`, the same message with `(SQLSTATE 54001)`
+| More than 1 MiB of text | pgwire, both protocols | `FATAL` 54001 `PGWire message exceeds its size limit`, and the connection is closed; 2, 10 and 50 MiB were not read (5 to 30 ms, no growth)
+| More than 1 MiB of text | `POST /api/v2/sql`, `POST /api/v2/query` | HTTP 400 `… exceeds the 1048576-byte limit (SQLSTATE 54001)`
+| More than 1 MiB of text | gRPC `ExecuteQuery` | `INVALID_ARGUMENT` `SQL text exceeds the 1048576-byte limit (SQLSTATE 54001)`
+| A body past 6 MiB + 64 KiB | `POST /api/v2/sql` | The body limit (413): 0.14 s for 30 MiB
+| A `COPY` frame of 2 MiB | pgwire | `COPY` completes, and the session goes on
+|===
+
+Memory, as measured:
+
+[cols="3,1,3", options="header"]
+|===
+| | Growth of the resident size | How it was read
+
+| A refused statement of 800 KB (a 200,000-term sum under `FROM`) | +67 MB each | On pgwire simple, pgwire extended, `/api/v2/sql`, `/api/v2/query` and gRPC alike: +68 to +74 MB at its peak, still there 0.2 s after
+| 20 refused statements of 800 KB | +1,134 MB | pgwire simple, a new connection each: 297 MB to 1,431 MB. `/api/v2/sql`: +632 MB. `/api/v2/query`: +1,130 MB
+| 50 refused statements of 800 KB | +1,370 MB at the 20th, +992 MB at the 50th | One pgwire connection, a second apart: +67, +134, +335 and +693 MB after 1, 2, 5 and 10 statements. A plateau near 1.4 GB, not a leak
+| A refused statement over 1 MiB | +0 MB | pgwire closes the connection before reading it
+| An accepted 1 MiB of blanks | +730 MB (extended), +782 MB (`/api/v2/sql`), +704 MB (gRPC), +62 MB (simple) | In 0.12 to 0.58 s
+| An accepted 1 MiB literal | +1 to +21 MB | In 0.13 to 0.38 s
+| A 30 MiB body to `/api/v2/query` | +89 MB, in 2.1 s | Read in full, then HTTP 400. `/api/v2/sql` refuses such a body at its limit; `/api/v2/query` has none
+|===
+
+The other accepted statements: an `IN` list of 16,000 in 0.09 to 0.18 s, an
+`INSERT` of 5,000 rows in 0.01 to 0.25 s, a `UNION ALL` of 256 bodies in
+0.05 s, and a chain of 1,024 operators in 0.72 to 0.84 s (it is evaluated).
+
+Wide statements are refused as the budget says: the `IN` list of 100,000 (16,000
+is accepted), the batch of 300, the `UPDATE` of 1,100 assignments. What this
+verification leaves open is filed in
+link:TD-PGWIRE-PARITY-3-sql-admission-cost-and-coverage.adoc[TD-PGWIRE-PARITY-3]:
+the cost of a refused statement, the peak of an accepted one, the two query
+routes without a body limit, the tests, and the budgets recorded as choices.
+
+For the margins of the numbers themselves: on the develop before #2680
+(`a6ab8c47c`), with no bound in the way, the same shapes overflowed a worker's
+stack at the smallest number of terms below (the server built the same way,
+with its worker stack patched to 2 MiB and to 8 MiB, and at its own 32 MiB).
+
+[cols="3,1,1,1", options="header"]
+|===
+| Statement | 2 MiB stack | 8 MiB stack | 32 MiB stack
+
+| `INSERT INTO t VALUES (1 + 1 + …)` | 1,109 terms | 6,473 | 27,436
+| `(1 = 1) AND (1 = 1) …` in a `WHERE` | 1,420 terms | 7,873 | 33,684
+| `SELECT 1 + 1 + … FROM t` | 3,442 terms | 19,689 | 86,015
+| `VALUES (1) UNION ALL VALUES (1) …` | 47 operands | 400 | 1,844
+| `SELECT 1 FROM t UNION ALL SELECT 1 FROM t …` | 236 operands | 1,590 | 7,038
+|===
+
+Against the budget (1,024 operators, 256 operands) the narrowest margin on an
+8 MiB stack, the embedded runtime's, is the `VALUES` chain's, about 1.6 times;
+on the server's 32 MiB stack it is about 7 times. On a 2 MiB stack, tokio's
+default, the operand budget is not a margin: the `VALUES` chain overflowed at
+47 operands and the `INSERT` sum at 1,109 terms.
 
 == 7. A parameter without a value
 
