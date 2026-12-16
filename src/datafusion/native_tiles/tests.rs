@@ -1738,3 +1738,95 @@ async fn scan_occurrences_are_local_to_execution_even_on_one_binding() {
         ]
     );
 }
+
+#[tokio::test]
+async fn bigint_sum_uses_bounded_batch_scratch_and_preserves_wide_totals() {
+    // One full batch plus a partial one. The final answer needs more than 64 bits.
+    let mut data = vec![Some(i64::MAX); 1027];
+    data[0] = None;
+    data[1024] = Some(i64::MIN);
+    // The planner discards immaterial ordering for this checked sum.
+    for sql in [
+        "SELECT sum(k) AS total FROM t",
+        "SELECT sum(k ORDER BY k) AS total FROM t",
+    ] {
+        let plan = NativeQuery::prepare(sql, [("t".into(), seq(&data, 1024, data.len()))])
+            .await
+            .unwrap();
+        // The scan is already paid for. 32 KiB covers the standard batch
+        // reservation, but cannot also hold a Decimal256 vector of 1024 rows.
+        let out = plan
+            .run(Limits {
+                max_bytes: 32 << 10,
+                ..Limits::default()
+            })
+            .await
+            .unwrap();
+        let value = out.batches[0].column(0);
+        assert_eq!(value.data_type(), &DataType::Decimal128(38, 0));
+        let total: i128 = data.iter().flatten().copied().map(i128::from).sum();
+        assert_eq!(
+            arrow::util::display::array_value_to_string(value, 0).unwrap(),
+            total.to_string()
+        );
+    }
+}
+
+#[tokio::test]
+async fn bigint_sum_preserves_nulls_and_separate_aggregate_policies() {
+    let data = [None, None, Some(-5), Some(8), Some(8), None];
+    for (sql, expected) in [
+        ("SELECT sum(k) FROM t WHERE k IS NULL", vec![None]),
+        ("SELECT sum(k) FROM t WHERE k > 8", vec![None]),
+        (
+            "SELECT sum(k), sum(DISTINCT k), sum(k) FILTER (WHERE k < 0), count(k) FROM t",
+            vec![Some("11"), Some("3"), Some("-5"), Some("3")],
+        ),
+        (
+            "SELECT sum(k), sum(k+1) FROM t",
+            vec![Some("11"), Some("14")],
+        ),
+    ] {
+        let out = NativeQuery::prepare(sql, [("t".into(), seq(&data, 2, data.len()))])
+            .await
+            .unwrap()
+            .run(Limits::default())
+            .await
+            .unwrap();
+        let b = &out.batches[0];
+        assert_eq!(b.num_columns(), expected.len());
+        for (column, want) in b.columns().iter().zip(expected) {
+            let actual = (!column.is_null(0))
+                .then(|| arrow::util::display::array_value_to_string(column, 0).unwrap());
+            assert_eq!(actual.as_deref(), want, "{sql}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn bigint_subtotals_keep_the_reservation_boundary() {
+    // Fit the standard batch and either the subtotal or accumulator
+    // alone. A successful reduction must reserve both at the same time.
+    let one_temporary = size_of::<arrow_array::Decimal256Array>() + 128;
+    for (sql, cap) in [
+        ("SELECT sum(k) FROM t", (24 << 10) + one_temporary),
+        ("SELECT sum(DISTINCT k) FROM t", 32 << 10),
+        ("SELECT sum(k) FILTER (WHERE k > 1) FROM t", 32 << 10),
+    ] {
+        let q = NativeQuery::prepare(sql, [("t".into(), seq(&[Some(2); 1024], 1024, 1024))])
+            .await
+            .unwrap();
+        let error = q
+            .run(Limits {
+                max_bytes: cap,
+                ..Limits::default()
+            })
+            .await
+            .err()
+            .expect("reservation required");
+        assert!(
+            error.contains("native statement memory budget"),
+            "{sql}: {error}"
+        );
+    }
+}

@@ -4,10 +4,16 @@
 
 use super::schedule::{State, Stream, fail};
 use arrow::compute::filter;
-use arrow_array::{Array, BooleanArray, RecordBatch};
+use arrow::datatypes::i256;
+use arrow_array::{Array, ArrayRef, BooleanArray, Decimal256Array, Int64Array, RecordBatch};
+use arrow_schema::DataType;
 use datafusion::error::Result;
 use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
 use datafusion::physical_expr::GroupsAccumulatorAdapter;
+use datafusion::physical_expr::{
+    PhysicalExpr,
+    expressions::{CastExpr, Column},
+};
 use datafusion::physical_plan::{
     ExecutionPlan,
     aggregates::{
@@ -19,6 +25,53 @@ use datafusion::physical_plan::{
 use futures::TryStreamExt;
 use std::sync::Arc;
 
+/// Bind once per execution. Only the native checked SUM can consume a
+/// subtotal in place of its lossless per-row cast. Keep the original
+/// expressions for groups, DISTINCT, FILTER, ordered inputs and state merges.
+fn bind_bigint_sums(op: &AggregateExec, args: &mut [Vec<Arc<dyn PhysicalExpr>>]) -> Vec<usize> {
+    let schema = op.input().schema();
+    let mut sums = Vec::new();
+    for (i, (agg, inputs)) in op.aggr_expr().iter().zip(args).enumerate() {
+        if let [input] = inputs.as_mut_slice()
+            && agg.fun().inner().is::<super::average::CheckedSum>()
+            && !agg.is_distinct()
+            && agg.order_bys().is_empty()
+            && op.filter_expr()[i].is_none()
+            && let Some(cast) = input.downcast_ref::<CastExpr>()
+            && cast.cast_type() == &DataType::Decimal256(76, 0)
+            && let Some(col) = cast.expr().downcast_ref::<Column>()
+            && schema
+                .fields()
+                .get(col.index())
+                .is_some_and(|f| f.data_type() == &DataType::Int64)
+        {
+            *input = Arc::clone(cast.expr());
+            sums.push(i);
+        }
+    }
+    sums
+}
+
+/// Even usize::MAX signed 64-bit values fit in i128 on a 64-bit host.
+/// Widen exactly once per batch. The existing accumulator still handles
+/// cross-batch accumulation, partial states and final NUMERIC conversion.
+fn bigint_subtotal(input: &ArrayRef) -> Result<ArrayRef> {
+    let a = input
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| fail("BIGINT sum input changed type"))?;
+    let sum = if a.null_count() == a.len() {
+        None
+    } else if a.null_count() == 0 {
+        Some(a.values().iter().copied().map(i128::from).sum())
+    } else {
+        Some(a.iter().flatten().map(i128::from).sum())
+    };
+    Ok(Arc::new(
+        Decimal256Array::from(vec![sum.map(i256::from_i128)]).with_precision_and_scale(76, 0)?,
+    ))
+}
+
 pub(super) async fn reduce(
     op: &AggregateExec,
     mut input: Stream,
@@ -26,7 +79,12 @@ pub(super) async fn reduce(
 ) -> Result<RecordBatch> {
     let n = op.group_expr().num_group_exprs();
     let raw = matches!(op.mode().input_mode(), AggregateInputMode::Raw);
-    let args = aggregate_expressions(op.aggr_expr(), op.mode(), n)?;
+    let mut args = aggregate_expressions(op.aggr_expr(), op.mode(), n)?;
+    let bigint_sums = if n == 0 && raw {
+        bind_bigint_sums(op, &mut args)
+    } else {
+        Vec::new()
+    };
     let mut hold = state.permit();
     let mut scratch = Vec::new();
     let mut group_ids = Vec::new();
@@ -98,7 +156,7 @@ pub(super) async fn reduce(
         // FILTER is a guard on argument evaluation. A masked-off row can
         // contain a zero divisor. Keep selected values aligned with the
         // original group IDs and still pass the mask to COUNT(*).
-        let values = if masks.iter().all(Option::is_none) {
+        let mut values = if masks.iter().all(Option::is_none) {
             evaluate_many(&args, &batch)?
         } else {
             batch_work.grow(batch.get_array_memory_size())?;
@@ -117,6 +175,11 @@ pub(super) async fn reduce(
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        for &i in &bigint_sums {
+            // One Decimal256 value, its validity buffer and array header.
+            batch_work.grow(size_of::<Decimal256Array>() + 128)?;
+            values[i][0] = bigint_subtotal(&values[i][0])?;
+        }
         // Group maps and variable-width accumulators may retain the
         // complete batch before reporting a new state size. Precharge
         // the possible payload copies while the previous state is held.
