@@ -7,9 +7,9 @@
 [cols="1,3"]
 |===
 |Status|Proposed (2026-12-17)
-|Adopts|pgdatalake module 06h, proposed, at https://github.com/anvai-labs/pgdatalake/blob/eba260fc5d2aac9c52de261ef40ffdea9dded7f5/specs/lakehouse/modules/06h-lake-io-frame.md[`eba260fc5d2`] (https://github.com/anvai-labs/pgdatalake/pull/403[pgdatalake#403]). A change to 06h triggers re-reconciliation of this ADR.
+|Adopts|pgdatalake module 06h, proposed, at https://github.com/anvai-labs/pgdatalake/blob/9936bd0618c4e448dc86aa4b89edf13f45b44e9c/specs/lakehouse/modules/06h-lake-io-frame.md[`9936bd0618c`] (https://github.com/anvai-labs/pgdatalake/pull/403[pgdatalake#403]). A change to 06h triggers re-reconciliation of this ADR.
 |Proposes amending|link:ADR-039-olap-engine-boundary-swappable-physical-backend.adoc[ADR-039] Decision invariant 1, Property 3 and "How to swap" steps 2 and 5 (D6); link:ADR-054-native-execution-engine-progressive-cutover.adoc[ADR-054] §2.3 and §11 seam statements, with §3 kept for the operator contracts (D6)
-|Relates to|ADR-084 D2 (commercial multi-node coordination), ADR-097 D3 (single Iceberg writer) and S9 (ABAC in every scan provider), ADR-100 (provider request meter), ADR-086 (compaction memory admission), ADR-101 (native plan evidence, Proposed), TD-OLAP-12 (morsel scheduler)
+|Relates to|ADR-084 D2 (commercial multi-node coordination), ADR-097 D0 and S1–S4 (managed-table write seams), D1 (single logical IR), D3 (single Iceberg writer) and S9 (ABAC in every scan provider), ADR-098 (metadata spine), ADR-099 (unified Iceberg projection), ADR-100 (provider request meter), ADR-086 (compaction memory admission), ADR-101 (native plan evidence, Proposed), TD-OLAP-12 (morsel scheduler)
 |Tracked under|TD-LAKEIO-1 to TD-LAKEIO-5
 |===
 
@@ -38,8 +38,9 @@ Observed at `f528e1788`:
 The product direction is an Arrow DataFrame with partition transforms
 after the model of Spark's `mapInArrow` and `foreachPartition`, over
 Iceberg, embedded, in Python and in ProximaDB. This is not a Spark runtime
-compatibility commitment (ADAPTIVE_QUERY_EXECUTION_2026_12_14 keeps that
-separate). DataFusion supplies the relational DataFrame. Nobody supplies
+compatibility commitment
+(link:../ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc[ADAPTIVE_QUERY_EXECUTION_2026_12_14]
+keeps that separate). DataFusion supplies the relational DataFrame. Nobody supplies
 governed partition transforms.
 
 == Decision
@@ -58,7 +59,10 @@ authority (ADR-097 D3). *Restriction:* in ProximaDB the Frame `write`
 operator and the F9 sink target only destinations ProximaDB does not
 manage. Managed-table writes keep ADR-097 S1–S4 (system columns,
 `TableWalAppender`, `ParquetWritePolicy`, the single writer). Adopting F9
-for managed tables needs a later ADR amending ADR-097 D0. ProximaDB owns SQL, the DataFrame frontend, wide
+for managed tables needs a later ADR amending ADR-097 D0. A Frame
+fragment enters ProximaDB as a physical `ExecutionPlan` adapter over a
+ScanUnit; the Frame plan never replaces or extends the logical IR
+(ADR-097 D1). ProximaDB owns SQL, the DataFrame frontend, wide
 operators, single-node scheduling and the exchange format. Multi-node
 coordination stays commercial under ADR-084 D2. Frame types reach
 ProximaDB only through an adapter crate outside the server workspace, as
@@ -71,7 +75,7 @@ interface. Record the Arrow major and the Anvai revision in adapter
 provenance.
 . *D4 — Partitions.* Adopt 06h F2 by reference. The authorized ProximaDB
 host mints ScanUnits. No scheduler or coordinator mints or widens one.
-. *D5 — Distribution deferred.* ADR-054 §2.3 "no distributed MPP now"
+. *D5 — Distribution deferred.* ADR-054 §2.3 "No distributed MPP now."
 stands. A later ADR chooses the substrate on evidence. Candidates include
 Ballista, which the link:../DATAFUSION_BALLISTA_DISTRIBUTED_EXECUTION_2026_06_05.adoc[Ballista blueprint] prefers, and a stage scheduler over
 `proximadb-execution-contracts` with Flight exchange. ScanUnits keep the
@@ -101,8 +105,8 @@ borrowing follow pgdatalake 21a policy.
 On acceptance:
 
 * New pinned-read features go to the converged path chosen by
-TD-LAKEIO-1. Work tracked under ADR-097 and ADR-099, including the writer
-and metadata spine, is exempt.
+TD-LAKEIO-1. Work tracked under ADR-097, ADR-098 and ADR-099, including the
+writer and metadata spine, is exempt.
 * The Python DataFrame gains streaming actions only through the Frame
 (TD-LAKEIO-5). DataFusion remains the relational DataFrame.
 
