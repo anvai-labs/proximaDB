@@ -169,6 +169,27 @@ impl VectorSearchStrategy {
     }
 }
 
+/// Resolve a vector query's target collection in the scope the query runs in
+/// (TD-COLLNAME-1 PR-2): `Some(tenant)` is a request, which resolves the name
+/// within its tenant and never sees another tenant's same-named collection;
+/// `None` is explicit internal execution. A collection the scope may not
+/// resolve is answered exactly like a missing one.
+pub(crate) async fn resolve_collection_in_scope(
+    port: &dyn CollectionPort,
+    collection_id: &str,
+    request_tenant: Option<&str>,
+) -> Result<crate::proto::proximadb_v1::Collection> {
+    match request_tenant {
+        Some(tenant) => port.get_collection(collection_id, Some(tenant)).await?,
+        None => port.get_collection_internal(collection_id).await?,
+    }
+    .ok_or_else(|| {
+        anyhow::Error::from(
+            crate::services::operations::vectors::CollectionNotFound::new(collection_id),
+        )
+    })
+}
+
 #[async_trait]
 impl QueryStrategy for VectorSearchStrategy {
     fn name(&self) -> &str {
@@ -197,24 +218,19 @@ impl QueryStrategy for VectorSearchStrategy {
         // request scope = internal); a collection the tenant may not resolve
         // is answered exactly like a missing one.
         let request_tenant = crate::query::request_scope::resolution_tenant(collection_id)?;
-        let _collection = match request_tenant.as_deref() {
-            Some(tenant) => {
-                self.collection_port
-                    .get_collection(collection_id, Some(tenant))
-                    .await?
-            }
-            None => {
-                self.collection_port
-                    .get_collection_internal(collection_id)
-                    .await?
-            }
-        }
-        .ok_or_else(|| {
-            crate::services::operations::vectors::CollectionNotFound::new(collection_id)
-        })?;
+        let collection = resolve_collection_in_scope(
+            self.collection_port.as_ref(),
+            collection_id,
+            request_tenant.as_deref(),
+        )
+        .await?;
 
-        // Convert to proto request
-        let proto_request = self.to_proto_request(&request)?;
+        // Convert to proto request, for the collection the scope resolved: the
+        // search resolves a bare name through the internal lookup, which
+        // answers the default tenant's collection of that name
+        // (TD-COLLNAME-1 PR-2), so the raw target must not travel on.
+        let mut proto_request = self.to_proto_request(&request)?;
+        proto_request.collection_id = collection.id;
 
         debug!(
             collection = %collection_id,
@@ -352,5 +368,60 @@ mod tests {
         } else {
             panic!("Expected Vector content");
         }
+    }
+
+    /// TD-COLLNAME-1 PR-2: a vector query resolves its target within the
+    /// tenant the query runs as, never system-wide. Three tenants hold `x`:
+    /// each tenant's query resolves its own `x`, neither is refused as an
+    /// ambiguous name, an internal query resolves the default tenant's `x`,
+    /// and with no scope at all the target is not found.
+    #[tokio::test]
+    async fn two_tenants_hold_one_name_and_each_vector_query_resolves_its_own() {
+        use crate::query::request_scope::{
+            resolution_tenant, with_internal_scope, with_request_tenant,
+        };
+        use crate::services::collection::same_name_fixture_tests as same_name_fixture;
+
+        let fixture = same_name_fixture::held_by_three_tenants("x", |_: &str| {
+            crate::proto::proximadb_v1::CollectionConfig {
+                dimension: 3,
+                ..Default::default()
+            }
+        })
+        .await
+        .expect("three tenants hold x");
+        let port: Arc<dyn CollectionPort> = fixture.service.clone();
+
+        /// The scope the strategy's `execute` derives for a query, applied to
+        /// `identifier`.
+        async fn resolve(
+            port: &dyn CollectionPort,
+            identifier: &str,
+        ) -> Result<crate::proto::proximadb_v1::Collection> {
+            let tenant = resolution_tenant(identifier)?;
+            resolve_collection_in_scope(port, identifier, tenant.as_deref()).await
+        }
+
+        for (tenant, other) in [("acme", "globex"), ("globex", "acme")] {
+            let resolved = with_request_tenant(tenant, resolve(port.as_ref(), "x"))
+                .await
+                .unwrap_or_else(|error| panic!("{tenant} resolves x: {error}"));
+            assert_eq!(resolved.id, fixture.id(tenant), "{tenant}'s x");
+            // The other tenant's id is not found, never its collection.
+            assert!(
+                with_request_tenant(tenant, resolve(port.as_ref(), &fixture.id(other)))
+                    .await
+                    .is_err(),
+                "{tenant} must not resolve {other}'s x by id"
+            );
+        }
+        // Internal execution resolves the default tenant's x.
+        let internal = with_internal_scope("test", resolve(port.as_ref(), "x")).await;
+        assert_eq!(internal.expect("internal x").id, fixture.id("default"));
+        // With no scope at all the target is not found (fail closed).
+        assert!(
+            resolve(port.as_ref(), "x").await.is_err(),
+            "no scope must not resolve a target"
+        );
     }
 }

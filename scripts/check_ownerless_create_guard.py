@@ -482,19 +482,13 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
     (
         'CollectionService::create_collection_with_tenant_context',
         'crates/binding/proximadb-embedded/src/lib.rs',
-        'create_collection',
+        'create_collection_as_configured',
         'self.shared_services.collection_service',
-    ): ('single-tenant-only', 'embedded binding: in-process, no server tenant mode; stamps the configured tenant'),
+    ): ('single-tenant-only', 'embedded binding: in-process, no server tenant mode; stamps the configured tenant (create_collection and create_collection_with_index share it)'),
     (
         'CollectionService::create_collection',
         'crates/binding/proximadb-embedded/src/lib.rs',
-        'create_collection',
-        'self.shared_services.collection_service',
-    ): ('single-tenant-only', 'embedded binding: in-process, no server tenant mode'),
-    (
-        'CollectionService::create_collection',
-        'crates/binding/proximadb-embedded/src/lib.rs',
-        'create_collection_with_index',
+        'create_collection_as_configured',
         'self.shared_services.collection_service',
     ): ('single-tenant-only', 'embedded binding: in-process, no server tenant mode'),
     (

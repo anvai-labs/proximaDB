@@ -1836,4 +1836,173 @@ mod tests {
         );
         db.close();
     }
+
+    /// TD-COLLNAME-1: the embedded library acts as one tenant — the one it is
+    /// configured with, else the default tenant. With another tenant holding
+    /// the same name, `get_collection` and `create_collection_with_index`
+    /// see and create the configured tenant's collection, and
+    /// `delete_collection` removes that tenant's own collection by name and
+    /// leaves the other tenant's.
+    #[test]
+    fn collection_lifecycle_acts_in_the_configured_tenant() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let config = EmbeddedConfig::for_low_memory(temp_dir.path().to_string_lossy().as_ref())
+            .with_tenant("acme");
+        let db = EmbeddedProximaDB::new(config).expect("create embedded db");
+        let lookup = |tenant: &str| {
+            db.runtime
+                .block_on(
+                    db.shared_services()
+                        .collection_service
+                        .collection_for_tenant("x", Some(tenant)),
+                )
+                .expect("lookup")
+                .map(|collection| collection.id)
+        };
+
+        // Another tenant already holds the name (created as that tenant's
+        // request, through the port: the inherent create takes no tenant).
+        let globex_x = db.runtime.block_on(async {
+            proximadb_runtime::CollectionPort::create_collection(
+                db.shared_services().collection_service.as_ref(),
+                proximadb::proto::proximadb_v1::CollectionConfig {
+                    name: "x".to_string(),
+                    dimension: 4,
+                    ..Default::default()
+                },
+                Some("globex"),
+            )
+            .await
+            .expect("globex creates x")
+            .id
+        });
+
+        // The configured tenant creates its own x and sees only it.
+        db.create_collection_with_index("x", 4, Some("sst"), "hnsw")
+            .expect("acme creates x with an index");
+        let acme_x = lookup("acme").expect("acme's x belongs to acme");
+        assert_ne!(acme_x, globex_x);
+        let seen = db
+            .get_collection("x")
+            .expect("lookup")
+            .expect("the configured tenant sees its own x");
+        assert_eq!(seen.name, "x");
+
+        // Deleting by name removes acme's x, not globex's.
+        db.delete_collection("x")
+            .expect("acme deletes its own x by name");
+        assert!(lookup("acme").is_none(), "acme's x is gone");
+        assert!(
+            db.get_collection("x").expect("lookup").is_none(),
+            "the configured tenant no longer sees x"
+        );
+        assert_eq!(
+            lookup("globex").as_deref(),
+            Some(globex_x.as_str()),
+            "globex's x survives acme's delete"
+        );
+        db.close();
+    }
+
+    /// TD-COLLNAME-1 PR-2: the record operations a tenant-configured library
+    /// addresses by name — get, search, streaming search, delete, upsert —
+    /// act on that tenant's collection. The vector-operations service resolves
+    /// a bare name in the default tenant, so the library resolves the name in
+    /// its own tenant first. The default tenant and globex also hold `x`, with
+    /// another dimension: an operation that reached either would fail the
+    /// dimension check or miss acme's records.
+    #[test]
+    fn record_operations_by_name_act_in_the_configured_tenant() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let config = EmbeddedConfig::for_low_memory(temp_dir.path().to_string_lossy().as_ref())
+            .with_tenant("acme");
+        let db = EmbeddedProximaDB::new(config).expect("create embedded db");
+        for other in ["default", "globex"] {
+            db.runtime
+                .block_on(proximadb_runtime::CollectionPort::create_collection(
+                    db.shared_services().collection_service.as_ref(),
+                    proximadb::proto::proximadb_v1::CollectionConfig {
+                        name: "x".to_string(),
+                        dimension: 3,
+                        ..Default::default()
+                    },
+                    Some(other),
+                ))
+                .unwrap_or_else(|error| panic!("{other} creates x: {error}"));
+        }
+
+        db.create_collection("x", 4, Some("sst"))
+            .expect("acme creates x");
+        db.insert(
+            "x",
+            vec!["r1".to_string(), "r2".to_string()],
+            vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+            None,
+        )
+        .expect("acme inserts into its x");
+
+        let r1 = db
+            .get_vector("x", "r1")
+            .expect("acme gets r1 by name")
+            .expect("r1 is in acme's x");
+        assert_eq!(r1.tenant_id, "acme");
+        let hits = db
+            .search("x", vec![1.0, 0.0, 0.0, 0.0], 5, None)
+            .expect("acme searches its x by name");
+        assert!(hits.iter().any(|hit| hit.id == "r1"), "{hits:?}");
+        let streamed: Vec<String> = db
+            .search_streaming("x", vec![1.0, 0.0, 0.0, 0.0], 5, 5)
+            .expect("acme streams a search of its x by name")
+            .map(|batch| batch.expect("a streamed batch"))
+            .flat_map(|batch| batch.into_iter().map(|hit| hit.id))
+            .collect();
+        assert!(streamed.iter().any(|id| id == "r1"), "{streamed:?}");
+
+        db.upsert(
+            "x",
+            vec!["r2".to_string()],
+            vec![vec![0.0, 0.0, 1.0, 0.0]],
+            None,
+        )
+        .expect("acme upserts into its x by name");
+        assert!(
+            db.delete_vector("x", "r1")
+                .expect("acme deletes r1 by name")
+        );
+        assert!(
+            db.get_vector("x", "r1")
+                .expect("get after delete")
+                .is_none(),
+            "r1 is deleted from acme's x"
+        );
+        assert_eq!(
+            db.delete_vectors("x", vec!["r2".to_string()])
+                .expect("acme deletes r2 by name"),
+            1
+        );
+        assert!(db.get_vector("x", "r2").expect("get r2").is_none());
+
+        // A name acme does not hold is not found, even though the default
+        // tenant holds one.
+        db.runtime
+            .block_on(proximadb_runtime::CollectionPort::create_collection(
+                db.shared_services().collection_service.as_ref(),
+                proximadb::proto::proximadb_v1::CollectionConfig {
+                    name: "only_default".to_string(),
+                    dimension: 4,
+                    ..Default::default()
+                },
+                Some("default"),
+            ))
+            .expect("the default tenant creates only_default");
+        let missing = db
+            .search("only_default", vec![1.0, 0.0, 0.0, 0.0], 5, None)
+            .expect_err("acme does not hold only_default");
+        assert!(missing.to_string().contains("not found"), "{missing}");
+        assert!(
+            db.delete_vector("only_default", "r1").is_err(),
+            "acme cannot write tombstones into the default tenant's collection"
+        );
+        db.close();
+    }
 }

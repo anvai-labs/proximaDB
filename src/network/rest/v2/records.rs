@@ -1905,15 +1905,27 @@ pub async fn search_with_typed_filters(
                 // TD-064 / LLD §5: surface the recall-probe gate state to
                 // EXPLAIN so the route_explain hint chain can emit
                 // RECALL_PROBE_CLOSED when the model wanted the quantized
-                // route but the gate isn't open for this (tenant, collection)
-                // scope. Only paid on debug=true requests — non-debug
-                // searches skip the lock acquisition entirely.
+                // route but the gate isn't open for this collection's scope.
+                // Only paid on debug=true requests — non-debug searches skip
+                // the lock acquisition entirely.
                 let recall_probe_open = match &state.recall_probe_gate {
                     Some(gate) => {
-                        let scope = crate::catalog::ProbeScope::new(
-                            tenant.tenant_id.clone(),
-                            collection.clone(),
-                        );
+                        // The gate is the AXIS probe's, keyed by the collection's
+                        // canonical id — resolved in the request tenant, since a
+                        // name is unique only within a tenant (TD-COLLNAME-1).
+                        let scope = match state
+                            .record_ops
+                            .resolve_collection_identity_for_tenant(
+                                &collection,
+                                Some(&tenant.tenant_id),
+                            )
+                            .await
+                        {
+                            Ok(Some((canonical_id, _))) => {
+                                crate::catalog::ProbeScope::for_collection(&canonical_id)
+                            }
+                            _ => crate::catalog::ProbeScope::for_collection(&collection),
+                        };
                         Some(gate.is_open(&scope).await)
                     }
                     None => None,
@@ -2603,10 +2615,24 @@ pub async fn get_changes(
     Query(q): Query<ChangesQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     // The table is resolved within the request tenant, and the feed carries only
-    // that tenant's writes; a table outside the tenant reads as missing.
+    // that tenant's writes; a table outside the tenant reads as missing. The
+    // feed is keyed by table name, so an identifier that is a collection id is
+    // resolved to that collection's name first (TD-COLLNAME-1: within the
+    // request tenant — another tenant's id is not this tenant's collection).
+    let table = match state
+        .collection_service
+        .collection_for_tenant(&collection_id, Some(&tenant.tenant_id))
+        .await
+    {
+        Ok(Some(collection)) => collection
+            .config
+            .map(|config| config.name)
+            .unwrap_or_else(|| collection_id.clone()),
+        _ => collection_id.clone(),
+    };
     let changes = state
         .record_ops
-        .table_changes_for_tenant(&collection_id, &tenant.tenant_id, q.since_lsn)
+        .table_changes_for_tenant(&table, &tenant.tenant_id, q.since_lsn)
         .await
         .map_err(change_feed_error)?
         .ok_or_else(|| ApiError::CollectionNotFound(collection_id.clone()))?;

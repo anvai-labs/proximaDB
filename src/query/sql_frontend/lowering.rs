@@ -24,8 +24,14 @@ use std::sync::Arc;
 /// This is the primary entry point for SQL query processing, using a standards-compliant sqlparser-rs foundation.
 pub struct QueryLowering {
     collection_service: Arc<CollectionService>,
-    /// Cache for collection schemas to avoid repeated lookups during query planning
-    schema_cache: Arc<tokio::sync::RwLock<std::collections::HashMap<String, CollectionMetadata>>>,
+    /// Cache for collection schemas to avoid repeated lookups during query
+    /// planning, keyed by the tenant the query ran as and the collection name
+    /// (TD-COLLNAME-1: a name is unique only within a tenant).
+    schema_cache: Arc<
+        tokio::sync::RwLock<
+            std::collections::HashMap<(Option<String>, String), CollectionMetadata>,
+        >,
+    >,
 }
 
 /// Collection metadata cached for query validation and optimization
@@ -827,34 +833,45 @@ impl QueryLowering {
         None
     }
 
-    /// Resolve collection name to UUID with caching for performance
+    /// Resolve a collection name to its id within the request tenant.
     ///
-    /// This method implements intelligent collection resolution:
-    /// 1. Check cache first to avoid repeated service calls
-    /// 2. Query CollectionService for name → UUID mapping
-    /// 3. Validate collection exists and user has access
-    /// 4. Cache result for subsequent queries
+    /// TD-COLLNAME-1 PR-2: a name is unique only within a tenant, so the name
+    /// is resolved in the tenant the query runs as — never through the
+    /// system-wide resolver, which answered with the one holder's collection and
+    /// refused once two tenants held the name. `None` scope (explicit internal
+    /// execution) takes the internal lookup; no scope at all is not found.
+    /// The schema cache is keyed by `(tenant, name)` for the same reason.
     async fn resolve_collection(&self, collection_name: &str) -> Result<String> {
+        let tenant = crate::query::request_scope::resolution_tenant(collection_name)?;
         // Check cache first
         {
             let cache = self.schema_cache.read().await;
-            if let Some(metadata) = cache.get(collection_name) {
+            if let Some(metadata) = cache.get(&(tenant.clone(), collection_name.to_string())) {
                 return Ok(metadata.id.clone());
             }
         }
 
         // Query collection service
-        match self
-            .collection_service
-            .resolve_collection_id(collection_name)
-            .await
-        {
-            Ok(Some(collection_id)) => {
+        use proximadb_runtime::CollectionPort;
+        let resolved = match tenant.as_deref() {
+            Some(tenant) => {
+                self.collection_service
+                    .get_collection(collection_name, Some(tenant))
+                    .await
+            }
+            None => {
+                self.collection_service
+                    .get_collection_internal(collection_name)
+                    .await
+            }
+        };
+        match resolved {
+            Ok(Some(collection)) => {
                 // Deferred: Cache collection metadata for future queries
                 // let metadata = self.build_collection_metadata(&collection_id).await?;
-                // self.schema_cache.write().await.insert(collection_name.to_string(), metadata);
+                // self.schema_cache.write().await.insert((tenant, collection_name.to_string()), metadata);
 
-                Ok(collection_id)
+                Ok(collection.id)
             }
             Ok(None) => Err(anyhow!("Collection not found: {}", collection_name)),
             Err(e) => Err(anyhow!("Collection resolution failed: {}", e)),
@@ -1038,6 +1055,19 @@ mod lowering_tests {
     use super::*;
     use crate::query::ast::*;
 
+    /// Lower as explicit internal execution, where a name resolves in the
+    /// default tenant. These tests exercise the lowering itself, not a
+    /// request: a request resolves its tables within its tenant
+    /// (TD-COLLNAME-1 PR-2), and with no scope at all a table is not found.
+    async fn lower(lowering: &QueryLowering, sql: &str) -> Query {
+        crate::query::request_scope::with_internal_scope(
+            "sql lowering test",
+            lowering.lower_sql(sql),
+        )
+        .await
+        .expect("SQL lowering should not fail in test")
+    }
+
     /// Create mock collection service for testing
     async fn setup_test_collection_service() -> Arc<CollectionService> {
         use crate::catalog::CatalogManager;
@@ -1083,10 +1113,7 @@ mod lowering_tests {
         let lowering = QueryLowering::new(collection_service);
         let sql = "SELECT id, metadata FROM products LIMIT 10";
 
-        let ast = lowering
-            .lower_sql(sql)
-            .await
-            .expect("SQL lowering should not fail in test");
+        let ast = lower(&lowering, sql).await;
 
         match ast {
             Query::Select(select) => {
@@ -1113,10 +1140,7 @@ mod lowering_tests {
         let lowering = QueryLowering::new(collection_service);
         let sql = "SELECT * FROM products WHERE metadata.category = 'electronics'";
 
-        let ast = lowering
-            .lower_sql(sql)
-            .await
-            .expect("SQL lowering should not fail in test");
+        let ast = lower(&lowering, sql).await;
 
         match ast {
             Query::Select(select) => {
@@ -1145,10 +1169,7 @@ mod lowering_tests {
         let lowering = QueryLowering::new(collection_service);
         let sql = "SELECT * FROM products ORDER BY VECTOR_SIMILARITY(embedding, [0.1, 0.2, 0.3], 'cosine') DESC LIMIT 5";
 
-        let ast = lowering
-            .lower_sql(sql)
-            .await
-            .expect("SQL lowering should not fail in test");
+        let ast = lower(&lowering, sql).await;
 
         match ast {
             Query::Select(select) => {
@@ -1172,10 +1193,7 @@ mod lowering_tests {
         let lowering = QueryLowering::new(collection_service);
         let sql = "SELECT * FROM products WHERE category = $1 AND price > $2";
 
-        let ast = lowering
-            .lower_sql(sql)
-            .await
-            .expect("SQL lowering should not fail in test");
+        let ast = lower(&lowering, sql).await;
 
         match ast {
             Query::Select(select) => {
@@ -1225,10 +1243,7 @@ mod lowering_tests {
         // The lowered AST represents metadata access with "metadata.field" identifiers
         // which the execution engine can optimize to O(1) HashMap lookups
 
-        let ast = lowering
-            .lower_sql(&format!("SELECT * FROM products {}", sql))
-            .await
-            .expect("SQL lowering should not fail in test");
+        let ast = lower(&lowering, &format!("SELECT * FROM products {}", sql)).await;
 
         // The lowered AST should represent metadata access in a way that
         // the execution engine can optimize to O(1) HashMap lookups
@@ -1241,10 +1256,7 @@ mod lowering_tests {
         let lowering = QueryLowering::new(collection_service);
         let sql = "SELECT id, ROW_NUMBER() OVER (PARTITION BY category ORDER BY price DESC) FROM products";
 
-        let ast = lowering
-            .lower_sql(sql)
-            .await
-            .expect("Window function SQL lowering should not fail in test");
+        let ast = lower(&lowering, sql).await;
 
         match ast {
             Query::Select(select) => {
@@ -1282,10 +1294,7 @@ mod lowering_tests {
         let lowering = QueryLowering::new(collection_service);
         let sql = "SELECT id, SUM(price) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM products";
 
-        let ast = lowering
-            .lower_sql(sql)
-            .await
-            .expect("Window function with frame SQL lowering should not fail in test");
+        let ast = lower(&lowering, sql).await;
 
         match ast {
             Query::Select(select) => {
@@ -1320,10 +1329,7 @@ mod lowering_tests {
         let lowering = QueryLowering::new(collection_service);
         let sql = "SELECT id, RANK() OVER (ORDER BY price) FROM products";
 
-        let ast = lowering
-            .lower_sql(sql)
-            .await
-            .expect("Window function RANK lowering should not fail in test");
+        let ast = lower(&lowering, sql).await;
 
         match ast {
             Query::Select(select) => {
@@ -1353,10 +1359,7 @@ mod lowering_tests {
         let lowering = QueryLowering::new(collection_service);
         let sql = "SELECT * FROM products";
 
-        let ast = lowering
-            .lower_sql(sql)
-            .await
-            .expect("SQL lowering should not fail in test");
+        let ast = lower(&lowering, sql).await;
 
         match ast {
             Query::Select(select) => {

@@ -77,6 +77,16 @@ impl ProbeScope {
             collection: collection.into(),
         }
     }
+
+    /// The scope of a collection's probe gate, for the observer that records
+    /// outcomes and for every reader that reports the gate (the AXIS query
+    /// route, REST route-health, search EXPLAIN). One constructor, so a reader
+    /// can never key the gate differently from the writer: `collection_id` is
+    /// the collection's canonical id, never the name a request addressed it by
+    /// (TD-COLLNAME-1) and never a tenant (AXIS carries none yet, TD-075).
+    pub fn for_collection(collection_id: &str) -> Self {
+        Self::new(collection_id, collection_id)
+    }
 }
 
 /// In-memory gate. Cheap to clone (wraps an `Arc<RwLock<…>>`). Phase 5 will
@@ -198,6 +208,35 @@ mod tests {
         assert!(!gate.is_open(&s).await);
         gate.observe(&s, ProbeOutcome::Pass).await;
         assert!(gate.is_open(&s).await, "gate should open after 3rd pass");
+    }
+
+    /// A reader that keys the gate by the collection (route-health, EXPLAIN,
+    /// the AXIS query route) sees what the observer recorded; a reader keyed by
+    /// a request's tenant or by the name it addressed the collection with does
+    /// not — which is why every side uses the one constructor (TD-COLLNAME-1).
+    #[tokio::test]
+    async fn a_collection_scope_is_shared_by_the_observer_and_its_readers() {
+        let gate = RecallProbeGate::new();
+        let id = "42";
+        // The key the AXIS observer has always recorded under: gate state that
+        // predates the shared constructor stays readable.
+        assert_eq!(ProbeScope::for_collection(id), ProbeScope::new(id, id));
+        for _ in 0..3 {
+            gate.observe(&ProbeScope::for_collection(id), ProbeOutcome::Pass)
+                .await;
+        }
+        assert!(
+            gate.is_open(&ProbeScope::for_collection(id)).await,
+            "the reader sees the observer's gate"
+        );
+        assert!(
+            !gate.is_open(&ProbeScope::new("acme", id)).await,
+            "a tenant-keyed reader misses it"
+        );
+        assert!(
+            !gate.is_open(&ProbeScope::new("acme", "docs")).await,
+            "a name-keyed reader misses it"
+        );
     }
 
     #[tokio::test]
