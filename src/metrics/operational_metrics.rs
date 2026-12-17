@@ -43,12 +43,15 @@ pub const SURVIVOR_CACHE_COLLECTION_SERIES_CAP: usize = 200;
 pub const SURVIVOR_CACHE_COLLECTION_SERIES_IDLE_SECS: u64 = 86_400;
 
 lazy_static! {
-    /// ADR-100 PR-1 review r2: NOVA ranged reads that fell back to a FULL read
-    /// because the metered factory refused the URL (today: an S3 Express zonal
-    /// endpoint). Warnings are deduplicated by endpoint.
+    /// ADR-100 PR-1 review r2: the metered factory refused a NOVA store URL
+    /// (today: an S3 Express zonal endpoint). `stage="store_build"`: a ranged
+    /// read degraded to a FULL read. `stage="sidecar_skip"`: a flush skipped
+    /// the NOVA sidecar, so every later read of that segment degrades (and is
+    /// counted where it happens). Warnings are deduplicated by endpoint.
     pub static ref NOVA_RANGED_FACTORY_FALLBACKS_TOTAL: Option<IntCounterVec> = counter_vec(
         "proximadb_nova_ranged_factory_fallbacks_total",
-        "NOVA ranged reads degraded to a full read: the metered factory refused the URL",
+        "NOVA stores the metered factory refused: a ranged read degraded to a full read \
+         (store_build), or a flush skipped the sidecar (sidecar_skip)",
         &["stage"]
     );
     /// TD-COMPACT-13: compaction input deletes that failed and are pending
@@ -364,6 +367,12 @@ pub fn touch() {
     COMPACTION_MEMORY_ADMISSION_WAITS_TOTAL.get();
     COMPACTION_QUEUE_DEPTH.get();
     COMPACTION_RUNNING.get();
+    // ADR-100 (PR-2 review F8): register both stages at boot, so the family
+    // scrapes as 0 instead of being absent until the first refused store.
+    if let Some(family) = NOVA_RANGED_FACTORY_FALLBACKS_TOTAL.as_ref() {
+        family.with_label_values(&["store_build"]).get();
+        family.with_label_values(&["sidecar_skip"]).get();
+    }
     let _ = COMPACTION_SECONDS.get_sample_count();
 }
 
@@ -394,6 +403,32 @@ mod tests {
                 .get(),
             1024
         );
+    }
+
+    /// ADR-100 (PR-2 review F8): `touch` registers the NOVA factory-fallback
+    /// family with both of its stages, so it scrapes as 0 instead of staying
+    /// absent until the first refused store.
+    #[test]
+    fn touch_registers_both_nova_fallback_stages() {
+        touch();
+        let stages: Vec<String> = prometheus::default_registry()
+            .gather()
+            .into_iter()
+            .filter(|family| family.name() == "proximadb_nova_ranged_factory_fallbacks_total")
+            .flat_map(|family| family.get_metric().to_vec())
+            .filter_map(|metric| {
+                metric
+                    .get_label()
+                    .first()
+                    .map(|label| label.value().to_string())
+            })
+            .collect();
+        for stage in ["store_build", "sidecar_skip"] {
+            assert!(
+                stages.iter().any(|seen| seen == stage),
+                "`{stage}` is registered at boot (saw {stages:?})"
+            );
+        }
     }
 }
 

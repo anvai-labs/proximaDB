@@ -29,6 +29,13 @@ use crate::observability::io_trace;
 use crate::observability::trace_envelope::TraceEnvelope;
 use crate::storage::trait_components::path_resolver::DrPathBuilder;
 
+/// ADR-100 D3: the operator-line `reason` of the io-trace sink's own object-store
+/// requests. The segments land under `_operator/io_trace/`: the trace log
+/// serves no tenant, so its delivery is the operator's with a named reason,
+/// whichever task runs it — and the worker is detached, so nothing else is in
+/// scope when it uploads.
+pub const IO_TRACE_SINK_OPERATOR_REASON: &str = "io_trace_sink";
+
 #[derive(Debug, PartialEq, Eq)]
 struct SpoolLine {
     bytes: Vec<u8>,
@@ -331,7 +338,20 @@ impl Worker {
         }
     }
 
+    /// One delivery cycle: the retry of pending segments, then the seal and
+    /// upload of spooled lines. ADR-100 D3: it runs in the sink's operator
+    /// scope — the worker is detached, so without it every request it issued
+    /// reached the provider unscoped (and strict mode refused each one).
     async fn delivery_cycle(&mut self) {
+        io_trace::instrument_operator(
+            IO_TRACE_SINK_OPERATOR_REASON,
+            "bg:io_trace_sink",
+            self.delivery_cycle_inner(),
+        )
+        .await
+    }
+
+    async fn delivery_cycle_inner(&mut self) {
         if self.object_store.is_some() {
             self.retry_pending().await;
         } else {
@@ -953,5 +973,61 @@ mod tests {
             "sink observer p95 {p95}ns unexpectedly high — investigate"
         );
         assert!(last_envelope_bytes > 0);
+    }
+
+    /// ADR-100 D3: the sink's uploads are the operator's, with a named reason.
+    /// The segments land under `_operator/io_trace/` and the worker runs
+    /// detached, so before the scope every PUT reached the provider unscoped
+    /// (`_operator/unscoped`; refused under strict mode, so the segment was
+    /// never delivered). Observed at the provider boundary, on a store built
+    /// as the factory builds one, under strict mode.
+    #[tokio::test]
+    #[serial_test::serial(adr100_operator_line)]
+    async fn uploads_are_operator_scoped_with_a_named_reason() {
+        use crate::metrics::consumption_metrics::install_billing_observer;
+        use crate::testing::{fake_provider_store, family_delta, provider_family_by_owner};
+        use proximadb_object_store::fake_provider::FakeProvider;
+
+        install_billing_observer();
+        let fake = FakeProvider::new();
+        let store =
+            ProximaObjectStore::new(fake_provider_store("iotrace-sink-meter", &fake, Some(true)));
+        let base = tempdir("iotrace-owner-");
+        let local = base.path().join("local");
+        std::fs::create_dir_all(&local).expect("local dir");
+        let spool = Arc::new(Mutex::new(Spool::new(1 << 20)));
+        spool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(line(1, b"{\"query_id\":\"q1\"}\n"));
+        let mut worker = Worker::new(
+            cfg(&local.to_string_lossy(), 1 << 20, 1 << 20),
+            spool,
+            Some(store),
+            Uuid::new_v4().to_string(),
+        );
+        assert!(
+            io_trace::current_handle().is_none(),
+            "detached: no owner in scope where the worker runs"
+        );
+
+        let before = provider_family_by_owner();
+        let served_before = fake.received().len();
+        worker.delivery_cycle().await;
+        let delta = family_delta(&before, &provider_family_by_owner());
+        let served = fake.received().len() - served_before;
+
+        assert!(served > 0, "the cycle uploaded a segment to the provider");
+        assert_eq!(
+            delta.values().sum::<u64>() as usize,
+            served,
+            "one entry per request the provider served: {delta:?}"
+        );
+        for ((tenant, reason), _) in &delta {
+            assert!(
+                tenant == "_operator" && reason == IO_TRACE_SINK_OPERATOR_REASON,
+                "every upload request is the operator's, under its own reason: {delta:?}"
+            );
+        }
     }
 }
