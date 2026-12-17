@@ -2039,6 +2039,9 @@ mod tests {
             "{delta:?}"
         );
         assert_eq!(requests("_operator", "unscoped"), 0, "{delta:?}");
+        // The legacy `default` label is never a tenant of this family: the
+        // default-tenant collection's requests went to the operator line above.
+        assert_eq!(requests("default", ""), 0, "{delta:?}");
     }
 
     /// TD-TIER-1 SC6 (review SF5): `pool_id` must ride the flush plan and

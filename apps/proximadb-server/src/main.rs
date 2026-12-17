@@ -434,9 +434,13 @@ async fn run(common: cli::CommonArgs, serve: cli::ServeArgs) -> anyhow::Result<(
     runtime_state.set_phase(runtime_state::Phase::RecoveringStorage);
     let mut db = proximadb::observability::io_trace::in_boot_scope(ProximaDB::new(config)).await?;
 
-    // Start the database engine
+    // Start the database engine. NOT inside `in_boot_scope`: `start()` wraps its
+    // I/O steps (the storage start, graph and write-buffer recovery) in the boot
+    // scope individually, and its last step binds the listeners. The operator's
+    // `boot` scope must be closed before the first request can be served
+    // (ADR-100 D3), so boot I/O and serving never share one scope.
     runtime_state.set_phase(runtime_state::Phase::Binding);
-    proximadb::observability::io_trace::in_boot_scope(db.start()).await?;
+    db.start().await?;
 
     let serving = runtime_state::Phase::Serving;
     runtime_state.set_phase(serving);

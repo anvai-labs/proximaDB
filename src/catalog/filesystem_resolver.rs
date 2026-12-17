@@ -23,7 +23,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 use proximadb_catalog::CatalogFilesystemResolver;
-use proximadb_storage_filesystem_types::{FileOptions, FileSystem, FsResult, PinnedRange};
+use proximadb_storage_filesystem_types::{
+    FileOptions, FileSystem, FsResult, PinnedRange, TempStrategy, read_ranges_plan,
+};
 use tokio::sync::OnceCell;
 
 use crate::storage::persistence::filesystem::FilesystemFactory;
@@ -81,8 +83,9 @@ impl CatalogFilesystemResolver for LazyFilesystemResolver {
 /// A key under `_syscat/` or `metadata/` is the server's own record (the
 /// object index, the identity high-water mark, the namespace index: the
 /// inverse of the catalog crate's key builders, `is_native_catalog_key`). A
-/// change to one — a write, a create-only write, a copy or move into it, a
-/// delete, a compare-and-swap — runs in the operator scope
+/// change to one — a write, a create-only write, a string write, a copy (with
+/// or without options) or move into it, a delete, a compare-and-swap — runs in
+/// the operator scope
 /// [`CATALOG_ROOT_OPERATOR_REASON`], whatever scope the caller carries: the
 /// catalog root commit serves no collection. A tenant's own row (`{tenant}/…`)
 /// is not touched: it keeps the caller's scope, and a tenant's DDL stays that
@@ -233,6 +236,53 @@ proximadb_storage_filesystem_types::forward_filesystem_impl! {
         async fn remove_dir_all(&self, path: &str) -> FsResult<()> {
             self.mutate(path, self.inner.remove_dir_all(path)).await
         }
+
+        async fn copy_with_options(
+            &self,
+            from: &str,
+            to: &str,
+            options: Option<FileOptions>,
+        ) -> FsResult<()> {
+            self.mutate(to, self.inner.copy_with_options(from, to, options))
+                .await
+        }
+
+        async fn write_string(
+            &self,
+            path: &str,
+            content: &str,
+            options: Option<FileOptions>,
+        ) -> FsResult<()> {
+            self.mutate(path, self.inner.write_string(path, content, options))
+                .await
+        }
+
+        async fn read_ranges_prefetch(
+            &self,
+            path: &str,
+            ranges: Vec<std::ops::Range<u64>>,
+        ) -> FsResult<Vec<Vec<u8>>> {
+            self.inner.read_ranges_prefetch(path, ranges).await
+        }
+
+        async fn read_to_string(&self, path: &str) -> FsResult<String> {
+            self.inner.read_to_string(path).await
+        }
+
+        fn supports_atomic_writes(&self) -> bool {
+            self.inner.supports_atomic_writes()
+        }
+
+        fn generate_temp_path(&self, final_path: &str, strategy: &TempStrategy) -> FsResult<String> {
+            self.inner.generate_temp_path(final_path, strategy)
+        }
+
+        fn plan_read_ranges(
+            &self,
+            ranges: &[std::ops::Range<u64>],
+        ) -> FsResult<read_ranges_plan::RangePlan> {
+            self.inner.plan_read_ranges(ranges)
+        }
     }
 }
 
@@ -285,6 +335,28 @@ mod tests {
                 .await
                 .expect("tenant row");
             filesystem.read(&object_file).await.expect("object read");
+            let copied_away = key("acme/ns/copied.json");
+            filesystem
+                .copy_with_options(&object_file, &copied_away, None)
+                .await
+                .expect("copy into a tenant row");
+            // A copy INTO the catalog is one request shape under the copy's
+            // destination scope, so it reads its source under it too: use a
+            // source the tenant-row assertion below does not look at.
+            let source_row = key("acme/ns/source.json");
+            filesystem
+                .write(&source_row, b"{}", None)
+                .await
+                .expect("source row");
+            let copied_in = key("_syscat/objects/2.json");
+            filesystem
+                .copy_with_options(&source_row, &copied_in, None)
+                .await
+                .expect("copy into the catalog");
+            filesystem
+                .read_to_string(&object_file)
+                .await
+                .expect("string read");
             filesystem.delete(&old_table).await.expect("delete");
         })
         .await;
@@ -319,6 +391,16 @@ mod tests {
             owner_of(&old_table),
             operator,
             "a delete of the catalog's own file"
+        );
+        assert_eq!(
+            owner_of(&key("acme/ns/copied.json")),
+            tenant,
+            "a copy into a tenant row is the tenant's"
+        );
+        assert_eq!(
+            owner_of(&key("_syscat/objects/2.json")),
+            operator,
+            "a copy into the catalog is the operator's"
         );
     }
 

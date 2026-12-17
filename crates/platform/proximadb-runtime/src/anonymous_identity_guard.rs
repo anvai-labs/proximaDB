@@ -244,8 +244,10 @@ mod tests {
         (
             "src/storage/transaction_coordinator.rs",
             1,
-            "a staged commit, its abort or an orphaned staging cleanup with no owner in \
-             scope takes the operation's collection owner before it writes or deletes",
+            "a staged commit or its abort with no owner in scope takes the operation's \
+             collection owner before it writes or deletes (the orphaned-staging cleanup \
+             passes no collection id, lands on ownerless_collection, and has no \
+             production caller)",
         ),
     ];
 

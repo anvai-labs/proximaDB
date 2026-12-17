@@ -1152,7 +1152,11 @@ impl ProximaDB {
         tracing::info!("🎯 ProximaDB::start - Step 5: Initializing RL Query Planner...");
         self.init_rl_planner().await?;
 
-        // Step 6: Start multi-server (HTTP and gRPC on separate ports)
+        // Step 6: Start multi-server (HTTP and gRPC on separate ports).
+        // ADR-100 D3: this binds the listeners, so it must run OUTSIDE the
+        // operator's `boot` scope — the I/O steps above are wrapped
+        // individually, and nothing may wrap this call or `start()` as a
+        // whole (`the_boot_scope_ends_before_the_listeners_bind` holds it).
         tracing::info!(
             "🌐 ProximaDB::start - Step 6: Starting multi-server (gRPC:5679 + REST:5678)..."
         );
@@ -2230,5 +2234,71 @@ mod security_initialization_tests {
     #[serial]
     async fn explicit_trust_without_security_reaches_queue_admission() {
         constructor_queue_admission("trust").await;
+    }
+}
+
+/// ADR-100 D3 (boot scope): the operator's `boot` scope is CLOSED before the
+/// listeners bind, so boot I/O and serving never share one scope.
+#[cfg(test)]
+mod boot_scope_tests {
+    /// The property, structurally. The server used to wrap the whole
+    /// `db.start()` — the listener bind included — in `in_boot_scope`, so the
+    /// scope was still open when the first request could be served, and the
+    /// only thing keeping that request off the operator's `boot` line was
+    /// `tokio::spawn` dropping task-locals. Now `ProximaDB::new` wraps its
+    /// shared services (the catalog load, recovery) in the boot scope,
+    /// `start()` wraps its I/O steps (1, 2, 4) individually, and nothing wraps
+    /// `db.start()` as a whole or the multi-server start. Built so this file
+    /// does not match itself: the needles are joined at run time and only the
+    /// production part of `database.rs` (before its first `cfg(test)`) is read.
+    #[test]
+    fn the_boot_scope_ends_before_the_listeners_bind() {
+        let main = include_str!("../apps/proximadb-server/src/main.rs");
+        let whole_start = format!("{}{}{}", "in_boot_scope(", "db.start()", ")");
+        assert!(
+            !main.contains(&whole_start),
+            "main must not wrap db.start() as a whole: the listener bind would sit inside the boot scope"
+        );
+        let new_in_boot = format!("{}{}{}", "in_boot_scope(", "ProximaDB::new(config)", ")");
+        assert!(
+            main.contains(&new_in_boot),
+            "main wraps ProximaDB::new: the catalog load and recovery are the operator's"
+        );
+
+        let all = include_str!("database.rs");
+        let production = all.split("#[cfg(test)]").next().unwrap_or("");
+        let wrapped: Vec<&str> = production
+            .match_indices("in_boot_scope(")
+            .map(|(i, _)| &production[i..])
+            .collect();
+        assert_eq!(
+            wrapped.len(),
+            4,
+            "ProximaDB::new's shared services and steps 1, 2 and 4 of start() are wrapped \
+             individually: {wrapped:?}"
+        );
+        for call in &wrapped {
+            let argument = &call[..call.len().min(160)];
+            let is_shared_services = argument.contains("SharedServices::new(");
+            let is_storage_start = argument.contains("storage.start()");
+            let is_graph_recovery = argument.contains("recover_all_graphs()");
+            let is_write_buffer_recovery = argument.contains("recover_vectors_from_write_buffer(");
+            assert!(
+                is_shared_services
+                    || is_storage_start
+                    || is_graph_recovery
+                    || is_write_buffer_recovery,
+                "an in_boot_scope call that is not one of the four boot I/O steps: {argument}"
+            );
+        }
+        let bind = format!(
+            "{}{}",
+            "if let Some(ref mut multi_server) = self.multi_server {\n            multi_server\n                .start()\n",
+            "                .await\n"
+        );
+        assert!(
+            production.contains(&bind),
+            "the multi-server start binds the listeners outside every boot scope"
+        );
     }
 }

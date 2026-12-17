@@ -3042,6 +3042,8 @@ built in that change.
 * *The operator-share alert does not exist.* The design (the alert fires when the operator
   account exceeds 2% of requests over 15 minutes, above) and its acceptance item are in this
   TD; no rule, recording or dashboard for it exists in this repository. Owner: this step (10).
+  When it is built it excludes `_operator/default_tenant`: by ADR-100 decision 1 a single-tenant server puts
+  every request there, so counted against the operator share it would fire on a healthy server.
   Until it is built the operator line is observable only as the
   `proximadb_object_store_provider_requests_total{tenant_id="_operator"}` share in Prometheus,
   read by `reason` (`unscoped`, `ownerless_collection`, `default_tenant`, `wal_manifest_log`, …).

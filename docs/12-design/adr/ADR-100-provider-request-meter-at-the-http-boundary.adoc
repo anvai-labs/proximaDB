@@ -523,7 +523,16 @@ What this change closes, and the rules it fixes:
   inherits that scope instead of reading the ambient request tenant, which billed another
   tenant's GC to whoever issued the statement.
 . *The event log is an operator scope* (`event_log`), for its writes and its start-up scan. A
-  late entry of an operator scope keeps that reason rather than becoming `_operator/late`.
+  late entry of an operator scope keeps that reason rather than becoming `_operator/late`. Where
+  the log lives (stated 2026-12-17; how an event write is billed is still the owner's to decide):
+  `SharedServices::new` roots it at the storage config's `metadata_url`, where the catalog's
+  metadata lives, under `auditlog`, over that URL's filesystem (`EventLogConfig { base_dir:
+  join_storage_url(&metadata_url, AUDIT_LOG_DIR), ..Default::default() }`,
+  `src/network/shared_services.rs`). On a local catalog its writes issue no provider request; on
+  an object-store catalog each append is one stored object (one write per event; its indexes are
+  in memory). `EventLogConfig::retention_days` (default seven years) is declared and never read
+  by the engine, so nothing deletes events. Its writers are the audit sink, the agent checkpoint
+  store, the MCP backend, and the REST v2 and gRPC event-append endpoints.
 . *The io-trace sink and its warehouse are operator scopes* (`io_trace_sink`, `io_trace_warehouse`;
   found by the second read of this change, 2026-12-16). Both write the server's own objects
   (`_operator/io_trace/`, `_operator/warehouse/`) from detached periodic tasks, so every upload,
@@ -543,7 +552,10 @@ What this change closes, and the rules it fixes:
   issues — the writer epoch, the catalog load, recovery, the listings — belong to the operator:
   nobody's tenant caused them. A collection's own recovery inside it opens that collection's
   scope and keeps its owner. A storage lane under strict mode then needs exactly this one
-  allowance.
+  allowance. The scope closes before the listeners bind: the server wraps `ProximaDB::new`,
+  `start()` wraps its I/O steps individually, and nothing wraps the listener bind, so the first
+  request is never served inside the boot scope (it does not rest on `tokio::spawn` dropping
+  task-locals; `the_boot_scope_ends_before_the_listeners_bind` holds it).
 . *The retirement sweep takes its directory's owner* (owner-confirmed 2026-12-16). The sidecar
   (`retire-pending.json`) is per collection, so the owner is read from the directory's path
   through the attribution engine, the rule the storage listing bills by: a directory that names

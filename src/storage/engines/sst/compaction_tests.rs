@@ -2616,12 +2616,9 @@ async fn a_compaction_task_without_a_captured_owner_takes_its_collections_owner(
     let expected = Some((OWNER.to_string(), String::new()));
     assert!(!owners.is_empty(), "the compaction issued no I/O");
     assert!(
-        owners.contains(&expected),
-        "the compaction's requests must be owned by the collection's tenant: {owners:?}"
-    );
-    assert!(
-        !owners.contains(&None),
-        "a request reached storage with no owner at all (strict mode would refuse it): {owners:?}"
+        owners.iter().all(|owner| owner == &expected),
+        "every request of the compaction must be owned by the collection's tenant (none other, \
+         none with no owner at all, which strict mode would refuse): {owners:?}"
     );
     Ok(())
 }
