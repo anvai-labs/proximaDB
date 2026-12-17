@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: Apache-2.0
+= ADR-102: Adopt Anvai Lake I/O as the governed scan and partition-transform layer
+:date: 2026-12-17
+:status: Proposed for review
+:toc:
+
+[cols="1,3"]
+|===
+|Status|Proposed (2026-12-17)
+|Adopts|pgdatalake module 06h, proposed, at https://github.com/anvai-labs/pgdatalake/blob/9936bd0618c4e448dc86aa4b89edf13f45b44e9c/specs/lakehouse/modules/06h-lake-io-frame.md[`9936bd0618c`] (https://github.com/anvai-labs/pgdatalake/pull/403[pgdatalake#403]). A change to 06h triggers re-reconciliation of this ADR.
+|Proposes amending|link:ADR-039-olap-engine-boundary-swappable-physical-backend.adoc[ADR-039] Decision invariant 1, Property 3 and "How to swap" steps 2 and 5 (D6); link:ADR-054-native-execution-engine-progressive-cutover.adoc[ADR-054] §2.3 and §11 seam statements, with §3 kept for the operator contracts (D6)
+|Relates to|ADR-084 D2 (commercial multi-node coordination), ADR-097 D0 and S1–S4 (managed-table write seams), D1 (single logical IR), D3 (single Iceberg writer) and S9 (ABAC in every scan provider), ADR-098 (metadata spine), ADR-099 (unified Iceberg projection), ADR-100 (provider request meter), ADR-086 (compaction memory admission), ADR-101 (native plan evidence, Proposed), TD-OLAP-12 (morsel scheduler)
+|Tracked under|TD-LAKEIO-1 to TD-LAKEIO-5
+|===
+
+== Context
+
+06h owns the Lake I/O contracts. This ADR records how ProximaDB adopts,
+restricts or declines them. It cannot redefine one. A conflict opens a
+pgdatalake spec change (06h "Co-design across repositories").
+
+Observed at `f528e1788`:
+
+[cols="2,3",options="header"]
+|===
+| Concern | Supplied by
+| Status of the native published path | Opt-in qualification only: feature `native-sql-tiles` (`Cargo.toml`), with `integrations/anvai-reader` built as a separate Cargo workspace. No deployment setting routes queries to it.
+| SQL parse, bind, coercion, logical and physical optimization on that path | DataFusion (`src/datafusion/native_tiles/mod.rs` imports its physical optimizer rules and sets one target partition)
+| Expression and aggregate evaluation inside native operators | DataFusion `PhysicalExpr` and accumulators (`native_tiles/join.rs`, `reduce.rs`, `average.rs`)
+| Join, reduce, order and window operators | ProximaDB `native_tiles`, about 6k lines excluding tests, with its own pull scheduler over one partition (`scan.rs`, `schedule.rs`)
+| Pinned Iceberg scan on that path | Anvai Reader through `AnvaiReaderScan`, pgdatalake `4e6670fd3c3` at `f528e1788` (advanced to `9d1a0129ed3` by #2725), host features off, with its own S3 transport and per-attempt meter
+| Pinned Iceberg reads on the default server | `crates/storage/proximadb-iceberg-engine` and `src/datafusion/engine_adapters/pinned_iceberg.rs`
+| Python DataFrame | DataFusion. `to_arrow` and `collect` materialize. No `mapInArrow`, `foreach` or `foreachPartition`.
+| Engine results | `ExecutionPipelineResult` materializes rows. `execute_sql_stream` already streams `RelationalRow` with cancellation and a row limit; DataFusion overrides it. PGWire does not call it.
+| Byte budgets | ADR-086 `CompactionMemoryBudget`, `native_tiles` limits and permits, the Anvai `ReaderAdmission`. None spans execution, retained batches and caches. `proximadb-memory-pool` is an object pool.
+|===
+
+The product direction is an Arrow DataFrame with partition transforms
+after the model of Spark's `mapInArrow` and `foreachPartition`, over
+Iceberg, embedded, in Python and in ProximaDB. This is not a Spark runtime
+compatibility commitment
+(link:../ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc[ADAPTIVE_QUERY_EXECUTION_2026_12_14]
+keeps that separate). DataFusion supplies the relational DataFrame. Nobody supplies
+governed partition transforms.
+
+== Decision
+
+. *D1 — Claim boundary.* Describe Anvai Lake I/O as a native reader.
+Describe the native published path as native operators planned by
+DataFusion, opt-in and default-off. Do not describe either as a
+DataFusion-independent engine until the frontend and expression runtime
+are replaced, which this ADR does not propose.
+. *D2 — Division of work.* ProximaDB adopts 06h's layers and ports. It
+implements the Authority, Admission, Cancel, ObjectIo, Spawn, Isolate and
+Meter ports it uses. Anvai owns its governed scan, the Frame (06h F3) and
+a data-file Writer sink returning receipts (06h F9).
+`proximadb-iceberg-engine` remains the single Iceberg writer and commit
+authority (ADR-097 D3). *Restriction:* in ProximaDB the Frame `write`
+operator and the F9 sink target only destinations ProximaDB does not
+manage. Managed-table writes keep ADR-097 S1–S4 (system columns,
+`TableWalAppender`, `ParquetWritePolicy`, the single writer). Adopting F9
+for managed tables needs a later ADR amending ADR-097 D0. A Frame
+fragment enters ProximaDB as a physical `ExecutionPlan` adapter over a
+ScanUnit; the Frame plan never replaces or extends the logical IR
+(ADR-097 D1). ProximaDB owns SQL, the DataFrame frontend, wide
+operators, single-node scheduling and the exchange format. Multi-node
+coordination stays commercial under ADR-084 D2. Frame types reach
+ProximaDB only through an adapter crate outside the server workspace, as
+`integrations/anvai-reader` does today. An embedded build in a workspace
+outside the server workspace combines `proximadb-embedded` with the
+adapter; `proximadb-embedded` itself takes no dependency on it.
+. *D3 — Arrow.* Adopt 06h F1. The Arrow major follows ProximaDB's
+DataFusion pin. A different major crosses only through the Arrow C Stream
+interface. Record the Arrow major and the Anvai revision in adapter
+provenance.
+. *D4 — Partitions.* Adopt 06h F2 by reference. The authorized ProximaDB
+host mints ScanUnits. No scheduler or coordinator mints or widens one.
+. *D5 — Distribution deferred.* ADR-054 §2.3 "No distributed MPP now."
+stands. A later ADR chooses the substrate on evidence. Candidates include
+Ballista, which the link:../DATAFUSION_BALLISTA_DISTRIBUTED_EXECUTION_2026_06_05.adoc[Ballista blueprint] prefers, and a stage scheduler over
+`proximadb-execution-contracts` with Flight exchange. ScanUnits keep the
+choice open. Multi-node coordination stays under ADR-084 D2.
+. *D6 — Streaming seam.* Change the payload of the existing
+`execute_sql_stream` to Arrow record batches with typed errors, including
+cancellation and row limits, and wire PGWire to it. Row materialization
+becomes a PGWire adapter. The stream type stays in `engine.rs`; the
+`proximadb-execution-contracts` operator contracts stay native-internal,
+and its crate doc and ADR-054 §3 ("do NOT cross the ADR-039 engine
+boundary") hold for them. Arrow `RecordBatch`, not a contracts type,
+crosses the seam. This amends ADR-039 Decision invariant 1, Property 3
+and "How to swap" steps 2 and 5, and the ADR-054 §2.3 and §11 seam
+statements, once accepted.
+. *D7 — One owner per policy.* Pinned reads (TD-LAKEIO-1), coalescing,
+the disk tier and the request meter (TD-LAKEIO-3) each get one owner.
+ADR-100 keeps metering: ProximaDB implements Anvai's Meter and ObjectIo
+ports with its metered client, so Anvai's object requests become ledger
+entries at the HTTP boundary. Anvai receipts are diagnostic and reconcile
+to ledger entries. They are never ledger entries themselves.
+. *D8 — Memory.* Implement 06h's Admission port over the existing
+budgets rather than a parallel mechanism (TD-LAKEIO-4). Ratios and
+borrowing follow pgdatalake 21a policy.
+
+== Consequences
+
+On acceptance:
+
+* New pinned-read features go to the converged path chosen by
+TD-LAKEIO-1. Work tracked under ADR-097, ADR-098 and ADR-099, including the
+writer and metadata spine, is exempt.
+* The Python DataFrame gains streaming actions only through the Frame
+(TD-LAKEIO-5). DataFusion remains the relational DataFrame.
+
+Accepting this ADR changes no default route, setting, supported surface
+or dependency. Each TD changes them only under its own review.
+
+== Alternatives rejected
+
+* *Keep transforms in ProximaDB only.* pgdatalake, Python and embedded
+users would each re-implement attempt, coverage and retention rules.
+* *Ship DataFusion inside Anvai.* Every Python job would carry a full
+engine, and one DataFusion version would lock every consumer.
+* *Native engine replaces DataFusion now.* ADR-054 option B, rejected
+for the same reasons.
+
+== Work items
+
+[cols="1,3,2",options="header"]
+|===
+| TD | Scope | Depends on
+| link:../../10-quality/td/TD-LAKEIO-1-one-pinned-iceberg-read-path.adoc[TD-LAKEIO-1] | One pinned Iceberg read path, with row-policy and mask parity | 06h Group 5
+| link:../../10-quality/td/TD-LAKEIO-2-streaming-engine-seam.adoc[TD-LAKEIO-2] | Arrow payload for `execute_sql_stream`, PGWire wiring, Arrow provenance | ADR-102 acceptance (D6)
+| link:../../10-quality/td/TD-LAKEIO-3-cache-coalescing-meter-owners.adoc[TD-LAKEIO-3] | Meter and coalescing owners; multi-partition `native_tiles` scans | 06h F2 and Group 4 (ports)
+| link:../../10-quality/td/TD-LAKEIO-4-admission-byte-budget.adoc[TD-LAKEIO-4] | Admission and runtime ports over existing budgets | 06h Groups 3 and 4
+| link:../../10-quality/td/TD-LAKEIO-5-frame-partition-transforms.adoc[TD-LAKEIO-5] | Frame transforms in ProximaDB and the Python DataFrame | 06h Group 6, TD-LAKEIO-1 (row-policy and mask parity), TD-LAKEIO-4, ADR-101 acceptance
+|===

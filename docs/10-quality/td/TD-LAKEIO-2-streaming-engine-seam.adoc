@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: Apache-2.0
+= TD-LAKEIO-2: Arrow payload for the existing streaming seam
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | Open. Filed 2026-12-17.
+| Priority | P1
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D3, D6; owning contract pgdatalake 06h F1 for D3 (D6 is owned by ProximaDB) at https://github.com/anvai-labs/pgdatalake/blob/9936bd0618c4e448dc86aa4b89edf13f45b44e9c/specs/lakehouse/modules/06h-lake-io-frame.md[`9936bd0618c`]
+| Depends on | ADR-102 acceptance (D6)
+| Stop condition | Stop if PGWire conformance (TPC-H 22, TPC-DS 16) changes on the streaming path, or point-lookup latency on the row-native Volcano path regresses beyond noise.
+|===
+
+== Problem
+
+The engine seam already streams: `ExecutionEngine::execute_sql_stream`
+returns `ExecutionStreamResult` with a `BoxStream` of `RelationalRow`, and
+the DataFusion engine overrides it with cancellation and a row cap
+(`src/query/execution/engine.rs`, `datafusion_engine.rs`). PGWire does not
+call it and uses the materialized `ExecutionPipelineResult`. Rows, not
+Arrow batches, cross the seam. The contracts crate's `BatchStream` carries
+a three-variant error without the engine's `Cancelled` and
+`RowLimitExceeded`. The Anvai Arrow major is implicit in a pinned revision.
+
+== Plan
+
+. Change the payload of `execute_sql_stream` to Arrow record batches with
+  the schema, keeping the engine's typed errors including `Cancelled` and
+  `RowLimitExceeded`. The stream type stays in `engine.rs`; the
+  contracts crate's `BatchStream` is not reused for the seam.
+. The row-native Volcano and OLTP path converts rows to Arrow batches
+  once at the seam; PGWire converts back. Measure point-lookup latency
+  before and after.
+. Wire PGWire to the stream. Move row materialization into the PGWire
+  adapter and the result cache.
+. Record the Arrow major and the Anvai revision in adapter provenance.
+  Use the Arrow C Stream interface for any consumer on another major.
+
+== Acceptance
+
+A query returning more rows than the result cache admits streams to the
+PGWire client with bounded memory. Dropping the client cancels the scan
+with a cancellation error. A row limit in error mode reports `RowLimitExceeded`. A capped portal
+Execute (`RowLimitMode::Truncate`) returns exactly `max_rows` rows and
+suspends.
+Existing conformance tests pass unchanged.

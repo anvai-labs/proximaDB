@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: Apache-2.0
+= TD-LAKEIO-5: Frame partition transforms in ProximaDB and the Python DataFrame
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | Open. Filed 2026-12-17.
+| Priority | P2
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D4; owning contract pgdatalake 06h at https://github.com/anvai-labs/pgdatalake/blob/9936bd0618c4e448dc86aa4b89edf13f45b44e9c/specs/lakehouse/modules/06h-lake-io-frame.md[`9936bd0618c`]
+| Depends on | 06h Group 6 (Frame crate) and F4 (expression subset); TD-LAKEIO-1 (row-policy and mask parity); TD-LAKEIO-4 (Admission, required by F7 isolation); ADR-101 acceptance for evidence
+| Stop condition | Stop if Frame execution cannot be reported separately from DataFusion and native execution.
+|===
+
+== Problem
+
+ProximaDB's Python DataFrame (`crates/binding/proximadb-embedded/src/python_dataframe.rs`)
+has no `mapInArrow`, `foreach` or `foreachPartition`, and its actions
+materialize. Partition transforms need defined retry and idempotency
+semantics.
+
+== Plan
+
+. Consume the Anvai Frame (06h F3, F4, F7, F8) for the narrow prefix of a plan
+  over each ScanUnit, through the adapter crate (ADR-102 D2). The
+  fragment enters as a physical `ExecutionPlan` adapter; the Frame plan
+  never replaces or extends the logical IR (ADR-097 D1). Wide operators
+  stay in DataFusion or native operators.
+. Add lazy streaming actions in the embedded build outside the server
+  workspace (ADR-102 D2), wrapping the `proximadb-embedded` DataFrame:
+  `map_batches`, `map_partitions`, `foreach_partition`, and an Arrow C
+  stream export. `proximadb-embedded` gains no feature or dependency for
+  them.
+. Report Frame, native and DataFusion execution separately (06h F10).
+
+== Acceptance
+
+The 06h Frame acceptance vectors pass in ProximaDB, including empty
+partitions, revocation during a callback and a writer failure after
+partial output. The F9 vector runs against an export sink outside
+ProximaDB-managed tables (ADR-102 D2). On a table with a row policy or
+mask, the policy applies before any callback sees a batch, or the Frame
+refuses before any object request (ADR-097 S9).
