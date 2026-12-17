@@ -5,8 +5,11 @@
 //!
 //! One in-process server; tenants `acme` and `globex` (and the default tenant)
 //! address it as `X-Tenant-ID` (REST), `x-tenant-id` (gRPC, Arrow Flight) and
-//! the startup `database` (pgwire). Both named tenants create a collection
-//! called `x` and load distinguishable rows into it. Then, per surface:
+//! the startup `database` (pgwire). Both named tenants and the default tenant
+//! create a collection called `x` and load distinguishable rows into it (the
+//! default tenant's `x` is the one an internal lookup by name resolves, so a
+//! surface that hands a raw name to it would show `default-r*` rows to a
+//! named tenant). Then, per surface:
 //!
 //! * **reads** — list, get, search, scan, get-record, SELECT and count, by
 //!   name and by id — answer the caller's own `x` only. Another tenant's id
@@ -22,6 +25,12 @@
 //! * **pgwire `CREATE TABLE x`** for the tenant that does not hold the name
 //!   creates that tenant's own backing collection, visible in its REST list;
 //!   the other tenant's `x` is unchanged.
+//!
+//! * **side stores keyed outside the catalog** — Arrow Flight `get_vectors`,
+//!   the v1 entity store (upsert, get) and the hybrid BM25 index (index,
+//!   search) — act on the caller's own `x`: no row, entity or document of
+//!   another tenant's same-named collection, and one tenant's document id never
+//!   shadows another's.
 //!
 //! The MCP surface is a single configured tenant with read-only tools; its
 //! resolution is proved beside the backend (`network::mcp::backend` tests).
@@ -56,6 +65,10 @@ const MISSING: &str = "zz_missing";
 const MISSING_ID: &str = "999999999";
 /// Three rows per tenant, named by tenant.
 const ROWS: usize = 3;
+/// The row label of the default tenant's `x` (rows `default-r{i}`).
+const DEFAULT_HOLDER: &str = "default";
+/// Every holder of `x`, by row label.
+const HOLDERS: [&str; 3] = [ACME, GLOBEX, DEFAULT_HOLDER];
 
 /// The shared reduction, for a status that is not yet a string.
 fn normalise(status: impl std::fmt::Display, body: &str, identifier: &str) -> Observed {
@@ -165,7 +178,29 @@ impl Fixture {
                 "{tenant} inserts into its own {X}: {status} {body}"
             );
         }
+        // The default tenant holds `x` too, with rows of its own: the internal
+        // lookup resolves a bare name to this collection.
+        ids.insert(DEFAULT_HOLDER, rest.create(None, X, DIM).await);
+        let records: Vec<Value> = (0..ROWS)
+            .map(|i| json!({ "id": format!("{DEFAULT_HOLDER}-r{i}"), "vector": vector(i) }))
+            .collect();
+        let (status, body) = rest
+            .call(
+                None,
+                reqwest::Method::POST,
+                &format!("/api/v2/collections/{X}/records/batch"),
+                Some(json!({ "records": records })),
+            )
+            .await;
+        assert!(
+            status.is_success(),
+            "the default tenant inserts into its own {X}: {status} {body}"
+        );
         assert_ne!(ids[ACME], ids[GLOBEX], "each tenant has its own {X}");
+        assert_ne!(
+            ids[ACME], ids[DEFAULT_HOLDER],
+            "acme's {X} is not the default tenant's"
+        );
         // Unflushed rows are visible to search after a moment.
         sleep(Duration::from_millis(400)).await;
         Self { rest, ids }
@@ -174,6 +209,23 @@ impl Fixture {
     fn id(&self, tenant: &str) -> String {
         self.ids[tenant].clone()
     }
+}
+
+/// Rows of every OTHER holder of `x` (the other named tenant and the default
+/// tenant) that appear in `body`.
+fn foreign_rows(body: &str, tenant: &str) -> Vec<String> {
+    HOLDERS
+        .iter()
+        .filter(|holder| **holder != tenant)
+        .flat_map(|holder| ids_in(body, holder))
+        .collect()
+}
+
+/// Whether a record id is a row of another holder of `x`.
+fn is_foreign(id: &str, tenant: &str) -> bool {
+    HOLDERS
+        .iter()
+        .any(|holder| *holder != tenant && id.starts_with(&format!("{holder}-r")))
 }
 
 fn ids_in(body: &str, tenant: &str) -> Vec<String> {
@@ -477,7 +529,7 @@ async fn same_named_collections_are_isolated_on_every_read_surface() {
             );
             let (status, body) = rest.search(tenant, target).await;
             let seen = ids_in(&body, tenant);
-            let leaked = ids_in(&body, other);
+            let leaked = foreign_rows(&body, tenant);
             expect!(
                 failures,
                 status.is_success() && seen.len() == ROWS && leaked.is_empty(),
@@ -495,10 +547,10 @@ async fn same_named_collections_are_isolated_on_every_read_surface() {
                 failures,
                 status.is_success()
                     && ids_in(&body, tenant).len() == ROWS
-                    && ids_in(&body, other).is_empty(),
+                    && foreign_rows(&body, tenant).is_empty(),
                 "REST scan by {how} as {tenant}: {status} own {:?}, other {:?}",
                 ids_in(&body, tenant),
-                ids_in(&body, other)
+                foreign_rows(&body, tenant)
             );
             let (status, body) = rest
                 .call(
@@ -730,7 +782,7 @@ async fn same_named_collections_are_isolated_on_every_read_surface() {
                     expect!(
                         failures,
                         seen.iter().filter(|id| id.starts_with(tenant)).count() == ROWS
-                            && !seen.iter().any(|id| id.starts_with(other)),
+                            && !seen.iter().any(|id| is_foreign(id, tenant)),
                         "gRPC search by {how} as {tenant}: {seen:?}"
                     );
                 }
@@ -794,7 +846,7 @@ async fn same_named_collections_are_isolated_on_every_read_surface() {
                 Ok(ids) => expect!(
                     failures,
                     ids.iter().filter(|id| id.starts_with(tenant)).count() == ROWS
-                        && !ids.iter().any(|id| id.starts_with(other)),
+                        && !ids.iter().any(|id| is_foreign(id, tenant)),
                     "Flight DoGet by {how} as {tenant}: {ids:?}"
                 ),
                 Err(status) => {
@@ -817,6 +869,35 @@ async fn same_named_collections_are_isolated_on_every_read_surface() {
                 ),
                 Err(status) => failures.push(format!(
                     "Flight get_collection by {how} as {tenant}: {status:?}"
+                )),
+            }
+        }
+        // Flight `get_vectors` by name and by own id: the caller's record only,
+        // never the same id-shaped record of another holder of `x`.
+        for how in ["name", "own id"] {
+            let target = if how == "name" { X } else { own_id.as_str() };
+            let wanted: Vec<String> = HOLDERS
+                .iter()
+                .map(|holder| format!("{holder}-r0"))
+                .collect();
+            match flight_action(
+                &mut flight,
+                tenant,
+                "get_vectors",
+                json!({ "collection_id": target, "vector_ids": wanted }),
+            )
+            .await
+            {
+                Ok(body) => expect!(
+                    failures,
+                    ids_in(&body, tenant) == vec![format!("{tenant}-r0")]
+                        && foreign_rows(&body, tenant).is_empty(),
+                    "Flight get_vectors by {how} as {tenant}: own {:?}, other {:?}",
+                    ids_in(&body, tenant),
+                    foreign_rows(&body, tenant)
+                ),
+                Err(status) => failures.push(format!(
+                    "Flight get_vectors by {how} as {tenant}: {status:?}"
                 )),
             }
         }
@@ -947,6 +1028,147 @@ async fn same_named_collections_are_isolated_on_every_read_surface() {
     assert!(
         failures.is_empty(),
         "a tenant saw another tenant's same-named collection:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+/// The v1 entity store and the hybrid BM25 index keep state outside the
+/// catalog, keyed by the collection they were given. Each acts on the
+/// caller's own `x`: an entity one tenant upserts by name lands in its own
+/// `x` (not the default tenant's) and is not readable by another tenant by
+/// the same name; a BM25 document one tenant indexes is never a hit for
+/// another tenant, and one tenant's document id never shadows another's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn entities_and_bm25_documents_stay_within_the_tenant() {
+    let server = TestPgServer::start().await.expect("server start");
+    let fixture = Fixture::load(&server).await;
+    let rest = &fixture.rest;
+    let mut failures: Vec<String> = Vec::new();
+    // One-hot on the last axis: no fixture row is this vector.
+    let probe = vector(DIM - 1);
+
+    // --- v1 entity store: acme upserts `e1` into its `x` by name.
+    let entity = json!({
+        "entity": {
+            "id": "e1",
+            "embeddings": [{
+                "model_id": "m1", "model_version": "v1", "vector": probe, "dimension": DIM,
+                "created_at_ms": 0, "model_params": {}, "modality": 0
+            }],
+            "typed_metadata": null, "flexible_metadata": {}, "provenance": null,
+            "relations": [], "temporal": null, "collection_id": X
+        },
+        "create_collection_if_missing": false
+    });
+    let (status, body) = rest
+        .call(
+            Some(ACME),
+            reqwest::Method::POST,
+            &format!("/api/v1/collections/{X}/entities"),
+            Some(entity),
+        )
+        .await;
+    expect!(
+        failures,
+        status.is_success(),
+        "entity upsert by name as {ACME}: {status} {}",
+        mask(&body, "")
+    );
+    sleep(Duration::from_millis(400)).await;
+    // The entity's embedding is a record of acme's `x` — not the default
+    // tenant's and not globex's.
+    for (tenant, expect_hit) in [(Some(ACME), true), (None, false), (Some(GLOBEX), false)] {
+        let (status, body) = rest
+            .call(
+                tenant,
+                reqwest::Method::POST,
+                &format!("/api/v2/collections/{X}/search"),
+                Some(json!({ "vector": probe, "top_k": 50 })),
+            )
+            .await;
+        let hit = body.contains("\"e1");
+        expect!(
+            failures,
+            status.is_success() && hit == expect_hit,
+            "search of {X} as {tenant:?} after acme's entity upsert: {status}, entity embedding present {hit} (expected {expect_hit})"
+        );
+    }
+    for (tenant, expect_found) in [(ACME, true), (GLOBEX, false)] {
+        let (status, body) = rest
+            .call(
+                Some(tenant),
+                reqwest::Method::GET,
+                &format!("/api/v1/collections/{X}/entities/e1"),
+                None,
+            )
+            .await;
+        expect!(
+            failures,
+            status.is_success() == expect_found,
+            "entity get e1 from {X} by name as {tenant}: {status} {} (expected found {expect_found})",
+            mask(&body, "")
+        );
+    }
+
+    // --- hybrid BM25 index: each tenant indexes its own `x` by name. The
+    // same document id in two tenants is two documents (globex indexes
+    // `shared-doc` first; acme's `shared-doc` is still indexed).
+    for (tenant, docs) in [
+        (
+            GLOBEX,
+            json!([{ "id": "shared-doc", "text": "alpha bravo" }]),
+        ),
+        (
+            ACME,
+            json!([
+                { "id": "acme-secret-doc", "text": "zebra quasar" },
+                { "id": "shared-doc", "text": "omega sigma" }
+            ]),
+        ),
+    ] {
+        let (status, body) = rest
+            .call(
+                Some(tenant),
+                reqwest::Method::POST,
+                "/api/v2/hybrid/index",
+                Some(json!({ "collection": X, "documents": docs })),
+            )
+            .await;
+        expect!(
+            failures,
+            status.is_success(),
+            "hybrid index into {X} by name as {tenant}: {status} {}",
+            mask(&body, "")
+        );
+    }
+    for (tenant, text, doc, expect_hit) in [
+        (Some(ACME), "zebra quasar", "acme-secret-doc", true),
+        (Some(GLOBEX), "zebra quasar", "acme-secret-doc", false),
+        (None, "zebra quasar", "acme-secret-doc", false),
+        (Some(ACME), "omega sigma", "shared-doc", true),
+        (Some(GLOBEX), "alpha bravo", "shared-doc", true),
+        (Some(GLOBEX), "omega sigma", "shared-doc", false),
+    ] {
+        let (status, body) = rest
+            .call(
+                tenant,
+                reqwest::Method::POST,
+                "/api/v2/hybrid/search",
+                Some(json!({ "collection": X, "text_query": text, "top_k": 10 })),
+            )
+            .await;
+        let hit = body.contains(doc);
+        expect!(
+            failures,
+            hit == expect_hit,
+            "hybrid search of {X} by name as {tenant:?} for {text:?}: {status}, {doc} present {hit} (expected {expect_hit}) {}",
+            mask(&body, "")
+        );
+    }
+
+    assert!(
+        failures.is_empty(),
+        "a tenant's entity or BM25 document crossed into another tenant's same-named collection:\n  {}",
         failures.join("\n  ")
     );
 }
