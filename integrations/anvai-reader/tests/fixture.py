@@ -69,6 +69,22 @@ def prepare(table, vector):
     ]
     (table / "enrollment.json").write_text(json.dumps(spec))
     (table / "cases.json").write_text(json.dumps(cases))
+
+    # A projected long without a variable-width equality key can grow past
+    # the default target. Keep the original deletion fixtures unchanged.
+    wide = dict(
+        table=dict(vector["table"], snapshot_id="9007199254740998"),
+        schema=[vector["schema"][0]],
+        data_files=[dict(
+            id="scores.parquet", data_sequence_number=1,
+            physical_fields=[vector["schema"][0]], rows=[[i] for i in range(8193)],
+        )],
+        position_deletes=[], equality_deletes=[],
+    )
+    root = table / "batches"
+    meta = materialize(wide, root, fixture["PUBLISHED_ROOT"])
+    cfg = fixture["assignment"](root, wide["table"], Path(meta))
+    (root / "enrollment.json").write_text(json.dumps(dict(cfg, expected=[])))
     for name, fields in [
         ("count", cases["zero-column-count-after-deletes"]["projection"]),
         ("pair", cases["residual-on-unprojected-field"]["transport_projection"]),

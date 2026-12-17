@@ -181,6 +181,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvai-io-plan"
+version = "0.1.0"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=4e6670fd3c309055f2ca7a65459eef3411e717e5#4e6670fd3c309055f2ca7a65459eef3411e717e5"
+
+[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4770,8 +4775,9 @@ dependencies = [
 [[package]]
 name = "pgdatalake-core"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=8ec3954597fffdb7a4f3a876a90b3e92d0e5e635#8ec3954597fffdb7a4f3a876a90b3e92d0e5e635"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=4e6670fd3c309055f2ca7a65459eef3411e717e5#4e6670fd3c309055f2ca7a65459eef3411e717e5"
 dependencies = [
+ "anvai-io-plan",
  "apache-avro 0.17.0",
  "arrow",
  "arrow-schema",

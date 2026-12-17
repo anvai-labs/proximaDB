@@ -145,6 +145,7 @@ struct Input {
     slot: usize,
     sequence: Arc<AtomicU64>,
     meters: Arc<Mutex<File>>,
+    decode_batch_rows: super::DecodeBatchRows,
     capture: Option<Arc<super::scan_proof::Capture>>,
     inventory: Option<InventoryCache>,
     cold_window: bool,
@@ -166,6 +167,7 @@ pub(super) fn load(
     grant: Grant,
     capture: Option<&Arc<super::scan_proof::Capture>>,
 ) -> Result<BTreeMap<String, Enrollment>> {
+    let decode_batch_rows = super::server_batch_rows()?;
     let spec: Spec = serde_json::from_slice(&read_input(path)?)?;
     spec.check_policy(grant.peer.is_some(), capture.is_some())?;
     ensure!(
@@ -232,6 +234,7 @@ pub(super) fn load(
         subject: "postgres",
         slot,
         sequence: Arc::new(AtomicU64::new(0)),
+        decode_batch_rows,
         capture: capture.cloned(),
         meters: Arc::new(Mutex::new(File::create_new(
             report.with_file_name("meters.jsonl"),
@@ -487,6 +490,7 @@ impl BoundInput for Input {
         if let Some(c) = view.as_ref().or(self.ranges.as_ref()) {
             source = source.with_catalog_cache(c);
         }
+        source = source.with_decode_batch_rows(self.decode_batch_rows);
         if let Some(hint) = r.pruning {
             source = source.with_scan_filter(&hint);
         }

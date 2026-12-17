@@ -55,6 +55,7 @@ fn native(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Projection {
     Enrolled,
+    Batches,
     Count,
     WrongCount,
     Pair,
@@ -90,6 +91,11 @@ fn source_after(
     before_open: impl FnOnce() + Send + 'static,
 ) -> (AnvaiReaderScan, Vec<Option<i64>>) {
     let dir = PathBuf::from(std::env::var_os("NATIVE_READER_FIXTURE").unwrap());
+    let dir = if projection == Projection::Batches {
+        dir.join("batches")
+    } else {
+        dir
+    };
     let assignment = match projection {
         Projection::Count => "count.json",
         Projection::Pair => "pair.json",
@@ -393,6 +399,93 @@ fn retained_column_keeps_the_readers_slot_and_release_allows_next_pull() {
                 assert!(out.try_next().await.unwrap().is_some());
             }
         });
+    }
+}
+
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn large_decode_target_respects_byte_admission_and_releases_permits() {
+    use pgdatalake_core::published_reader::{DecodeBatchRows, ReaderAdmission};
+    let run = |rows, bytes, expected, revoke: bool| {
+        let owner = ReaderAdmission::new(1, 1, bytes);
+        let grant = Arc::new(AtomicBool::new(true));
+        let (op, _) = source(grant.clone(), Projection::Batches, false, false, 1, None);
+        let completion = op.completion();
+        let op = op
+            .with_decode_batch_rows(DecodeBatchRows::new(rows).unwrap())
+            .with_reader_admission(&owner);
+        let pipe = Pipeline::new(vec![Box::new(op)]);
+        let mut cursor = block_on(pipe.execute(stream::empty().boxed())).unwrap();
+        let first = block_on(cursor.try_next());
+        if let Some(count) = expected {
+            let batch = first.unwrap().unwrap();
+            assert_eq!(batch.num_rows(), count);
+            assert_eq!(owner.retained_batches(), 1);
+            drop(batch);
+            if revoke {
+                grant.store(false, Ordering::Release);
+                assert!(block_on(cursor.try_next()).is_err());
+            } else {
+                assert!(block_on(cursor.try_next()).unwrap().is_none());
+            }
+        } else {
+            assert!(first.is_err());
+        }
+        drop(cursor);
+        assert_eq!(completion.get().is_some(), expected.is_some() && !revoke);
+        assert_eq!(owner.active_streams(), 0);
+        assert_eq!(owner.retained_batches(), 0);
+        assert_eq!(owner.retained_bytes(), 0);
+    };
+    // The same byte cap admits the default pull and refuses the larger one.
+    // A generous cap proves the larger setting reached the physical reader.
+    run(1024, 16 * 1024, Some(1024), true);
+    run(131_072, 16 * 1024, None, false);
+    run(131_072, 1 << 20, Some(8193), false);
+    run(4096, 1 << 20, Some(4096), true);
+}
+
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn large_partial_pull_releases_admission_on_cancel_or_cursor_drop() {
+    use pgdatalake_core::published_reader::{DecodeBatchRows, ReaderAdmission};
+    use std::{sync::mpsc, time::Duration};
+    let owner = ReaderAdmission::new(1, 1, 1 << 20);
+    for cancel in [false, true] {
+        let (tokens, token) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let (op, _) = source_after(
+            move |t| {
+                tokens.send(t.clone()).unwrap();
+                true
+            },
+            Projection::Batches,
+            false,
+            false,
+            1,
+            Some(finished),
+            || {},
+        );
+        let completion = op.completion();
+        let op = op
+            .with_decode_batch_rows(DecodeBatchRows::new(4096).unwrap())
+            .with_reader_admission(&owner);
+        let pipe = Pipeline::new(vec![Box::new(op)]);
+        let mut cursor = block_on(pipe.execute(stream::empty().boxed())).unwrap();
+        let batch = block_on(cursor.try_next()).unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 4096);
+        drop(batch);
+        if cancel {
+            token.recv_timeout(Duration::from_secs(5)).unwrap().cancel();
+            assert!(block_on(cursor.try_next()).is_err());
+        }
+        drop(cursor);
+        assert!(!done.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(done.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(completion.get().is_none());
+        assert_eq!(owner.active_streams(), 0);
+        assert_eq!(owner.retained_batches(), 0);
+        assert_eq!(owner.retained_bytes(), 0);
     }
 }
 

@@ -463,7 +463,7 @@ publication. They are separate from the inventory, range and Arrow budgets.
 Larger deployments must budget their own publications and concurrency.
 
 Start from the shell used above after preparing both DS scales. Use the
-[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/8ec3954597fffdb7a4f3a876a90b3e92d0e5e635/scripts/perf/published_inventory)
+[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/4e6670fd3c309055f2ca7a65459eef3411e717e5/scripts/perf/published_inventory)
 at the locked revision. It requires Docker and a bridge outside
 `192.168.1.0/24`. Use a private directory and keep the credentials, raw
 host logs and server inputs local. Run inside a subshell so the disposable
@@ -1059,3 +1059,22 @@ These are observations at controlled pauses. They do not track peaks,
 establish fairness or measure total server memory. The local names are
 trust assertions within a single tenant. Other qualification profiles
 and production limits stay unchanged.
+
+## Decode batch experiments
+
+For a direct host launch set `PROXIMADB_ANVAI_BATCH_ROWS=8192` in the
+environment of `proximadb-native-qualify`. Both local and Garage source
+enrollment validate the setting. An unset value selects 1,024. The allowed
+range ends at 131,072. Invalid input fails enrollment. This setting is
+specific to this qualification executable. The general server has no
+corresponding SQL SET command.
+
+The standard runner constructs a clean child environment. For a dedicated
+experiment set `host.env["PROXIMADB_ANVAI_BATCH_ROWS"] = str(rows)` on the
+GarageServer instance before entering `host.running()`. Use a fresh host
+per setting, freeze a single fixture per scale, and check the SQL digest,
+answer and native completion for every statement. Separate an initial scan
+from subsequent scans in that process. Count physical batches in a separate
+instrumented build. Receipt scan counts and object-store requests count
+different operations. For the PostgreSQL control use the same published
+snapshot and set `lakehouse.decode_batch_rows` before opening the FDW scan.

@@ -3,6 +3,26 @@ use arrow_schema::DataType;
 use serde_json::json;
 
 #[test]
+fn server_decode_batch_rows_are_bounded_and_default_when_unset() {
+    assert_eq!(super::parse_batch_rows(None).unwrap().get(), 1024);
+    assert_eq!(
+        super::parse_batch_rows(Some("131072")).unwrap().get(),
+        131072
+    );
+    for invalid in [
+        "",
+        "0",
+        "1023",
+        "131073",
+        "128K",
+        "-1",
+        "18446744073709551616",
+    ] {
+        assert!(super::parse_batch_rows(Some(invalid)).is_err());
+    }
+}
+
+#[test]
 fn numeric_widths_and_invalid_fields() {
     assert_eq!(
         field_type("decimal(7, 2)").unwrap(),

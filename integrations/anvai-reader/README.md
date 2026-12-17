@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 8ec3954597fffdb7a4f3a876a90b3e92d0e5e635. It builds
+pins pgdatalake-core at 4e6670fd3c309055f2ca7a65459eef3411e717e5. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -230,7 +230,7 @@ provider abort latency or safe replay of an already published result.
 
 ## Recovering a recorded S3 validator sidecar
 
-A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/8ec3954597fffdb7a4f3a876a90b3e92d0e5e635/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/4e6670fd3c309055f2ca7a65459eef3411e717e5/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
 on either REST or identified direct S3. On publication, persist the
 encoded bytes before committing their SHA-256 with the winning run and
 alias, principal, route, generation and policy in the trusted run store.
@@ -287,7 +287,7 @@ to a cache owner. Only an enrollment that enforces immutable keys can
 omit the requirement. Never infer that policy from an absent map.
 
 Use the reader's
-[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/8ec3954597fffdb7a4f3a876a90b3e92d0e5e635/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
+[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/4e6670fd3c309055f2ca7a65459eef3411e717e5/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
 The host authenticates the proof independently at publication, budgets
 its file map and keeps it across restarts. Never reconstruct it from a
 fresh HEAD or the cache. Bound acquisition and decoding before building
@@ -438,3 +438,28 @@ storage connection. The reader binds them to the pinned table, schema,
 snapshot, manifest witness and complete object key before validating
 the generation and looking up a byte range. A warm hit still contacts
 storage. Active Arrow batch and queue limits remain per operator.
+
+## Per-scan decode target
+
+A host that binds a new scan can pass a server or session preference before
+constructing the native pipeline. Validate at the configuration boundary.
+
+```rust,ignore
+use pgdatalake_core::published_reader::DecodeBatchRows;
+let rows = DecodeBatchRows::new(8_192).expect("valid row target");
+let scan = scan.with_decode_batch_rows(rows).with_reader_admission(&owner);
+```
+
+The default and minimum are 1,024 rows. The maximum is 131,072. The reader
+can reduce the target for wide projections. A physical projection with a
+bit-packed Boolean, missing, nested or variable-width column keeps the default. File boundaries, pruning and deletes can shorten
+output. Keep byte and stream admission in place. A large pull can be refused
+or delay first output and cancellation. The target does not select the
+object-store request size or guarantee a cache hit. If a target exceeds the
+first row group, the reader can decline continued-group windows and issue
+more requests. Compare transferred bytes and range counts for the actual
+layout. The reader keeps the same authorization and snapshot checks for
+each new scan.
+
+See [the native PGWire qualification host](qualification/native-sql/README.md#decode-batch-experiments)
+for the process setting and experiment protocol.
