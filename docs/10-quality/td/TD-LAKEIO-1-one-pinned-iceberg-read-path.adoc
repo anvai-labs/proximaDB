@@ -26,8 +26,14 @@ ABAC enforcement can diverge.
   and mask enforcement (ADR-097 S9). The Anvai README states governed access
   with a row policy or mask needs a separately qualified route.
 . Record how the default server takes the Reader: until a route change
-  passes this TD, it takes no Reader dependency; the adapter stays in
-  `integrations/anvai-reader` behind the opt-in `native-sql-tiles` feature.
+  passes this TD, it takes no Reader dependency. The adapter
+  `proximadb-anvai-reader` is a separate Cargo workspace under
+  `integrations/anvai-reader`; only the qualification host
+  `integrations/anvai-reader/qualification/native-sql` combines it with
+  the server built with the opt-in `native-sql-tiles` feature, which by
+  itself adds no Reader. A route change records, under its own review,
+  how the server workspace takes the released Reader crate (06h Groups 5
+  and 8).
 . Record the split. `proximadb-iceberg-engine` stays the single Iceberg
   writer and commit authority (ADR-097 D3). Pinned reads of published
   tables move to Anvai only where parity holds, or this TD records why a

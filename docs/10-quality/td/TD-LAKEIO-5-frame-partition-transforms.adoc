@@ -6,7 +6,7 @@
 | Field | Value
 | Status | Open. Filed 2026-12-17.
 | Priority | P2
-| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D4; owning contracts pgdatalake 06h, 06g, 02g and 01k, with 06h at https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[`bd61f878f1c`]
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D4; owning contracts pgdatalake https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[06h], https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06g-arrow-transforms.md[06g], https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/02g-predicate-evidence.md[02g], https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/01k-execution-decision.md[01k], https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/05d-parquet-emission.md[05d] and https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/07-transactions.md[07], all at `bd61f878f1c`
 | Depends on | 06h Group 6 (Frame crate) and F4 (expression subset); TD-LAKEIO-1 (row-policy and mask parity); TD-LAKEIO-4 (Admission, required by F7 isolation); ADR-101 acceptance for evidence
 | Stop condition | Stop if Frame execution cannot be reported separately from DataFusion and native execution.
 |===
@@ -30,7 +30,7 @@ semantics.
   `map_batches`, `map_partitions`, `foreach_partition`, and an Arrow C
   stream export. `proximadb-embedded` gains no feature or dependency for
   them. The Python binding releases the GIL around `run_partition`, and a
-  Python Authority is consulted only on the caller's thread (06h).
+  Python Authority is consulted only on the caller's thread (06h Decision 3).
 . Report Frame, native and DataFusion execution separately (06h F10).
 
 == Acceptance
@@ -38,7 +38,8 @@ semantics.
 The 06h Frame acceptance vectors pass in ProximaDB, including empty
 partitions, revocation during a callback and a writer failure after
 partial output. The F9 vector runs against an export sink outside
-ProximaDB-managed tables (ADR-102 D2), and only once the Writer has its
-own release receipts; until then the Frame declines `write` (06h line 8F). On a table with a row policy or
+ProximaDB-managed tables (ADR-102 D2), and only on the Writer's released
+artifacts once the Writer has its own release receipts; until both hold,
+the Frame declines `write` (06h Group 8F). On a table with a row policy or
 mask, the policy applies before any callback sees a batch, or the Frame
 refuses before any object request (ADR-097 S9).

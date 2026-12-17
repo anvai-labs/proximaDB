@@ -29,8 +29,8 @@ and serves only `ParquetScanOperator`.
   client, so every Anvai object request produces one or more ADR-100
   ledger entries in the same read attempt's trace: one per HTTP attempt,
   including client retries and LIST pages beyond the first. Credential
-  requests follow ADR-100 D2a. An Anvai request issued on a helper thread
-  or a host `Spawn` task carries the read attempt's trace by capturing
+  requests follow ADR-100 D2a. An Anvai request future polled on a helper
+  thread or a host `Spawn` task carries the read attempt's trace by capturing
   `io_trace::current_handle()` on the authorizing task and re-entering it
   with `io_trace::scope_with_handle`. Anvai receipts stay diagnostic.
 . Name one coalescing owner per path and one disk budget per node when
@@ -45,7 +45,8 @@ and serves only `ParquetScanOperator`.
 
 On a mixed workload, for each Anvai read attempt, the ADR-100 entries
 attributed to it equal its Anvai requests plus the recorded client
-retries and LIST pages, with bytes matching. An unexplained difference
+retries and LIST pages beyond the first, with bytes matching. An
+unexplained difference
 fails. Multi-partition scans return the same multiset as one partition,
-including deletes and NULLs. An overlapping unit set is rejected before
-dispatch, and each 06h F2 refusal vector issues no data-object request.
+including deletes and NULLs. An overlapping or duplicate unit set is
+rejected before dispatch, and each 06h F2 refusal vector issues no data-object request.

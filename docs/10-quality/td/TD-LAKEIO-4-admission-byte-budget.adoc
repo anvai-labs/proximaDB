@@ -6,7 +6,7 @@
 | Field | Value
 | Status | Open. Filed 2026-12-17.
 | Priority | P1
-| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D8; owning contracts pgdatalake 06h, 21a, 02d and 01k, with 06h at https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[`bd61f878f1c`]
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D8; owning contracts pgdatalake https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[06h], https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/21a-instance-ranges.md[21a], https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/02d-embedded-published-reader.md[02d] and https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/01k-execution-decision.md[01k], all at `bd61f878f1c`
 | Depends on | 06h Groups 3 and 4 (contracts crate, ports)
 | Stop condition | Stop if the port would duplicate an existing budget rather than compose with it.
 |===
@@ -32,12 +32,16 @@ multiply. `proximadb-memory-pool` pools objects and is not a budget.
   it charges. All buffers of a Reader batch share one reservation. A
   DataFusion operator that keeps the batches it reserves, such as a sort
   or a single-batch hash-join build, charges a Reader batch a second
-  time. The multi-batch hash-join build already reserves its copy first
-  and drops its inputs, which counts once (06h F5). Otherwise the double
-  charge stands as a conservative over-count, and ProximaDB's Admission
-  port implementation reports an upper bound per statement: the sum of
-  the peak retained bytes of every Reader plan whose output reaches an
-  input-reserving operator (06h F5). DataFusion's
+  time. At DataFusion `7e7ae72` the multi-batch hash-join build reserves
+  each input as it arrives, then the concatenated copy, and drops the
+  inputs: it counts once after a transient peak of about three times the
+  build input (06h F5). Otherwise the double charge stands as a
+  conservative over-count, and ProximaDB's Admission port implementation
+  reports an upper bound per statement: whenever any input-reserving
+  operator consumes Reader output, the sum of
+  `VisibleBatchStats::peak_retained_bytes` over every Reader plan of the
+  statement, and zero only otherwise. This is never below the 06h F5
+  figure. DataFusion's
   `arrow_buffer_pool` feature stays off; enabling it never claims Reader
   buffers, and a claim-based scheme needs a 06h change first.
 . Implement 06h F6: no runtime nesting; Anvai decode runs on ProximaDB's
@@ -47,9 +51,10 @@ multiply. `proximadb-memory-pool` pools objects and is not a budget.
 
 A refused reservation leaves zero tracked bytes. An evictable consumer
 asked to release frees its bytes before the requester is refused. A slice
-retained after the stream closes keeps its charge until dropped and is
-counted once in ProximaDB's envelope when the operator reserves its copy
-while the Reader batch is charged and then drops every reference to it;
-otherwise the Admission port reports a double-charge bound of at least
-the Reader batches a sort holds, and no copy is ever resident unreserved.
+retained after the stream closes keeps its batch's charge until dropped.
+When an operator reserves a copy while the Reader batch is charged,
+copies it and drops every reference to the batch, the batch counts once
+in ProximaDB's envelope and that copy is never resident unreserved.
+Otherwise the Admission port reports a bound that, for a sort over `N`
+Reader batches, is at least their total capacity.
 Each resource class charges the budget it selects.
