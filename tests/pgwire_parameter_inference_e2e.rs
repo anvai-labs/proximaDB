@@ -845,6 +845,18 @@ const READ_PATH_REFUSES: &[(&str, &str)] = &[
         "SELECT $1 + 1 FROM probe_types WHERE id = $1",
         "cannot serve this projection expression",
     ),
+    (
+        "SELECT 1 FROM probe_types WHERE id = $1 ORDER BY $1",
+        "cannot serve this ORDER BY expression",
+    ),
+    (
+        "SELECT DISTINCT $1 FROM probe_types",
+        "cannot serve this SELECT modifier",
+    ),
+    (
+        "SELECT $1 FROM probe_types WHERE name = $1",
+        "cannot serve this projection expression",
+    ),
 ];
 
 /// A Parse that declares a type fixes that parameter; the open ones are
