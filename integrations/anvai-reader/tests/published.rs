@@ -448,44 +448,51 @@ fn large_decode_target_respects_byte_admission_and_releases_permits() {
 #[test]
 #[ignore = "run with the generated Iceberg fixture"]
 fn large_partial_pull_releases_admission_on_cancel_or_cursor_drop() {
-    use pgdatalake_core::published_reader::{DecodeBatchRows, ReaderAdmission};
+    use pgdatalake_core::published_reader::{DecodeBatchRows, ReadWindowGrowth, ReaderAdmission};
     use std::{sync::mpsc, time::Duration};
     let owner = ReaderAdmission::new(1, 1, 1 << 20);
-    for cancel in [false, true] {
-        let (tokens, token) = mpsc::channel();
-        let (finished, done) = mpsc::channel();
-        let (op, _) = source_after(
-            move |t| {
-                tokens.send(t.clone()).unwrap();
-                true
-            },
-            Projection::Batches,
-            false,
-            false,
-            1,
-            Some(finished),
-            || {},
-        );
-        let completion = op.completion();
-        let op = op
-            .with_decode_batch_rows(DecodeBatchRows::new(4096).unwrap())
-            .with_reader_admission(&owner);
-        let pipe = Pipeline::new(vec![Box::new(op)]);
-        let mut cursor = block_on(pipe.execute(stream::empty().boxed())).unwrap();
-        let batch = block_on(cursor.try_next()).unwrap().unwrap();
-        assert_eq!(batch.num_rows(), 4096);
-        drop(batch);
-        if cancel {
-            token.recv_timeout(Duration::from_secs(5)).unwrap().cancel();
-            assert!(block_on(cursor.try_next()).is_err());
+    for growth in [
+        ReadWindowGrowth::Off,
+        ReadWindowGrowth::Budgeted,
+        ReadWindowGrowth::Bulk,
+    ] {
+        for cancel in [false, true] {
+            let (tokens, token) = mpsc::channel();
+            let (finished, done) = mpsc::channel();
+            let (op, _) = source_after(
+                move |t| {
+                    tokens.send(t.clone()).unwrap();
+                    true
+                },
+                Projection::Batches,
+                false,
+                false,
+                1,
+                Some(finished),
+                || {},
+            );
+            let completion = op.completion();
+            let op = op
+                .with_decode_batch_rows(DecodeBatchRows::new(4096).unwrap())
+                .with_read_window_growth(growth)
+                .with_reader_admission(&owner);
+            let pipe = Pipeline::new(vec![Box::new(op)]);
+            let mut cursor = block_on(pipe.execute(stream::empty().boxed())).unwrap();
+            let batch = block_on(cursor.try_next()).unwrap().unwrap();
+            assert_eq!(batch.num_rows(), 4096);
+            drop(batch);
+            if cancel {
+                token.recv_timeout(Duration::from_secs(5)).unwrap().cancel();
+                assert!(block_on(cursor.try_next()).is_err());
+            }
+            drop(cursor);
+            assert!(!done.recv_timeout(Duration::from_secs(5)).unwrap());
+            assert!(done.recv_timeout(Duration::from_secs(5)).unwrap());
+            assert!(completion.get().is_none());
+            assert_eq!(owner.active_streams(), 0);
+            assert_eq!(owner.retained_batches(), 0);
+            assert_eq!(owner.retained_bytes(), 0);
         }
-        drop(cursor);
-        assert!(!done.recv_timeout(Duration::from_secs(5)).unwrap());
-        assert!(done.recv_timeout(Duration::from_secs(5)).unwrap());
-        assert!(completion.get().is_none());
-        assert_eq!(owner.active_streams(), 0);
-        assert_eq!(owner.retained_batches(), 0);
-        assert_eq!(owner.retained_bytes(), 0);
     }
 }
 

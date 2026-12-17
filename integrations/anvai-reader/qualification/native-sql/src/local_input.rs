@@ -129,7 +129,7 @@ pub(crate) struct Input {
     pub(crate) pin: Arc<Pin>,
     name: String,
     authorized: Arc<AtomicBool>,
-    decode_batch_rows: super::DecodeBatchRows,
+    settings: super::ReadSettings,
     capture: Option<Arc<super::scan_proof::Capture>>,
 }
 
@@ -138,7 +138,7 @@ pub(crate) fn load(
     live: Arc<AtomicBool>,
     capture: Option<&Arc<super::scan_proof::Capture>>,
 ) -> Result<BTreeMap<String, Arc<Input>>> {
-    let decode_batch_rows = super::server_batch_rows()?;
+    let settings = super::ReadSettings::load()?;
     let tables: BTreeMap<String, Pin> = serde_json::from_reader(File::open(path)?)?;
     ensure!(!tables.is_empty(), "empty enrollment");
     tables
@@ -154,7 +154,7 @@ pub(crate) fn load(
                     name,
                     pin: Arc::new(pin),
                     authorized: live.clone(),
-                    decode_batch_rows,
+                    settings,
                     capture: capture.cloned(),
                 }),
             ))
@@ -266,7 +266,7 @@ impl BoundInput for Input {
             )
         })
         .map_err(|e| e.to_string())?;
-        source = source.with_decode_batch_rows(self.decode_batch_rows);
+        source = self.settings.apply(source);
         if let Some(hint) = r.pruning {
             source = source.with_scan_filter(&hint);
         }

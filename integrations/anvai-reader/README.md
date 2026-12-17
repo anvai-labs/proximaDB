@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 4e6670fd3c309055f2ca7a65459eef3411e717e5. It builds
+pins pgdatalake-core at 9d1a0129ed3b6a65cd31a39a0ef80d287191d8c1. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -230,7 +230,7 @@ provider abort latency or safe replay of an already published result.
 
 ## Recovering a recorded S3 validator sidecar
 
-A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/4e6670fd3c309055f2ca7a65459eef3411e717e5/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/9d1a0129ed3b6a65cd31a39a0ef80d287191d8c1/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
 on either REST or identified direct S3. On publication, persist the
 encoded bytes before committing their SHA-256 with the winning run and
 alias, principal, route, generation and policy in the trusted run store.
@@ -287,7 +287,7 @@ to a cache owner. Only an enrollment that enforces immutable keys can
 omit the requirement. Never infer that policy from an absent map.
 
 Use the reader's
-[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/4e6670fd3c309055f2ca7a65459eef3411e717e5/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
+[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/9d1a0129ed3b6a65cd31a39a0ef80d287191d8c1/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
 The host authenticates the proof independently at publication, budgets
 its file map and keeps it across restarts. Never reconstruct it from a
 fresh HEAD or the cache. Bound acquisition and decoding before building
@@ -358,7 +358,11 @@ Run `python3 tests/cache_loopback.py /path/to/pgdatalake` with the same
 checkout used by Cargo. It runs the metered catalog adapter on a disposable
 loopback fixture with a 1 MiB memory budget and no spill. Two independent
 warm scans must each validate both Parquet data files with one conditional
-byte apiece. The denied attempt must make zero storage requests.
+byte apiece. The denied attempt must make zero storage requests. It then
+opens the same fixture once per read-window growth mode without a cache
+owner: the unset scan must read like `off`, every mode must return the same
+rows, and the origin meter and the served GET bodies must both show a growth
+mode reading differently from `off`.
 
 Run `python3 tests/cache_identity.py /path/to/pgdatalake` to check identity
 isolation across 32 operators using the same owners. Two synthetic S3
@@ -463,3 +467,20 @@ each new scan.
 
 See [the native PGWire qualification host](qualification/native-sql/README.md#decode-batch-experiments)
 for the process setting and experiment protocol.
+
+## Per-scan read windows
+
+Leave the window preference unset to inherit the recorded reader's default
+(`Off` at this pin). To override it, use the existing reader enum on a
+fresh scan before execution.
+
+```rust,ignore
+use pgdatalake_core::published_reader::ReadWindowGrowth;
+let scan = scan.with_read_window_growth(ReadWindowGrowth::Budgeted);
+```
+
+The host supplies intent. AnvaiReader owns footer prefetch, eligibility,
+retained window budgets and fallback. The preference is independent of
+Arrow batch rows, manifest overlap, range caching and grant checks. An
+explicit `Off` must survive any future change to the inherited default.
+See the [five-mode comparison](qualification/native-sql/READ_WINDOWS.md).

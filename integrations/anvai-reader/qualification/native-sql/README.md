@@ -463,7 +463,7 @@ publication. They are separate from the inventory, range and Arrow budgets.
 Larger deployments must budget their own publications and concurrency.
 
 Start from the shell used above after preparing both DS scales. Use the
-[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/4e6670fd3c309055f2ca7a65459eef3411e717e5/scripts/perf/published_inventory)
+[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/9d1a0129ed3b6a65cd31a39a0ef80d287191d8c1/scripts/perf/published_inventory)
 at the locked revision. It requires Docker and a bridge outside
 `192.168.1.0/24`. Use a private directory and keep the credentials, raw
 host logs and server inputs local. Run inside a subshell so the disposable
@@ -1078,3 +1078,22 @@ from subsequent scans in that process. Count physical batches in a separate
 instrumented build. Receipt scan counts and object-store requests count
 different operations. For the PostgreSQL control use the same published
 snapshot and set `lakehouse.decode_batch_rows` before opening the FDW scan.
+
+## Parquet read windows
+
+Set `PROXIMADB_ANVAI_WINDOW_GROWTH` in the environment of
+`proximadb-native-qualify` to override the embedded reader at enrollment.
+The supported values are `off`, `on`, `auto`, `budgeted` and `bulk`. Omit the
+variable to inherit the reader's choice. Unknown values, empty strings
+and extra whitespace fail enrollment. This is a trusted host preference.
+SQL clients cannot change it. The standard Python driver builds a clean
+child environment from a whitelist that omits the variable, so one exported
+in an operator shell is dropped and the host inherits `off`. It reaches a
+host only through `garage_pg.py --compare-read-windows`, which runs each
+mode on a fresh Garage host and also fixes `PROXIMADB_ANVAI_BATCH_ROWS` at
+8,192; through `concurrent_proof.py --budgeted`, which selects `budgeted`;
+or through a direct launch of the host binary with the variable set, the
+only route for a local scan.
+
+See [qualification and results](READ_WINDOWS.md) for fresh process controls,
+the corresponding PostgreSQL setting, and the scope of the byte counters.

@@ -142,6 +142,7 @@ pub struct AnvaiReaderScan {
     pruning: Option<Vec<IntegerPredicate>>,
     caches: PublishedCaches,
     decode_batch_rows: reader::published_reader::DecodeBatchRows,
+    window_growth: Option<reader::published_reader::ReadWindowGrowth>,
     reader_admission: Option<ReaderAdmission>,
     completion: ScanCompletion,
     outstanding: usize,
@@ -197,6 +198,7 @@ impl AnvaiReaderScan {
             pruning: None,
             caches: PublishedCaches::default(),
             decode_batch_rows: Default::default(),
+            window_growth: None,
             reader_admission: None,
             completion: ScanCompletion(Arc::default()),
             outstanding,
@@ -216,6 +218,17 @@ impl AnvaiReaderScan {
         rows: reader::published_reader::DecodeBatchRows,
     ) -> Self {
         self.decode_batch_rows = rows;
+        self
+    }
+
+    /// Request bounded Parquet read-ahead independently of Arrow batch size.
+    /// The embedded reader owns eligibility and the per-projection byte limits.
+    #[must_use]
+    pub fn with_read_window_growth(
+        mut self,
+        growth: reader::published_reader::ReadWindowGrowth,
+    ) -> Self {
+        self.window_growth = Some(growth);
         self
     }
 
@@ -341,6 +354,7 @@ pub struct NativeRun {
     pruning: Vec<IntegerPredicate>,
     caches: PublishedCaches,
     decode_batch_rows: reader::published_reader::DecodeBatchRows,
+    window_growth: Option<reader::published_reader::ReadWindowGrowth>,
     reader_admission: Option<ReaderAdmission>,
     requests: mpsc::Receiver<Reply>,
     reply: Option<Reply>,
@@ -363,6 +377,14 @@ impl NativeRun {
             max_retained_bytes: self.limits.max_retained_bytes,
             cancellation: self.limits.cancellation.clone(),
         }
+    }
+
+    /// The read-window growth this attempt requests from the embedded reader.
+    /// `None` inherits the reader's own default (`Off` at the pinned revision).
+    /// Every route applies exactly this value to the reader's options.
+    #[must_use]
+    pub fn read_window_growth(&self) -> Option<reader::published_reader::ReadWindowGrowth> {
+        self.window_growth
     }
 
     // Consume the attempt before any provider work, including failed opens.
@@ -389,6 +411,9 @@ impl NativeRun {
             .limits()
             .with_integer_pruning(std::mem::take(&mut self.pruning))
             .with_decode_batch_rows(self.decode_batch_rows);
+        if let Some(growth) = self.read_window_growth() {
+            options = options.with_read_window_growth(growth);
+        }
         if let Some(owner) = &self.reader_admission {
             options = options.with_admission(owner);
         }
@@ -605,6 +630,7 @@ impl ExecutionOperator for AnvaiReaderScan {
             reply: None,
             served: false,
             decode_batch_rows: self.decode_batch_rows,
+            window_growth: self.window_growth,
             reader_admission: self.reader_admission.clone(),
             terminal: Terminal::Incomplete,
             limits: RunReadLimits {

@@ -28,8 +28,14 @@ class TestMeter(unittest.TestCase):
 
         event = {"receipt": {"rows_read": 100}, "scan_coverage": [{"run": 1}]}
         row = dict(key="cold", pin=1, csv="abc", list_sha256="list", fixture_sha256="same",
-                   metadata_requests=5, data_requests=8, native=event, seconds=1.0)
+                   metadata_requests=5, data_requests=8, native=event, seconds=1.0,
+                   meters=[dict(run=1, grants=11)])
         reference = comparable([row])
+        windows = comparable([row], compare_read_windows=True)
+        self.assertEqual(windows, comparable([dict(row, data_requests=3)], compare_read_windows=True))
+        for diff in [dict(metadata_requests=4), dict(csv="other"), dict(pin=2),
+                     dict(meters=[dict(run=1, grants=13)])]:
+            self.assertNotEqual(windows, comparable([dict(row, **diff)], compare_read_windows=True))
         self.assertEqual(reference, comparable([dict(row, seconds=2.0)]))
         for change in [dict(pin=2), dict(csv="other"), dict(key="warm"),
                        dict(fixture_sha256="changed"), dict(list_sha256="different"),
@@ -256,3 +262,73 @@ class TestMeter(unittest.TestCase):
             validate_meters([warm, warm], 2, 2, 3)
         with self.assertRaises(ValueError):
             validate_meters([warm, {**self.sample, "hit": 0}], 2, 2, 3)
+
+
+class TestReadWindows(unittest.TestCase):
+    def test_comparison_requires_complete_isolated_trials(self):
+        from garage_pg import trial_settings
+
+        for cold, smoke, coverage in [(True, False, True), (False, True, True),
+                                      (False, False, False)]:
+            with self.assertRaises(ValueError):
+                trial_settings(cold, smoke, coverage, True)
+        self.assertEqual(trial_settings(False, False, True, True), [(True, True, False)] * 5)
+
+    def test_process_totals_are_differenced_once_even_for_reordered_siblings(self):
+        from garage_pg import window_samples
+
+        settings = dict(window_growth="budgeted", target_rows=8192)
+        previous = dict(whole=1, range=5, stream=0, memory=0, disk=0, handle=0)
+        end = dict(previous, range=12, disk=4)
+        one = dict(run=1, read_settings=settings, process_bytes_at_finish=end)
+        two = dict(one, run=2, process_bytes_at_finish=dict(previous, range=9))
+        stripped, current, delta = window_samples([two, one], "budgeted", previous)
+        self.assertEqual(stripped, [dict(run=2), dict(run=1)])
+        self.assertEqual(current, end)
+        self.assertEqual(delta, dict(whole=0, range=7, stream=0, memory=0, disk=4, handle=0))
+        self.assertIn("read_settings", one)
+        for bad in [dict(read_settings=dict(settings, window_growth="off")),
+                    dict(read_settings=dict(settings, target_rows=1024)),
+                    dict(process_bytes_at_finish={}), dict(process_bytes_at_finish=None),
+                    *(dict(process_bytes_at_finish=dict(end, range=x)) for x in (True, 4, -1)),
+                    dict(process_bytes_at_finish=dict(end, extra=3))]:
+            with self.assertRaises(ValueError):
+                window_samples([one, dict(two, **bad)], "budgeted", previous)
+        # A bool or a float at or above the previous total satisfies the
+        # monotonic comparison; only the strict type check rejects it.
+        base = dict(whole=1, range=0, stream=0, memory=0, disk=0, handle=0)
+        for counts in [dict(base, range=True), dict(base, range=12.0),
+                       dict(base, whole=1.0)]:
+            with self.assertRaises(ValueError):
+                window_samples([dict(run=1, read_settings=settings,
+                                     process_bytes_at_finish=counts)], "budgeted", base)
+
+    def test_sibling_snapshots_must_be_comparable(self):
+        from garage_pg import BYTE_FIELDS, window_samples
+
+        start = dict.fromkeys(BYTE_FIELDS, 0)
+        samples = [dict(read_settings=dict(window_growth="on", target_rows=8192),
+                        process_bytes_at_finish=dict(start, whole=a, range=b))
+                   for a, b in [(5, 4), (4, 5)]]
+        with self.assertRaises(ValueError):
+            window_samples(samples, "on", start)
+
+    def test_window_observations_require_grants_and_nonempty_bodies(self):
+        from garage_pg import BYTE_FIELDS, check_window_work
+
+        meter = dict(whole=2, ranges=4, grants=13)
+        valid = dict(dict.fromkeys(BYTE_FIELDS, 0), whole=2, range=3, stream=1)
+        check_window_work([meter], 8193, valid)
+        for diff in [dict(whole=0), dict(range=0), dict(stream=0), dict(disk=1),
+                     dict(handle=1), dict.fromkeys(BYTE_FIELDS, 0)]:
+            with self.assertRaises(ValueError):
+                check_window_work([meter], 8193, dict(valid, **diff))
+        for grants in [2, 11, 14]:
+            with self.assertRaises(ValueError):
+                check_window_work([dict(meter, grants=grants)], 8193, valid)
+        with self.assertRaises(ValueError):
+            check_window_work([dict(meter, whole=0)], 8193, valid)
+
+
+if __name__ == "__main__":
+    unittest.main()

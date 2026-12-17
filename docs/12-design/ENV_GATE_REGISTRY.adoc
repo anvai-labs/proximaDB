@@ -1,10 +1,10 @@
 = ENV GATE REGISTRY — the authoritative catalog of `PROXIMADB_*` environment gates
 :status: Authoritative (CI-enforced by `scripts/check_env_gates.py`)
-:updated: 2026-12-08
+:updated: 2026-12-16
 
 == Why this exists
 
-366 unique `PROXIMADB_*` tokens are registered in this catalog (341 live catalog rows, 16
+373 unique `PROXIMADB_*` tokens are registered in this catalog (347 live catalog rows, 16
 misregistered/dead prune-worklist rows, plus retired/pruned tokens). Unregistered
 proliferation is a cognitive-load tax and produces near-miss names — the
 canonical incident: `PROXIMADB_IVF2` (WRITE: train A0 at compaction) vs
@@ -36,7 +36,7 @@ feature, flip-precondition documented) · *kill-switch* (default-ON, env is
 the emergency off) · *config-mirror* (env overrides a config field) ·
 *test-only* (never read in production paths).
 
-== Catalog (342 live gates)
+== Catalog (347 live gates)
 
 [cols="3,4,2,2,3", options="header"]
 |===
@@ -387,6 +387,9 @@ the emergency off) · *config-mirror* (env overrides a config field) ·
 | `PROXIMADB_BENCH_SEARCH_MODE` | Search mode passed to the embedded recall and GET-count queries, such as `approximate` or `exact`. | `approximate` | eval; embedded vector benchmarks | crates/binding/proximadb-embedded/benches/bench_{24_recall_at_k_engine,25_search_get_count}.rs
 | `PROXIMADB_BENCH_TOPK` | Report recall for a single positive k. | `1,10,100` | eval; embedded recall benchmark | crates/binding/proximadb-embedded/benches/bench_24_recall_at_k_engine.rs
 | `PROXIMADB_BENCH_VECTOR_COUNT` | Override corpus size. The recall and GET-count benchmarks accept at least 100 vectors. The ignored all-engine test accepts at least 1,000. | 10,000 | eval; embedded vector benchmarks | crates/binding/proximadb-embedded/benches/bench_24_recall_at_k_engine.rs |
+| `PROXIMADB_ANVAI_BATCH_ROWS` | Decode batch target (rows) the native qualification host (`proximadb-native-qualify`, its own Cargo workspace under `integrations/anvai-reader`; the server never links it) sets on every published-Iceberg scan at source enrollment, for local and Garage inputs alike. The embedded reader bounds growth to 8 MiB of estimated primitive values and keeps the original pull size for variable-width, nested and evolved schemas. Accepted range is the reader's `DecodeBatchRows` limit (1,024..131,072); an unset value selects the reader default. Invalid or out-of-range input fails enrollment (fail-closed). Read once per trusted enrollment via `std::env::var_os`; never parsed from SQL — no SET command exists. The Python driver builds a clean child environment, so a Garage experiment sets it on the `GarageServer` env before `host.running()`; a local scan takes it only from a direct launch of the host binary. | unset = 1,024 (reader `PG_DATALAKE_BATCH_ROWS_DEFAULT`) | opt-in; TD-NPLAN-1 / ADR-101 | integrations/anvai-reader/qualification/native-sql/src/main.rs
+| `PROXIMADB_ANVAI_WINDOW_GROWTH` | Parquet read-window growth policy the native qualification host requests from the embedded published-Iceberg reader for every scan it opens: `off`, `on`, `auto`, `budgeted` or `bulk` (the reader's `ReadWindowGrowth`). Applied through `AnvaiReaderScan::with_read_window_growth` at enrollment; the embedded reader owns eligibility and the per-projection byte limits. Omit the variable to inherit the reader's choice (`off`). Unknown values, empty strings and extra whitespace fail enrollment (fail-closed). A trusted host preference only — SQL clients cannot change it, and the Python driver's environment whitelist drops it: it reaches the host through `garage_pg.py --compare-read-windows`, `concurrent_proof.py --budgeted`, or a direct launch of `proximadb-native-qualify`. | unset = inherit the reader default (`off`) | opt-in; TD-NPLAN-1 / ADR-101 | integrations/anvai-reader/qualification/native-sql/src/main.rs
+| `PROXIMADB_TEST_JOURNAL_CRASH_PHASE` | Child-process marker of the qualification host's attempt-journal crash test: the parent re-executes its own test binary with the variable set to `before` or `after` to place the writer on one side of the SQLite commit barrier, kills it with SIGKILL, and checks that the recovered journal holds exactly the committed events and fences the rest. Read only inside that `#[cfg(test)]` module; the parent run leaves it unset. | unset = parent test (spawns the child) | test-only; TD-NPLAN-1 | integrations/anvai-reader/qualification/native-sql/src/attempt_log/tests/crash.rs
 |===
 
 == Misregistered / dead entries (16 — the TD-ENVGATE-1 S3 prune worklist)

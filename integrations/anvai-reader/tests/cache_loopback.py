@@ -133,15 +133,14 @@ def exercise(core):
         case.write_text(json.dumps(assignment(vector, files, root, server.server_port)))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
+            env = dict(
+                os.environ,
+                NATIVE_GARAGE_CASE=str(case),
+                AWS_ACCESS_KEY_ID="fixture",
+                AWS_SECRET_ACCESS_KEY="fixture-secret",
+            )
             for mode in ("off", "on"):
                 reads.clear()
-                env = dict(
-                    os.environ,
-                    NATIVE_GARAGE_CASE=str(case),
-                    AWS_ACCESS_KEY_ID="fixture",
-                    AWS_SECRET_ACCESS_KEY="fixture-secret",
-                    NATIVE_CACHE_TRIAL=mode,
-                )
                 subprocess.run(
                     [
                         "cargo",
@@ -152,9 +151,11 @@ def exercise(core):
                         "--",
                         "--ignored",
                         "--nocapture",
+                        "--exact",
+                        "metered_published_s3_scan_in_native_pipeline",
                     ],
                     check=True,
-                    env=env,
+                    env=dict(env, NATIVE_CACHE_TRIAL=mode),
                 )
                 totals = [sum(size for _, size, _ in phase) for phase in reads]
                 print(json.dumps({"mode": mode, "data_body_bytes": totals, "data_gets": reads}))
@@ -164,6 +165,36 @@ def exercise(core):
                         assert sorted(phase) == [("new.parquet", 1, True), ("old.parquet", 1, True)]
                 else:
                     assert totals[0] == totals[1] == totals[2]
+
+            # The adapter must hand the growth override to the embedded reader.
+            # One fresh open per mode without a cache owner. The origin meter
+            # inside the test and the GET bodies seen here must both show the
+            # unset scan reading like Off and Bulk coalescing old.parquet's two
+            # touching ranges into one GET. On, Auto and Budgeted have a single
+            # projected chunk per file here and read like Off.
+            reads.clear()
+            subprocess.run(
+                [
+                    "cargo",
+                    "test",
+                    "--locked",
+                    "--test",
+                    "garage",
+                    "--",
+                    "--ignored",
+                    "--nocapture",
+                    "--exact",
+                    "read_window_growth_reaches_the_embedded_reader",
+                ],
+                check=True,
+                env=dict(env, NATIVE_WINDOW_GROWTH_TRIAL="1"),
+            )
+            modes = ["unset", "off", "on", "auto", "budgeted", "bulk"]
+            pattern = [sorted((name, size) for name, size, _ in phase) for phase in reads]
+            print(json.dumps({"window_growth": dict(zip(modes, pattern))}))
+            assert len(reads) == len(modes) and pattern[1], pattern
+            assert pattern[0] == pattern[1], "an unset growth must read like Off"
+            assert pattern[modes.index("bulk")] != pattern[1], pattern
         finally:
             server.shutdown()
 

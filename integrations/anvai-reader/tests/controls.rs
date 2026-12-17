@@ -155,3 +155,45 @@ fn count_is_a_single_blocking_result_without_parallel_splits() {
     assert!(!projected.is_blocking());
     assert_eq!(projected.estimated_cardinality(), None);
 }
+
+/// The builder and the host run must agree on the growth every route applies
+/// to the embedded reader's options. The run observes it from inside the
+/// trusted open, before any I/O. The physical effect of each mode is checked
+/// against the loopback origin by tests/garage.rs.
+#[test]
+fn read_window_growth_is_copied_to_the_run_the_host_opens() {
+    use pgdatalake_core::published_reader::ReadWindowGrowth;
+    use proximadb_anvai_reader::NativeRun;
+
+    fn applied(build: impl FnOnce(AnvaiReaderScan) -> AnvaiReaderScan) -> Option<ReadWindowGrowth> {
+        let (tx, rx) = mpsc::channel();
+        let op = build(
+            AnvaiReaderScan::new(expected(), 1, 1024, move |host: &mut NativeRun| {
+                tx.send(host.read_window_growth()).unwrap();
+                Err(VisibleReadError::Unsupported(
+                    "no published run in this control".into(),
+                ))
+            })
+            .unwrap(),
+        );
+        let mut cursor = block_on(op.execute(stream::empty().boxed())).unwrap();
+        block_on(async {
+            assert!(cursor.try_next().await.is_err());
+            assert!(cursor.next().await.is_none());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+    assert_eq!(applied(|op| op), None);
+    for growth in [
+        ReadWindowGrowth::Off,
+        ReadWindowGrowth::On,
+        ReadWindowGrowth::Auto,
+        ReadWindowGrowth::Budgeted,
+        ReadWindowGrowth::Bulk,
+    ] {
+        assert_eq!(
+            applied(|op| op.with_read_window_growth(growth)),
+            Some(growth)
+        );
+    }
+}

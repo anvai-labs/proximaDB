@@ -11,17 +11,16 @@ from attempts import events
 from controls import change_grant
 from pg_schema import connection
 from psycopg import pq
-from evidence import csv_rows, lines, sha
+from evidence import csv_rows, lines, same_json, sha
 from garage_proof import check_runs
 from report import check_sql, require
 from runner import fresh, port_environment, psql, write_json
 from scan_proof import check_conversion, drained
 
 
-def check_grants(samples, rows):
-    # This pin uses Arrow's default 1,024-row Parquet batches. Seven admission
-    # checks, then two per pull including EOF. File tails can add pulls.
-    minimum = 9 + 2 * ((rows + 1023) // 1024)
+def check_grants(samples, rows, *, target_rows=1024):
+    # Seven admission checks, then two per pull including EOF. File tails can add pulls.
+    minimum = 9 + 2 * ((rows + target_rows - 1) // target_rows)
     checks = samples[0]["grants"]
     require(checks >= minimum and checks % 2 == 1
             and all(m["grants"] == checks for m in samples),
@@ -167,9 +166,22 @@ def verify_principals(journal, receipts, meters, sql, scale, rows, metadata):
             ([1, 2], [2, 2]) and samples[3]["hit"] == 3, "expected revalidated warm reads")
 
 
-def run(root, folder, binary, stock, scale, out, *, paired=False):
+def paired_samples(meters):
+    """Require a budgeted override on each peer. Process totals cannot identify a tenant."""
+    samples = []
+    for meter in meters:
+        sample = meter.copy()
+        require(same_json(sample.pop("read_settings", None),
+                          dict(window_growth="budgeted", target_rows=1024))
+                and "process_bytes_at_finish" not in sample, "wrong paired diagnostics")
+        samples.append(sample)
+    return samples
+
+
+def run(root, folder, binary, stock, scale, out, *, paired=False, budgeted=False):
     from garage_pg import GarageServer, freeze_fixture, independent, read_input
 
+    require(not budgeted or paired, "budgeted control requires distinct principals")
     folder = folder.resolve()
     fresh(out)
     fixture, digest = freeze_fixture(folder / f"layout-{scale}a" / "fixture.json", out)
@@ -179,6 +191,8 @@ def run(root, folder, binary, stock, scale, out, *, paired=False):
     fresh(arm)
     host = GarageServer(root, arm, binary, scale, stock, folder, digest, layout,
                         True, True, scan_coverage=True, paired=paired)
+    if budgeted:
+        host.env["PROXIMADB_ANVAI_WINDOW_GROWTH"] = "budgeted"
     ready = Barrier(2)
 
     def client(index):
@@ -202,11 +216,14 @@ def run(root, folder, binary, stock, scale, out, *, paired=False):
     require(program == sha(binary) and sha256(read_input(out / "fixture.json")).hexdigest()
             == digest, "binary or fixture changed")
     meters = lines(host.meters)
+    if budgeted:
+        meters = paired_samples(meters)
     check = verify_principals if paired else verify
     check(events(arm.resolve() / "attempts.db"), lines(host.receipts), meters,
            sql, scale, fixture["rows"], layout["manifests"] + 2)
     write_json(out / "verified.json", dict(program=program, fixture_sha256=digest,
                scale=scale, rows=fixture["rows"], client_seconds=durations,
+               **({"window_growth": "budgeted"} if budgeted else {}),
                gets=sum(m["whole"] + m["ranges"] for m in meters)))
 
 
@@ -218,4 +235,5 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("--paired", action="store_true",
                         help="Use distinct local grants and revoke the second after the pair.")
+    parser.add_argument("--budgeted", action="store_true")
     run(**vars(parser.parse_args()))

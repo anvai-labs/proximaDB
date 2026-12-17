@@ -145,7 +145,7 @@ struct Input {
     slot: usize,
     sequence: Arc<AtomicU64>,
     meters: Arc<Mutex<File>>,
-    decode_batch_rows: super::DecodeBatchRows,
+    settings: super::ReadSettings,
     capture: Option<Arc<super::scan_proof::Capture>>,
     inventory: Option<InventoryCache>,
     cold_window: bool,
@@ -167,7 +167,7 @@ pub(super) fn load(
     grant: Grant,
     capture: Option<&Arc<super::scan_proof::Capture>>,
 ) -> Result<BTreeMap<String, Enrollment>> {
-    let decode_batch_rows = super::server_batch_rows()?;
+    let settings = super::ReadSettings::load()?;
     let spec: Spec = serde_json::from_slice(&read_input(path)?)?;
     spec.check_policy(grant.peer.is_some(), capture.is_some())?;
     ensure!(
@@ -234,7 +234,7 @@ pub(super) fn load(
         subject: "postgres",
         slot,
         sequence: Arc::new(AtomicU64::new(0)),
-        decode_batch_rows,
+        settings,
         capture: capture.cloned(),
         meters: Arc::new(Mutex::new(File::create_new(
             report.with_file_name("meters.jsonl"),
@@ -364,6 +364,7 @@ impl BoundInput for Input {
         let attempt = scope.map(|s| s.attempt_id);
         let inventory = self.inventory.clone();
         let cold_window = self.cold_window;
+        let settings = self.settings;
         // Only the cache pool is shared between openings. Mint the meter
         // here, after the live grant check, and give this view to the scan.
         let observed = self
@@ -442,6 +443,20 @@ impl BoundInput for Input {
                 "open_ranges":before.range_get.http_2xx,
                 "ranges":ranges,"bad":bad,"range_4xx":stats.range_get.http_4xx,
                 "hit":retained.hits,"fill":retained.fills,"ok":result.is_ok()});
+            if let Some(growth) = settings.growth {
+                row["read_settings"] = json!({"target_rows":settings.rows.get(),
+                    "window_growth":format!("{growth:?}").to_ascii_lowercase()});
+                // Cumulative diagnostics for isolated serial trials only.
+                // Never charge this process-wide snapshot to a scan or tenant.
+                if grant.peer.is_none() && capture.is_some() {
+                    let origin = proximadb_anvai_reader::reader::storage::origin_snapshot();
+                    row["process_bytes_at_finish"] = json!({
+                        "whole":origin.whole_bytes,"range":origin.range_bytes,
+                        "stream":origin.stream_bytes,"memory":origin.delivery.memory_bytes,
+                        "disk":origin.delivery.disk_bytes,"handle":origin.delivery.handle_bytes,
+                    });
+                }
+            }
             if cold_window {
                 // Configuration evidence only. This is not an observed concurrency count.
                 row["cold_manifest_window"] = json!({"slots": COLD_SLOTS, "bytes": COLD_BYTES});
@@ -490,7 +505,7 @@ impl BoundInput for Input {
         if let Some(c) = view.as_ref().or(self.ranges.as_ref()) {
             source = source.with_catalog_cache(c);
         }
-        source = source.with_decode_batch_rows(self.decode_batch_rows);
+        source = self.settings.apply(source);
         if let Some(hint) = r.pruning {
             source = source.with_scan_filter(&hint);
         }
