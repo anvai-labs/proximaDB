@@ -1094,6 +1094,18 @@ async fn open_parameters_bind_in_binary_and_text_by_their_reported_oid() {
     }
 }
 
+/// Both rows as the seed and the second insert left them.
+async fn assert_intact(wire: &mut Wire, sql: &str, label: &str, intact: &[Vec<Option<String>>]) {
+    let messages = wire
+        .simple(&format!("SELECT id, name FROM {TABLE} ORDER BY id"))
+        .await;
+    assert_eq!(
+        data_rows(&messages),
+        intact,
+        "after `{sql}` ({label}): {messages:?}"
+    );
+}
+
 /// A number parameter is written into the statement as a bare literal; a
 /// negative one after a minus (`0-$1` with -5) must not turn into `0--5`, a
 /// `--` comment that drops the rest of the statement. PostgreSQL 14.25 answers
@@ -1118,16 +1130,6 @@ async fn a_negative_number_parameter_never_comments_out_the_statement() {
         vec![Some("7".to_string()), Some("seed".to_string())],
         vec![Some("8".to_string()), Some("second".to_string())],
     ];
-    let mut assert_intact = |wire: &mut Wire, sql: &str, label: &str| {
-        let messages = wire
-            .simple(&format!("SELECT id, name FROM {TABLE} ORDER BY id"))
-            .await;
-        assert_eq!(
-            data_rows(&messages),
-            intact,
-            "after `{sql}` ({label}): {messages:?}"
-        );
-    };
 
     for (sql, expected) in [
         (
@@ -1174,7 +1176,7 @@ async fn a_negative_number_parameter_never_comments_out_the_statement() {
                     assert_ne!(expected, "SELECT 0", "`{sql}` ({label}): {messages:?}");
                 }
             }
-            assert_intact(&mut wire, sql, label);
+            assert_intact(&mut wire, sql, label, &intact).await;
         }
     }
 }
