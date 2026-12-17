@@ -102,8 +102,30 @@ system Python.
 
 ## Known differences from PostgreSQL 19.0 on this server
 
-Measured with `pgwire_probe.py --compare` and `driver_matrix.py --compare`
-(the parameter OIDs match in every case; what remains is elsewhere in the server):
+Measured with `pgwire_probe.py --compare` and `driver_matrix.py --compare`.
+Where the server's parameter answer differs from PostgreSQL's, it refuses the
+statement at Parse (42P18) rather than report a type PostgreSQL would not; it
+never reports a different OID for a statement PostgreSQL types. The cases are
+listed, each with its reason, in the corpus files below; the rest of this list
+is elsewhere in the server.
+
+The ParameterDescription corpus. `src/network/postgres/testdata/param_inference_pg19_corpus.tsv`
+holds the 388 statements of the PR #2727 review and
+`param_inference_pg19_grid.tsv` a generated grid of operators, the function
+table, aggregates and statement shapes, each with PostgreSQL 19.0's answer to
+Parse with no declared types (the OIDs, or the SQLSTATE of its refusal) and a
+status, `match` or `limit` with its reason. The unit test
+`param_inference::tests::the_corpus_answers_as_postgresql_19_does_or_is_a_known_limit`
+replays both against the server's inference: a WRONG OID (both answer OIDs,
+and they differ) fails it, so does a `match` that stops matching or a `limit`
+that starts to (promote it), and the number of limits per file is a ceiling
+that only falls. `parameter_corpus.py record --port <PostgreSQL>` re-records
+the answers; `parameter_corpus.py compare --port 5433` asks a running server.
+Most limits are statements PostgreSQL refuses at Parse for a reason the server
+does not check there (operator or function existence, column existence,
+grouping, a literal's input syntax); it refuses them later or answers them.
+The rest are shapes the server refuses with 42P18 where PostgreSQL types the
+parameter:
 
 * The older single-table read path refuses a CAST in WHERE (`WHERE fl = $1::float8`,
   `WHERE u = $1::uuid`): `0A000: legacy single-table SELECT cannot serve this CAST
@@ -132,9 +154,32 @@ Measured with `pgwire_probe.py --compare` and `driver_matrix.py --compare`
 * A cast to a type the server has no `PgType` for (`char`, `time`, `interval`)
   reports PostgreSQL's OID and binds the value as text; the engine refuses the
   cast itself.
-* A parameter whose type only an array, `ANY($1)` or a function with several
-  overloads (`date_trunc`, `extract`) would name is left open and refused with
-  42P18 where PostgreSQL deduces `int4[]` or 42725.
+* A pgvector distance (`<->`, `<=>`, `<#>`, `<~>`, `<%>`) is double precision
+  and its open operand takes the vector column's type, which the server
+  describes and binds as text (PostgreSQL with pgvector reports `vector`, an
+  extension type the server does not have).
+* Typed as PostgreSQL types them: `= ANY($1)` (the array type of the other
+  operand, `int4[]` for `id = ANY($1)`), array casts and `ARRAY[…]`, row
+  constructors, set operations, `IN`/`ANY`/`ALL` with a subquery, correlated
+  subqueries (outer scopes), CTEs and derived tables with their column types,
+  aggregates (`HAVING count(*) > $1` is int8), window frames (`ROWS $1
+  PRECEDING` is int8), `FETCH FIRST $1 ROWS ONLY` (int8), datetime arithmetic,
+  `^`, multi-column `SET`, money and the network types; an ambiguous
+  overload (`date_trunc('day', $1)`, `extract(year from $1)`, `sum($1)`) is
+  refused with PostgreSQL's 42725, DETAIL and HINT.
+* Refused with 42P18 where PostgreSQL types the parameter (known limits, listed
+  with their reasons in the corpus files): `BETWEEN SYMMETRIC` (the SQL parser
+  does not read it); in the grid, polymorphic and set-returning functions
+  (`width_bucket`, `generate_series`), ordered-set aggregates, `WITH RECURSIVE`,
+  `LATERAL`, array concatenation, `substring(x FOR n)`, `regtype`, `$2 - $1::text`
+  (jsonb minus text), a `money` or `inet` array, money arithmetic and aggregates,
+  network-address operators and functions (`<<`, `inet + int8`, `host($1)`),
+  and a table function or an unknown table in FROM. A parameter that only
+  such a context would type is refused even when PostgreSQL would answer.
+* A statement with an open parameter that neither SQL dialect reads is refused
+  at Parse with 42601 and the parser's reason (PostgreSQL refuses a statement
+  it cannot parse so; it may type one the parser does not read, such as
+  `BETWEEN SYMMETRIC`).
 * SQLAlchemy 2.0 with psycopg 2 and `use_native_hstore=False`: `inspect.get_columns`
   raises `TypeError: INTEGER() takes no arguments`. The inspector's `pg_attribute`
   query (saved by `--compare` runs; see the PR) is answered with `''` in `name`,
