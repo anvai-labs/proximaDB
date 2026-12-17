@@ -348,12 +348,17 @@ impl ProximaDB {
         // gateway/result-egress path; the classifier (`classify_client`) is live.
         crate::metrics::consumption_metrics::install_network_scope_map(None);
 
-        let (shared_services, collection_service) = network::multi_server::SharedServices::new(
-            Some(metrics_collector.clone()),
-            &config.storage,
-            Some(orchestrator.clone()),
-            Some(&config),
-            network::multi_server::ServiceProfile::Server,
+        // ADR-100 D3: the provider requests a boot issues belong to the
+        // operator (the `boot` scope); a collection's own recovery inside it
+        // opens that collection's scope and keeps its owner.
+        let (shared_services, collection_service) = crate::observability::io_trace::in_boot_scope(
+            network::multi_server::SharedServices::new(
+                Some(metrics_collector.clone()),
+                &config.storage,
+                Some(orchestrator.clone()),
+                Some(&config),
+                network::multi_server::ServiceProfile::Server,
+            ),
         )
         .await?;
         tracing::info!("✅ ProximaDB::new - SharedServices created with unified CollectionService");
@@ -975,8 +980,7 @@ impl ProximaDB {
         );
         {
             let mut storage = self.storage.write().await;
-            storage
-                .start()
+            crate::observability::io_trace::in_boot_scope(storage.start())
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to start storage engine: {}", e))?;
         }
@@ -987,11 +991,13 @@ impl ProximaDB {
             "🌳 ProximaDB::start - Step 2: Recovering graphs from persistent storage..."
         );
         if let Some(ref multi_server) = self.multi_server {
-            match multi_server
-                .shared_services
-                .graph_service
-                .recover_all_graphs()
-                .await
+            match crate::observability::io_trace::in_boot_scope(
+                multi_server
+                    .shared_services
+                    .graph_service
+                    .recover_all_graphs(),
+            )
+            .await
             {
                 Ok(()) => {
                     tracing::info!("✅ ProximaDB::start - Graphs recovered successfully");
@@ -1016,13 +1022,13 @@ impl ProximaDB {
         // Step 4: Recover vectors from write buffer (in-memory data)
         tracing::info!("🔄 ProximaDB::start - Step 4: Recovering vectors from write buffer...");
         if let Some(ref multi_server) = self.multi_server {
-            multi_server
-                .shared_services
-                .recover_vectors_from_write_buffer(&self.storage)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!("Failed to recover vectors from write buffer: {}", e)
-                })?;
+            crate::observability::io_trace::in_boot_scope(
+                multi_server
+                    .shared_services
+                    .recover_vectors_from_write_buffer(&self.storage),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to recover vectors from write buffer: {}", e))?;
         }
 
         // TD-CACHE-1 S2: background restart warming — replay per-tenant
