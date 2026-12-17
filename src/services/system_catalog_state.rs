@@ -805,6 +805,18 @@ impl SystemCatalogState {
         self.inner.read().statistics.get(identifier).cloned()
     }
 
+    /// Check the recovered registry after replay, including unnumbered owners.
+    pub(super) fn validate_registered_tenants(&self) -> Result<()> {
+        let inner = self.inner.read();
+        for account in inner.account_ids.keys() {
+            proximadb_catalog::validate_registered_tenant(account)?;
+        }
+        for namespace in inner.namespaces.values() {
+            namespace.validate_registered_owners()?;
+        }
+        Ok(())
+    }
+
     /// Read-only hot-path lookup used by TenantStableIdResolver.
     pub fn account_id_u32(&self, account: &str) -> Option<u32> {
         self.inner.read().account_ids.get(account).copied()

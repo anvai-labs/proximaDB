@@ -844,7 +844,7 @@ mod tests {
     /// guard on top of the shared encoder.
     #[test]
     fn local_tenant_root_reads_back_through_the_shared_artifact_inverse() {
-        for tenant in ["acme", "a_b", "ABC", "abc", "é", "中", ".", "x.y", "-", "0"] {
+        for tenant in ["acme", "a_b", "ABC", "abc", "é", "中", "x.y", "-", "0"] {
             let root = super::tenant_artifact_relative_root(tenant)
                 .ok()
                 .unwrap_or_else(|| panic!("tenant {tenant:?} must encode"))
@@ -859,7 +859,7 @@ mod tests {
                 Some((tenant.to_string(), ""))
             );
         }
-        for refused in ["", "_x", "a/b", "a b", "a..b"] {
+        for refused in ["", ".", "_x", "a/b", "a b", "a..b"] {
             assert!(
                 super::tenant_artifact_relative_root(refused).is_err(),
                 "{refused:?}"

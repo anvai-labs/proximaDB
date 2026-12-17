@@ -725,6 +725,9 @@ impl SystemCatalog {
                 }
             };
 
+        // All recovery paths converge here, before owner publication.
+        state.validate_registered_tenants()?;
+
         // Seed the appender's sequence floor from the snapshot watermark so a
         // fresh local WAL (compacted-to-empty, or a peer's snapshot adopted into
         // a different local sequence space) cannot mint a sequence the in-RAM
@@ -899,9 +902,17 @@ impl SystemCatalog {
     fn check_namespace_tenant_placement(&self, deltas: &[CatalogDelta]) -> Result<()> {
         let mut accounts: Option<std::collections::HashSet<String>> = None;
         for delta in deltas {
-            let CatalogDelta::UpsertNamespace { namespace } = delta else {
-                continue;
+            let namespace = match delta {
+                CatalogDelta::UpsertAccount { account, .. } => {
+                    proximadb_catalog::validate_registered_tenant(account)?;
+                    continue;
+                }
+                CatalogDelta::UpsertNamespace { namespace } => namespace,
+                _ => continue,
             };
+            namespace
+                .validate_registered_owners()
+                .map_err(|e| anyhow!("invalid namespace tenant id: {e}"))?;
             let Some(tenant) = namespace.tenant_id.as_deref() else {
                 continue;
             };
@@ -2847,6 +2858,49 @@ mod tests {
         SystemCatalog::open("default", dir.join("catalog.wal"))
             .await
             .expect("open system catalog")
+    }
+
+    #[tokio::test]
+    async fn dot_only_tenant_refuses_catalog_recovery() -> Result<()> {
+        for delta in [
+            CatalogDelta::UpsertAccount {
+                account: ".".into(),
+                stable_id: 2,
+            },
+            CatalogDelta::UpsertNamespace {
+                namespace: Box::new(CatalogNamespace::new(nslevels(&["legacy"])).with_tenant(".")),
+            },
+            CatalogDelta::UpsertNamespace {
+                namespace: Box::new(CatalogNamespace::new(nslevels(&["legacy"])).with_account(".")),
+            },
+        ] {
+            let dir = tempfile::tempdir()?;
+            let cat = catalog(dir.path()).await;
+            assert!(cat.commit(delta.clone()).await.is_err());
+            assert!(cat.appender.read_all_entries().await?.is_empty());
+            // Model an older binary by appending below the admission guard.
+            cat.appender
+                .append_operations(vec![delta.to_operation()?], None)
+                .await?;
+            drop(cat);
+            let reopened = SystemCatalog::open("default", dir.path().join("catalog.wal")).await;
+            let err = reopened.err().expect("invalid registry must stop startup");
+            assert!(
+                err.to_string().contains(r#"dot-only tenant id ".""#),
+                "{err}"
+            );
+        }
+        let dir = tempfile::tempdir()?;
+        let cat = catalog(dir.path()).await;
+        cat.account_id_u32("sales.us").await?;
+        drop(cat);
+        assert!(
+            catalog(dir.path())
+                .await
+                .account_id_u32_lookup("sales.us")
+                .is_some()
+        );
+        Ok(())
     }
 
     fn nslevels(levels: &[&str]) -> Vec<String> {
@@ -5605,7 +5659,7 @@ mod tests {
         let backing = Arc::new(object_store::memory::InMemory::new());
         let ledger = Arc::new(IoLedger::default());
         let owner = open_owner_counting(&dir.path().join("owner.wal"), &ledger, &backing).await?;
-        for hostile in ["a/b", "a b", "..", "_operator", "_default"] {
+        for hostile in ["a/b", "a b", ".", "..", "_operator", "_default"] {
             let ns = nslevels(&["hostile", "ns"]);
             let error = owner
                 .create_namespace_for_tenant(&ns, HashMap::new(), Some(hostile))
