@@ -742,6 +742,13 @@ fn postgresql_cases() -> Vec<(&'static str, Vec<i32>)> {
             "EXPLAIN SELECT id FROM probe_types WHERE id = $1",
             vec![INT4],
         ),
+        // Typed as PostgreSQL types them; the legacy read path then refuses
+        // their Describe (READ_PATH_REFUSES below).
+        (
+            "SELECT id FROM probe_types WHERE id = $1 LIMIT $1 OFFSET $1",
+            vec![INT4],
+        ),
+        ("SELECT $1 + 1 FROM probe_types WHERE id = $1", vec![INT4]),
         // A minus written against the parameter: the literal before it types it.
         ("SELECT id FROM probe_types WHERE big > 0-$1", vec![INT4]),
         (
