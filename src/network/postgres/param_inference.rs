@@ -1245,6 +1245,17 @@ impl<'a> Resolver<'a> {
                 self.coerce_to(expr, oid::FLOAT8)?;
                 Ok(Ty::Known(oid::FLOAT8))
             }
+            // PostgreSQL resolves `+` on an unknown operand as an operator and
+            // picks the numeric category's preferred type: `+$1` is double
+            // precision; a typed operand keeps its type.
+            UnaryOperator::Plus => {
+                let ty = self.expr(expr)?;
+                if ty == Ty::Unknown {
+                    self.coerce_to(expr, oid::FLOAT8)?;
+                    return Ok(Ty::Known(oid::FLOAT8));
+                }
+                Ok(ty)
+            }
             _ => self.expr(expr),
         }
     }
@@ -1964,6 +1975,31 @@ mod tests {
             ("SELECT ARRAY[$1]", &[25]),
             ("SELECT $1::bytea || $2::bytea", &[17, 17]),
         ]);
+    }
+
+    /// PostgreSQL resolves a unary `+` on an unknown operand as an operator
+    /// and picks the numeric category's preferred type (PostgreSQL 14.25:
+    /// `SELECT +$1` is 701); a typed operand keeps its type.
+    #[test]
+    fn a_unary_plus_types_an_open_operand_as_double_precision() {
+        check(&[
+            ("SELECT +$1", &[701]),
+            ("SELECT 1 LIMIT +$1", &[701]),
+            ("SELECT 1 OFFSET +$1", &[701]),
+            ("SELECT +$1 + 1", &[701]),
+            ("SELECT 1 ORDER BY +$1", &[701]),
+            ("SELECT +$1::int4", &[23]),
+            ("SELECT -(+$1::int4)", &[23]),
+            ("SELECT +(+($1::int4))", &[23]),
+            ("SELECT +(-$1::int4)", &[23]),
+            ("SELECT 1 LIMIT - $1::int4", &[23]),
+            ("SELECT $1::int4, +$1", &[23]),
+            ("SELECT id FROM probe_types WHERE id = +$1", &[701]),
+        ]);
+        assert_eq!(
+            refused("SELECT 1 LIMIT -$1"),
+            "operator is not unique: - unknown"
+        );
     }
 
     #[test]

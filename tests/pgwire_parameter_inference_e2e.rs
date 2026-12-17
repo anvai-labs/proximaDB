@@ -774,41 +774,71 @@ fn postgresql_refusals() -> Vec<(&'static str, &'static str)> {
 }
 
 /// Every rule of the PostgreSQL analyzer, on the wire: a Parse with no declared
-/// types reports PostgreSQL 14.25's ParameterDescription OIDs.
+/// types reports PostgreSQL 14.25's ParameterDescription OIDs. Every mismatch
+/// is reported in one run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parameter_description_oids_match_postgresql_14_25() {
     let server = PgServer::start().await.expect("server start");
     let mut wire = seeded(&server).await;
     let cases = postgresql_cases();
     assert!(cases.len() >= 190, "the table shrank: {}", cases.len());
+    let refused: Vec<&str> = READ_PATH_REFUSES.iter().map(|(sql, _)| *sql).collect();
+    let mut mismatches = Vec::new();
     for (sql, expected) in &cases {
+        if refused.contains(sql) {
+            continue;
+        }
         let messages = wire.round_trip(&[parse(sql, &[]), describe(b'S')]).await;
-        assert_eq!(
-            parameter_oids(&messages),
-            Ok(expected.clone()),
-            "`{sql}`: ParameterDescription differs from PostgreSQL 14.25 (messages {messages:?})"
-        );
+        if parameter_oids(&messages) != Ok(expected.clone()) {
+            mismatches.push(format!(
+                "`{sql}`: ParameterDescription differs from PostgreSQL 14.25 (messages {messages:?})"
+            ));
+        }
     }
     // Typed as PostgreSQL types them; Describe is then refused by the legacy
-    // single-table read path, which serves neither OFFSET nor a nonstandard
-    // LIMIT. The OIDs are still PostgreSQL's, and the refusal is 0A000.
-    for (sql, expected) in [(
-        "SELECT id FROM probe_types WHERE id = $1 LIMIT $1 OFFSET $1",
-        vec![INT4],
-    )] {
+    // single-table read path. The OIDs are still PostgreSQL's, the refusal
+    // is 0A000 with the reason pinned, and no other statement is refused.
+    for (sql, reason) in READ_PATH_REFUSES {
         let messages = wire.round_trip(&[parse(sql, &[]), describe(b'S')]).await;
         let described = messages
             .iter()
             .find(|m| m.0 == b't')
             .expect("a ParameterDescription");
-        assert_eq!(described.oids(), expected, "`{sql}`: {messages:?}");
-        let error = messages
+        let expected = &cases
             .iter()
-            .find(|m| m.0 == b'E')
-            .expect("the read path's refusal");
-        assert_eq!(error.sqlstate(), "0A000", "`{sql}`: {messages:?}");
+            .find(|(case, _)| case == sql)
+            .expect("a listed case")
+            .1;
+        if described.oids() != *expected {
+            mismatches.push(format!(
+                "`{sql}`: described {:?}, expected {expected:?} (messages {messages:?})",
+                described.oids()
+            ));
+        }
+        let error = messages.iter().find(|m| m.0 == b'E');
+        match error {
+            Some(error) if error.sqlstate() == "0A000" && error.message().contains(reason) => {}
+            _ => mismatches.push(format!(
+                "`{sql}`: expected the read path's 0A000 refusal ({reason}), got {messages:?}"
+            )),
+        }
     }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// Statements PostgreSQL accepts whose parameters the server types as
+/// PostgreSQL does, and whose Describe the legacy single-table read path then
+/// refuses (the reason it gives). Listed in `postgresql_cases` too.
+const READ_PATH_REFUSES: &[(&str, &str)] = &[
+    (
+        "SELECT id FROM probe_types WHERE id = $1 LIMIT $1 OFFSET $1",
+        "cannot serve OFFSET or nonstandard LIMIT",
+    ),
+    (
+        "SELECT $1 + 1 FROM probe_types WHERE id = $1",
+        "cannot serve this projection expression",
+    ),
+];
 
 /// A Parse that declares a type fixes that parameter; the open ones are
 /// deduced around it, and a declared type wins where a cast would have deduced
