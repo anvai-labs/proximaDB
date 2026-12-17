@@ -5,9 +5,9 @@
 //! asyncpg and pgx send Parse with no parameter OIDs and encode each value by
 //! the OID the server reports; with every open parameter reported as `text`,
 //! asyncpg refused an integer argument client-side and pgx could not find an
-//! encode plan. PostgreSQL 14.25 — the oracle, recorded by
+//! encode plan. PostgreSQL 19.0 — the oracle, recorded by
 //! `scripts/pgwire_drivers/pgwire_probe.py` into
-//! `scripts/pgwire_drivers/fixture_postgresql_14_25.json` — deduces a
+//! `scripts/pgwire_drivers/fixture_postgresql.json` — deduces a
 //! parameter's type from a cast on it, from the expression it is compared or
 //! combined with, and from the column an INSERT writes into, and refuses what
 //! it cannot deduce. These tests hold the server to those answers, and to
@@ -403,7 +403,7 @@ async fn seeded(server: &PgServer) -> Wire {
     wire
 }
 
-/// The PostgreSQL 14.25 answers for a Parse with no declared types, as
+/// The PostgreSQL 19.0 answers for a Parse with no declared types, as
 /// (statement, ParameterDescription OIDs). Each group is one rule of the
 /// analyzer; `probe_types` has the columns of `CREATE_TABLE`.
 fn postgresql_cases() -> Vec<(&'static str, Vec<i32>)> {
@@ -758,7 +758,7 @@ fn postgresql_cases() -> Vec<(&'static str, Vec<i32>)> {
     ]
 }
 
-/// The PostgreSQL 14.25 refusals: (statement, SQLSTATE).
+/// The PostgreSQL 19.0 refusals: (statement, SQLSTATE).
 fn postgresql_refusals() -> Vec<(&'static str, &'static str)> {
     vec![
         ("SELECT $1 + $2", "42725"),
@@ -781,10 +781,10 @@ fn postgresql_refusals() -> Vec<(&'static str, &'static str)> {
 }
 
 /// Every rule of the PostgreSQL analyzer, on the wire: a Parse with no declared
-/// types reports PostgreSQL 14.25's ParameterDescription OIDs. Every mismatch
+/// types reports PostgreSQL 19.0's ParameterDescription OIDs. Every mismatch
 /// is reported in one run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn parameter_description_oids_match_postgresql_14_25() {
+async fn parameter_description_oids_match_postgresql() {
     let server = PgServer::start().await.expect("server start");
     let mut wire = seeded(&server).await;
     let cases = postgresql_cases();
@@ -798,7 +798,7 @@ async fn parameter_description_oids_match_postgresql_14_25() {
         let messages = wire.round_trip(&[parse(sql, &[]), describe(b'S')]).await;
         if parameter_oids(&messages) != Ok(expected.clone()) {
             mismatches.push(format!(
-                "`{sql}`: ParameterDescription differs from PostgreSQL 14.25 (messages {messages:?})"
+                "`{sql}`: ParameterDescription differs from PostgreSQL 19.0 (messages {messages:?})"
             ));
         }
     }
@@ -923,7 +923,7 @@ async fn undeducible_parameters_are_refused_as_postgresql_refuses_them() {
             "`{sql}`: a refused Parse stops at Sync"
         );
     }
-    // The messages are PostgreSQL 14.25's, verbatim (it names the parameter
+    // The messages are PostgreSQL 19.0's, verbatim (it names the parameter
     // of a 42P08, never the two types).
     for (sql, message) in [
         (
@@ -1163,7 +1163,7 @@ async fn assert_intact(wire: &mut Wire, sql: &str, label: &str, intact: &[Vec<Op
 
 /// A number parameter is written into the statement as a bare literal; a
 /// negative one after a minus (`0-$1` with -5) must not turn into `0--5`, a
-/// `--` comment that drops the rest of the statement. PostgreSQL 14.25 answers
+/// `--` comment that drops the rest of the statement. PostgreSQL 19.0 answers
 /// `DELETE 0` and `UPDATE 0` here and keeps both rows; written as
 /// `0--5 AND id = 999`, the statement would read `WHERE big > 0` and touch
 /// every row. The SELECT answers as PostgreSQL. The write path evaluates a
@@ -1357,7 +1357,7 @@ fn parameter_status(startup: &[Msg]) -> std::collections::HashMap<String, String
         .collect()
 }
 
-/// The ParameterStatus values PostgreSQL 14.25 sends at startup, with values
+/// The ParameterStatus values PostgreSQL 19.0 sends at startup, with values
 /// the server can state: the startup packet's `application_name`, the startup
 /// user for `session_authorization`, UTC for `TimeZone`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1378,6 +1378,8 @@ async fn startup_parameter_status_names_what_postgresql_names() {
         "session_authorization",
         "standard_conforming_strings",
         "TimeZone",
+        "search_path",
+        "scram_iterations",
     ] {
         assert!(
             status.contains_key(name),
@@ -1394,6 +1396,12 @@ async fn startup_parameter_status_names_what_postgresql_names() {
     assert_eq!(status["standard_conforming_strings"], "on");
     assert_eq!(status["integer_datetimes"], "on");
     assert_eq!(status["IntervalStyle"], "postgres");
+    // PostgreSQL's search_path is `"$user", public`; this server has one
+    // namespace and no per-user schema, so it states `public`, which is also
+    // what `SHOW search_path` answers. The SCRAM iteration count is the one
+    // the server hashes verifiers with (PostgreSQL's default too).
+    assert_eq!(status["search_path"], "public");
+    assert_eq!(status["scram_iterations"], "4096");
     // `is_superuser` has no value the server can state: it is not sent.
     assert!(!status.contains_key("is_superuser"), "{status:?}");
     // Without an application_name in the startup packet, the name is empty.

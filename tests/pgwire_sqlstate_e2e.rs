@@ -1699,7 +1699,7 @@ async fn a_from_less_select_sends_what_its_description_said() {
     assert_eq!(rows[0].get::<_, i64>(0), 42);
 
     // Undeclared, a parameter is typed as PostgreSQL types it: the set
-    // operation's common type (PostgreSQL 14.25: int8, int8) and the
+    // operation's common type (PostgreSQL 19.0: int8, int8) and the
     // description says so.
     let statement = client
         .prepare("SELECT $1 UNION ALL SELECT $2::BIGINT")

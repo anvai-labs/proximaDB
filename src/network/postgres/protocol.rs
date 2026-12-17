@@ -2738,13 +2738,15 @@ impl PostgresProtocol {
         // Send authentication OK (trust auth)
         self.send_auth_ok().await?;
 
-        // Send parameter status messages. PostgreSQL 14 sends these thirteen
-        // at startup; drivers and ORMs read them to learn the session. Each
+        // Send parameter status messages. PostgreSQL 19 sends fifteen at
+        // startup; drivers and ORMs read them to learn the session. Each
         // value below is one the server applies: the startup packet's
         // application_name, the session user, read-write transactions, no
         // standby, postgres-style intervals, UTC times, strings whose
-        // backslashes are literal. `is_superuser` reads a role attribute the
-        // server has none of, so it is not sent.
+        // backslashes are literal, the one namespace unqualified names
+        // resolve in (`SHOW search_path` answers the same), and the
+        // iterations SCRAM verifiers are hashed with. `is_superuser` reads a
+        // role attribute the server has none of, so it is not sent.
         self.send_parameter_status("server_version", "16.0").await?;
         self.send_parameter_status("server_encoding", "UTF8")
             .await?;
@@ -2767,6 +2769,12 @@ impl PostgresProtocol {
             .await?;
         self.send_parameter_status("standard_conforming_strings", "on")
             .await?;
+        self.send_parameter_status("search_path", "public").await?;
+        self.send_parameter_status(
+            "scram_iterations",
+            &super::scram::DEFAULT_ITERATIONS.to_string(),
+        )
+        .await?;
 
         // Send backend key data
         self.send_backend_key_data().await?;

@@ -7,7 +7,7 @@ startup, the ParameterDescription OIDs a Parse/Describe reports for `$N`
 parameters the client did not type, whether Describe answers NoData or a
 RowDescription, and the SQLSTATE of a refused Bind or Execute.
 
-Two servers answer the same case list (one of them PostgreSQL 14.25, the
+Two servers answer the same case list (one of them PostgreSQL 19.0, the
 oracle), each run writes a JSON document, and `--compare` diffs them:
 
     python3 pgwire_probe.py --port 55432 --user postgres --json pg.json
@@ -778,6 +778,8 @@ def run(host: str, port: int, user: str, database: str) -> dict[str, Any]:
     return document
 
 
+# The startup parameters PostgreSQL 19 sends; a server is compared on each
+# one the oracle document carries (the list follows the oracle).
 REQUIRED_PARAMETER_STATUS = [
     "application_name",
     "client_encoding",
@@ -787,6 +789,8 @@ REQUIRED_PARAMETER_STATUS = [
     "integer_datetimes",
     "IntervalStyle",
     "is_superuser",
+    "scram_iterations",
+    "search_path",
     "server_encoding",
     "server_version",
     "session_authorization",
@@ -832,7 +836,7 @@ def same_outcome(oracle: tuple[str, str, str], other: tuple[str, str, str]) -> b
 def compare(oracle: dict[str, Any], other: dict[str, Any]) -> list[str]:
     """The protocol answers that differ between two servers, as text lines."""
     differences = []
-    for name in REQUIRED_PARAMETER_STATUS:
+    for name in oracle.get("parameter_status", {}):
         if name not in other.get("parameter_status", {}):
             differences.append(f"parameter_status: {name} not sent")
     for section in ("inference", "matrix", "no_result", "result_statements"):

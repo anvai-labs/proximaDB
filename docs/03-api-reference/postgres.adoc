@@ -105,11 +105,11 @@ line below names the test that proves it.
   that fail), query cancellation (`tests/pgwire_cancel_e2e.rs`),
   SCRAM-SHA-256 authentication (`tests/pgwire_scram_auth_e2e.rs`), and the `pg_catalog` views psql
   needs for `\d` (`tests/pgwire_psql_introspection_e2e.rs`). A parameter whose type the client left
-  open is typed as PostgreSQL 14 deduces it (a cast, the expression it is compared with, the column an
+  open is typed as PostgreSQL 19 deduces it (a cast, the expression it is compared with, the column an
   INSERT writes into) and refused with PostgreSQL's SQLSTATE when nothing types it; a statement without
   a result is described as NoData; the startup `ParameterStatus` values are PostgreSQL's
   (`tests/pgwire_parameter_inference_e2e.rs`; asyncpg 0.31, pgx v5.7.5, psycopg2, psycopg 3 and pgjdbc
-  42.7.5 are run against the server and against PostgreSQL 14.25 by the scripts under
+  42.7.5 are run against the server and against PostgreSQL 19.0 by the scripts under
   `scripts/pgwire_drivers/`, with the PostgreSQL answers committed as a fixture).
 
 [NOTE]

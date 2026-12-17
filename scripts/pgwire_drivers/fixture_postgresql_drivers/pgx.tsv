@@ -1,3 +1,4 @@
+# oracle: PostgreSQL 19.0 (Homebrew) on 127.0.0.1:55434, recorded 2026-12-16 (first taken from 14.25, regenerated from 19.0 the same day by owner decision)
 pgx	select_param:integer	error:*errors.errorString	failed to encode args[0]: unable to encode 7 into text format for text (OID 25): cannot find encode plan
 pgx	select_cast:integer	ok	[7]
 pgx	select_one_plus_param:integer	ok	[8]

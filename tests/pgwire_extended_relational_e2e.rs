@@ -163,7 +163,7 @@ async fn legacy_select_preserves_aliases_and_applies_bound_limits_e2e() {
     assert_eq!(*row.columns()[0].type_(), tokio_postgres::types::Type::INT4);
     assert_eq!(row.get::<_, i32>(0), 1);
 
-    // PostgreSQL 14.25 resolves `+` on an open parameter as an operator and
+    // PostgreSQL 19.0 resolves `+` on an open parameter as an operator and
     // types it double precision (the oracle: `SELECT 1 LIMIT +$1` is 701);
     // LIMIT then takes the value as bigint.
     let prepared = client

@@ -1779,7 +1779,7 @@ mod tests {
         columns
     }
 
-    /// The OIDs PostgreSQL 14.25 reports for a statement with no declared
+    /// The OIDs PostgreSQL 19.0 reports for a statement with no declared
     /// types (recorded with `scripts/pgwire_drivers/pgwire_probe.py`), or
     /// the SQLSTATE of its refusal.
     fn infer(sql: &str) -> Result<Vec<i32>, String> {
@@ -1806,7 +1806,7 @@ mod tests {
 
     /// An integer literal is int4 when it fits, int8 when it fits that, and
     /// numeric otherwise; a negative literal is typed by its negated value
-    /// (PostgreSQL 14.25, `make_const` and the grammar's `doNegate`).
+    /// (PostgreSQL 19.0, `make_const` and the grammar's `doNegate`).
     #[test]
     fn an_integer_literal_is_as_wide_as_its_value() {
         check(&[
@@ -1883,7 +1883,7 @@ mod tests {
                 "{sql}"
             );
         }
-        // PostgreSQL 14.25 names the parameter alone (no types in the message).
+        // PostgreSQL 19.0 names the parameter alone (no types in the message).
         assert_eq!(
             refused("SELECT $1, $1::int4"),
             "inconsistent types deduced for parameter $1"
@@ -1978,7 +1978,7 @@ mod tests {
     }
 
     /// PostgreSQL resolves a unary `+` on an unknown operand as an operator
-    /// and picks the numeric category's preferred type (PostgreSQL 14.25:
+    /// and picks the numeric category's preferred type (PostgreSQL 19.0:
     /// `SELECT +$1` is 701); a typed operand keeps its type.
     #[test]
     fn a_unary_plus_types_an_open_operand_as_double_precision() {
@@ -2052,7 +2052,7 @@ mod tests {
     }
 
     /// `EXPLAIN` analyzes the statement it explains: its parameters are typed
-    /// as in that statement (PostgreSQL 14.25).
+    /// as in that statement (PostgreSQL 19.0).
     #[test]
     fn a_statement_inside_explain_types_its_parameters() {
         check(&[

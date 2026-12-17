@@ -1,11 +1,14 @@
 # pgwire driver-compatibility probes
 
-Real PostgreSQL drivers against the pgwire port, compared with PostgreSQL
-14.25 answering the same statements. Nothing here runs in CI: the drivers come
+Real PostgreSQL drivers against the pgwire port, compared with the latest
+stable PostgreSQL — 19.0 today — answering the same statements. The fixtures
+were first taken from PostgreSQL 14.25 and regenerated from 19.0 on
+2026-12-16 by owner decision; the two oracles differ in one answer only (the
+startup parameter set, below). Nothing here runs in CI: the drivers come
 from pip, Go modules and a Maven jar. The wire-level answers (the
 ParameterDescription OIDs, Describe kinds and ParameterStatus values) are
 ratcheted in Rust by `tests/pgwire_parameter_inference_e2e.rs`, which reads the
-same PostgreSQL 14.25 fixture (`fixture_postgresql_14_25.json`) these scripts
+same PostgreSQL 19.0 fixture (`fixture_postgresql.json`) these scripts
 recorded.
 
 ## Why
@@ -24,17 +27,19 @@ they are the controls that must keep working.
 | File | What it is |
 | --- | --- |
 | `pgwire_probe.py` | The raw frontend protocol, standard library only. Records, per statement, the ParameterDescription OIDs, whether Describe answers NoData or a RowDescription, and the SQLSTATE of a refused Parse/Bind/Execute; the ParameterStatus values sent at startup; and the message sequence of no-result statements on both protocols. `--compare` diffs two documents. |
-| `fixture_postgresql_14_25.json` | `pgwire_probe.py`'s document for PostgreSQL 14.25 (Homebrew `postgresql@14/14.25`), the oracle. |
+| `fixture_postgresql.json` | `pgwire_probe.py`'s document for the oracle, PostgreSQL 19.0 (Homebrew `postgresql@19/19.0`; its `server_version` is in the file). |
 | `matrix.tsv` | The case list every driver executes (`driver_matrix.py --write-matrix` regenerates it from `pgwire_probe.py`'s cases): name, kind, parameter types, SQL. |
 | `driver_matrix.py` | Runs the matrix with asyncpg 0.31.0, psycopg2 2.9.12 or psycopg 3.3.10; `--compare` diffs outcome files. |
 | `pgx/` | A Go module that runs the matrix with pgx v5.7.5 (`go run .`). |
 | `jdbc/PgwireJdbcProbe.java` | Runs the matrix with pgjdbc 42.7.5. |
-| `fixture_postgresql_14_25_drivers/*.tsv` | Each driver's outcomes on PostgreSQL 14.25, to compare against without a PostgreSQL install. |
+| `fixture_postgresql_drivers/*.tsv` | Each driver's outcomes on PostgreSQL 19.0 (a first `#` line names the oracle), to compare against without a PostgreSQL install. |
 
 ## Run it
 
-Two servers: PostgreSQL 14.25 (the oracle) on 55432 and a ProximaDB server
-(`[api] pg_port`) on 55433, both with user `postgres`.
+Two servers: PostgreSQL 19.0 (the oracle; `pg_oracle.sh init|start` in the
+pgwire notes creates it) on 55434 and a ProximaDB server (`[api] pg_port`) on
+55433, both with user `postgres`. Every script takes the port; nothing is
+hard-coded.
 
 ```bash
 cd scripts/pgwire_drivers
@@ -45,7 +50,7 @@ javac -d /tmp/pgwire_jdbc/classes jdbc/PgwireJdbcProbe.java
 
 # 1. The wire: ParameterDescription OIDs, Describe kinds, ParameterStatus.
 python3 -I pgwire_probe.py --port 55433 --json /tmp/prox.json
-python3 -I pgwire_probe.py --compare fixture_postgresql_14_25.json /tmp/prox.json
+python3 -I pgwire_probe.py --compare fixture_postgresql.json /tmp/prox.json
 
 # 2. The drivers, each against both servers.
 for d in asyncpg psycopg2 psycopg3; do
@@ -57,11 +62,12 @@ done
 java -cp /tmp/pgwire_jdbc/postgresql-42.7.5.jar:/tmp/pgwire_jdbc/classes PgwireJdbcProbe \
     jdbc:postgresql://127.0.0.1:55433/postgres?user=postgres matrix.tsv 424242 > /tmp/prox_jdbc.tsv
 
-# 3. Compare with PostgreSQL 14.25 (run the same commands against port 55432 to
-#    refresh the fixtures, or use the committed ones).
-python3 driver_matrix.py --compare fixture_postgresql_14_25_drivers/asyncpg.tsv /tmp/prox_asyncpg.tsv
-python3 driver_matrix.py --compare fixture_postgresql_14_25_drivers/pgx.tsv /tmp/prox_pgx.tsv
-python3 driver_matrix.py --compare fixture_postgresql_14_25_drivers/jdbc.tsv /tmp/prox_jdbc.tsv
+# 3. Compare with PostgreSQL 19.0 (run the same commands against port 55434 to
+#    refresh the fixtures, or use the committed ones; a refreshed driver
+#    fixture gets a first `# oracle: …` line).
+python3 driver_matrix.py --compare fixture_postgresql_drivers/asyncpg.tsv /tmp/prox_asyncpg.tsv
+python3 driver_matrix.py --compare fixture_postgresql_drivers/pgx.tsv /tmp/prox_pgx.tsv
+python3 driver_matrix.py --compare fixture_postgresql_drivers/jdbc.tsv /tmp/prox_jdbc.tsv
 ```
 
 `pgwire_probe.py` needs no driver: `python3 -I pgwire_probe.py` works with the
@@ -69,6 +75,7 @@ system Python.
 
 ## What is compared
 
+* The startup ParameterStatus set: PostgreSQL 19.0 sends fifteen parameters; the server sends fourteen. The one it does not send is `is_superuser` (no role attribute to read). `search_path` is `public` where PostgreSQL says `"$user", public`: the server has one namespace and no per-user schema, and `SHOW search_path` answers the same. `scram_iterations` is 4096, the count the server hashes SCRAM verifiers with (PostgreSQL's default too).
 * `pgwire_probe.py --compare`: the ParameterDescription OIDs of every statement
   (211 inference cases: casts, operators, `IN`/`BETWEEN`/`CASE`, clauses,
   an integer literal by its width, a unary plus, column comparisons,
@@ -77,9 +84,9 @@ system Python.
   no-result and result statement on both protocols, the SQLSTATE of every
   refusal (PostgreSQL refuses `1 + $1::text` at Parse with 42883; a server
   whose analyzer does not model operator existence refuses it at Execute with
-  the same code — the same answer), and the eight ParameterStatus parameters
-  PostgreSQL sends that the server did not. Result cells are recorded but not
-  compared: how a float or a timestamp is rendered is a separate concern.
+  the same code — the same answer), and every startup ParameterStatus
+  PostgreSQL sends that the server does not (one: `is_superuser`). Result
+  cells are recorded but not compared: how a float or a timestamp is rendered is a separate concern.
 * `driver_matrix.py --compare`: per driver and case, `ok`, `error:<SQLSTATE>` for
   a server refusal, or `error:<exception class>` for a refusal the driver
   raised on its own. A driver-side refusal is the expected outcome wherever
@@ -93,7 +100,7 @@ system Python.
   server that writes the value as `0--5` opens a comment, drops the id
   predicate, and answers `DELETE 1`.
 
-## Known differences from PostgreSQL 14.25 on this server
+## Known differences from PostgreSQL 19.0 on this server
 
 Measured with `pgwire_probe.py --compare` and `driver_matrix.py --compare`
 (the parameter OIDs match in every case; what remains is elsewhere in the server):

@@ -276,7 +276,8 @@ def compare(paths: list[pathlib.Path]) -> int:
     def load(path: pathlib.Path) -> dict[tuple[str, str], str]:
         results = {}
         for line in path.read_text().splitlines():
-            if not line.strip():
+            # A committed fixture starts with a `#` line naming its oracle.
+            if not line.strip() or line.startswith("#"):
                 continue
             driver, name, result, detail = line.split("\t", 3)
             if name.startswith(("insert:", "update:", "delete:")):
