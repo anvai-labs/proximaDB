@@ -163,7 +163,7 @@ async fn bytes_at_rest_pending_at_graceful_shutdown_are_applied_before_the_serve
         insert("first", 40),
     )
     .await;
-    db.force_flush_collection(DOCS).await?;
+    db.force_flush_tenant_collection(TENANT, DOCS).await?;
     // Taking the snapshot folds the first flush's delta into the catalog.
     let after_first_flush = pax_bytes(tmp.path());
     let usage = db.tenant_storage_snapshot().await?;
@@ -178,7 +178,7 @@ async fn bytes_at_rest_pending_at_graceful_shutdown_are_applied_before_the_serve
         insert("second", 90),
     )
     .await;
-    db.force_flush_collection(DOCS).await?;
+    db.force_flush_tenant_collection(TENANT, DOCS).await?;
     let on_disk = pax_bytes(tmp.path());
     assert!(
         on_disk > after_first_flush,

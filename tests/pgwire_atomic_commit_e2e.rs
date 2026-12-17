@@ -23,6 +23,11 @@ mod pg_server;
 use pg_server::TestPgServer;
 
 const GATE: &str = "PROXIMADB_OLTP_ATOMIC_COMMIT";
+/// The tenant every session of this file acts as: `TestPgServer` connects
+/// with startup `dbname=proximadb`, and pgwire takes the startup database as
+/// the session tenant. A table's backing collection is that tenant's, so a
+/// flush addresses it by (tenant, name).
+const SESSION_TENANT: &str = "proximadb";
 const FAULT: &str = "PROXIMADB_TEST_TXN_COMMIT_FAULT";
 
 struct Server(TestPgServer);
@@ -54,7 +59,7 @@ impl Server {
     async fn flush(&self, table: &str) {
         self.0
             .db()
-            .force_flush_collection(table)
+            .force_flush_tenant_collection(SESSION_TENANT, table)
             .await
             .expect("force flush");
     }

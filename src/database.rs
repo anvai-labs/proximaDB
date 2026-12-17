@@ -1805,8 +1805,13 @@ impl ProximaDB {
     }
 
     /// Force-flush a collection's WAL/memtable to persisted engine storage
-    /// (test/ops helper). Resolves the user-facing name to the canonical id
-    /// first, then drains the WAL so subsequent reads must come from storage.
+    /// (test/ops helper), then drains the WAL so subsequent reads must come
+    /// from storage.
+    ///
+    /// `collection` is a catalog object id (any tenant's collection) or a name
+    /// in the default tenant: this helper carries no tenant, and a name never
+    /// resolves system-wide (TD-COLLNAME-1). Address a named tenant's
+    /// collection by name with [`Self::force_flush_tenant_collection`].
     pub async fn force_flush_collection(&self, collection: &str) -> anyhow::Result<()> {
         if let Some(ref multi_server) = self.multi_server {
             let vops = &multi_server.shared_services.vector_operations_service;
@@ -1818,6 +1823,34 @@ impl ProximaDB {
         } else {
             anyhow::bail!("Multi-server not initialized")
         }
+    }
+
+    /// Force-flush `tenant_id`'s collection `collection` (a name or id the
+    /// tenant may resolve), as [`Self::force_flush_collection`] does. The name
+    /// resolves in that tenant only; another tenant's collection of the same
+    /// name, or its id, is "not found".
+    pub async fn force_flush_tenant_collection(
+        &self,
+        tenant_id: &str,
+        collection: &str,
+    ) -> anyhow::Result<()> {
+        let Some(ref multi_server) = self.multi_server else {
+            anyhow::bail!("Multi-server not initialized")
+        };
+        let resolved = multi_server
+            .shared_services
+            .collection_service
+            .collection_for_tenant(collection, Some(tenant_id))
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("Collection '{collection}' not found for tenant '{tenant_id}'")
+            })?;
+        multi_server
+            .shared_services
+            .vector_operations_service
+            .force_flush_collection(&resolved.id)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to force-flush collection: {}", e))
     }
 
     /// Flush the WAL for a specific graph to ensure durability
