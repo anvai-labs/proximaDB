@@ -24,14 +24,18 @@ multiply. `proximadb-memory-pool` pools objects and is not a budget.
 . Implement 06h F5 over the existing budgets: reserve, shrink, release;
   non-blocking with `Unavailable` refusal. Ratios and borrowing follow
   pgdatalake 21a policy.
-. Release Reader batch charges on guard drop. Use Arrow `Buffer::claim`
-  only for accounting after a successful reservation, with one claimant;
-  DataFusion's `ArrowMemoryPool` re-claims and replaces the charge.
+. Keep the Reader's owner-held reservation (pgdatalake 02d): a retained
+  buffer or slice keeps its charge until dropped. ProximaDB does not
+  `Buffer::claim` Reader buffers. Where a ProximaDB budget must account
+  them, the adapter transfers the charge and the Reader releases its own.
+  DataFusion's `arrow_buffer_pool` feature stays off unless this TD
+  enables it with that transfer.
 . Implement 06h F6: no runtime nesting; Anvai decode runs on ProximaDB's
   runtime through Spawn.
 
 == Acceptance
 
 A refused reservation leaves zero tracked bytes. An evictable consumer
-asked to release frees its bytes before the requester is refused. A DataFusion
-re-claim leaves one charge.
+asked to release frees its bytes before the requester is refused. A slice
+retained after the stream closes keeps its charge until dropped, and a
+charge transferred to a ProximaDB budget is counted once.
