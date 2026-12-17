@@ -1468,6 +1468,14 @@ pub(super) async fn try_run_select_typed(
         return Some(Err(error));
     }
 
+    // A FILTER clause on a function that is not an aggregate is an error in
+    // PostgreSQL (42809). Refuse it here, before any route: a lowering that
+    // drops the clause, or an engine planner that never reads it, would
+    // answer as if it were absent.
+    if let Some(error) = filter_on_non_aggregate_error(sql) {
+        return Some(Err(error));
+    }
+
     // TD-XMODAL-4: pgvector operators are a logical vector source in this
     // pipeline, not a protocol-level string-dispatch escape hatch. Parse them
     // before relational catalog lowering: a native vector collection need not
@@ -6457,6 +6465,97 @@ fn expr_is_string_heavy(expr: &SqlExpr) -> bool {
     }
 }
 
+/// Aggregate function names a FILTER clause may follow: PostgreSQL's general
+/// and statistical aggregates, the engines' extras, and every aggregate in the
+/// shared function registry. A name outside the set is refused with a FILTER;
+/// an aggregate missing here is refused loudly, never answered unfiltered.
+fn is_aggregate_function_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "array_agg"
+            | "string_agg"
+            | "bool_and"
+            | "bool_or"
+            | "every"
+            | "bit_and"
+            | "bit_or"
+            | "bit_xor"
+            | "json_agg"
+            | "jsonb_agg"
+            | "json_object_agg"
+            | "jsonb_object_agg"
+            | "range_agg"
+            | "range_intersect_agg"
+            | "xmlagg"
+            | "any_value"
+            | "stddev"
+            | "stddev_pop"
+            | "stddev_samp"
+            | "variance"
+            | "var_pop"
+            | "var_samp"
+            | "corr"
+            | "covar_pop"
+            | "covar_samp"
+            | "regr_avgx"
+            | "regr_avgy"
+            | "regr_count"
+            | "regr_intercept"
+            | "regr_r2"
+            | "regr_slope"
+            | "regr_sxx"
+            | "regr_sxy"
+            | "regr_syy"
+            | "mode"
+            | "percentile_cont"
+            | "percentile_disc"
+            | "median"
+            | "approx_distinct"
+            | "approx_median"
+            | "approx_percentile_cont"
+    ) || builtins().lookup_aggregate(&lower).is_some()
+}
+
+/// PostgreSQL's 42809 for `f(x) FILTER (WHERE p)` where `f` is not an
+/// aggregate, or `None`. Only statements that mention FILTER are parsed.
+fn filter_on_non_aggregate_error(sql: &str) -> Option<String> {
+    if !sql.to_ascii_lowercase().contains("filter") {
+        return None;
+    }
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        .or_else(|_| Parser::parse_sql(&GenericDialect {}, sql))
+        .ok()?;
+    let mut refused = None;
+    let _ = sqlparser::ast::visit_expressions(&statements, |expr| {
+        if let SqlExpr::Function(function) = expr
+            && function.filter.is_some()
+        {
+            let name = match function.name.0.last() {
+                Some(sqlparser::ast::ObjectNamePart::Identifier(id)) => id.value.clone(),
+                _ => function.name.to_string(),
+            };
+            if !is_aggregate_function_name(&name) {
+                refused = Some(coded_error(
+                    "42809",
+                    format!(
+                        "FILTER specified, but {} is not an aggregate function",
+                        name.to_ascii_lowercase()
+                    ),
+                ));
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    refused
+}
+
 /// Is this projection item a `COUNT`/`MIN`/`MAX` aggregate (footer-elidable, unlike
 /// `SUM`/`AVG` which need column data)?
 fn select_item_is_elidable_aggregate(item: &SelectItem) -> bool {
@@ -6974,6 +7073,67 @@ fn table_with_joins_has_derived(twj: &TableWithJoins) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_on_a_non_aggregate_function_is_refused_with_42809() {
+        for (sql, name) in [
+            ("SELECT abs(grp) FILTER (WHERE grp > 15) FROM t", "abs"),
+            (
+                "SELECT grp, count(*) FROM t GROUP BY grp HAVING ABS(grp) FILTER (WHERE false) > 0",
+                "abs",
+            ),
+            (
+                "SELECT count(*) FROM t WHERE abs(grp) FILTER (WHERE false) > 15",
+                "abs",
+            ),
+            (
+                "SELECT * FROM (SELECT upper(n) FILTER (WHERE true) AS u FROM t) s",
+                "upper",
+            ),
+        ] {
+            assert_eq!(
+                filter_on_non_aggregate_error(sql),
+                Some(format!(
+                    "42809: FILTER specified, but {name} is not an aggregate function"
+                )),
+                "`{sql}`"
+            );
+        }
+        // Aggregates (built-in, PostgreSQL-only, registry) take a FILTER; a
+        // statement without FILTER is not parsed at all.
+        for sql in [
+            "SELECT count(*) FILTER (WHERE flag), SUM(big) FILTER (WHERE flag) FROM t",
+            "SELECT bool_or(flag) FILTER (WHERE grp = 30) FROM t",
+            "SELECT product(big) FILTER (WHERE flag) FROM t",
+            "SELECT abs(grp) FROM t",
+            "SELECT filter_col FROM t",
+        ] {
+            assert_eq!(filter_on_non_aggregate_error(sql), None, "`{sql}`");
+        }
+    }
+
+    #[test]
+    fn a_filtered_count_is_not_footer_elidable() {
+        let item = |sql: &str| {
+            let statements = Parser::parse_sql(&GenericDialect {}, sql).expect("parse");
+            let [Statement::Query(query)] = statements.as_slice() else {
+                panic!("one query");
+            };
+            let SetExpr::Select(select) = query.body.as_ref() else {
+                panic!("select");
+            };
+            select.projection[0].clone()
+        };
+        assert!(select_item_is_elidable_aggregate(&item(
+            "SELECT count(*) FROM t"
+        )));
+        assert!(!select_item_is_elidable_aggregate(&item(
+            "SELECT count(*) FILTER (WHERE flag) FROM t"
+        )));
+        assert!(!select_item_is_elidable_aggregate(&item(
+            "SELECT max(v) FILTER (WHERE flag) FROM t"
+        )));
+    }
 
     #[test]
     fn statement_local_casts_only_refine_text_at_their_own_positions() {

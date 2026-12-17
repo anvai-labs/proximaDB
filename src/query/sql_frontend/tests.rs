@@ -1117,4 +1117,37 @@ mod tests {
             _ => panic!("Unexpected query type"),
         }
     }
+
+    /// `Expr::AggCall` has no place for a FILTER clause: the parser refuses
+    /// it rather than aggregate over every row.
+    #[test]
+    fn test_parse_refuses_aggregate_filter_clause() {
+        let parser = SqlFrontendParser::new();
+        let err = parser
+            .parse("SELECT count(*) FILTER (WHERE price > 100) FROM products")
+            .expect_err("a FILTER clause must be refused");
+        assert!(err.to_string().contains("FILTER"), "got {err}");
+        // Negative control: the same aggregate without FILTER parses.
+        assert!(parser.parse("SELECT count(*) FROM products").is_ok());
+    }
+
+    /// The lowering refuses a FILTER clause too, instead of lowering the bare
+    /// call.
+    #[tokio::test]
+    async fn test_lowering_refuses_aggregate_filter_clause() {
+        let collection_service = setup_test_collection_service().await;
+        let lowering = QueryLowering::new(collection_service);
+        let err = lowering
+            .lower_sql("SELECT count(*) FILTER (WHERE price > 100) FROM products")
+            .await
+            .expect_err("a FILTER clause must be refused");
+        assert!(err.to_string().contains("FILTER"), "got {err}");
+        // Negative control: the same aggregate without FILTER lowers.
+        assert!(
+            lowering
+                .lower_sql("SELECT count(*) FROM products")
+                .await
+                .is_ok()
+        );
+    }
 }

@@ -384,9 +384,10 @@ fn rows_match(got: &[Vec<String>], want: &[&[&str]]) -> bool {
 /// flag)` answered the unfiltered count on every engine that consumes its
 /// lowering. The expected values are PostgreSQL 19.0's answers over the same
 /// seven rows (row 7 has a NULL flag, which a FILTER excludes like FALSE). The
-/// probe set runs on the native table (Volcano), then again after MATERIALIZE
-/// (Parquet-backed: DataFusion, and native-over-parquet for the unfiltered
-/// scalar shapes).
+/// probe set runs on the native table, then again after MATERIALIZE, where the
+/// Parquet-backed table is served by DataFusion. The test checks answers, not
+/// which engine served them. A FILTER on a function that is not an aggregate
+/// must be refused with PostgreSQL's 42809 on both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn aggregate_filter_clause_matches_postgresql_on_every_route() {
     let server = PgServer::start().await.expect("server start");
@@ -490,6 +491,22 @@ async fn aggregate_filter_clause_matches_postgresql_on_every_route() {
     // refused with 0A000 — never answered as if the clause were absent.
     // `bool_or` is not lowered natively (unfiltered it answers `true`), and
     // `IS NOT TRUE` is not lowered by the relational frontend (unfiltered: 7).
+    // PostgreSQL 19.0 refuses each with 42809 "FILTER specified, but abs is
+    // not an aggregate function"; before the refusal they answered with the
+    // clause dropped (every group, a count of 5, `abs(grp)` per group).
+    let refused_42809 = [
+        format!(
+            "SELECT grp, count(*) FROM {t} GROUP BY grp \
+             HAVING abs(grp) FILTER (WHERE false) > 0"
+        ),
+        format!("SELECT count(*) FROM {t} WHERE abs(grp) FILTER (WHERE false) > 15"),
+        format!(
+            "SELECT grp, abs(grp) FILTER (WHERE grp > 15), count(*) FROM {t} \
+             GROUP BY grp ORDER BY grp"
+        ),
+        format!("SELECT id FROM {t} WHERE abs(grp) FILTER (WHERE false) > 15"),
+        format!("SELECT ABS(grp) FILTER (WHERE true) FROM {t}"),
+    ];
     let applied_or_refused: Vec<(String, Vec<&[&str]>)> = vec![
         (
             format!("SELECT bool_or(NOT flag) FILTER (WHERE grp = 30) FROM {t}"),
@@ -518,6 +535,29 @@ async fn aggregate_filter_clause_matches_postgresql_on_every_route() {
                     "{label}: `{sql}` returned {got:?}, PostgreSQL 19 returns {want:?}"
                 )),
                 Err(e) => mismatches.push(format!("{label}: `{sql}` failed: {e}")),
+            }
+        }
+        for sql in &refused_42809 {
+            match client.simple_query(sql).await {
+                Err(e)
+                    if e.as_db_error().is_some_and(|d| {
+                        d.code().code() == "42809"
+                            && d.message()
+                                == "FILTER specified, but abs is not an aggregate function"
+                    }) => {}
+                Err(e) => mismatches.push(format!(
+                    "{label}: `{sql}` failed with {}, PostgreSQL 19 refuses with 42809",
+                    explain_err(&e)
+                )),
+                Ok(messages) => {
+                    let n = messages
+                        .iter()
+                        .filter(|m| matches!(m, SimpleQueryMessage::Row(_)))
+                        .count();
+                    mismatches.push(format!(
+                        "{label}: `{sql}` answered {n} rows, PostgreSQL 19 refuses with 42809"
+                    ));
+                }
             }
         }
         for (sql, want) in &applied_or_refused {

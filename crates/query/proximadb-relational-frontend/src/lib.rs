@@ -2439,6 +2439,15 @@ fn lower_scalar_function(
     }
 
     let raw_name = f.name.to_string();
+    // `abs(x) FILTER (WHERE p)`: PostgreSQL refuses a FILTER clause on a
+    // function that is not an aggregate (42809). Lowering the call without it
+    // would answer as if the clause were absent.
+    if f.filter.is_some() {
+        return Err(FrontendError::Unsupported(format!(
+            "FILTER specified, but {} is not an aggregate function",
+            raw_name.to_ascii_lowercase()
+        )));
+    }
     if matches!(
         raw_name.to_uppercase().as_str(),
         "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
@@ -4383,6 +4392,28 @@ mod tests {
         );
         // Negative control: the same aggregate without FILTER lowers.
         lower("SELECT product(age) FROM users");
+    }
+
+    /// A FILTER clause on a scalar function is refused in every position the
+    /// frontend lowers a scalar call from — never lowered as the bare call.
+    #[test]
+    fn filter_clause_on_a_scalar_function_is_declined() {
+        for sql in [
+            "SELECT abs(age) FILTER (WHERE age > 30) FROM users",
+            "SELECT count(*) FROM users WHERE abs(age) FILTER (WHERE false) > 15",
+            "SELECT name, count(*) FROM users GROUP BY name \
+             HAVING length(name) FILTER (WHERE false) > 0",
+        ] {
+            let err = lower_sql(sql, &catalog()).unwrap_err();
+            assert!(
+                matches!(&err, FrontendError::Unsupported(m)
+                    if m.contains("FILTER specified") && m.contains("not an aggregate function")),
+                "`{sql}`: got {err:?}"
+            );
+        }
+        // Negative control: the same calls without FILTER lower.
+        lower("SELECT abs(age) FROM users");
+        lower("SELECT count(*) FROM users WHERE abs(age) > 15");
     }
 
     /// Negative control: without FILTER the aggregate sees every row — `count(*)`
