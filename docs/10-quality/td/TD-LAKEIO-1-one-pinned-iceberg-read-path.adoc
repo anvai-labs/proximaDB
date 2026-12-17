@@ -6,7 +6,7 @@
 | Field | Value
 | Status | Open. Filed 2026-12-17.
 | Priority | P1
-| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D7; owning contracts pgdatalake 06e and 06h at https://github.com/anvai-labs/pgdatalake/blob/9936bd0618c4e448dc86aa4b89edf13f45b44e9c/specs/lakehouse/modules/06h-lake-io-frame.md[`9936bd0618c`]
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D7; owning contracts pgdatalake 06e and 06h at https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[`bd61f878f1c`]
 | Depends on | 06h Group 5 (Reader crate)
 | Stop condition | Stop if the 02d oracle or row-policy parity cannot be met on either path; record the split instead.
 |===
@@ -25,6 +25,15 @@ ABAC enforcement can diverge.
   partition transforms, statistics, credentials, caches, and ABAC row-policy
   and mask enforcement (ADR-097 S9). The Anvai README states governed access
   with a row policy or mask needs a separately qualified route.
+. Record how the default server takes the Reader: until a route change
+  passes this TD, it takes no Reader dependency. The adapter
+  `proximadb-anvai-reader` is a separate Cargo workspace under
+  `integrations/anvai-reader`; only the qualification host
+  `integrations/anvai-reader/qualification/native-sql` combines it with
+  the server built with the opt-in `native-sql-tiles` feature, which by
+  itself adds no Reader. A route change records, under its own review,
+  how the server workspace takes the released Reader crate (06h Groups 5
+  and 8).
 . Record the split. `proximadb-iceberg-engine` stays the single Iceberg
   writer and commit authority (ADR-097 D3). Pinned reads of published
   tables move to Anvai only where parity holds, or this TD records why a
