@@ -6,7 +6,7 @@
 | Field | Value
 | Status | Open. Filed 2026-12-17.
 | Priority | P2
-| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D4, D7; owning contract pgdatalake 06h at https://github.com/anvai-labs/pgdatalake/blob/9f6c2c2fe5badd68bf9e61ea090feabd69e06a54/specs/lakehouse/modules/06h-lake-io-frame.md[`9f6c2c2fe5b`]
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D4, D7; owning contract pgdatalake 06h at https://github.com/anvai-labs/pgdatalake/blob/eba260fc5d2aac9c52de261ef40ffdea9dded7f5/specs/lakehouse/modules/06h-lake-io-frame.md[`eba260fc5d2`]
 | Depends on | 06h F2 (ScanUnit) and Group 4 (Meter and ObjectIo ports)
 | Stop condition | Stop if ledger reconciliation fails or parallel tiles change the result multiset.
 |===

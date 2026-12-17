@@ -6,7 +6,7 @@
 | Field | Value
 | Status | Open. Filed 2026-12-17.
 | Priority | P1
-| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D3, D6; owning contract pgdatalake 06h at https://github.com/anvai-labs/pgdatalake/blob/9f6c2c2fe5badd68bf9e61ea090feabd69e06a54/specs/lakehouse/modules/06h-lake-io-frame.md[`9f6c2c2fe5b`]
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D3, D6; owning contract pgdatalake 06h at https://github.com/anvai-labs/pgdatalake/blob/eba260fc5d2aac9c52de261ef40ffdea9dded7f5/specs/lakehouse/modules/06h-lake-io-frame.md[`eba260fc5d2`]
 | Depends on | ADR-102 acceptance (D6)
 | Stop condition | Stop if PGWire conformance (TPC-H 22, TPC-DS 16) changes on the streaming path, or point-lookup latency on the row-native Volcano path regresses beyond noise.
 |===
