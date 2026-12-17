@@ -8,16 +8,22 @@ registry row (name, semantic, default, owner) — the naming rules live at the
 top of the registry. Legacy rows may carry TODO semantics; NEW names may not
 be added to code without a row at all.
 
-The scan covers `*.rs` under src/crates/apps AND the deploy/docker entrypoint
-shell + Dockerfiles — env vars consumed only by the container plumbing (never
-read in Rust) would otherwise be invisible to the guard (the
+The scan covers `*.rs` under src/crates/apps/integrations AND the deploy/docker
+entrypoint shell + Dockerfiles — env vars consumed only by the container plumbing
+(never read in Rust) would otherwise be invisible to the guard (the
 `PROXIMADB_TIER_CONFIG_URL` family lived unregistered for exactly that
-reason). Deliberately NOT scanned: scripts/ and helm/k8s YAML (deployment
-plumbing without engine semantics — ~46 more names, registered as needed).
+reason). `integrations/` holds the optional Anvai reader adapter and its
+qualification host, each its own Cargo workspace outside the server workspace;
+their gates (`PROXIMADB_ANVAI_*`) were equally invisible until the root was
+added. Build outputs (`target/`) are pruned: they carry generated `.rs` files
+and no gate reads. Deliberately NOT scanned: scripts/ and helm/k8s YAML
+(deployment plumbing without engine semantics — ~46 more names, registered as
+needed).
 
 Exit 0 = clean; exit 1 = unregistered vars (listed).
 """
 
+import os
 import pathlib
 import re
 import sys
@@ -25,6 +31,11 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REGISTRY = ROOT / "docs/12-design/ENV_GATE_REGISTRY.adoc"
 VAR_RE = re.compile(r"PROXIMADB_[A-Z0-9_]+")
+
+# Rust source roots. A workspace `target/` holds generated `.rs` outputs (build
+# scripts, proc macros) that no gate reads; pruning it keeps the walk bounded.
+RUST_ROOTS = ("src", "crates", "apps", "integrations")
+PRUNED_DIRS = frozenset({"target", ".git"})
 
 # Non-Rust surfaces the guard also scans: container plumbing that sets/reads
 # PROXIMADB_* vars before the engine binary runs.
@@ -47,11 +58,17 @@ def scan_paths(paths):
     return seen
 
 
-def rust_vars():
+def rust_paths():
     paths = []
-    for base in ("src", "crates", "apps"):
-        paths.extend((ROOT / base).rglob("*.rs"))
-    return scan_paths(paths)
+    for base in RUST_ROOTS:
+        for directory, subdirs, files in os.walk(ROOT / base):
+            subdirs[:] = [name for name in subdirs if name not in PRUNED_DIRS]
+            paths.extend(pathlib.Path(directory) / name for name in files if name.endswith(".rs"))
+    return paths
+
+
+def rust_vars():
+    return scan_paths(rust_paths())
 
 
 def deploy_vars():
