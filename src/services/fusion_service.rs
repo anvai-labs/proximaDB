@@ -535,9 +535,35 @@ impl FusionService {
             .filter(|t| !t.is_empty())
             .map(crate::storage::tenant::context::TenantContext::for_tenant_id);
 
+        // TD-COLLNAME-1: resolve the vector collection ONCE in the request tenant; the ABAC
+        // target, the vector leg and the document leg all act on the resolved id. Below this
+        // service a NAME resolves through the internal lookup (the default tenant's collection
+        // of that name), so a named tenant's raw name must never reach it. A named tenant that
+        // may not resolve the name gets "not found"; for the default tenant an unresolved name
+        // stays as given (the internal lookup resolves in the same tenant).
+        let named_tenant = params
+            .tenant
+            .as_deref()
+            .filter(|t| !t.is_empty() && *t != proximadb_tenant::DEFAULT_TENANT);
+        let collection = match self
+            .vector
+            .collection_id_in_tenant(&params.vector_collection, Some(&tenant_str))
+            .await?
+        {
+            Some(id) => id,
+            None if named_tenant.is_some() => {
+                return Err(
+                    crate::services::operations::vectors::CollectionNotFound::new(
+                        params.vector_collection.as_str(),
+                    )
+                    .into(),
+                );
+            }
+            None => params.vector_collection.clone(),
+        };
+
         // 1. Vector ANN seed with T1.2 retry logic (max 2 retries, exponential backoff).
         let vector = self.vector.clone();
-        let collection = params.vector_collection.clone();
         let query_vector = params.query_vector.clone();
 
         #[cfg(feature = "abac-policy")]
@@ -588,7 +614,7 @@ impl FusionService {
         .with_context(|| {
             format!(
                 "vector search failed for fusion (collection='{}', graph_id='{}')",
-                collection, params.graph_id
+                params.vector_collection, params.graph_id
             )
         })?;
 
@@ -708,17 +734,26 @@ impl FusionService {
         if let Some(spec) = params.document.as_ref()
             && !spec.text_query.is_empty()
         {
-            let collection = spec
-                .collection
-                .as_deref()
-                .unwrap_or(&params.vector_collection);
-            let doc_source = self.document.expand(
-                collection,
-                &spec.text_query,
-                spec.k.unwrap_or(limit),
-                spec.weight,
-            );
-            sources.push(normalize_source_keys(doc_source, params.oid_key));
+            // The full-text index map is keyed by collection id (TD-COLLNAME-1): a document
+            // collection named in the spec is resolved in the request tenant; one the tenant
+            // may not resolve contributes nothing (fail-closed, like a missing index).
+            let document_key = match spec.collection.as_deref() {
+                None => Some(collection.clone()),
+                Some(named) => {
+                    self.vector
+                        .collection_id_in_tenant(named, Some(&tenant_str))
+                        .await?
+                }
+            };
+            if let Some(document_key) = document_key {
+                let doc_source = self.document.expand(
+                    &document_key,
+                    &spec.text_query,
+                    spec.k.unwrap_or(limit),
+                    spec.weight,
+                );
+                sources.push(normalize_source_keys(doc_source, params.oid_key));
+            }
         }
 
         // 3c. Optional cost routing (TD-141): budget each modality by weight and drop negligible ones.

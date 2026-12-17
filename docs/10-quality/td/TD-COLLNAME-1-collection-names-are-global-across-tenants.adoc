@@ -410,8 +410,8 @@ By reading, and by a throwaway e2e (not committed) against a running server.
 | Unchanged. `scan_table_records` (`dml/mod.rs:2106`) resolves with no tenant, which is the default tenant's key; it has test callers only.
 
 | REST v2 collections, records, schema, documents, entities, discovery, pin and affinity; canonical rank, entities, hybrid search; gRPC v2 record, entity and schema operations (`crates/platform/proximadb-runtime/src/handlers.rs`); Arrow Flight actions (`src/network/arrow_ipc/service.rs`)
-| Scoped
-| Unchanged. One finding: `GET /collections/{id}/changes` (`src/network/rest/v2/records.rs:2611`) resolved a catalog table name only, so a caller's own collection addressed by id was "not found"; it now resolves the identifier in the request tenant first and feeds by the resolved name. The `schema_id` a schema GET reports is a label derived from the request identifier (`schema_x` by name, `schema_1` by id for one collection); persistence is tenant-scoped, so this is cosmetic.
+| Scoped at the check. Four of them then handed the raw name on (the PR #2728 review, 2026-12-17, below): Flight `get_vectors`, the canonical v1 entity operations, the hybrid BM25 index and search, graph fusion
+| See "Review of PR #2728 (2026-12-17)" for those four; the rest unchanged. One finding: `GET /collections/{id}/changes` (`src/network/rest/v2/records.rs:2611`) resolved a catalog table name only, so a caller's own collection addressed by id was "not found"; it now resolves the identifier in the request tenant first and feeds by the resolved name. The `schema_id` a schema GET reports is a label derived from the request identifier (`schema_x` by name, `schema_1` by id for one collection); persistence is tenant-scoped, so this is cosmetic.
 
 | MCP `EngineBackend` (`src/network/mcp/backend.rs`)
 | One configured tenant (the default when none); read-only tools
@@ -423,7 +423,7 @@ By reading, and by a throwaway e2e (not committed) against a running server.
 
 | The embedded record operations by name (`lib.rs`): `get_vector`, `search` / `search_with_mode`, `search_streaming*`, `delete_vector`, `delete_vectors`, `upsert`, `insert_arrow_batches`, the vector seed of `fusion_search`
 | The vector-operations funnel with the raw name (internal lookup)
-| Found by the takeover review (2026-12-16), after the internal lookup was narrowed: with a tenant configured these handed the caller's name to `CollectionResolver::get_or_load_collection`, which now answers the DEFAULT tenant's collection of that name — `get_vector` read the default tenant's `x` (`Ok(None)` for the caller's own record) and a name only the configured tenant held was "not found" (`crates/binding/proximadb-embedded/tests/embedded_tenant_context.rs::configured_tenant_is_stamped_on_records` went red; that file runs in no CI lane). `vector_ops_identifier` resolves the name within the configured tenant and passes the collection id on; with no tenant configured the name passes through unchanged (the default tenant either way). The first cut of that fix missed the default (`None` / `"exact"`) branch of `search_with_mode`, which built the request with the raw name and ran the query adapter as internal execution — the third takeover review (2026-12-16) found the fix's own test red at its search step (the default tenant's 3-dimensional `x` answered acme's 4-dimensional query); the branch now resolves the same way. `insert` already took the tenant-scoped insert. The `fusion_search` document leg keeps the name as the caller gave it. Not changed: `load_delta` replays a delta's own `collection_id`; embedded SQL (`DmlService` with no tenant) reads the default tenant's tables, as before this PR.
+| Found by the takeover review (2026-12-16), after the internal lookup was narrowed: with a tenant configured these handed the caller's name to `CollectionResolver::get_or_load_collection`, which now answers the DEFAULT tenant's collection of that name — `get_vector` read the default tenant's `x` (`Ok(None)` for the caller's own record) and a name only the configured tenant held was "not found" (`crates/binding/proximadb-embedded/tests/embedded_tenant_context.rs::configured_tenant_is_stamped_on_records` went red; that file runs in the storage lane's "Verify embedded tenant isolation" step). `vector_ops_identifier` resolves the name within the configured tenant and passes the collection id on; with no tenant configured the name passes through unchanged (the default tenant either way). The first cut of that fix missed the default (`None` / `"exact"`) branch of `search_with_mode`, which built the request with the raw name and ran the query adapter as internal execution — the third takeover review (2026-12-16) found the fix's own test red at its search step (the default tenant's 3-dimensional `x` answered acme's 4-dimensional query); the branch now resolves the same way. `insert` already took the tenant-scoped insert. The `fusion_search` document leg keeps the name as the caller gave it. Not changed: `load_delta` replays a delta's own `collection_id`; embedded SQL (`DmlService` with no tenant) reads the default tenant's tables, as before this PR.
 
 | The embedded flush's `update_stats(name)` (`lib.rs:2543`)
 | System, by name
@@ -439,7 +439,7 @@ By reading, and by a throwaway e2e (not committed) against a running server.
 
 | Caches keyed by a collection name
 | see rows
-| Keyed by id (fine): the vector-ops collection and engine caches, the event-log collection cache, the query cache, the route cost model's table shapes (by location). Keyed by `(tenant, name)` (fine): the corpus-version registry, the plan cache, the external-collection registry. Fixed here: the SQL lowering `schema_cache`, `native_index_config`'s cache. Name-keyed with no production caller: `SecureCollectionService::collection_configs` (`src/services/collection/security.rs:41`). The syscat hot cache is keyed by tenant and name but serves single-tenant servers only (PR-3).
+| Keyed by id (fine): the vector-ops collection and engine caches, the event-log collection cache, the query cache, the route cost model's table shapes (by location). Keyed by `(tenant, name)` (fine): the corpus-version registry, the plan cache, the external-collection registry. Fixed here: the SQL lowering `schema_cache`, `native_index_config`'s cache, and (PR #2728 review) the hybrid BM25 index map and the v1 entity store's keys, now keyed by collection id. Name-keyed with no production caller: `SecureCollectionService::collection_configs` (`src/services/collection/security.rs:41`). The syscat hot cache is keyed by tenant and name but serves single-tenant servers only (PR-3).
 |===
 
 *The e2e run.* One in-process server; `acme`, `globex` and the default tenant each created
@@ -594,6 +594,83 @@ is the shared `tests/common/pg_server.rs` harness. The first full gate run put t
 ratchet 209 lines over its cap with the copies; it now reads 132,544 against a cap of 132,575 with
 the baseline untouched.
 
+=== Review of PR #2728 (2026-12-17): the raw name below a tenant check
+
+A fresh adversarial review of the PR's head, with the default tenant, `acme` and `globex`
+each holding `x`, found the program's failure shape on four surfaces the census had
+marked Scoped: the surface checked the request's name in the request tenant, then handed
+the RAW name to the vector-operations funnel (`CollectionResolver::get_or_load_collection` /
+`resolve_collection_object_id`), where a name now resolves in the default tenant only.
+Before PR-2 the same call failed closed ("held by N tenants"); after the narrowing it
+silently reached the default tenant's `x`. Two more were keyed by the raw name outside the
+catalog.
+
+[cols="2,3,4",options="header"]
+|===
+| Site | Observed (red on the extended matrix, `e459a8c29`) | Fix
+
+| F1 Arrow Flight `get_vectors` (`src/network/arrow_ipc/service.rs`)
+| `acme` and `globex` by name each read `default-r0`, not their own `r0`
+| Reads by the id `get_collection_with_tenant_context` resolved.
+
+| F2 canonical v1 entity upsert (`src/network/rest/canonical/entities.rs` → `ProximaEntityStore::upsert_entity` → `handle_vector_batch_proto_vec`)
+| `acme`'s entity embedding landed in the default tenant's `x` (a default-tenant search found it, `acme`'s did not)
+| `require_collection` returns the id it resolved in the request tenant; every entity operation (upsert, get, delete, list, search) acts on that id.
+
+| F3 hybrid BM25 index map (`src/network/hybrid_search.rs`; readers in `rank_backend.rs`, `fusion_service.rs`)
+| `globex` and the default tenant found `acme-secret-doc`; `globex` indexing `shared-doc` first made `acme`'s `shared-doc` a no-op (`contains_document`)
+| Keyed by collection id (`hybrid_index_key`): the indexer and the hybrid search resolve in the request tenant; the rank backend's `scope_collection` returns the key its BM25 leg reads; graph fusion's document leg resolves its collection in the request tenant.
+
+| F4 v1 entity store keys `{collection}/entity/{id}` (`src/storage/entity_store_legacy.rs`)
+| `globex` GET `e1` from its `x` returned `acme`'s entity
+| The store is given the collection id (F2), so its keys are per collection. Persisted entity headers written before this change are keyed by the name: pre-GA clean break (not migrated); re-upsert to rewrite.
+
+| F5 graph fusion's ABAC target (`src/services/fusion_service.rs`, `abac-policy` builds), and the same shape in `VectorOpsPort::unified_search_native` (`records_read_context(&search.collection)`)
+| Code-reasoned: the ABAC target table resolved the default tenant's `x`
+| Fusion resolves the vector collection once in the request tenant (`collection_id_in_tenant`); the ABAC target, the vector leg and the document leg act on the id. The port's native search resolves in its scope tenant before the ABAC context.
+
+| F6 bulk-load fast path (`src/services/bulk_load.rs`)
+| Code-reasoned: `get_engine_for_collection(raw name)` picked the default tenant's engine
+| The engine is looked up by the id resolved in the caller's tenant; an unresolvable collection skips to the per-record path, which resolves in the tenant.
+|===
+
+*Funnel guard.* `check_collection_name_resolution.py` lists every call of the funnel methods
+(`get_or_load_collection`, `resolve_collection_object_id`, `get_engine_for_collection`,
+`handle_vector_batch_proto_vec`, `resolve_vector_read_context`, `.vector(collection, ..)`)
+from outside `src/services/operations/vectors/` with an exact count per file: five, each
+carrying an id resolved in the tenant (or the documented default-tenant contract of
+`ProximaDB::force_flush_collection`). A new call turns the guard red.
+
+*Why the funnel itself still takes a name.* Making `get_or_load_collection` refuse a name
+(or resolve it in the task-local request scope) was weighed and not done: REST and gRPC set
+the request scope but Arrow Flight actions do not, and internal work inside a request
+addresses default-tenant collections by name (agent memory's shared collection), which a
+scope-aware funnel would turn into "not found" for every named tenant. Site fixes plus the
+guard keep the class closed without changing what internal callers mean.
+
+*Other callers of the funnel, classified.* The vector-ops entry points that take a raw
+identifier and are reached from outside the module: `graph/hybrid/mod.rs` (`HybridQueryEngine`,
+no production constructor), `graph/rag/engine_impls.rs` (`VectorNodeRetriever`, re-export
+only), `query/unified/executor.rs` (`UnifiedQueryEngine` / `ParallelExecutor`, no production
+constructor), `query/execution/executor.rs` (`MultiModalQueryExecutor`, no production
+constructor), `services/search/streaming.rs` (no constructor), the multimodel transaction
+`VectorStoreParticipant` (no `VectorWriteOperations` implementor), WAL recovery in
+`shared_services.rs` (collection ids from WAL keys), `recall_observer.rs` (ids), agent memory
+(left for decision, above). None is request-reachable today; a constructor added later passes
+through the guard only if it carries an id.
+
+*Matrix.* `tests/collection_name_tenant_isolation_e2e.rs` now loads a default-tenant `x`
+with rows `default-r*` in every test and counts them as foreign on every surface; the read
+test adds Flight `get_vectors` by name and by own id; a fourth test,
+`entities_and_bm25_documents_stay_within_the_tenant`, covers entity upsert/get and BM25
+index/search, including the shared document id.
+
+*Not covered by an e2e.* The route-health read-back of the probe gate (keyed by id since this
+PR): `a_collection_scope_is_shared_by_the_observer_and_its_readers` proves the key, but no
+e2e opens a gate through the observer and reads it back over REST (the observer needs a
+recall regression to open one). `ProximaDB::force_flush_collection(name)` now names
+`force_flush_tenant_collection` in its not-found error.
+
 === What moves to PR-3 and PR-4
 
 * **PR-3** — the syscat hot cache serving tenant-scoped reads: it is keyed by tenant and
@@ -619,6 +696,13 @@ the baseline untouched.
   `collection_id` into the `SearchContext` the engines execute (no production constructor).
 ** `MultiModalQueryExecutor::execute_vector_search_operation` calls `unified_search_v1` with
   no tenant (no production wiring).
-** The hybrid BM25 index map (`src/network/hybrid_search.rs`) is keyed by the collection
-  string the indexer was given, not by id or `(tenant, name)` (a name-keyed index, not a
-  resolver; PR-3/PR-4).
+** The hybrid BM25 index map — fixed in the PR #2728 review round (keyed by collection id).
+* Left by the PR #2728 review round (2026-12-17):
+** The v1 entity store's `entity_to_vectors` / `vector_to_entity` maps are keyed by entity id
+  and embedding key, process-wide; their only readers outside the store are
+  `MultiModalQueryExecutor` (no production constructor). The embedding key now carries the
+  collection id, so two tenants' same-named entities no longer collide there; the entity-id
+  map still does.
+** A rank request with `RankScope::Internal` reads the BM25 index under the identifier as
+  given; an internal caller by name finds no documents (no production caller builds an
+  internal rank request).

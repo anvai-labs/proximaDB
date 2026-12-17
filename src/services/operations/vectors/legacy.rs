@@ -1414,6 +1414,30 @@ impl VectorOperationsService {
         Ok((page, next))
     }
 
+    /// Resolve `identifier` (a name or an id) within `tenant` — absent or
+    /// blank means the default tenant — to the collection's catalog object id.
+    /// `None` when the tenant may not resolve it (another tenant's collection
+    /// is answered exactly like a missing one).
+    ///
+    /// TD-COLLNAME-1: the methods below this service's boundary resolve a NAME
+    /// through the internal lookup, which means the default tenant's
+    /// collection of that name. A caller holding a request's raw identifier
+    /// resolves it here first and hands the id on.
+    pub async fn collection_id_in_tenant(
+        &self,
+        identifier: &str,
+        tenant: Option<&str>,
+    ) -> Result<Option<String>> {
+        let tenant = tenant
+            .filter(|t| !t.is_empty())
+            .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
+        Ok(self
+            .collection_port
+            .get_collection(identifier, Some(tenant))
+            .await?
+            .map(|collection| collection.id))
+    }
+
     /// Resolve a user-facing collection name/alias to the catalog's globally
     /// unique native object identity. Unknown aliases and malformed catalog
     /// metadata fail closed.
@@ -7732,6 +7756,19 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
         let tenant_ctx = scope_tenant
             .as_deref()
             .map(crate::storage::tenant::context::TenantContext::for_tenant_id);
+        // TD-COLLNAME-1: a request resolves the collection within its tenant
+        // HERE, and the ABAC target and the search act on the id: the ABAC
+        // read context resolves its target through the internal lookup, where
+        // a name is the default tenant's collection of that name.
+        let collection = match scope_tenant.as_deref() {
+            Some(tenant) => self
+                .collection_id_in_tenant(&search.collection, Some(tenant))
+                .await?
+                .ok_or_else(|| {
+                    super::input_validation::CollectionNotFound::new(search.collection.as_str())
+                })?,
+            None => search.collection.clone(),
+        };
 
         #[cfg(feature = "abac-policy")]
         let read_context = self
@@ -7739,13 +7776,13 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
                 identity.subject,
                 identity.tenant_stable_id,
                 identity.auth_class,
-                &search.collection,
+                &collection,
             )
             .await
             .ok_or_else(|| anyhow::anyhow!("vector search denied by row policy"))?;
         let mut results = self
             .unified_search_native_with_tenant_context(
-                &search.collection,
+                &collection,
                 search.query_vector.clone(),
                 search.top_k as usize,
                 search.filter.clone(),
@@ -7758,7 +7795,8 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
                 #[cfg(feature = "abac-policy")]
                 &read_context,
             )
-            .await?;
+            .await
+            .map_err(|e| super::input_validation::label_client_collection(e, &search.collection))?;
         results.retain(|record| search.matches_similarity_threshold(record.score));
         Ok(results)
     }

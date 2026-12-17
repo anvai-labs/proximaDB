@@ -14,8 +14,33 @@ use crate::storage::engines::core::formats::columnar::fulltext_index::{
 };
 use proximadb_search_types::search_params::LexicalQueryMode;
 
-/// Shared map of per-collection full-text indexes for hybrid BM25+vector search
+/// Shared map of per-collection full-text indexes for hybrid BM25+vector search.
+///
+/// Keyed by the collection's catalog object id (TD-COLLNAME-1): a name is
+/// unique only within its tenant, so a name-keyed map shared one index between
+/// every tenant holding the name (one tenant's documents were hits for another,
+/// and one tenant's document id suppressed another's at indexing). Writers and
+/// readers resolve the request's identifier within the request tenant and key
+/// by [`hybrid_index_key`]. Unit tests without a collection port key by the
+/// identifier as given.
 pub type HybridFullTextIndexMap = Arc<RwLock<HashMap<String, FullTextIndex>>>;
+
+/// The [`HybridFullTextIndexMap`] key of `identifier` as `request_tenant`
+/// resolves it: the collection's id; `None` when the tenant may not resolve
+/// it. Without a collection port the identifier is the key.
+pub async fn hybrid_index_key(
+    collection_port: Option<&Arc<dyn proximadb_runtime::CollectionPort>>,
+    identifier: &str,
+    request_tenant: &str,
+) -> Result<Option<String>> {
+    let Some(collection_port) = collection_port else {
+        return Ok(Some(identifier.to_string()));
+    };
+    Ok(collection_port
+        .get_collection(identifier, Some(request_tenant))
+        .await?
+        .map(|collection| collection.id))
+}
 
 // ── BM25IndexPort implementation ───────────────────────────────────────────────
 
@@ -57,18 +82,18 @@ impl BM25IndexPort for Bm25IndexPortImpl {
         documents: Vec<BM25Document>,
         request_tenant: &str,
     ) -> Result<BM25IndexResult> {
-        if let Some(collection_port) = &self.collection_port
-            && collection_port
-                .get_collection(&collection, Some(request_tenant))
-                .await?
-                .is_none()
-        {
+        let Some(key) =
+            hybrid_index_key(self.collection_port.as_ref(), &collection, request_tenant).await?
+        else {
             return Err(
                 crate::services::operations::vectors::CollectionNotFound::new(collection.as_str())
                     .into(),
             );
-        }
-        self.index_documents(collection, documents).await
+        };
+        let mut result = self.index_documents(key, documents).await?;
+        // Report the collection as the caller named it, not the index key.
+        result.collection = collection;
+        Ok(result)
     }
     async fn index_documents(
         &self,
@@ -159,23 +184,23 @@ impl HybridPort for RestHybridPortImpl {
         // within the request tenant first (absent ⇒ the default tenant). A
         // collection the tenant may not resolve is answered exactly like a
         // missing one, before any BM25 or vector work.
-        if let Some(collection_port) = &self.collection_port {
-            let request_tenant = tenant_id
+        let Some(index_key) = hybrid_index_key(
+            self.collection_port.as_ref(),
+            &request.collection,
+            tenant_id
                 .as_deref()
-                .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
-            if collection_port
-                .get_collection(&request.collection, Some(request_tenant))
-                .await?
-                .is_none()
-            {
-                return Err(
-                    crate::services::operations::vectors::CollectionNotFound::new(
-                        request.collection.as_str(),
-                    )
-                    .into(),
-                );
-            }
-        }
+                .filter(|t| !t.is_empty())
+                .unwrap_or(proximadb_tenant::DEFAULT_TENANT),
+        )
+        .await?
+        else {
+            return Err(
+                crate::services::operations::vectors::CollectionNotFound::new(
+                    request.collection.as_str(),
+                )
+                .into(),
+            );
+        };
 
         // ── Vector search ──────────────────────────────────────────────────
         let vector_start = std::time::Instant::now();
@@ -238,7 +263,7 @@ impl HybridPort for RestHybridPortImpl {
                 .indexes
                 .read()
                 .map_err(|e| anyhow!("BM25 lock error: {}", e))?;
-            if let Some(index) = indexes.get(&request.collection) {
+            if let Some(index) = indexes.get(&index_key) {
                 index
                     .search_with_mode(&bm25_text, top_k, LexicalQueryMode::NaturalLanguage)?
                     .into_iter()

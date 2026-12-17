@@ -28,7 +28,8 @@
 //!
 //! * **side stores keyed outside the catalog** — Arrow Flight `get_vectors`,
 //!   the v1 entity store (upsert, get) and the hybrid BM25 index (index,
-//!   search) — act on the caller's own `x`: no row, entity or document of
+//!   search, and graph fusion's vector seed and document leg) — act on the
+//!   caller's own `x`: no row, entity or document of
 //!   another tenant's same-named collection, and one tenant's document id never
 //!   shadows another's.
 //!
@@ -1162,6 +1163,33 @@ async fn entities_and_bm25_documents_stay_within_the_tenant() {
             failures,
             hit == expect_hit,
             "hybrid search of {X} by name as {tenant:?} for {text:?}: {status}, {doc} present {hit} (expected {expect_hit}) {}",
+            mask(&body, "")
+        );
+    }
+
+    // --- graph fusion over `x` by name: the vector seed and the document
+    // leg (BM25 over the same collection's index) are the caller's own; the
+    // graph id names no graph, so the graph leg contributes nothing.
+    for (tenant, expect_doc) in [(ACME, true), (GLOBEX, false)] {
+        let (status, body) = rest
+            .call(
+                Some(tenant),
+                reqwest::Method::POST,
+                "/api/v2/graphs/no-such-graph/fusion-search",
+                Some(json!({
+                    "vector_collection": X,
+                    "query_vector": vector(0),
+                    "limit": 10,
+                    "text_query": "zebra quasar"
+                })),
+            )
+            .await;
+        let doc = body.contains("acme-secret-doc");
+        let foreign = foreign_rows(&body, tenant);
+        expect!(
+            failures,
+            status.is_success() && doc == expect_doc && foreign.is_empty(),
+            "graph fusion over {X} by name as {tenant}: {status}, acme-secret-doc present {doc} (expected {expect_doc}), foreign rows {foreign:?} {}",
             mask(&body, "")
         );
     }

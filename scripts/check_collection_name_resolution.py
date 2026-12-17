@@ -29,6 +29,18 @@ Guarded primitives (a lightweight line scan, not a Rust parser):
 - ``CollectionScope::System`` — the system scope itself; list every use.
 - ``resolve_table_scoped(.., None)`` — a tenantless table resolution reads the
   default tenant's key.
+- the vector-operations funnel, called from outside its own module
+  (``src/services/operations/vectors/``): ``.get_or_load_collection(``,
+  ``.resolve_collection_object_id(``, ``.get_engine_for_collection(``,
+  ``.handle_vector_batch_proto_vec(``, ``.resolve_vector_read_context(`` and a
+  ``.vector(`` whose first argument names a collection. Each resolves a NAME
+  through the internal lookup, i.e. the default tenant's collection of that
+  name: a caller that checked a request's name in the request tenant and then
+  handed the raw name on reached the default tenant's same-named collection
+  (PR #2728 review F1/F2/F5/F6). A listed call carries an id the caller
+  resolved within the tenant (``collection_id_in_tenant`` /
+  ``get_collection(id, Some(tenant))``), or is internal work on ids. Inside the
+  funnel module these are its own plumbing and are not listed.
 
 It is the pattern of ``check_provider_store_factory.py`` and the runtime
 crate's anonymous-identity guard. Its limits: a call split across lines is seen
@@ -56,6 +68,7 @@ from pathlib import Path
 from check_ownerless_create_guard import TEST_ATTR_RE, brace_depths, is_test_file
 
 ROOT = Path(__file__).resolve().parents[1]
+FUNNEL = "vector-ops funnel"
 SCAN_ROOTS = ("src", "crates", "apps")
 
 #: ``(label, pattern)`` — a hit is a production line matching the pattern.
@@ -82,7 +95,20 @@ PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "resolve_table_scoped(.., None)",
         re.compile(r"\bresolve_table_scoped(_exact)?\s*\([^;]*,\s*None\s*\)"),
     ),
+    (
+        FUNNEL,
+        re.compile(
+            r"\.\s*(?:get_or_load_collection|resolve_collection_object_id|get_engine_for_collection|"
+            r"handle_vector_batch_proto_vec|resolve_vector_read_context)\s*\("
+            r"|\.\s*vector\s*\(\s*&?\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*"
+            r"[A-Za-z_]*(?:collection|resolved)[A-Za-z0-9_]*\b"
+        ),
+    ),
 ]
+
+#: The vector-operations funnel's own module: its internal plumbing is not
+#: listed (every entry point of the module is what the funnel label guards).
+FUNNEL_MODULE = "src/services/operations/vectors/"
 
 
 @dataclass(frozen=True)
@@ -201,6 +227,43 @@ ALLOWED: list[tuple[str, str, int, str]] = [
         1,
         "the flush fallback reads metadata by the WAL key, a collection id",
     ),
+    # ── the vector-ops funnel from outside its module: every call carries an id ──
+    (
+        "src/database.rs",
+        FUNNEL,
+        1,
+        "ProximaDB::force_flush_collection (test/ops helper, no tenant): an id, or a "
+        "default-tenant name by contract; a named tenant's collection is flushed through "
+        "force_flush_tenant_collection, which resolves in that tenant",
+    ),
+    (
+        "src/network/arrow_ipc/service.rs",
+        FUNNEL,
+        1,
+        "Flight get_vectors reads by the id get_collection_with_tenant_context resolved in "
+        "the request tenant",
+    ),
+    (
+        "src/services/bulk_load.rs",
+        FUNNEL,
+        1,
+        "bulk-load fast path: the engine is looked up by the id collection_id_in_tenant "
+        "resolved in the caller's tenant",
+    ),
+    (
+        "src/services/fusion_service.rs",
+        FUNNEL,
+        1,
+        "graph fusion's ABAC target is the id collection_id_in_tenant resolved in the request "
+        "tenant (abac-policy builds)",
+    ),
+    (
+        "src/storage/entity_store_legacy.rs",
+        FUNNEL,
+        1,
+        "the v1 entity store writes embeddings into the collection it is given: its REST "
+        "handlers pass the id require_collection resolved in the request tenant",
+    ),
 ]
 
 
@@ -254,6 +317,8 @@ def sites_in_text(rel: str, text: str) -> list[Site]:
         line_starts.append(line_starts[-1] + len(line) + 1)
     sites: list[Site] = []
     for label, pattern in PATTERNS:
+        if label == FUNNEL and rel.startswith(FUNNEL_MODULE):
+            continue
         for match in pattern.finditer(text):
             idx = max(
                 (number for number, start in enumerate(line_starts, start=1) if start <= match.start()),
@@ -326,6 +391,8 @@ def self_test() -> int:
         "async fn get_collection_internal(&self, id: &str) -> Result<Option<Collection>> {",
         "let c = catalog.resolve_table_scoped(name, Some(tenant)).await?;",
         "let c = self.resolve(Tenant(\"acme\"), name).await?;",
+        "let r = reader.vector(file_path, id).await?;",
+        "let r = self.inner_reader.vector(&sst_file, id).await;",
     ]
     unscoped = [
         "let c = port.get_collection_internal(name).await?;",
@@ -335,6 +402,13 @@ def self_test() -> int:
         "let r = service.resolve(System, name).await?;",
         "use proximadb_tenant::CollectionScope::System;",
         "let c = catalog.resolve_table_scoped(name, None).await?;",
+        "let r = self.vector_operations_service.vector(collection_id, id, true, true).await;",
+        "let r = vops.vector(&resolved.id, id, true, true).await;",
+        "let e = svc.get_engine_for_collection(&collection_id).await?;",
+        "let c = self.vector.resolve_vector_read_context(&s, t, &collection).await;",
+        "vs.handle_vector_batch_proto_vec(collection_id, records).await?;",
+        "let id = vops.resolve_collection_object_id(collection).await?;",
+        "let c = self.resolver.get_or_load_collection(name).await?;",
     ]
     failures: list[str] = []
     for line in scoped:
