@@ -379,6 +379,14 @@ impl NativeRun {
         }
     }
 
+    /// The read-window growth this attempt requests from the embedded reader.
+    /// `None` inherits the reader's own default (`Off` at the pinned revision).
+    /// Every route applies exactly this value to the reader's options.
+    #[must_use]
+    pub fn read_window_growth(&self) -> Option<reader::published_reader::ReadWindowGrowth> {
+        self.window_growth
+    }
+
     // Consume the attempt before any provider work, including failed opens.
     // Route-specific resolvers only receive options admitted for that route.
     fn begin(&mut self, source: ReadSource) -> Result<RunReadOptions, VisibleReadError> {
@@ -403,7 +411,7 @@ impl NativeRun {
             .limits()
             .with_integer_pruning(std::mem::take(&mut self.pruning))
             .with_decode_batch_rows(self.decode_batch_rows);
-        if let Some(growth) = self.window_growth {
+        if let Some(growth) = self.read_window_growth() {
             options = options.with_read_window_growth(growth);
         }
         if let Some(owner) = &self.reader_admission {

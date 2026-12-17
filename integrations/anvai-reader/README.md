@@ -358,7 +358,11 @@ Run `python3 tests/cache_loopback.py /path/to/pgdatalake` with the same
 checkout used by Cargo. It runs the metered catalog adapter on a disposable
 loopback fixture with a 1 MiB memory budget and no spill. Two independent
 warm scans must each validate both Parquet data files with one conditional
-byte apiece. The denied attempt must make zero storage requests.
+byte apiece. The denied attempt must make zero storage requests. It then
+opens the same fixture once per read-window growth mode without a cache
+owner: the unset scan must read like `off`, every mode must return the same
+rows, and the origin meter and the served GET bodies must both show a growth
+mode reading differently from `off`.
 
 Run `python3 tests/cache_identity.py /path/to/pgdatalake` to check identity
 isolation across 32 operators using the same owners. Two synthetic S3
