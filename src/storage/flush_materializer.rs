@@ -69,6 +69,13 @@ pub struct CollectionFlushPlan {
     pub dimension: u32,
     /// Owning tenant, when known — the A6 fence input. `None` ⇒ fence fails open.
     pub tenant_id: Option<String>,
+    /// ADR-100 D3: the tenant that owns this collection's provider requests
+    /// (`effective_owner`): a collection that records no owner belongs to the
+    /// default tenant, so its flush is the operator line's `default_tenant`;
+    /// `None` only when its recorded owners conflict (then `ownerless_collection`).
+    /// Not `tenant_id`: that is the isolation tenant, `None` for an unattributed
+    /// collection, and it labels the legacy write estimates.
+    pub owner: Option<String>,
     /// TD-FPRUNE-1 M1: the collection's declared filterable columns, carried from
     /// the catalog `meta` so the flush can shred them into typed user-columns
     /// (footer min/max + bloom + self-describing field-map). The transitional
@@ -168,6 +175,7 @@ pub fn flush_plan_from_collection_meta(
         }
     };
     let tenant_id = proximadb_tenant::tenant_id_of(meta);
+    let owner = proximadb_tenant::effective_owner(meta);
     let collection_object_id = meta.id.parse().with_context(|| {
         format!(
             "catalog collection '{}' has a non-numeric object identity",
@@ -185,6 +193,7 @@ pub fn flush_plan_from_collection_meta(
         engine_type,
         dimension,
         tenant_id,
+        owner,
         // TD-FPRUNE-1 M1: carry the declared filterable columns from the full
         // catalog meta so the flush can shred them (the reconstructed DTO below
         // would otherwise drop them).
@@ -557,9 +566,11 @@ async fn materialize_collection_with_coordinator(
 }
 
 /// ADR-100 D3 (PR-2): the flush is background work owned by the collection's
-/// tenant — every provider request it issues is billed to that tenant. A
-/// collection whose plan carries no tenant is `Operator("ownerless_collection")`
-/// (operator line, alertable), never unscoped.
+/// owner (`plan.owner`) — every provider request it issues is billed to that
+/// tenant. A collection that records no owner is the default tenant's, which
+/// the provider family carries as the operator line's `default_tenant`; one
+/// whose recorded owners conflict is `Operator("ownerless_collection")`
+/// (operator line, alertable). Never unscoped.
 #[allow(clippy::too_many_arguments)]
 async fn materialize_collection_with_coordinator_mode(
     coordinator: &FlushExecutionCoordinator,
@@ -572,7 +583,7 @@ async fn materialize_collection_with_coordinator_mode(
     collection_admission: CollectionAdmission,
 ) -> Result<Option<CollectionFlushOutcome>> {
     crate::observability::io_trace::with_collection_scope(
-        plan.tenant_id.as_deref(),
+        plan.owner.as_deref(),
         "bg:flush",
         materialize_collection_scoped(
             coordinator,
@@ -1085,6 +1096,7 @@ mod tests {
             engine_type: ProtoStorageEngine::Sst as i32,
             dimension: 2,
             tenant_id: Some("test-tenant".to_string()),
+            owner: Some("test-tenant".to_string()),
             filterable_columns: Vec::new(),
             enable_proxima_record: None,
             canonical_embedding_precision: None,
@@ -1891,6 +1903,142 @@ mod tests {
             (3, 0, 2, 0, 3, 1),
             "requests per kind (PUT, GET, ranged GET, HEAD, LIST, DELETE): {ledger:#?}"
         );
+    }
+
+    /// ADR-100 D5, PR-2 acceptance: a flush on the fake provider. The
+    /// production materializer into a real `SstEngine`, through the real
+    /// `object_store` client and the metering connector (behind a leaf-shaped
+    /// test filesystem, since the cloud leaves are behind cargo features), with
+    /// strict mode ON (an unscoped request fails the flush). Two tenants flush
+    /// concurrently on ONE provider: every provider entry is owned by its
+    /// collection's tenant, the two own equal counts, and the entries equal
+    /// the requests the provider received — none dropped, none counted twice.
+    #[tokio::test]
+    #[serial(adr100_operator_line)]
+    async fn a_flush_on_the_fake_provider_is_owned_by_the_collections_tenant() {
+        use crate::metrics::consumption_metrics::install_billing_observer;
+        use crate::storage::persistence::filesystem::test_object_store::MeteredObjectStoreFileSystem;
+        use crate::testing::{fake_provider_store, family_delta, provider_family_by_owner};
+        use proximadb_object_store::fake_provider::FakeProvider;
+
+        install_billing_observer();
+        let fake = FakeProvider::new();
+        let store = fake_provider_store("flush-meter", &fake, Some(true));
+        let leaf = MeteredObjectStoreFileSystem::new("flush-meter", store);
+        let mut filesystem = crate::storage::persistence::filesystem::FilesystemFactory::create(
+            crate::storage::persistence::filesystem::FilesystemConfig::default(),
+        )
+        .await
+        .expect("filesystem factory");
+        filesystem.register_test_backend("s3", Arc::new(leaf));
+        let engine = Arc::new(
+            crate::storage::engines::sst::SstEngine::new_with_config(
+                crate::core::SstConfig::default(),
+                Arc::new(filesystem),
+                Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
+            )
+            .await
+            .expect("sst engine"),
+        );
+        let coordinator = FlushExecutionCoordinator::new(2);
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+
+        // Collection ids no other test flushes. `alpha` and `beta` are owned;
+        // `gamma` records no owner (it belongs to the default tenant, which the
+        // plan carries as owner `default`); `conflicting`'s recorded owners
+        // conflict, so it has no owner at all (the plan carries none).
+        let (alpha, beta, gamma, conflicting) = (
+            9_100_000_101u64,
+            9_100_000_102,
+            9_100_000_103,
+            9_100_000_104,
+        );
+        fn flush_plan(id: u64, owner: Option<&str>) -> CollectionFlushPlan {
+            let mut plan = plan(id);
+            plan.base_location = format!("s3://flush-meter/{id}");
+            plan.collection_identity = None;
+            plan.owner = owner.map(str::to_string);
+            plan
+        }
+        let coordinator = &coordinator;
+        let flush = |id: u64, owner: Option<&'static str>| async move {
+            let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+            add_batch(&write_buffer, id, "v0").await;
+            materialize_collection_with_coordinator(
+                coordinator,
+                &write_buffer,
+                &flush_plan(id, owner),
+                None,
+                None,
+                true,
+                None,
+            )
+            .await
+            .expect("the flush succeeds: no unscoped request under strict mode")
+            .expect("a batch was published");
+        };
+
+        let before = provider_family_by_owner();
+        let fake_before = fake.received().len();
+        tokio::join!(
+            flush(alpha, Some("tenant-alpha-flush")),
+            flush(beta, Some("tenant-beta-flush"))
+        );
+        // Quiesce whatever the two flushes detached before reading the family.
+        if let Some(compaction) = engine.compaction_manager() {
+            let _ = compaction
+                .await_compaction_quiescence(std::time::Duration::from_secs(10))
+                .await;
+        }
+        let after = provider_family_by_owner();
+        let delta = family_delta(&before, &after);
+        let issued = fake.received().len() - fake_before;
+        let total: u64 = delta.values().sum();
+        assert!(total > 0, "the flushes reached the provider: {delta:?}");
+        assert_eq!(
+            total as usize, issued,
+            "one entry per request the provider served: {delta:?}"
+        );
+        assert_eq!(
+            delta
+                .get(&("tenant-alpha-flush".to_string(), String::new()))
+                .copied(),
+            delta
+                .get(&("tenant-beta-flush".to_string(), String::new()))
+                .copied(),
+            "two equal flushes, two equal counts: {delta:?}"
+        );
+        for (owner, requests) in &delta {
+            assert!(
+                matches!(owner.0.as_str(), "tenant-alpha-flush" | "tenant-beta-flush")
+                    && owner.1.is_empty(),
+                "every entry is owned by its collection's tenant, nothing on the operator line: {delta:?}"
+            );
+            assert!(*requests > 0);
+        }
+
+        // An unattributed collection belongs to the default tenant: the operator
+        // line's `default_tenant`. A collection with no owner at all is
+        // `_operator/ownerless_collection` — recorded, never unscoped.
+        let before = provider_family_by_owner();
+        flush(gamma, Some("default")).await;
+        flush(conflicting, None).await;
+        let after = provider_family_by_owner();
+        let delta = family_delta(&before, &after);
+        let requests = |tenant: &str, reason: &str| {
+            delta
+                .get(&(tenant.to_string(), reason.to_string()))
+                .copied()
+                .unwrap_or(0)
+        };
+        assert!(requests("_operator", "default_tenant") > 0, "{delta:?}");
+        assert!(
+            requests("_operator", "ownerless_collection") > 0,
+            "{delta:?}"
+        );
+        assert_eq!(requests("_operator", "unscoped"), 0, "{delta:?}");
     }
 
     /// TD-TIER-1 SC6 (review SF5): `pool_id` must ride the flush plan and

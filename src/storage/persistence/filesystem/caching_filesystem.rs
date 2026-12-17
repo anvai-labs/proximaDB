@@ -490,26 +490,40 @@ impl FileSystem for UnifiedCachingFilesystem {
             let collection_id = self.collection_id.clone();
             let engine_type = self.engine_type.clone();
             let entries_clone = entries.clone();
+            // ADR-100 D3: the task-local trace does not cross `tokio::spawn`.
+            // Without the listing's trace rebound here, every HEAD this
+            // prefetch issues reached storage with no owner — unscoped, and
+            // refused under strict mode — on each listing of a cloud directory.
+            let trace = crate::observability::io_trace::current_handle();
 
             tokio::spawn(async move {
-                for entry in &entries_clone {
-                    if !entry.metadata.is_directory {
-                        let cache_key = format!("{}:{}:{}", entry.url, collection_id, engine_type);
-                        if metadata_cache.get(&cache_key).await.is_none()
-                            && let Ok(metadata) = underlying_fs.metadata(&entry.url).await
-                        {
-                            let cached = CachedMetadata {
-                                metadata,
-                                parquet_footer: None,
-                                bloom_filter: None,
-                                cached_at: Instant::now(),
-                                access_count: 0,
-                                size_bytes: 0,
-                                ttl: Duration::from_secs(300),
-                            };
-                            metadata_cache.put(cache_key, cached).await;
+                let prefetch = async move {
+                    for entry in &entries_clone {
+                        if !entry.metadata.is_directory {
+                            let cache_key =
+                                format!("{}:{}:{}", entry.url, collection_id, engine_type);
+                            if metadata_cache.get(&cache_key).await.is_none()
+                                && let Ok(metadata) = underlying_fs.metadata(&entry.url).await
+                            {
+                                let cached = CachedMetadata {
+                                    metadata,
+                                    parquet_footer: None,
+                                    bloom_filter: None,
+                                    cached_at: Instant::now(),
+                                    access_count: 0,
+                                    size_bytes: 0,
+                                    ttl: Duration::from_secs(300),
+                                };
+                                metadata_cache.put(cache_key, cached).await;
+                            }
                         }
                     }
+                };
+                match trace {
+                    Some(trace) => {
+                        crate::observability::io_trace::scope_with_handle(trace, prefetch).await
+                    }
+                    None => prefetch.await,
                 }
             });
         }
@@ -795,6 +809,61 @@ mod tests {
             ),
             temp_dir,
         )
+    }
+
+    /// ADR-100 D3 (PR-2 review F7; the event-log test exposed it): the metadata
+    /// prefetch that `list` detaches keeps the listing's owner. Before, its
+    /// HEADs ran on a task with no trace and reached storage unscoped — on
+    /// every listing of a directory through this layer.
+    #[tokio::test]
+    async fn a_listing_prefetches_metadata_under_the_listing_owner() {
+        use crate::observability::io_trace::with_collection_scope;
+        use crate::storage::persistence::filesystem::test_object_store::OwnerRecordingFileSystem;
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(temp_dir.path().join("L0_a.pax"), [0u8; 16]).expect("seed");
+        let local = LocalFileSystem::new(LocalConfig {
+            root_dir: Some(temp_dir.path().to_path_buf()),
+            ..LocalConfig::default()
+        })
+        .await
+        .expect("local filesystem");
+        let recorder = OwnerRecordingFileSystem::new(Arc::new(local));
+        let mut config = UnifiedCacheConfig::default();
+        assert!(
+            config.io.enable_prefetching,
+            "this test needs the prefetch on"
+        );
+        config.disk.path = temp_dir.path().join("cache");
+        let fs = UnifiedCachingFilesystem::with_config(
+            recorder.clone() as Arc<dyn FileSystem>,
+            config,
+            "prefetch_owner".to_string(),
+            "sst".to_string(),
+        );
+        let dir = format!("file://{}", temp_dir.path().display());
+
+        with_collection_scope(Some("listing-owner"), "bg:flush", fs.list(&dir))
+            .await
+            .expect("list");
+
+        // The prefetch is detached: wait for its HEAD.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !recorder
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("metadata "))
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the listing's prefetch issued a HEAD");
+        let calls = recorder.take_calls();
+        assert!(
+            calls.iter().all(|call| call.ends_with("listing-owner")),
+            "the listing and the HEADs it prefetches keep the owner: {calls:#?}"
+        );
     }
 
     #[tokio::test]

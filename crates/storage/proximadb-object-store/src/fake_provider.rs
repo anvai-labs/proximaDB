@@ -177,11 +177,19 @@ fn xml_escape(s: &str) -> String {
 fn parse_range(header: &str, size: usize) -> Option<(usize, usize)> {
     let spec = header.trim().strip_prefix("bytes=")?;
     let (start, end) = spec.split_once('-')?;
+    let last = size.checked_sub(1)?;
+    if start.is_empty() {
+        // A suffix range (`bytes=-N`): the last N bytes, as S3 answers it. A
+        // parquet footer read asks for exactly this shape.
+        let suffix: usize = end.parse().ok()?;
+        let start = size.saturating_sub(suffix);
+        return (start <= last).then_some((start, last));
+    }
     let start: usize = start.parse().ok()?;
     let end: usize = if end.is_empty() {
-        size.checked_sub(1)?
+        last
     } else {
-        end.parse::<usize>().ok()?.min(size.checked_sub(1)?)
+        end.parse::<usize>().ok()?.min(last)
     };
     (start <= end).then_some((start, end))
 }
@@ -479,4 +487,24 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::parse_range;
+
+    /// S3 answers the three `Range` shapes. The suffix shape (`bytes=-N`) is
+    /// what a parquet footer read asks for; before this the fake answered it
+    /// with 200 and `object_store` rejected the response.
+    #[test]
+    fn every_range_shape_is_answered() {
+        assert_eq!(parse_range("bytes=3-7", 100), Some((3, 7)));
+        assert_eq!(parse_range("bytes=5-", 100), Some((5, 99)));
+        assert_eq!(parse_range("bytes=-8", 100), Some((92, 99)));
+        assert_eq!(parse_range("bytes=-200", 100), Some((0, 99)));
+        assert_eq!(parse_range("bytes=-0", 100), None);
+        assert_eq!(parse_range("bytes=120-130", 100), None);
+        assert_eq!(parse_range("bytes=7-3", 100), None);
+        assert_eq!(parse_range("items=0-1", 100), None);
+    }
 }

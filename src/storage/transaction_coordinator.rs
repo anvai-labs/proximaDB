@@ -626,18 +626,48 @@ impl UnifiedTransactionCoordinator {
         staged_pax: Option<(&str, Option<&std::path::Path>)>,
     ) -> Result<()> {
         // Keep a flush or compaction's known owner across either finalization
-        // path. Direct calls without an owner still need an emitting scope.
-        let work = self.finalize_scoped(operation_id, staged_pax);
-        if crate::observability::io_trace::current_handle().is_some_and(|trace| {
-            trace.is_billing_scope()
-                && (trace.tenant().is_some_and(|t| !t.is_empty())
-                    || trace.operator_reason().is_some())
-        }) {
-            work.await
-        } else {
-            crate::observability::io_trace::with_collection_scope(None, "bg:staged_commit", work)
-                .await
+        // path (it must never be shadowed by an ownerless scope). A direct call
+        // without one takes the owner of the operation's collection from the
+        // catalog, by id, before falling back to an ownerless scope.
+        self.in_owner_scope(
+            self.active_operations
+                .get(operation_id)
+                .map(|entry| entry.collection_id.clone())
+                .unwrap_or_default(),
+            "bg:staged_commit",
+            self.finalize_scoped(operation_id, staged_pax),
+        )
+        .await
+    }
+
+    /// ADR-100 D3: run `work` under the owner of the staged operation's
+    /// collection. An owner already in scope always wins (the flush or
+    /// compaction that opened the operation runs inline, so its tenant keeps
+    /// every staged-commit request). Otherwise the owner is read from the
+    /// catalog by collection id (`collection_owner_by_id`); a collection
+    /// nobody owns stays `ownerless_collection`, never unscoped.
+    async fn in_owner_scope<F>(
+        &self,
+        collection_id: Option<String>,
+        route: &str,
+        work: F,
+    ) -> F::Output
+    where
+        F: std::future::Future<Output: Send> + Send,
+    {
+        if crate::observability::io_trace::current_handle()
+            .is_some_and(|trace| trace.is_billing_scope() && trace.provider_owner().is_some())
+        {
+            return work.await;
         }
+        let owner = match collection_id {
+            Some(collection_id) => {
+                crate::storage::persistence::write_ahead_log::collection_owner_by_id(&collection_id)
+                    .await
+            }
+            None => None,
+        };
+        crate::observability::io_trace::with_collection_scope(owner.as_deref(), route, work).await
     }
 
     async fn finalize_scoped(
@@ -824,12 +854,19 @@ impl UnifiedTransactionCoordinator {
                 );
                 debug!("🚀 [DEBUG] ZeroCopyFilesystem will handle its own cleanup if needed");
             } else {
-                // Cleanup staging directory for traditional operations
-                if let Err(e) = self.filesystem.delete(&metadata.staging_url).await {
-                    warn!("Failed to cleanup staging directory during abort: {}", e);
-                } else {
-                    debug!("🧹 Cleaned up staging directory after abort");
-                }
+                // Cleanup staging directory for traditional operations, under
+                // the collection's owner (ADR-100 D3, as the commit above).
+                let staging_url = metadata.staging_url.clone();
+                let filesystem = Arc::clone(&self.filesystem);
+                let cleanup = async move {
+                    if let Err(e) = filesystem.delete(&staging_url).await {
+                        warn!("Failed to cleanup staging directory during abort: {}", e);
+                    } else {
+                        debug!("🧹 Cleaned up staging directory after abort");
+                    }
+                };
+                self.in_owner_scope(metadata.collection_id.clone(), "bg:staged_abort", cleanup)
+                    .await;
             }
 
             // Remove from active operations using DashMap
@@ -869,31 +906,42 @@ impl UnifiedTransactionCoordinator {
         );
 
         let cutoff_time = Utc::now() - chrono::Duration::hours(max_age_hours as i64);
-        let mut cleaned_count = 0;
 
         // Find directories with staging patterns
         let staging_patterns = ["__flush", "__compact", "__metadata_info", "__wal"];
 
-        for pattern in &staging_patterns {
-            let pattern_url = format!("{}/{}", base_url.trim_end_matches('/'), pattern);
+        // ADR-100 D3: an orphaned staging directory belongs to a collection
+        // nobody can name any more. Run under the owner in scope when there
+        // is one (a caller's flush), else on the operator line as
+        // `ownerless_collection` — never unscoped.
+        let filesystem = Arc::clone(&self.filesystem);
+        let base_url = base_url.trim_end_matches('/').to_string();
+        let cleaned_count = self
+            .in_owner_scope(None, "bg:staged_orphan_cleanup", async move {
+                let mut cleaned_count = 0usize;
+                for pattern in &staging_patterns {
+                    let pattern_url = format!("{base_url}/{pattern}");
 
-            if let Ok(entries) = self.filesystem.list(&pattern_url).await {
-                for entry in entries {
-                    if entry.metadata.is_directory {
-                        // Check if directory is older than cutoff
-                        if let Some(created) = entry.metadata.created
-                            && created < cutoff_time
-                        {
-                            let old_dir_url = format!("{}/{}", pattern_url, entry.name);
-                            if let Ok(()) = self.filesystem.delete(&old_dir_url).await {
-                                cleaned_count += 1;
-                                debug!("🧹 Cleaned orphaned staging dir: {}", old_dir_url);
+                    if let Ok(entries) = filesystem.list(&pattern_url).await {
+                        for entry in entries {
+                            if entry.metadata.is_directory {
+                                // Check if directory is older than cutoff
+                                if let Some(created) = entry.metadata.created
+                                    && created < cutoff_time
+                                {
+                                    let old_dir_url = format!("{}/{}", pattern_url, entry.name);
+                                    if let Ok(()) = filesystem.delete(&old_dir_url).await {
+                                        cleaned_count += 1;
+                                        debug!("🧹 Cleaned orphaned staging dir: {}", old_dir_url);
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
-        }
+                cleaned_count
+            })
+            .await;
 
         info!("🧹 Cleaned {} orphaned operations", cleaned_count);
         Ok(cleaned_count)

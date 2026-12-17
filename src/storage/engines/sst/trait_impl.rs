@@ -166,10 +166,12 @@ impl UnifiedStorageFormat for SstEngine {
                 );
             }
         };
-        let tenant_id = params
+        // ADR-100 D3: the collection's OWNER (a collection that records none
+        // belongs to the default tenant), for the compaction plan's scope.
+        let owner = params
             .collection_config
             .as_ref()
-            .and_then(proximadb_tenant::tenant_id_of);
+            .and_then(proximadb_tenant::effective_owner);
         let collection_id = params.get_collection_id()?;
         let collection_object_id = params.get_collection_object_id()?;
         let collection_dir = params.get_data_dir()?;
@@ -264,7 +266,7 @@ impl UnifiedStorageFormat for SstEngine {
                 params.timeout_ms.unwrap_or(full_config.full_timeout_ms),
             );
             let summary = crate::observability::io_trace::with_collection_scope(
-                tenant_id.as_deref(),
+                owner.as_deref(),
                 "bg:compaction_plan",
                 compaction.compact_collection_full(
                     collection_object_id,
@@ -370,7 +372,7 @@ impl UnifiedStorageFormat for SstEngine {
         }
 
         let enqueued = crate::observability::io_trace::with_collection_scope(
-            tenant_id.as_deref(),
+            owner.as_deref(),
             "bg:compaction_plan",
             compaction.enqueue_due_compaction(
                 collection_object_id,

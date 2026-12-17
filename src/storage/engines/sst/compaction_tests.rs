@@ -2512,6 +2512,212 @@ fn at_rest_delta(input_bytes: u64, output_bytes: u64) -> i64 {
     i64::try_from(output_bytes).unwrap_or(i64::MAX) - i64::try_from(input_bytes).unwrap_or(i64::MAX)
 }
 
+/// ADR-100 D3 (PR-2 review F7): a compaction task queued WITHOUT an owner in
+/// scope — from boot, recovery or any unscoped caller — takes its collection's
+/// owner from the catalog, by id, instead of billing the operator line's
+/// `ownerless_collection`. Driven through the worker, as on the server, and
+/// observed at the I/O boundary of a real compaction. Serialized on the default
+/// group with the recovery test that swaps the same process-global catalog
+/// slot, so neither sees the other's catalog.
+#[tokio::test]
+#[serial]
+async fn a_compaction_task_without_a_captured_owner_takes_its_collections_owner()
+-> anyhow::Result<()> {
+    use crate::storage::engines::sst::segment_format::write_pax_segment;
+    use crate::storage::persistence::filesystem::FilesystemFactory;
+    use crate::storage::transaction_coordinator::TransactionCoordinator;
+    use proximadb_block_format::VectorQuant;
+    use std::time::Duration;
+
+    // A collection id no other test compacts.
+    const COLLECTION: u64 = 9_100_000_007;
+    const OWNER: &str = "compaction-owner-9107";
+
+    let root = tempfile::tempdir()?;
+    let url = |name: &str| format!("file://{}/{}", root.path().display(), name);
+    let input_a = root.path().join("L0_a.pax");
+    let input_b = root.path().join("L0_b.pax");
+    let id = COLLECTION.to_string();
+    write_pax_segment(
+        &input_a,
+        &[at_rest_record("a", 1, 0), at_rest_record("b", 1, 1)],
+        &id,
+        1,
+        VectorQuant::Sq8,
+        None,
+        None,
+    )?;
+    write_pax_segment(
+        &input_b,
+        &[at_rest_record("c", 1, 2), at_rest_record("d", 1, 3)],
+        &id,
+        1,
+        VectorQuant::Sq8,
+        None,
+        None,
+    )?;
+    let size =
+        |path: &std::path::Path| -> anyhow::Result<u64> { Ok(std::fs::metadata(path)?.len()) };
+    let input_bytes = size(&input_a)? + size(&input_b)?;
+
+    // The catalog knows the collection and its owner.
+    let catalog = crate::testing::GlobalCatalogGuard::install_owned_collection(
+        "compaction-owner",
+        COLLECTION,
+        "owned-compaction",
+        OWNER,
+    )
+    .await?;
+
+    // Every request the compaction issues is seen with the owner the meter
+    // would attribute it to.
+    let mut factory = FilesystemFactory::create_default().await?;
+    let recorder = crate::storage::persistence::filesystem::test_object_store::record_local_backend(
+        &mut factory,
+    );
+
+    let factory = Arc::new(factory);
+    let coordinator = Arc::new(TransactionCoordinator::new(factory, None).await?);
+    let compaction = Arc::new(
+        Compaction::with_atomic_coordinator(SstConfig::default(), Some(coordinator)).await?,
+    );
+    compaction.start_workers(1).await?;
+    let task = CompactionTask {
+        collection_object_id: COLLECTION,
+        collection_identity: crate::core::stable_id::CollectionIdentity::default(),
+        level: 0,
+        input_files: vec![
+            PathBuf::from(url("L0_a.pax")),
+            PathBuf::from(url("L0_b.pax")),
+        ],
+        input_bytes,
+        output_file: PathBuf::from(url("L1_out.pax")),
+        priority: CompactionPriority::High,
+        block_size_kb: None,
+        compression_config: None,
+        precision_hint: None,
+        rg_layout: None,
+        vector_quant: None,
+        access_tier: None,
+        min_live_segments: None,
+    };
+    // No owner in scope, as at boot, recovery or any unscoped caller.
+    assert!(crate::observability::io_trace::current_handle().is_none());
+    assert!(compaction.schedule_compaction(task).await?);
+    let quiesced = compaction
+        .await_compaction_quiescence(Duration::from_secs(60))
+        .await;
+    compaction.stop().await?;
+    // Put the slot back before asserting, so a failure leaks nothing.
+    catalog.restore().await;
+    assert!(quiesced, "compaction did not quiesce");
+
+    let owners = recorder.take();
+    let expected = Some((OWNER.to_string(), String::new()));
+    assert!(!owners.is_empty(), "the compaction issued no I/O");
+    assert!(
+        owners.contains(&expected),
+        "the compaction's requests must be owned by the collection's tenant: {owners:?}"
+    );
+    assert!(
+        !owners.contains(&None),
+        "a request reached storage with no owner at all (strict mode would refuse it): {owners:?}"
+    );
+    Ok(())
+}
+
+/// ADR-100 D3 (PR-2; ruling 2026-12-16): the reconciler sweep of a collection
+/// directory takes the directory's own owner, read from its path. A directory
+/// that names a tenant is that tenant's; one no tenant owns is the operator's
+/// under its OWN reason — neither the tenant of whatever task triggered the
+/// sweep, nor `ownerless_collection` (which means only a collection that has
+/// no owner). Observed at the I/O boundary.
+#[tokio::test]
+async fn the_retirement_sweep_takes_the_directorys_owner() -> anyhow::Result<()> {
+    use crate::observability::io_trace::with_collection_scope;
+    use crate::storage::engines::sst::retirement_ledger::{LedgerFile, PendingRetirement};
+    use crate::storage::persistence::filesystem::FilesystemFactory;
+    use crate::storage::persistence::filesystem::test_object_store::TestObjectStore;
+    use proximadb_storage_filesystem_types::FileSystem;
+
+    let store = TestObjectStore::new();
+    let mut filesystem = FilesystemFactory::create_default().await?;
+    filesystem.register_test_backend("s3", store.clone());
+    let mut compaction = Compaction::new(SstConfig::default()).await?;
+    compaction.filesystem_factory = Arc::new(filesystem);
+    let mut swept = std::collections::BTreeMap::new();
+    for dir in [
+        // A directory that names its tenant.
+        "s3://sweep-meter/data/acme/ns/orders/data",
+        // A decimal collection id no catalog row claims: nobody's.
+        "s3://sweep-meter/9107/data",
+    ] {
+        let ledger = LedgerFile {
+            version: 1,
+            updated_at: String::new(),
+            pending: vec![PendingRetirement {
+                output: format!("{dir}/L1.pax"),
+                inputs: vec![format!("{dir}/L0_gone.pax")],
+                recorded_at: String::new(),
+                attempts: 1,
+            }],
+        };
+        FileSystem::write(
+            store.as_ref(),
+            &format!("{dir}/retire-pending.json"),
+            &serde_json::to_vec(&ledger)?,
+            None,
+        )
+        .await?;
+        // Only what the sweep itself issues, not the seeding write above.
+        let from = store.requests().len();
+        // The sweep is triggered by whatever task happened to finish.
+        with_collection_scope(
+            Some("whoever-triggered-the-sweep"),
+            "bg:compaction",
+            compaction.sweep_collection_dir(dir.to_string()),
+        )
+        .await;
+        swept.insert(dir, (from, store.requests().len()));
+    }
+
+    let owner_of = |dir: &str| {
+        let (from, to) = swept[dir];
+        let owners: Vec<_> = store.requests()[from..to]
+            .iter()
+            .map(|request| {
+                (
+                    format!("{:?}", request.kind),
+                    request.path.rsplit('/').next().unwrap_or("").to_string(),
+                    request.owner.clone(),
+                )
+            })
+            .collect();
+        assert!(!owners.is_empty(), "the sweep of {dir} issued requests");
+        owners
+    };
+    let all = |dir: &str, owner: Option<(String, String)>| {
+        owner_of(dir).iter().all(|(_, _, seen)| seen == &owner)
+    };
+    assert!(
+        all(
+            "s3://sweep-meter/data/acme/ns/orders/data",
+            Some(("acme".to_string(), String::new()))
+        ),
+        "a directory that names its tenant is swept under that tenant: {:?}",
+        owner_of("s3://sweep-meter/data/acme/ns/orders/data")
+    );
+    assert!(
+        all(
+            "s3://sweep-meter/9107/data",
+            Some(("_operator".to_string(), "retirement_sweep".to_string()))
+        ),
+        "a directory nobody owns is swept on the operator line, under its own reason: {:?}",
+        owner_of("s3://sweep-meter/9107/data")
+    );
+    Ok(())
+}
+
 /// Bytes at rest: a compaction reports `output − inputs`, and here the output
 /// is smaller. The morsel runs through the worker, as on the server, and the
 /// delta is checked against the bytes measured on disk.

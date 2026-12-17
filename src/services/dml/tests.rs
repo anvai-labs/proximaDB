@@ -3347,19 +3347,21 @@ async fn alter_table_materialize_via_ddl_flips_catalog_layout() {
     );
 }
 
-/// TD-113: the same table name materialized under two different request
-/// tenants lands under disjoint, tenant-isolated object prefixes — never
-/// co-mingled under the `default_tenant` placeholder. CREATE + INSERT +
-/// MATERIALIZE are all tenant-scoped (TD-064), so each tenant owns its row
-/// and its snapshot prefix.
-#[tokio::test]
-async fn materialize_is_tenant_isolated_by_request_tenant() {
+/// The materialize tests' fixture: a native catalog and a table WAL (named
+/// `wal_name`) in `temp_dir`, with the DDL service, the SQL parser and a DML
+/// service over them. One copy: four tests used to spell it out.
+async fn materialize_fixture(
+    temp_dir: &tempfile::TempDir,
+    wal_name: &str,
+) -> (
+    DdlService,
+    crate::query::sql_frontend::SqlFrontendParser,
+    DmlService,
+) {
     use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-    use proximadb_iceberg_engine::IcebergObjectStoreBridge;
 
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-mat-tenant.wal");
+    let wal_path = temp_dir.path().join(wal_name);
     let manager = Arc::new(CatalogManager::new());
     manager
         .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
@@ -3380,6 +3382,20 @@ async fn materialize_is_tenant_isolated_by_request_tenant() {
         record_store,
         Arc::new(PlannedOnlyTableWriteExecutor::new()),
     );
+    (ddl, parser, dml)
+}
+
+/// TD-113: the same table name materialized under two different request
+/// tenants lands under disjoint, tenant-isolated object prefixes — never
+/// co-mingled under the `default_tenant` placeholder. CREATE + INSERT +
+/// MATERIALIZE are all tenant-scoped (TD-064), so each tenant owns its row
+/// and its snapshot prefix.
+#[tokio::test]
+async fn materialize_is_tenant_isolated_by_request_tenant() {
+    use proximadb_iceberg_engine::IcebergObjectStoreBridge;
+
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (ddl, parser, dml) = materialize_fixture(&temp_dir, "dml-mat-tenant.wal").await;
     let bridge = Arc::new(IcebergObjectStoreBridge::from_url("memory:///wh").unwrap());
 
     let mut locations = Vec::new();
@@ -3424,38 +3440,116 @@ async fn materialize_is_tenant_isolated_by_request_tenant() {
     );
 }
 
+/// ADR-100 D3 (PR-2 review F4): a materialize publication is its TABLE's work.
+/// Through the real object-store bridge, the S3 leaf and the metering
+/// connector, every provider entry of a tenant's MATERIALIZE belongs to that
+/// tenant — its metadata GC included — and none to the tenant that issued the
+/// statement: another tenant's request materializing the table (the shape of an
+/// administrator's) bills nothing to the requester. Detached from any request
+/// the publication still has its owner (strict mode is on: unscoped would fail).
+#[tokio::test]
+#[serial_test::serial(adr100_operator_line)]
+async fn a_materialize_publication_is_owned_by_its_table() -> Result<()> {
+    use crate::metrics::consumption_metrics::install_billing_observer;
+    use crate::observability::io_trace;
+    use crate::testing::fake_provider_store;
+    use proximadb_object_store::fake_provider::FakeProvider;
+
+    install_billing_observer();
+    let fake = FakeProvider::new();
+    let root = "s3://materialize-meter";
+    let store = fake_provider_store("materialize-meter", &fake, Some(true));
+    let bridge =
+        Arc::new(IcebergObjectStoreBridge::new(ProximaObjectStore::new(store)).with_root_url(root));
+
+    let temp_dir = tempfile::tempdir()?;
+    let (ddl, parser, dml) = materialize_fixture(&temp_dir, "dml-mat-owner.wal").await;
+    let (owner, requester) = ("acmecorp", "globexco");
+    for tenant in [owner, requester] {
+        let create = parser
+            .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, qty INT, PRIMARY KEY (id));")
+            .expect("parse ddl")
+            .expect("ddl stmt");
+        ddl.execute_scoped(create, Some(tenant))
+            .await
+            .expect("create table");
+        let insert = parser
+            .parse_dml(&format!(
+                "INSERT INTO inv (id, qty) VALUES ('{tenant}', 5);"
+            ))
+            .expect("parse insert")
+            .expect("insert stmt");
+        let tctx = TenantContext::for_tenant_id(tenant);
+        dml.execute_scoped(insert, Some(&tctx))
+            .await
+            .expect("insert");
+    }
+
+    let family = crate::testing::provider_family_by_owner;
+    let owner_ctx = TenantContext::for_tenant_id(owner);
+    let before = family();
+    async fn materialize(
+        dml: &DmlService,
+        bridge: &IcebergObjectStoreBridge,
+        root: &str,
+        owner_ctx: &TenantContext,
+        tenant: Option<&str>,
+    ) {
+        let published = match tenant {
+            // Another tenant's request materializes the owner's table.
+            Some(requester) => {
+                io_trace::instrument(
+                    Some(requester.to_string()),
+                    "pgwire.ddl",
+                    dml.materialize_table_to_parquet(bridge, root, "inv", Some(owner_ctx)),
+                )
+                .await
+            }
+            // Detached: no request scope at all.
+            None => {
+                assert!(io_trace::current_handle().is_none());
+                dml.materialize_table_to_parquet(bridge, root, "inv", Some(owner_ctx))
+                    .await
+            }
+        };
+        published.expect("the publication succeeds: no unscoped request under strict mode");
+    }
+    materialize(&dml, &bridge, root, &owner_ctx, None).await;
+    materialize(&dml, &bridge, root, &owner_ctx, Some(requester)).await;
+    let after = family();
+    let delta: std::collections::BTreeMap<_, _> = after
+        .iter()
+        .filter_map(|(key, requests)| {
+            let added = requests.saturating_sub(before.get(key).copied().unwrap_or(0));
+            (added > 0).then(|| (key.clone(), added))
+        })
+        .collect();
+
+    let total: u64 = delta.values().sum();
+    assert!(
+        total > 0,
+        "the publications reached the provider: {delta:?}"
+    );
+    for ((tenant, reason), _) in &delta {
+        assert!(
+            tenant == owner && reason.is_empty(),
+            "every provider entry of the publication is the table owner's, never the requester's \
+             and never the operator line's: {delta:?}"
+        );
+    }
+    Ok(())
+}
+
 /// TD-113 Phase 2: DrPath is the canonical layout, so the snapshot prefix uses the
 /// rename-stable opaque `namespace_id` (`data/{tenant}/{ns_<uuid>}/{table}`) instead
 /// of the human namespace path whenever the namespace has a `namespace_id` — driven
 /// by the catalog (no env flag).
 #[tokio::test]
 async fn materialize_drpath_layout_uses_opaque_namespace_id() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     use proximadb_iceberg_engine::IcebergObjectStoreBridge;
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-mat-drpath.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let (ddl, parser, dml) = materialize_fixture(&temp_dir, "dml-mat-drpath.wal").await;
     let create = parser
         .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, qty INT, PRIMARY KEY (id));")
         .expect("parse ddl")
@@ -3493,31 +3587,8 @@ async fn materialize_drpath_layout_uses_opaque_namespace_id() {
 #[tokio::test]
 #[serial_test::serial]
 async fn resolve_warehouse_object_prefix_is_namespace_aware_and_tenant_scoped() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-bulk-prefix.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let (ddl, parser, dml) = materialize_fixture(&temp_dir, "dml-bulk-prefix.wal").await;
     let create = parser
         .parse_ddl("CREATE TABLE facts (id TEXT NOT NULL, qty INT, PRIMARY KEY (id));")
         .expect("parse ddl")

@@ -515,6 +515,72 @@ fn output_level_of(output_file: &Path) -> u32 {
     crate::storage::common::compaction_orchestrator::FilenameCodec::new().parse_level(&filename)
 }
 
+/// ADR-100 D3: the operator-line `reason` of a retirement sweep over a
+/// directory no tenant owns (see [`sweep_owner`]).
+pub(crate) const RETIREMENT_SWEEP_OPERATOR_REASON: &str = "retirement_sweep";
+
+/// Who owns the reconciler sweep of one collection directory (ADR-100 D3).
+enum SweepOwner {
+    Tenant(String),
+    Operator,
+}
+
+/// ADR-100 D3 (ruling 2026-12-16): the owner of the reconciler sweep of the
+/// collection directory at `dir_url`. The retirement sidecar
+/// (`retire-pending.json`) is per collection, so its owner is read from the
+/// directory's own path through the attribution engine
+/// (`storage::object_attribution`), the rule the storage listing bills by: a
+/// directory that names a tenant (`data/{tenant}/…`), or that a catalog row
+/// claims for one, is that tenant's. Anything else — a directory no tenant
+/// owns (`Unattributed`), or one whose owner could not be established
+/// (`Unresolved`) — is the operator's, under [`RETIREMENT_SWEEP_OPERATOR_REASON`]:
+/// never `ownerless_collection`, which means only a collection that has no
+/// owner.
+async fn sweep_owner(dir_url: &str) -> SweepOwner {
+    use crate::storage::object_attribution::{
+        Attribution, BaseRole, CatalogRead, CatalogView, ConfiguredBase, attribute,
+    };
+    // The directory as a listing sees it: its container and its key.
+    let (container, key) = match ConfiguredBase::read_url(dir_url, BaseRole::CollectionStore) {
+        Ok(Some(directory)) => (directory.container, directory.key_prefix),
+        // A path the object store does not open (a bare local path): no tenant to read.
+        Ok(None) | Err(_) => return SweepOwner::Operator,
+    };
+    let (rows, catalog_read) =
+        match crate::storage::persistence::write_ahead_log::get_global_catalog()
+            .read()
+            .await
+            .clone()
+        {
+            Some(_) => {
+                let rows: Vec<_> =
+                    crate::storage::persistence::write_ahead_log::list_collections_from_catalog()
+                        .await
+                        .into_iter()
+                        .map(|meta| meta.collection)
+                        .collect();
+                (rows, CatalogRead::Succeeded)
+            }
+            None => (
+                Vec::new(),
+                CatalogRead::Failed {
+                    error: "no catalog is wired".to_string(),
+                },
+            ),
+        };
+    // The directory's container, at its root: the engine reads a key relative
+    // to the base it lies under, and `data/{tenant}/…` names the tenant only
+    // when the base is the container root.
+    let base = ConfiguredBase::new(container.as_str(), "", BaseRole::CollectionStore);
+    let view = CatalogView::build(&[base], &rows, catalog_read);
+    match attribute(&container, &key, &view) {
+        Attribution::Tenant { tenant, .. } => SweepOwner::Tenant(tenant),
+        Attribution::Operator { .. }
+        | Attribution::Unattributed { .. }
+        | Attribution::Unresolved { .. } => SweepOwner::Operator,
+    }
+}
+
 /// Manages background compaction of SST files
 pub struct Compaction {
     config: SstConfig,
@@ -900,6 +966,27 @@ impl Compaction {
         }
 
         Ok(self)
+    }
+
+    /// ADR-100 D3: the owner of a queued task's provider requests. The owner in
+    /// scope at enqueue wins, never a catalog read. A task queued without one
+    /// (boot, recovery, an unscoped caller) takes its collection's owner from
+    /// the catalog, by id; a collection nobody owns stays ownerless.
+    async fn task_owner(
+        &self,
+        task: &SstCompactionTask,
+        captured: Option<String>,
+    ) -> Option<String> {
+        use crate::observability::io_trace::normalize_owner;
+        match captured {
+            Some(tenant) if normalize_owner(Some(tenant.as_str()), None).is_some() => Some(tenant),
+            _ => {
+                crate::storage::persistence::write_ahead_log::collection_owner_by_id(
+                    &task.collection_object_id.to_string(),
+                )
+                .await
+            }
+        }
     }
 
     /// Start background compaction workers. Takes `self: &Arc<Self>` so each
@@ -2036,6 +2123,10 @@ impl Compaction {
                 );
                 let _running_metric = CompactionRunningMetricGuard::begin();
 
+                // ADR-100 D3: the owner in scope at enqueue wins; a task queued
+                // without one takes its collection's owner from the catalog.
+                let tenant_id = compaction.task_owner(&task, tenant_id).await;
+
                 // Reuse the persistent Compaction instance (shared Arc). The
                 // former code built a fresh `Compaction` per task via
                 // `with_atomic_coordinator`; that cold instance's read path
@@ -2657,15 +2748,34 @@ impl Compaction {
             return;
         }
         for dir in retirement_ledger::known_collection_dirs() {
-            // A sweep spans unrelated collections, including pre-restart
-            // obligations with no owner in the durable sidecar. Never bill
-            // these to the task that happened to trigger the sweep.
-            let _ = crate::observability::io_trace::with_collection_scope(
-                None,
-                "bg:retirement_sweep",
-                self.drain_pending_for_dir(Path::new(&dir)),
-            )
-            .await;
+            self.sweep_collection_dir(dir).await;
+        }
+    }
+
+    /// One collection directory of the reconciler sweep. A sweep spans
+    /// unrelated collections, including pre-restart obligations with no owner
+    /// in the durable sidecar, so it is never billed to the task that happened
+    /// to trigger the sweep: it takes the directory's own owner, read from its
+    /// path (see [`sweep_owner`]).
+    async fn sweep_collection_dir(&self, dir: String) {
+        let drain = self.drain_pending_for_dir(Path::new(&dir));
+        match sweep_owner(&dir).await {
+            SweepOwner::Tenant(tenant) => {
+                let _ = crate::observability::io_trace::with_collection_scope(
+                    Some(tenant.as_str()),
+                    "bg:retirement_sweep",
+                    drain,
+                )
+                .await;
+            }
+            SweepOwner::Operator => {
+                let _ = crate::observability::io_trace::instrument_operator(
+                    RETIREMENT_SWEEP_OPERATOR_REASON,
+                    "bg:retirement_sweep",
+                    drain,
+                )
+                .await;
+            }
         }
     }
 
