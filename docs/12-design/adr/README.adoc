@@ -488,6 +488,11 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 | Proposed (2026-12-17)
 | Adopts pgdatalake 06h: Anvai is a native reader, not an engine; an optional Frame for partition transforms; Arrow major follows the DataFusion pin; host-minted ScanUnits; distribution deferred; proposes an Arrow payload for the existing `execute_sql_stream` seam (ADR-039, ADR-054). TD-LAKEIO-1..5.
 
+| link:ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103]
+| Distribution substrate: worker pools on proven infrastructure and object-store stage exchange
+| Proposed (2026-12-17)
+| Fills ADR-102 D5: scale up, then narrow fan-out on host-minted ScanUnits, then stage exchange through object storage with per-attempt commit markers; executors from a worker-pool port on Kubernetes (EKS, AKS), EC2 or ECS; Ballista deferred behind a measured trigger. Proposes amending ADR-054 §7.3–7.4 and the Ballista blueprint's P2. TD-DIST-1 gates acceptance on evidence.
+
 | link:ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083]
 | Consolidated catalog identity model — the composite is the SOLE canonical identity; retire the global u64
 | Accepted — Revision 2 (2026-07-30)

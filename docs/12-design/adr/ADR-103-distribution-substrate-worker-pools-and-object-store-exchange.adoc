@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: Apache-2.0
+= ADR-103: Distribution substrate — worker pools on proven infrastructure and object-store stage exchange
+:date: 2026-12-17
+:status: Proposed for review
+:toc:
+
+[cols="1,3"]
+|===
+|Status|Proposed (2026-12-17). Decided from first principles; acceptance waits for the TD-DIST-1 measurements (D7).
+|Proposes amending|link:ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D5 (fills the "later ADR" that chooses the substrate); link:ADR-054-native-execution-engine-progressive-cutover.adoc[ADR-054] §7.3 and §7.4 (Ballista as the distributed adapter and in the end-state topology); the link:../DATAFUSION_BALLISTA_DISTRIBUTED_EXECUTION_2026_06_05.adoc[Ballista blueprint] Decision ("Ballista is the preferred first distributed substrate") and its P2 and P3
+|Keeps|ADR-054 §2.3 and ADR-052 "No distributed MPP now" until this ADR is accepted; the blueprint's P0 (`RoutedReadPlan`) and P1 (DataFusionLocal over planned splits); ADR-084 D2 (multi-node coordination is commercial); ADR-097 D1 (one logical IR)
+|Relates to|ADR-060 (commercial crates supply policy, values and compute), ADR-100 (request meter), ADR-101 (native plan evidence), ADR-056 (shuffle-centric adaptivity stays deferred), TD-OLAP-12 (morsel scheduler), pgdatalake 06h at https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[`bd61f878f1c`] (F2 host-minted ScanUnits; hosts own scheduling, exchange and wide operators)
+|Tracked under|link:../../10-quality/td/TD-DIST-1-distribution-substrate-evidence.adoc[TD-DIST-1]
+|===
+
+== Context
+
+ADR-102 D5 deferred distribution and named two candidates: Ballista,
+which the blueprint prefers, and a stage scheduler over
+`proximadb-execution-contracts` with Flight exchange. ADR-054 §7.2 says
+native distributed execution needs its own ADR. This is that ADR.
+
+Distributed execution needs these capabilities. The table records who
+supplies each one today.
+
+[cols="3,2,2,2",options="header"]
+|===
+| Need | Kubernetes, EC2 or ECS | ProximaDB and Lake I/O contracts | Ballista
+| Placement, restarts, isolation, discovery, autoscaling | Yes | — | Runs on top of them
+| Membership and failure detection | Yes (pod status, leases) | — | A second copy
+| Work assignment and fencing of stale attempts | — | Host-minted ScanUnits with epochs (06h F2); a ledger with epochs | Its own retry rules
+| Authorization at each executor | — | Tag check and live-grant recheck before any data-object request (06h F2) | Carries units as opaque bytes
+| Memory accounting | cgroup limit | Admission budget (06h F5, TD-LAKEIO-4) | Its own model
+| Cache locality, one cache per node shared by all threads | — | Unit-to-node assignment by a stable hash | Its scheduler does not know the cache
+| Exchange between stages | Object storage, network streams | Partitioned Arrow files with a commit marker (D3) | Yes
+| Metering and evidence | — | ADR-100 ledger, ADR-101 and 06h F10 evidence | —
+|===
+
+Ballista supplies exactly one capability ProximaDB lacks: stage
+exchange. It adds a second scheduler, its own plan wire format, retry
+rules and memory model, and a release dependency on a matching
+DataFusion version, while ProximaDB pins a DataFusion branch. Whether a
+Ballista release matches that pin is unverified and is not the deciding
+argument.
+
+== Decision
+
+. *D1 — Scale order.* Scale up on one node first, then fan out narrow
+work across nodes, then add stage exchange. Each step starts only when
+TD-DIST-1 shows the previous one is insufficient for a named workload.
+. *D2 — Narrow fan-out without exchange.* Scan, filter, project, map,
+partial aggregation, write and partition actions run on host-minted
+ScanUnits (06h F2), one fragment per unit: a Frame fragment (06h) or a
+DataFusion physical fragment entering as an `ExecutionPlan` adapter
+(ADR-097 D1). Results return to the host as an Arrow stream or go to a
+sink; partial aggregates merge on the host (two-phase aggregation). The
+host emits the expected partition-ID set with the minted units, so the
+coordinator can detect missing, duplicate and foreign units.
+. *D3 — Stage exchange through object storage.* A wide stage (large
+joins, high-cardinality grouping, global sort) writes hash-partitioned
+Arrow IPC files to object storage under query, stage, partition and
+attempt, then a per-attempt commit marker. A consumer reads only the
+attempt the coordinator names as committed for that partition. A lost
+executor costs one stage-partition re-run, fenced by the same epochs as
+D2. Exchange requests are object requests and ADR-100 meters them.
+Exchange files are removed when the query ends. Direct streams between
+executors (Arrow Flight) are a later optimization, adopted only when
+TD-DIST-1 shows object-store exchange misses a latency target that a
+direct stream would meet.
+. *D4 — Worker-pool port.* Executors come from a worker pool behind a
+small port: launch a given image with a memory and CPU budget and a
+count, report liveness, stop. Implement it first on Kubernetes (EKS and
+AKS), then on EC2 for dedicated hosts; ECS only for AWS-only
+deployments. Membership comes from the substrate, not from the frozen
+OSS `cluster` (Raft) feature (ADR-084 D2).
+. *D5 — Locality.* One executor process per node, with all its threads
+sharing that node's caches. The coordinator assigns units to nodes by
+rendezvous hashing over data-file ranges, so a repeated scan lands on a
+warm cache. A unit moves only when its node is gone.
+. *D6 — Ballista deferred.* Ballista, or any distributed framework, is
+adopted only when TD-DIST-1 shows all of: a meaningful share of the
+target workload needs exchange larger than one node's memory;
+object-store exchange misses its latency target where a direct stream
+would meet it; and the framework carries host-minted ScanUnits, the
+Admission budget and epoch fencing without redefining them. The
+blueprint's P2 adapter stays unbuilt until then.
+. *D7 — Evidence before acceptance.* TD-DIST-1 measures the one-node
+scale-up ceiling, narrow fan-out against one node, and object-store
+exchange on a join-heavy shape. This ADR is accepted, amended or
+withdrawn on those results.
+. *D8 — Placement of the work.* Under ADR-084 D2, coordination across
+nodes is commercial: membership, placement, the committed-attempt
+choice, retry and the worker-pool implementations. Everything else is
+OSS mechanism: ScanUnit minting and the expected partition-ID emission,
+the single-executor entry point that runs a fragment over given units,
+the exchange file layout and commit-marker rules, and the worker-pool
+port definition.
+
+== Consequences
+
+On acceptance:
+
+* ADR-102 D5's deferral resolves to D2–D6. ADR-054 §7.3 and §7.4 stop
+naming Ballista as the distributed adapter; ADR-054 §2.3 is revisited
+only through TD-DIST-1's evidence.
+* The blueprint keeps P0 and P1. Its P2 becomes the D2 fan-out and D3
+exchange; its P3 verification applies to them.
+* `ComputeBackend::DataFusionDistributed` remains route vocabulary for
+distributed execution, whatever the substrate.
+
+Accepting this ADR changes no default route, setting, supported surface
+or dependency.
+
+== Alternatives rejected
+
+* *Adopt Ballista now.* It adds a scheduler, wire format, retry rules
+and memory model to gain exchange, which D3 provides on object storage
+with the fencing ProximaDB already specifies.
+* *Harden the OSS `cluster` feature for executor membership.* Frozen
+under ADR-084 D2; the substrate already supplies membership.
+* *Direct executor-to-executor streams first.* Faster, but a reader then
+depends on the writer staying alive, which multiplies failure modes.
+Kept as a measured optimization (D3).
+* *One substrate only.* Deployments span AKS and AWS; a port keeps the
+coordinator independent of either.
+
+== Work items
+
+[cols="1,3,2",options="header"]
+|===
+| TD | Scope | Depends on
+| link:../../10-quality/td/TD-DIST-1-distribution-substrate-evidence.adoc[TD-DIST-1] | Measurements that accept or reverse this ADR; the OSS mechanism of D8 | ADR-102 D4 (ScanUnits), TD-LAKEIO-3 (multi-partition scans)
+|===

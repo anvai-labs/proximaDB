@@ -9,7 +9,7 @@
 |Status|Proposed (2026-12-17)
 |Adopts|pgdatalake module 06h, proposed, at https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[`bd61f878f1c`] (https://github.com/anvai-labs/pgdatalake/pull/403[pgdatalake#403], amended by https://github.com/anvai-labs/pgdatalake/pull/406[pgdatalake#406]). A change to 06h triggers re-reconciliation of this ADR.
 |Proposes amending|link:ADR-039-olap-engine-boundary-swappable-physical-backend.adoc[ADR-039] Decision invariant 1, Property 3 and "How to swap" steps 2 and 5 (D6); link:ADR-054-native-execution-engine-progressive-cutover.adoc[ADR-054] §2.3 and §11 seam statements, with §3 kept for the operator contracts (D6)
-|Relates to|ADR-084 D2 (commercial multi-node coordination), ADR-097 D0 and S1–S4 (managed-table write seams), D1 (single logical IR), D3 (single Iceberg writer) and S9 (ABAC in every scan provider), ADR-098 (metadata spine), ADR-099 (unified Iceberg projection), ADR-100 (provider request meter), ADR-086 (compaction memory admission), ADR-101 (native plan evidence, Proposed), TD-OLAP-12 (morsel scheduler)
+|Relates to|ADR-084 D2 (commercial multi-node coordination), ADR-097 D0 and S1–S4 (managed-table write seams), D1 (single logical IR), D3 (single Iceberg writer) and S9 (ABAC in every scan provider), ADR-098 (metadata spine), ADR-099 (unified Iceberg projection), ADR-100 (provider request meter), ADR-086 (compaction memory admission), ADR-101 (native plan evidence, Proposed), ADR-103 (distribution substrate, Proposed), TD-OLAP-12 (morsel scheduler)
 |Tracked under|TD-LAKEIO-1 to TD-LAKEIO-5
 |===
 
@@ -76,7 +76,10 @@ provenance.
 . *D4 — Partitions.* Adopt 06h F2 by reference. The authorized ProximaDB
 host mints ScanUnits. No scheduler or coordinator mints or widens one.
 . *D5 — Distribution deferred.* ADR-054 §2.3 "No distributed MPP now."
-stands. A later ADR chooses the substrate on evidence. Candidates include
+stands. A later ADR chooses the substrate on evidence:
+link:ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103]
+(Proposed) proposes worker pools on proven infrastructure with
+object-store stage exchange, Ballista deferred. Candidates included
 Ballista, which the link:../DATAFUSION_BALLISTA_DISTRIBUTED_EXECUTION_2026_06_05.adoc[Ballista blueprint] prefers, and a stage scheduler over
 `proximadb-execution-contracts` with Flight exchange. ScanUnits keep the
 choice open. Multi-node coordination stays under ADR-084 D2.
