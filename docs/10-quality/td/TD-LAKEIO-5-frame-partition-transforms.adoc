@@ -7,7 +7,7 @@
 | Status | Open. Filed 2026-12-17.
 | Priority | P2
 | Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D4; owning contract pgdatalake 06h at https://github.com/anvai-labs/pgdatalake/blob/9f6c2c2fe5badd68bf9e61ea090feabd69e06a54/specs/lakehouse/modules/06h-lake-io-frame.md[`9f6c2c2fe5b`]
-| Depends on | 06h Group 6 (Frame crate); ADR-101 acceptance for evidence
+| Depends on | 06h Group 6 (Frame crate) and F4 (expression subset); TD-LAKEIO-1 (row-policy and mask parity); TD-LAKEIO-4 (Admission, required by F7 isolation); ADR-101 acceptance for evidence
 | Stop condition | Stop if Frame execution cannot be reported separately from DataFusion and native execution.
 |===
 
@@ -20,7 +20,7 @@ semantics.
 
 == Plan
 
-. Consume the Anvai Frame (06h F3, F7, F8) for the narrow prefix of a plan
+. Consume the Anvai Frame (06h F3, F4, F7, F8) for the narrow prefix of a plan
   over each ScanUnit, through the adapter crate (ADR-102 D2). Wide
   operators stay in DataFusion or native operators.
 . Add lazy streaming actions to the Python DataFrame behind an optional
@@ -32,4 +32,7 @@ semantics.
 
 The 06h Frame acceptance vectors pass in ProximaDB, including empty
 partitions, revocation during a callback and a writer failure after
-partial output.
+partial output. The F9 vector runs against an export sink outside
+ProximaDB-managed tables (ADR-102 D2). On a table with a row policy or
+mask, the policy applies before any callback sees a batch, or the Frame
+refuses before any object request (ADR-097 S9).

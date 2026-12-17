@@ -32,6 +32,6 @@ multiply. `proximadb-memory-pool` pools objects and is not a budget.
 
 == Acceptance
 
-A refused reservation leaves zero tracked bytes. Under a fixed total, a
-cache fill yields to a join build without failing the query. A DataFusion
+A refused reservation leaves zero tracked bytes. An evictable consumer
+asked to release frees its bytes before the requester is refused. A DataFusion
 re-claim leaves one charge.

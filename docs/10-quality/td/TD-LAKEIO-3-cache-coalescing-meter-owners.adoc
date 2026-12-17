@@ -7,7 +7,7 @@
 | Status | Open. Filed 2026-12-17.
 | Priority | P2
 | Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D4, D7; owning contract pgdatalake 06h at https://github.com/anvai-labs/pgdatalake/blob/9f6c2c2fe5badd68bf9e61ea090feabd69e06a54/specs/lakehouse/modules/06h-lake-io-frame.md[`9f6c2c2fe5b`]
-| Depends on | 06h F2 (ScanUnit)
+| Depends on | 06h F2 (ScanUnit) and Group 4 (Meter and ObjectIo ports)
 | Stop condition | Stop if ledger reconciliation fails or parallel tiles change the result multiset.
 |===
 
@@ -36,6 +36,6 @@ and serves only `ParquetScanOperator`.
 
 == Acceptance
 
-Anvai reader receipts reconcile one-to-one with ADR-100 ledger entries on
-a mixed workload. Multi-partition scans return the same multiset as one
+On a mixed workload, each Anvai attempt's request count and bytes equal
+the ADR-100 ledger entries attributed to that attempt. Multi-partition scans return the same multiset as one
 partition, including deletes and NULLs.
