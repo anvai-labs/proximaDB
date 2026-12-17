@@ -7,7 +7,7 @@
 | Status | Open. Filed 2026-12-17.
 | Priority | P2
 | Governs | link:../../12-design/adr/ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103]; owning contracts pgdatalake https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[06h] F2 and https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/01k-execution-decision.md[01k] at `bd61f878f1c`; the link:../../rfcs/0003-open-table-analytics.adoc#analytics-evidence[RFC-0003 Scale and recovery gate]
-| Depends on | ADR-102 D4 (host-minted ScanUnits); TD-LAKEIO-3 (multi-partition scans). Items 3–5 also need a coordinator and worker pool outside this repository (ADR-084 D2).
+| Depends on | ADR-102 D4 (host-minted ScanUnits); blueprint P1 (DataFusionLocal over planned splits); TD-LAKEIO-3 (host coverage rejection, Meter and ObjectIo ports); TD-LAKEIO-5 for Frame fragments. Items 3–5 also need a coordinator and worker pool outside this repository (ADR-084 D2).
 | Stop condition | If item 1 shows one node meets every target, stop: ADR-103 is withdrawn and ADR-054 §2.3 stands.
 |===
 
@@ -20,8 +20,13 @@ fan-out gains, or what object-store exchange costs.
 == Plan
 
 Before the first run, record the target workloads, latency and cost
-thresholds, and what counts as a "meaningful share" for ADR-103 D10.
-Each item starts only when the previous one misses its target.
+thresholds, and the thresholds for the two ADR-103 D10 trigger
+conditions. Items 1, 3 and 4 are the ADR-103 D1 scale steps: each starts
+only when the previous scale step misses its targets. Item 2 precedes
+item 3. Item 5 runs on the last scale step taken and gates acceptance.
+Outcomes: item 1 meets the targets, withdraw ADR-103; item 3 meets them,
+accept ADR-103 amended to D2 with D4 and D5 deferred, after item 5 on
+narrow fan-out; otherwise accept or amend after item 5 with D4.
 
 . *Scale-up ceiling.* On the largest single node available, measure
 object-store scan throughput, warm and cold, and end-to-end time for the
@@ -33,12 +38,13 @@ reader with commit-marker format, the fragment codecs and the submission
 interface, each with local and mock-remote contract tests. No cluster
 dependency.
 . *Narrow fan-out.* Compare N executors against one node on scan-heavy
-shapes with mergeable partial aggregation.
+shapes with mergeable partial aggregation, with size-weighted placement
+under file-size skew.
 . *Object-store exchange.* A join whose exchange exceeds one node's
 memory, a skewed join and a restartable backfill: ADR-100 request
 counts, PUT rate per prefix, and the cost of a lost executor.
 . *Scale and recovery.* The RFC-0003 gate, as ADR-103 D9 lists it, and a
-record of whether any ADR-103 D10 condition holds.
+record of whether each ADR-103 D10 trigger condition holds.
 
 The measurement driver, coordinator and worker pool live outside this
 repository. Receipts published here carry revision, binary digest,
@@ -50,12 +56,16 @@ host names, credentials and customer data.
 * Fan-out returns the same multiset as one node, including deletes and
 NULLs.
 * The host refuses a missing, duplicate, overlapping or foreign unit
-before exposure, even when counts match.
+before exposure, even when counts match, and the 01k coverage vectors
+pass on remote replies: old epoch, truncation and forged length.
+* A stage marker that omits or duplicates a producer is refused before
+the next stage starts.
 * Exchange reads only committed attempts; a killed executor leaves one
-committed attempt per stage partition; a revoke during a query is
-terminal; no exchange object outlives its query beyond the lifecycle
+committed attempt per stage partition; a revoke after the first stage completes
+is terminal; no exchange object outlives its query beyond the lifecycle
 rule.
-* Every remote request is attributed to its query owner, none to
-`_operator`.
+* Every remote request of a completed unit is attributed to its query
+owner, none to `_operator`; a lost executor's in-flight counts are marked
+unmeasured.
 * A binary digest mismatch refuses dispatch.
 * ADR-103 is accepted, amended or withdrawn on these receipts.
