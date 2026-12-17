@@ -437,6 +437,8 @@ impl<'a> Resolver<'a> {
                 delete.selection.as_ref(),
                 delete.returning.as_deref(),
             ),
+            // `EXPLAIN` analyzes the statement it explains, parameters first.
+            Statement::Explain { statement, .. } => self.statement(statement),
             _ => Ok(()),
         }
     }
@@ -2011,6 +2013,25 @@ mod tests {
             ("SELECT 1 FROM probe_types WHERE $1", &[16]),
             ("SELECT 1 FROM probe_types HAVING $1", &[16]),
         ]);
+    }
+
+    /// `EXPLAIN` analyzes the statement it explains: its parameters are typed
+    /// as in that statement (PostgreSQL 14.25).
+    #[test]
+    fn a_statement_inside_explain_types_its_parameters() {
+        check(&[
+            ("EXPLAIN SELECT $1::int4", &[23]),
+            ("EXPLAIN SELECT id FROM probe_types WHERE id = $1", &[23]),
+            ("EXPLAIN SELECT 1", &[]),
+            (
+                "EXPLAIN ANALYZE UPDATE probe_types SET big = $1 WHERE id = $2",
+                &[20, 23],
+            ),
+        ]);
+        assert_eq!(
+            refused("EXPLAIN SELECT $1 + $2"),
+            "operator is not unique: unknown + unknown"
+        );
     }
 
     #[test]

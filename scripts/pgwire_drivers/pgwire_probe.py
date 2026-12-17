@@ -646,6 +646,10 @@ def inference_cases() -> list[dict[str, Any]]:
         ("plus_int8_overflow", "SELECT $1 + 99999999999999999999"),
         ("eq_int4_min", "SELECT $1 = -2147483648"),
         ("eq_neg_int8", "SELECT $1 = -2147483649"),
+        # EXPLAIN analyzes the statement it explains: its parameters are typed.
+        ("explain_cast", "EXPLAIN SELECT $1::int4"),
+        ("explain_where", f"EXPLAIN SELECT id FROM {TABLE} WHERE id = $1"),
+        ("explain_refused", "EXPLAIN SELECT $1 + $2"),
         # A minus written against the parameter: the literal before it types it.
         ("t_gt_minus_param", f"SELECT id FROM {TABLE} WHERE big > 0-$1"),
         ("del_minus_param", f"DELETE FROM {TABLE} WHERE big > 0-$1 AND id = $2"),

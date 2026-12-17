@@ -70,8 +70,9 @@ system Python.
 ## What is compared
 
 * `pgwire_probe.py --compare`: the ParameterDescription OIDs of every statement
-  (204 inference cases: casts, operators, `IN`/`BETWEEN`/`CASE`, clauses,
-  an integer literal by its width, column comparisons, INSERT/UPDATE/DELETE),
+  (207 inference cases: casts, operators, `IN`/`BETWEEN`/`CASE`, clauses,
+  an integer literal by its width, column comparisons, INSERT/UPDATE/DELETE,
+  EXPLAIN),
   the Describe kind for every
   no-result and result statement on both protocols, the SQLSTATE of every
   refusal (PostgreSQL refuses `1 + $1::text` at Parse with 42883; a server

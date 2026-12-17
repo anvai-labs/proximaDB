@@ -3760,6 +3760,57 @@
    ]
   },
   {
+   "name": "explain_cast",
+   "sql": "EXPLAIN SELECT $1::int4",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "QUERY PLAN"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "explain_where",
+   "sql": "EXPLAIN SELECT id FROM probe_types WHERE id = $1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "QUERY PLAN"
+    ]
+   ],
+   "column_oids": [
+    [
+     25
+    ]
+   ]
+  },
+  {
+   "name": "explain_refused",
+   "sql": "EXPLAIN SELECT $1 + $2",
+   "oids": [],
+   "describe": [],
+   "error": "42725: operator is not unique: unknown + unknown",
+   "columns": [],
+   "column_oids": []
+  },
+  {
    "name": "t_gt_minus_param",
    "sql": "SELECT id FROM probe_types WHERE big > 0-$1",
    "oids": [

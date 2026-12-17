@@ -734,6 +734,12 @@ fn postgresql_cases() -> Vec<(&'static str, Vec<i32>)> {
         ("SELECT $1 + 99999999999999999999", vec![NUMERIC]),
         ("SELECT $1 = -2147483648", vec![INT4]),
         ("SELECT $1 = -2147483649", vec![INT8]),
+        // EXPLAIN analyzes the statement it explains: its parameters are typed.
+        ("EXPLAIN SELECT $1::int4", vec![INT4]),
+        (
+            "EXPLAIN SELECT id FROM probe_types WHERE id = $1",
+            vec![INT4],
+        ),
         // A minus written against the parameter: the literal before it types it.
         ("SELECT id FROM probe_types WHERE big > 0-$1", vec![INT4]),
         (
