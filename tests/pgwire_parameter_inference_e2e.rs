@@ -14,14 +14,12 @@
 //! NoData (`n`) where it sent an empty RowDescription (`T 0`) for `SET`,
 //! `CREATE TABLE`, `BEGIN` and the empty statement, which PostgreSQL never does.
 
-use std::net::TcpListener;
-use std::time::Duration;
-
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
-use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::sleep;
+
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::TestPgServer as PgServer;
 
 const TABLE: &str = "probe_types";
 const CREATE_TABLE: &str = "CREATE TABLE probe_types (id INT PRIMARY KEY, big BIGINT, \
@@ -48,70 +46,6 @@ const INTERVAL: i32 = 1186;
 const NUMERIC: i32 = 1700;
 const UUID_OID: i32 = 2950;
 const JSONB: i32 = 3802;
-
-struct PgServer {
-    pg_port: u16,
-    db: Option<ProximaDB>,
-    _tmp: TempDir,
-}
-
-impl PgServer {
-    async fn start() -> anyhow::Result<Self> {
-        let bind = || TcpListener::bind("127.0.0.1:0");
-        let held = [bind()?, bind()?, bind()?, bind()?];
-        let mut ports = [0u16; 4];
-        for (port, listener) in ports.iter_mut().zip(&held) {
-            *port = listener.local_addr()?.port();
-        }
-        let [pg_port, rest_port, grpc_port, flight_port] = ports;
-        let tmp = TempDir::new()?;
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.arrow_flight_port = flight_port;
-        config.api.unified_mode = false;
-        config.api.pg_port = Some(pg_port);
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp.path().display()),
-            ..Default::default()
-        }];
-        config.storage.metadata_url = format!("file://{}/metadata", tmp.path().display());
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp.path().display());
-        let mut db = ProximaDB::new(config).await?;
-        drop(held);
-        db.start().await?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health = format!("http://127.0.0.1:{rest_port}/health");
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while !matches!(http.get(&health).send().await, Ok(r) if r.status().is_success()) {
-            anyhow::ensure!(std::time::Instant::now() < deadline, "REST health timeout");
-            sleep(Duration::from_millis(100)).await;
-        }
-        sleep(Duration::from_millis(200)).await;
-        Ok(Self {
-            pg_port,
-            db: Some(db),
-            _tmp: tmp,
-        })
-    }
-}
-
-impl Drop for PgServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
 
 /// One message as the server sent it: tag and body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1069,24 +1003,9 @@ async fn open_parameters_bind_in_binary_and_text_by_their_reported_oid() {
             "7".into(),
         ),
     ];
-    for (sql, text, binary, expected) in &cases {
-        for (label, value, format) in [("text", text, 0), ("binary", binary, 1)] {
-            let messages = wire
-                .round_trip(&[
-                    parse(sql, &[]),
-                    bind(&[Some(value.clone())], format),
-                    execute(),
-                ])
-                .await;
-            assert!(
-                !messages.iter().any(|m| m.0 == b'E'),
-                "`{sql}` ({label}): {messages:?}"
-            );
-            assert_eq!(
-                data_rows(&messages),
-                vec![vec![Some(expected.clone())]],
-                "`{sql}` ({label})"
-            );
+    for (sql, text, binary, expected) in cases {
+        for rows in rows_in_both_formats(&mut wire, sql, text, binary).await {
+            assert_eq!(rows, vec![vec![Some(expected.clone())]], "`{sql}`");
         }
     }
     // The types whose text rendering is not pinned here: one row in each format.
@@ -1106,15 +1025,8 @@ async fn open_parameters_bind_in_binary_and_text_by_their_reported_oid() {
             vec![1],
         ),
     ] {
-        for (label, value, format) in [("text", text, 0), ("binary", binary, 1)] {
-            let messages = wire
-                .round_trip(&[parse(sql, &[]), bind(&[Some(value)], format), execute()])
-                .await;
-            assert!(
-                !messages.iter().any(|m| m.0 == b'E'),
-                "`{sql}` ({label}): {messages:?}"
-            );
-            assert_eq!(data_rows(&messages).len(), 1, "`{sql}` ({label})");
+        for rows in rows_in_both_formats(&mut wire, sql, text, binary).await {
+            assert_eq!(rows.len(), 1, "`{sql}`");
         }
     }
     // An INSERT with every parameter binary, then reading it back.
@@ -1451,6 +1363,31 @@ async fn a_float_limit_parameter_is_rounded_as_postgresql_rounds_it() {
         "{messages:?}"
     );
     assert!(data_rows(&messages).is_empty(), "{messages:?}");
+}
+
+/// The rows of one open parameter bound in text, then in binary; neither
+/// is refused.
+async fn rows_in_both_formats(
+    wire: &mut Wire,
+    sql: &str,
+    text: Vec<u8>,
+    binary: Vec<u8>,
+) -> [Vec<Vec<Option<String>>>; 2] {
+    let mut rows = [Vec::new(), Vec::new()];
+    for (slot, (label, value, format)) in rows
+        .iter_mut()
+        .zip([("text", text, 0), ("binary", binary, 1)])
+    {
+        let messages = wire
+            .round_trip(&[parse(sql, &[]), bind(&[Some(value)], format), execute()])
+            .await;
+        assert!(
+            !messages.iter().any(|m| m.0 == b'E'),
+            "`{sql}` ({label}): {messages:?}"
+        );
+        *slot = data_rows(&messages);
+    }
+    rows
 }
 
 /// Parse, Describe(statement), Bind, Describe(portal), Execute of a

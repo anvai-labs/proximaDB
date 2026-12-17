@@ -3408,16 +3408,12 @@ const ARRAYS: &[(i32, i32)] = &[
 fn array_oid(element: i32) -> Option<i32> {
     ARRAYS
         .iter()
-        .find(|(e, _)| *e == element)
-        .map(|(_, array)| *array)
+        .find_map(|&(e, array)| (e == element).then_some(array))
 }
 
 /// The element type of an array type; `None` for a type that is not one.
 fn element_of(array: i32) -> Option<i32> {
-    ARRAYS
-        .iter()
-        .find(|(_, a)| *a == array)
-        .map(|(element, _)| *element)
+    ARRAYS.iter().find_map(|&(e, a)| (a == array).then_some(e))
 }
 
 /// A PostgreSQL type name for a message, as `format_type_be` writes it.
@@ -3899,15 +3895,9 @@ mod tests {
     /// ignoring case. `public.` names the same table.
     #[test]
     fn a_column_is_found_by_the_case_the_catalog_stores() {
-        let mut columns = ColumnTypes::default();
-        columns.add_table(
-            "Users",
-            [
-                ("id".to_string(), oid::INT8),
-                ("userName".to_string(), oid::TEXT),
-                ("createdAt".to_string(), oid::TIMESTAMP),
-            ],
-        );
+        // `"Users"` as `probe_columns` records it, and a table created
+        // unquoted, whose names the catalog keeps as written.
+        let mut columns = probe_columns();
         columns.add_table(
             "mixt",
             [

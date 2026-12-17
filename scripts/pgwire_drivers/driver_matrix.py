@@ -135,6 +135,13 @@ def write_matrix() -> str:
     return "\n".join(lines) + "\n"
 
 
+def matrix_cases(run_id: int):
+    """Each matrix case as (name, sql, bound values); case i binds values
+    seeded with run_id + i, so reruns write fresh keys."""
+    for index, (name, _, params, sql) in enumerate(read_matrix(MATRIX)):
+        yield name, sql, [value_of(p, run_id + index) for p in params]
+
+
 def read_matrix(path: pathlib.Path) -> list[tuple[str, str, list[str], str]]:
     rows = []
     for line in path.read_text().splitlines()[1:]:
@@ -185,10 +192,7 @@ async def run_asyncpg(dsn: str, run_id: int) -> int:
     try:
         for statement in setup_statements():
             await conn.execute(statement)
-        for index, (name, sql, params) in enumerate(
-            [(n, s, p) for n, _, p, s in read_matrix(MATRIX)]
-        ):
-            values = [value_of(p, run_id + index) for p in params]
+        for name, sql, values in matrix_cases(run_id):
             try:
                 if sql.lstrip().upper().startswith("SELECT"):
                     rows = await conn.fetch(sql, *values)
@@ -212,10 +216,7 @@ def run_dbapi_matrix(conn, driver: str, run_id: int) -> None:
         for statement in setup_statements():
             cur.execute(statement)
     conn.autocommit = False
-    for index, (name, sql, params) in enumerate(
-        [(n, s, p) for n, _, p, s in read_matrix(MATRIX)]
-    ):
-        values = [value_of(p, run_id + index) for p in params]
+    for name, sql, values in matrix_cases(run_id):
         try:
             with conn.cursor() as cur:
                 cur.execute(for_psycopg(sql), values)
