@@ -503,7 +503,7 @@ impl<'a> Resolver<'a> {
             return Ok(Vec::new());
         };
         let mut relations = self.cte_relations();
-        relations.extend(self.from_scope(&select.from)?);
+        relations.extend(self.relations_of(&select.from)?);
         self.push_scope(relations);
         let mut columns = Vec::new();
         for item in &select.projection {
@@ -533,7 +533,7 @@ impl<'a> Resolver<'a> {
     fn select(&mut self, select: &Select, query: &Query) -> Inferred<()> {
         let mut deferred = Vec::new();
         let mut relations = self.cte_relations();
-        relations.extend(self.from_scope(&select.from)?);
+        relations.extend(self.relations_of(&select.from)?);
         self.push_scope(relations);
         for item in &select.projection {
             self.select_item(item, &mut deferred)?;
@@ -619,7 +619,7 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
-    fn from_scope(&mut self, from: &[TableWithJoins]) -> Inferred<Vec<(String, String)>> {
+    fn relations_of(&mut self, from: &[TableWithJoins]) -> Inferred<Vec<(String, String)>> {
         let mut relations = Vec::new();
         for table in from {
             self.table_factor(&table.relation, &mut relations)?;
@@ -653,7 +653,7 @@ impl<'a> Resolver<'a> {
                 table_with_joins,
                 alias,
             } => {
-                relations.extend(self.from_scope(std::slice::from_ref(table_with_joins))?);
+                relations.extend(self.relations_of(std::slice::from_ref(table_with_joins))?);
                 if let Some(alias) = alias {
                     relations.push((fold(&alias.name), String::new()));
                 }
@@ -717,7 +717,7 @@ impl<'a> Resolver<'a> {
             SetExpr::Select(select) => {
                 let mut columns = Vec::new();
                 let mut relations = self.cte_relations();
-                relations.extend(self.from_scope(&select.from)?);
+                relations.extend(self.relations_of(&select.from)?);
                 self.push_scope(relations);
                 for item in &select.projection {
                     if let SelectItem::UnnamedExpr(expr)
@@ -759,7 +759,7 @@ impl<'a> Resolver<'a> {
     fn insert_source_select(&mut self, select: &Select, source: &Query) -> Inferred<Vec<Expr>> {
         let mut deferred = Vec::new();
         let mut cells = Vec::new();
-        let relations = self.from_scope(&select.from)?;
+        let relations = self.relations_of(&select.from)?;
         self.push_scope(relations);
         for item in &select.projection {
             if let SelectItem::UnnamedExpr(expr)
@@ -869,13 +869,13 @@ impl<'a> Resolver<'a> {
         returning: Option<&[SelectItem]>,
     ) -> Inferred<()> {
         let mut relations = self.cte_relations();
-        relations.extend(self.from_scope(std::slice::from_ref(table))?);
+        relations.extend(self.relations_of(std::slice::from_ref(table))?);
         if let Some(from) = from {
             let tables = match from {
                 sqlparser::ast::UpdateTableFromKind::BeforeSet(tables)
                 | sqlparser::ast::UpdateTableFromKind::AfterSet(tables) => tables,
             };
-            relations.extend(self.from_scope(tables)?);
+            relations.extend(self.relations_of(tables)?);
         }
         self.push_scope(relations);
         let mut deferred = Vec::new();
@@ -914,7 +914,7 @@ impl<'a> Resolver<'a> {
         let mut relations = self.cte_relations();
         relations.extend(match from {
             sqlparser::ast::FromTable::WithFromKeyword(tables)
-            | sqlparser::ast::FromTable::WithoutKeyword(tables) => self.from_scope(tables)?,
+            | sqlparser::ast::FromTable::WithoutKeyword(tables) => self.relations_of(tables)?,
         });
         for table in tables {
             let written = relation_name(table);
@@ -922,7 +922,7 @@ impl<'a> Resolver<'a> {
             relations.push((own, written));
         }
         if let Some(using) = using {
-            relations.extend(self.from_scope(using)?);
+            relations.extend(self.relations_of(using)?);
         }
         self.push_scope(relations);
         let mut deferred = Vec::new();

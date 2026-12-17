@@ -10577,7 +10577,7 @@ fn plain_literal(ty: &PgType, text: &str) -> bool {
 /// `12`, `-12`, `12.5`, `12.5e-3`, `1E5`: digits with an optional sign, a
 /// fraction and an exponent, and nothing else.
 fn is_number_literal(text: &str) -> bool {
-    fn digits<'a>(rest: &mut &'a str) -> bool {
+    fn digits(rest: &mut &str) -> bool {
         let count = rest.bytes().take_while(u8::is_ascii_digit).count();
         *rest = &rest[count..];
         count > 0
