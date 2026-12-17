@@ -187,6 +187,13 @@ This release run was produced by `tests/tpc_perf_ledger_e2e.rs` using the DuckDB
 
 == 2. The strategic decision
 
+[NOTE]
+====
+**Cross-reference (2026-12-17).** link:ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102]
+keeps this ADR's "no distributed MPP now" non-goal (D5) and asks the
+Anvai scan leaf to implement `split_parallel` from its tiles (D4, §3.4).
+====
+
 === 2.1 Three options on the table
 
 [cols="1,3,2",options="header"]

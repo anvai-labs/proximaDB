@@ -483,6 +483,11 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 | Proposed (2026-12-14)
 | Specializes ADR-056, ADR-064, ADR-097 and ADR-100 for published SQL. TD-NPLAN-1 gates local scheduling and advisory learning on measured, authorized execution.
 
+| link:ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102]
+| Adopt Anvai Lake I/O as the governed scan and partition-transform layer
+| Proposed (2026-12-17)
+| Adopts pgdatalake 06h: Anvai is a native reader, not an engine; an optional Frame for partition transforms; Arrow major follows the DataFusion pin; ScanUnit partitions; distribution deferred; amends ADR-039 to a streaming seam. TD-LAKEIO-1..5.
+
 | link:ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083]
 | Consolidated catalog identity model — the composite is the SOLE canonical identity; retire the global u64
 | Accepted — Revision 2 (2026-07-30)

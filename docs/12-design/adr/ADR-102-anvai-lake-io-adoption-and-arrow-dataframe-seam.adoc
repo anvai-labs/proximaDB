@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: Apache-2.0
+= ADR-102: Adopt Anvai Lake I/O as the governed scan and partition-transform layer
+:date: 2026-12-17
+:status: Proposed for review
+:toc:
+
+== Context
+
+The owning contract is pgdatalake module
+https://github.com/anvai-labs/pgdatalake/pull/403[06h] (Anvai Lake I/O
+layering, Arrow contract and partition transforms). This ADR records how
+ProximaDB adopts it. It cannot redefine a Lake I/O contract. A conflict
+opens a pgdatalake spec change (06h "Co-design across repositories").
+
+Observed at `f528e1788`:
+
+[cols="2,3",options="header"]
+|===
+| Concern | Supplied by
+| SQL parse, bind, coercion, logical and physical optimization on the native published path | DataFusion (`src/datafusion/native_tiles/mod.rs` imports its physical optimizer rules)
+| Expression and aggregate evaluation inside native operators | DataFusion `PhysicalExpr` and accumulators (`native_tiles/join.rs`, `reduce.rs`, `average.rs`)
+| Join, reduce, order and window operators | ProximaDB native (`native_tiles`, about 7.7k lines)
+| Pinned Iceberg scan with deletes, field IDs, grants and validated ranges | Anvai Reader through `integrations/anvai-reader` (`AnvaiReaderScan`, pinned revision, host features off)
+| A second pinned Iceberg read path | `crates/storage/proximadb-iceberg-engine` and `src/datafusion/engine_adapters/pinned_iceberg.rs`
+| Python DataFrame | DataFusion. `to_arrow` and `collect` materialize. No `mapInArrow`, `foreach` or `foreachPartition`.
+| Engine seam result (ADR-039) | `ExecutionPipelineResult { schema, rows: Vec<RelationalRow> }` in `src/query/execution/engine.rs`
+| Memory | `proximadb-memory-pool` is an object pool. No byte budget shared by execution and caches.
+|===
+
+The product goal is an Arrow DataFrame with Spark-compatible partition
+transforms on Iceberg, served embedded, in Python and in ProximaDB
+executors. DataFusion supplies the relational DataFrame. Nobody supplies
+governed partition transforms.
+
+== Decision
+
+. *D1 — Claim boundary.* Describe Anvai Lake I/O as a native reader.
+Describe ProximaDB's native path as native operators planned by DataFusion.
+Do not describe either as a DataFusion-independent engine until the
+frontend and expression runtime are replaced, which this ADR does not
+propose.
+. *D2 — Layering.* Anvai owns the governed scan, the Writer, and an
+optional Frame for partition-local operators (scan, filter, project,
+map, limit, write, partition actions). ProximaDB owns SQL, the
+DataFrame frontend, wide operators (join, aggregate, sort, window),
+scheduling, exchange and commit. Frame types stay inside
+`integrations/anvai-reader` and its successors, under the ADR-039
+adapter fence.
+. *D3 — Arrow.* The Arrow major follows ProximaDB's DataFusion pin.
+Anvai's Rust API tracks it. A different major crosses only through the
+Arrow C Stream interface. Record the Arrow major in adapter provenance.
+. *D4 — Partitions.* An input partition is an Anvai ScanUnit: pin,
+ordered tile interval, field-ID projection and predicate evidence, with
+no credentials. Native operators declare their required input partitioning.
+Expose Anvai tiles through `ExecutionOperator::split_parallel` so the
+TD-OLAP-12 morsel scheduler can spread decode (ADR-054 §3.4).
+. *D5 — Distribution deferred.* ADR-054's "no distributed MPP now"
+stands. Choose between Ballista, a stage scheduler over
+`proximadb-execution-contracts` with Flight exchange, and
+datafusion-distributed in a later ADR on measured evidence. Multi-node
+coordination remains under ADR-084 D2. D4 keeps all three options open.
+. *D6 — Streaming seam.* Amend ADR-039: an engine returns the
+`BatchStream` from `proximadb-execution-contracts`. Row materialization
+becomes a PGWire adapter. Frame partition actions require it.
+. *D7 — One owner per policy.* Pinned Iceberg reads, range coalescing,
+the disk tier and the request meter each get one owner, recorded in
+TD-LAKEIO-1 and TD-LAKEIO-3. ADR-100 keeps metering. Anvai emits meter
+events through its Meter port.
+. *D8 — Memory.* Implement Anvai's Admission port in ProximaDB as a byte
+budget with an evictable storage share, following the Spark unified
+memory model (TD-LAKEIO-4).
+
+== Consequences
+
+* ProximaDB stops adding pinned-read features to its own Iceberg path
+until TD-LAKEIO-1 records the split or the convergence.
+* The Python DataFrame gains streaming actions only through the Frame
+(TD-LAKEIO-5). DataFusion remains the relational DataFrame.
+* No default route, setting, supported surface or dependency changes.
+
+== Alternatives rejected
+
+* *Keep transforms in ProximaDB only.* pgdatalake, Python and embedded
+users would each re-implement attempt, coverage and retention rules.
+* *Ship DataFusion inside Anvai.* Every Python job would carry a full
+engine, and one DataFusion version would lock every consumer.
+* *Native engine replaces DataFusion now.* ADR-054 option B, rejected
+for the same reasons.
+
+== Work items
+
+[cols="1,3",options="header"]
+|===
+| TD | Scope
+| link:../../10-quality/td/TD-LAKEIO-1-one-pinned-iceberg-read-path.adoc[TD-LAKEIO-1] | One pinned Iceberg read path
+| link:../../10-quality/td/TD-LAKEIO-2-streaming-engine-seam.adoc[TD-LAKEIO-2] | ADR-039 streaming seam and Arrow provenance
+| link:../../10-quality/td/TD-LAKEIO-3-cache-coalescing-meter-owners.adoc[TD-LAKEIO-3] | Cache, coalescing and meter owners; tiles through `split_parallel`
+| link:../../10-quality/td/TD-LAKEIO-4-admission-byte-budget.adoc[TD-LAKEIO-4] | Admission port as a byte budget
+| link:../../10-quality/td/TD-LAKEIO-5-frame-partition-transforms.adoc[TD-LAKEIO-5] | Frame transforms in executors and the Python DataFrame
+|===

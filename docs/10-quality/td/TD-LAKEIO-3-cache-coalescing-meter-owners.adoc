@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+= TD-LAKEIO-3: Cache, coalescing and meter owners; tiles through split_parallel
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | Open. Filed 2026-12-17.
+| Priority | P2
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D4, D7; owning contract pgdatalake 06h (https://github.com/anvai-labs/pgdatalake/pull/403[#403])
+|===
+
+== Problem
+
+ADR-073 coalescing (`IopsBudget`), the ADR-085 warm tier and the ADR-100
+meter overlap Anvai's read windows (pgdatalake 02c, 02e), its disk tier
+and its request meter. The Anvai adapter serves one partition per run,
+so the TD-OLAP-12 morsel scheduler cannot spread decode.
+
+== Plan
+
+. For each policy name one owner per path. ADR-100 owns metering; Anvai
+  emits events through its Meter port into the ProximaDB ledger.
+. Implement `split_parallel` on `AnvaiReaderScan` from disjoint Anvai
+  tiles. Prove stable, disjoint coverage before more than one partition.
+. One disk budget per node when ProximaDB and an Anvai cache share a host.
+
+== Acceptance
+
+Billed request counts match between the meter and the reader on a mixed
+workload. Parallel tiles return the same multiset as one partition.

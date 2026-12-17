@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+= TD-LAKEIO-1: One pinned Iceberg read path
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | Open. Filed 2026-12-17.
+| Priority | P1
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D7; owning contract pgdatalake 06h (https://github.com/anvai-labs/pgdatalake/pull/403[#403])
+|===
+
+== Problem
+
+Two implementations read pinned Iceberg snapshots: the Anvai Reader
+(`integrations/anvai-reader`) and `crates/storage/proximadb-iceberg-engine`
+with `src/datafusion/engine_adapters/pinned_iceberg.rs`. Delete handling,
+field-ID projection, schema evolution and grant checks can diverge.
+
+== Plan
+
+. Inventory the features of each path at a fixed revision: delete kinds,
+  schema evolution, partition transforms, statistics, credentials, caches.
+. Record the split. ProximaDB keeps the metadata spine and the writer
+  (ADR-098, ADR-099). Pinned reads of published tables move to Anvai, or
+  this TD records why a shape must stay native.
+. Run the pgdatalake 02d oracle through both paths on the same pin with
+  deletes before any route change.
+
+== Acceptance
+
+Both paths return identical typed results on the shared vectors, or one
+path is retired for the shapes the other covers.

@@ -84,6 +84,14 @@ The four properties that make it swappable today:
 in `default`); disabling it compiles a Volcano-only build (`engine.rs` returns
 `FeatureDisabled` on the DF arm). Relational crates carry **no** DF dependency.
 
+[IMPORTANT]
+====
+**Amendment proposed by link:ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D6 (2026-12-17).**
+Invariant 1's result becomes a streaming `BatchStream` from
+`proximadb-execution-contracts`; row materialization moves to the PGWire
+adapter. Tracked in TD-LAKEIO-2. Until it lands the row result stands.
+====
+
 == Decision
 
 **DataFusion is a *physical backend* plugged in behind a frozen, engine-neutral query seam. The

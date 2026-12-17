@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+= TD-LAKEIO-2: Streaming engine seam and Arrow provenance
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | Open. Filed 2026-12-17.
+| Priority | P1
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D3, D6; owning contract pgdatalake 06h (https://github.com/anvai-labs/pgdatalake/pull/403[#403])
+|===
+
+== Problem
+
+ADR-039's seam returns `ExecutionPipelineResult` with fully materialized
+`Vec<RelationalRow>` (`src/query/execution/engine.rs`). Streaming Arrow
+results, early drop, backpressure and partition actions cannot pass
+through it. The Anvai Arrow major is implicit in a pinned revision.
+
+== Plan
+
+. Add a streaming result beside the existing one, returning
+  `proximadb_execution_contracts::BatchStream` with its schema.
+. Move row materialization into the PGWire adapter and the result cache.
+. Record the Arrow major and the Anvai revision in adapter provenance.
+  Use the Arrow C Stream interface for any consumer on another major.
+
+== Acceptance
+
+A query returning more rows than the result cache admits streams to the
+PGWire client with bounded memory. Dropping the client cancels the scan.
+Existing tests pass unchanged on the row path.
