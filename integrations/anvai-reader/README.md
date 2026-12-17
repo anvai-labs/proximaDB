@@ -451,12 +451,15 @@ let scan = scan.with_decode_batch_rows(rows).with_reader_admission(&owner);
 ```
 
 The default and minimum are 1,024 rows. The maximum is 131,072. The reader
-can reduce the target for wide projections. Missing and variable-width
-columns retain the default. File boundaries, pruning and deletes can shorten
+can reduce the target for wide projections. A physical projection with a
+bit-packed Boolean, missing, nested or variable-width column keeps the default. File boundaries, pruning and deletes can shorten
 output. Keep byte and stream admission in place. A large pull can be refused
 or delay first output and cancellation. The target does not select the
-object-store request size or guarantee a cache hit. The reader keeps the
-same authorization and snapshot checks for each new scan.
+object-store request size or guarantee a cache hit. If a target exceeds the
+first row group, the reader can decline continued-group windows and issue
+more requests. Compare transferred bytes and range counts for the actual
+layout. The reader keeps the same authorization and snapshot checks for
+each new scan.
 
 See [the native PGWire qualification host](qualification/native-sql/README.md#decode-batch-experiments)
 for the process setting and experiment protocol.

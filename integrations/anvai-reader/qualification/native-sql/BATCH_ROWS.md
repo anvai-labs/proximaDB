@@ -77,8 +77,14 @@ and range counts at 131,072. Exclude those checks and instrumentation from
 the timings above. The subsequent upstream change at 686a67d9157 only
 expands a reader regression test.
 
-The current build pins 07c14299ef306deb608b25837ae29d41f5add910, which
-stores the validated target in a u32 to keep the embedded scan handle
-compact. The previously measured revision and the current pin have the
-same limits and public API. Keep verification runs on the compact build
-separate from the timing series.
+A separate verification used compact reader 07c14299ef306deb608b25837ae29d41f5add910.
+Both FDW and ProximaDB reproduced all eight answers at both scales on a
+fresh publication at 131,072. Native receipt payloads and range counts
+matched. A separate PostgreSQL cursor check changed the target after
+FETCH 1 in each direction. The open scan retained its original target and
+the next scan adopted the new setting.
+
+Do not extrapolate unchanged request counts to other layouts. An independent
+two-column FDW test with three 65,536-row groups and a 31-row tail saw
+17 ranges at 1,024 rows and 48 at 131,072. Continued-group windows require
+the first group to cover the target. Measure both bytes and requests.
