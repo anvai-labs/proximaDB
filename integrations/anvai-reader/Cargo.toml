@@ -14,7 +14,7 @@ resolver = "2"
 proximadb-data-model = { path = "../../crates/foundation/proximadb-data-model" }
 proximadb-relational-types = { path = "../../crates/foundation/proximadb-relational-types" }
 proximadb-execution-contracts = { path = "../../crates/query/proximadb-execution-contracts" }
-pgdatalake-core = { git = "https://github.com/anvai-labs/pgdatalake.git", rev = "07c14299ef306deb608b25837ae29d41f5add910", default-features = false }
+pgdatalake-core = { git = "https://github.com/anvai-labs/pgdatalake.git", rev = "4e6670fd3c309055f2ca7a65459eef3411e717e5", default-features = false }
 arrow-array = "60.1.0"
 arrow-schema = "60.1.0"
 async-trait = "0.1"
