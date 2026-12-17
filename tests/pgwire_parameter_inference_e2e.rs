@@ -730,6 +730,12 @@ fn postgresql_cases() -> Vec<(&'static str, Vec<i32>)> {
         ("SELECT $1 + 99999999999999999999", vec![NUMERIC]),
         ("SELECT $1 = -2147483648", vec![INT4]),
         ("SELECT $1 = -2147483649", vec![INT8]),
+        // A unary plus on an open parameter is resolved as an operator: double
+        // precision, the numeric category's preferred type; a typed operand keeps its type.
+        ("SELECT +$1", vec![FLOAT8]),
+        ("SELECT 1 LIMIT +$1", vec![FLOAT8]),
+        ("SELECT +$1::int4", vec![INT4]),
+        ("SELECT id FROM probe_types WHERE id = +$1", vec![FLOAT8]),
         // EXPLAIN analyzes the statement it explains: its parameters are typed.
         ("EXPLAIN SELECT $1::int4", vec![INT4]),
         (

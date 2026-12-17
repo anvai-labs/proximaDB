@@ -170,7 +170,7 @@ async fn pgwire_transaction_matrix_impl() {
         let txn = client.transaction().await.expect("begin");
         txn.execute(
             &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-            &[&"1", &"committed"],
+            &[&1i64, &"committed"],
         )
         .await
         .expect("buffered insert");
@@ -187,7 +187,7 @@ async fn pgwire_transaction_matrix_impl() {
         let txn = client.transaction().await.expect("begin 2");
         txn.execute(
             &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-            &[&"2", &"rolled-back"],
+            &[&2i64, &"rolled-back"],
         )
         .await
         .expect("buffered insert 2");
@@ -204,7 +204,7 @@ async fn pgwire_transaction_matrix_impl() {
         let txn = client.transaction().await.expect("begin 3");
         txn.execute(
             &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-            &[&"3", &"poison"],
+            &[&3i64, &"poison"],
         )
         .await
         .expect("buffered insert 3");
@@ -223,7 +223,7 @@ async fn pgwire_transaction_matrix_impl() {
         let err = txn
             .execute(
                 &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-                &[&"5", &"x"],
+                &[&5i64, &"x"],
             )
             .await
             .expect_err("failed transaction must reject statements with 25P02");
@@ -243,7 +243,7 @@ async fn pgwire_transaction_matrix_impl() {
         let txn = client.transaction().await.expect("begin after recovery");
         txn.execute(
             &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-            &[&"6", &"after-recovery"],
+            &[&6i64, &"after-recovery"],
         )
         .await
         .expect("insert after recovery");
@@ -286,7 +286,7 @@ async fn pgwire_transaction_matrix_impl() {
         let err = txn
             .execute(
                 &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-                &[&"8", &"too-late"],
+                &[&8i64, &"too-late"],
             )
             .await
             .expect_err("the DDL error must have failed the transaction");
@@ -300,7 +300,7 @@ async fn pgwire_transaction_matrix_impl() {
         let txn = client.transaction().await.expect("begin after ddl");
         txn.execute(
             &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-            &[&"8", &"after-ddl-reject"],
+            &[&8i64, &"after-ddl-reject"],
         )
         .await
         .expect("write after DDL rejection + rollback");
@@ -321,7 +321,7 @@ async fn pgwire_transaction_matrix_impl() {
         let err = client
             .execute(
                 &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-                &[&"9", &"read-only"],
+                &[&9i64, &"read-only"],
             )
             .await
             .expect_err("read-only transaction must reject DML");
@@ -341,7 +341,7 @@ async fn pgwire_transaction_matrix_impl() {
         let txn = client.transaction().await.expect("begin 7");
         txn.execute(
             &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-            &[&"10", &"dropped"],
+            &[&10i64, &"dropped"],
         )
         .await
         .expect("buffered insert before drop");

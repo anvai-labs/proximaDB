@@ -646,6 +646,11 @@ def inference_cases() -> list[dict[str, Any]]:
         ("plus_int8_overflow", "SELECT $1 + 99999999999999999999"),
         ("eq_int4_min", "SELECT $1 = -2147483648"),
         ("eq_neg_int8", "SELECT $1 = -2147483649"),
+        # A unary plus on an open parameter is resolved as an operator (701).
+        ("unary_plus_param", "SELECT +$1"),
+        ("unary_plus_limit", "SELECT 1 LIMIT +$1"),
+        ("unary_plus_cast", "SELECT +$1::int4"),
+        ("unary_plus_column", f"SELECT id FROM {TABLE} WHERE id = +$1"),
         # EXPLAIN analyzes the statement it explains: its parameters are typed.
         ("explain_cast", "EXPLAIN SELECT $1::int4"),
         ("explain_where", f"EXPLAIN SELECT id FROM {TABLE} WHERE id = $1"),
