@@ -248,7 +248,17 @@ pub(crate) async fn replay_target_with(
         )
         .await
     } else {
-        crate::observability::io_trace::instrument(None, "warm.replay", replay_scope).await
+        // ADR-100 D3 (PR-2 review F6): the SHARED manifest serves no tenant, so
+        // its replay is operator work with a named reason. `instrument(None, ..)`
+        // opened a billing scope with no owner: it passed strict mode (a bypass)
+        // while its provider requests landed on `_operator/unscoped`, and it
+        // posted a legacy read bill to the `default` tenant.
+        crate::observability::io_trace::instrument_operator(
+            "shared_cache_warm",
+            "warm.replay",
+            replay_scope,
+        )
+        .await
     };
     (loaded, prefilled)
 }
@@ -477,6 +487,80 @@ mod tests {
     }
 
     use super::*;
+
+    /// ADR-100 D3 (PR-2 review F6): the SHARED manifest's replay serves no
+    /// tenant, so it must run as an operator scope with a named reason. It used
+    /// to open `instrument(None, ..)` — a billing scope with no owner, which
+    /// passed strict mode while its provider requests landed on
+    /// `_operator/unscoped`. Observed at the I/O boundary, as the connector
+    /// would see it.
+    #[tokio::test]
+    async fn shared_replay_is_operator_scoped_with_a_named_reason() {
+        use crate::storage::engines::sst::survivor_range_cache::SurvivorRangeCache;
+        use crate::storage::persistence::filesystem::FilesystemFactory;
+        use crate::storage::persistence::filesystem::test_object_store::TestObjectStore;
+
+        let store = TestObjectStore::new();
+        let mut factory = FilesystemFactory::create_default().await.unwrap();
+        factory.register_test_backend("s3", store.clone());
+        let factory = std::sync::Arc::new(factory);
+        let base = "s3://warm-meter/warm-root".to_string();
+
+        let seg_url = format!("{base}/data/42/collections/c/segments/seg0.pax");
+        // Seeded straight into the backend, so the factory's cache is cold and
+        // the replay's reads reach the backend where the owner is observed.
+        proximadb_storage_filesystem_types::FileSystem::write(
+            store.as_ref(),
+            &seg_url,
+            &vec![7_u8; 4096],
+            None,
+        )
+        .await
+        .expect("segment write");
+        let manifest = WarmManifest {
+            version: WARM_MANIFEST_VERSION,
+            created_unix: chrono::Utc::now().timestamp(),
+            entries: vec![WarmKey {
+                k: 1,
+                p: seg_url,
+                o: 0,
+                l: 4096,
+            }],
+        };
+        proximadb_storage_filesystem_types::FileSystem::write(
+            store.as_ref(),
+            &manifest_url(&base, "shared").expect("shared manifest url"),
+            &serde_json::to_vec(&manifest).unwrap(),
+            None,
+        )
+        .await
+        .expect("manifest write");
+        let seeded = store.requests().len();
+
+        let survivor = std::sync::Arc::new(SurvivorRangeCache::new(4 * 1024 * 1024));
+        let invariants = std::sync::Arc::new(
+            crate::storage::engines::sst::segment_format::SegmentInvariantsCache::new(
+                4 * 1024 * 1024,
+            ),
+        );
+        let (loaded, _) = replay_target_with(
+            &factory,
+            &base,
+            &ReplayTarget::shared(),
+            &invariants,
+            &survivor,
+        )
+        .await;
+        assert_eq!(loaded, 1, "the shared manifest's range replays");
+
+        // Only what the replay itself issued, not the seeding writes above.
+        let requests = store.requests()[seeded..].to_vec();
+        assert!(!requests.is_empty(), "the replay read through the backend");
+        let expected = Some(("_operator".to_string(), "shared_cache_warm".to_string()));
+        for request in &requests {
+            assert_eq!(request.owner, expected, "{request:?}");
+        }
+    }
 
     /// TD-CACHE-7: the warm-manifest URL for a CLOUD base must be well-formed —
     /// container preserved, no `//` run, no legacy `…/manifests/…` malformation.

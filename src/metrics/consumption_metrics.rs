@@ -690,19 +690,27 @@ pub fn record_object_store_op(tenant_id: Option<&str>, operation: &str) {
         .inc();
 }
 
-/// ADR-100: the `(tenant_id, reason)` labels of the provider family. A
-/// missing or empty tenant is the operator line with `fallback_reason`; the
-/// family never carries an empty tenant and never `"default"`.
-pub fn provider_owner_labels<'a>(
+/// ADR-100 D2/D3: the `(tenant_id, reason)` labels of the provider family for
+/// one scope, by THE owner rule (`io_trace::normalize_owner`) — the same rule the
+/// sink's `capture` applies, so a request and its emission cannot disagree.
+/// A tenant is `(tenant, "")`; the operator line is `("_operator", reason)`
+/// (the legacy `default` tenant included, with its own reason); a scope that
+/// owns nothing is `("_operator", "unscoped")`. The family never carries an
+/// empty tenant and never `"default"`.
+pub fn provider_scope_labels<'a>(
     tenant_id: Option<&'a str>,
-    reason: &'a str,
-    fallback_reason: &'a str,
+    operator_reason: Option<&'a str>,
 ) -> (&'a str, &'a str) {
-    match tenant_id.filter(|t| !t.is_empty()) {
-        Some(t) => (t, reason),
+    use crate::observability::io_trace::OwnerRef;
+    match crate::observability::io_trace::normalize_owner(tenant_id, operator_reason) {
+        Some(OwnerRef::Tenant(tenant)) => (tenant, ""),
+        Some(OwnerRef::Operator(reason)) => (
+            proximadb_object_store::provider_meter::OPERATOR_TENANT,
+            reason,
+        ),
         None => (
             proximadb_object_store::provider_meter::OPERATOR_TENANT,
-            fallback_reason,
+            "unscoped",
         ),
     }
 }
@@ -834,11 +842,11 @@ pub fn install_billing_observer() {
          tenant_id: Option<&str>,
          operator_reason: Option<&str>| {
             // ADR-100 D2/D3: drain the trace's provider ledger into the provider
-            // family. A tenant scope bills its tenant; a tenant-less operator
-            // scope (`instrument_operator`) emits `_operator` with its reason;
-            // anything else is `_operator/unscoped`. Never `"default"`.
-            let labels =
-                provider_owner_labels(tenant_id, "", operator_reason.unwrap_or("unscoped"));
+            // family by the ONE owner rule: a tenant scope bills its tenant; an
+            // operator scope emits `_operator` with its reason; the legacy
+            // `default` tenant is the operator line too; a scope that owns
+            // nothing is `_operator/unscoped`. Never a `"default"` tenant.
+            let labels = provider_scope_labels(tenant_id, operator_reason);
             for cell in &snap.provider_requests {
                 record_provider_requests(
                     labels,
