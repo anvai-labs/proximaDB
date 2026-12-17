@@ -837,6 +837,13 @@ simd-experimental = ["proximadb-codec/simd-experimental"]
 # the always-on BILLING observer) stay live regardless — billing is never gated
 # (ADR-027 non-entanglement; enforced by scripts/check_billing_never_gated.py).
 io-trace = ["proximadb-observability-engine/io-trace"]
+# ADR-100 (PR-2 review): TEST-ONLY. Turns the provider meter's strict-unscoped
+# gate read on outside `cfg(test)` (`proximadb-object-store/strict-metering`),
+# so a lane built with `--features strict-metering` and
+# `PROXIMADB_METER_STRICT_UNSCOPED=1` fails every provider request that has no
+# owner. Never in `default`, never in a release or server build: without the
+# feature the gate is compiled out (`strict_metering_is_a_test_only_feature`).
+strict-metering = ["proximadb-object-store/strict-metering"]
 # TurboQuant data-oblivious quantizer + in-kernel allowlist (ADR-021).
 # Gates the QuantizationLevel::TurboQuant variant in proximadb-vector + the
 # TurboQuantVectorData struct in src/compute/distance_computation/quantized.rs.
