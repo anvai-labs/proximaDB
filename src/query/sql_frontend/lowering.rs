@@ -419,6 +419,13 @@ impl QueryLowering {
     /// Lower function calls with special handling for vector, SKS, and window functions
     async fn lower_function_call(&self, func: &Function) -> Result<Expr> {
         let name = func.name.to_string();
+        // The lowered call has no place for a FILTER clause; refuse it rather
+        // than aggregate over every row.
+        if func.filter.is_some() {
+            return Err(anyhow!(
+                "aggregate FILTER clause is not supported here: {name}"
+            ));
+        }
 
         // Check if this is a window function (has OVER clause)
         if let Some(ref window_type) = func.over {

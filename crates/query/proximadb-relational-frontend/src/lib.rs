@@ -2439,6 +2439,15 @@ fn lower_scalar_function(
     }
 
     let raw_name = f.name.to_string();
+    // `abs(x) FILTER (WHERE p)`: PostgreSQL refuses a FILTER clause on a
+    // function that is not an aggregate (42809). Lowering the call without it
+    // would answer as if the clause were absent.
+    if f.filter.is_some() {
+        return Err(FrontendError::Unsupported(format!(
+            "FILTER specified, but {} is not an aggregate function",
+            raw_name.to_ascii_lowercase()
+        )));
+    }
     if matches!(
         raw_name.to_uppercase().as_str(),
         "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
@@ -2551,6 +2560,53 @@ fn lower_aggregate_call(
         FunctionArguments::None => (Vec::new(), false),
         FunctionArguments::Subquery(_) => {
             return Err(FrontendError::Unsupported("subquery in aggregate".into()));
+        }
+    };
+    // `agg(x) FILTER (WHERE p)`: the aggregate sees only the rows where `p` is
+    // TRUE. Lower it to `agg(CASE WHEN p THEN x END)` (no ELSE): a row where `p`
+    // is FALSE or NULL contributes NULL, and COUNT(x)/SUM/AVG/MIN/MAX (with or
+    // without DISTINCT) skip NULL inputs, so the result is exactly PostgreSQL's.
+    // `count(*)` counts rows, not values, so it becomes
+    // `count(CASE WHEN p THEN 1 END)`. A registry aggregate is not known to skip
+    // NULLs, so a FILTER on one is declined rather than rewritten or dropped.
+    let filter = match &f.filter {
+        Some(predicate) => {
+            if !matches!(name.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
+                return Err(FrontendError::Unsupported(format!(
+                    "FILTER clause on aggregate {name}"
+                )));
+            }
+            Some(lower_expr_sealed(predicate, scope)?)
+        }
+        None => None,
+    };
+    let args = match &filter {
+        None => args,
+        Some(predicate) => {
+            let keep = |value: Expr| Expr::Case {
+                branches: vec![(predicate.clone(), value)],
+                otherwise: None,
+            };
+            let args = args
+                .into_iter()
+                .map(|a| match a {
+                    Some(e) => Some(keep(e)),
+                    // `count(*)`: count a non-NULL marker on the kept rows.
+                    None => Some(keep(Expr::Literal {
+                        value: ProximaValue::Int64(1),
+                        ty: ProximaType::Int64,
+                    })),
+                })
+                .collect::<Vec<_>>();
+            if args.is_empty() {
+                // `count()` with no argument list behaves as `count(*)`.
+                vec![Some(keep(Expr::Literal {
+                    value: ProximaValue::Int64(1),
+                    ty: ProximaType::Int64,
+                }))]
+            } else {
+                args
+            }
         }
     };
     Ok(match name.as_str() {
@@ -4098,6 +4154,300 @@ mod tests {
             },
             _ => panic!(),
         }
+    }
+
+    /// `agg(x) FILTER (WHERE p)` lowers to its NULL-skipping equivalent: every
+    /// argument becomes `CASE WHEN p THEN x END` (no ELSE), and `count(*)`
+    /// becomes `count(CASE WHEN p THEN 1 END)`. Every accumulator the engines
+    /// serve skips NULL inputs, so the aggregate sees exactly the rows `p`
+    /// keeps — the rows where `p` is FALSE or NULL contribute NULL and drop out.
+    /// Before this, `Function::filter` was never read: `count(*) FILTER (WHERE
+    /// age > 30)` lowered to a plain `count(*)` and the server answered the
+    /// UNFILTERED count.
+    #[test]
+    fn aggregate_filter_clause_narrows_the_rows_the_aggregate_sees() {
+        let plan = lower(
+            "SELECT count(*) FILTER (WHERE age > 30), sum(id) FILTER (WHERE age > 30) FROM users",
+        );
+        let LogicalNode::Project { input, .. } = plan else {
+            panic!("expected Project");
+        };
+        let LogicalNode::Aggregate {
+            aggregates,
+            group_by,
+            ..
+        } = *input
+        else {
+            panic!("expected Aggregate");
+        };
+        assert!(group_by.is_empty());
+        assert_eq!(aggregates.len(), 2);
+        assert_eq!(aggregates[0].name, "count");
+        assert_eq!(aggregates[1].name, "sum");
+        let AggregateExpr::Count {
+            arg: Some(count_arg),
+            distinct: false,
+        } = &aggregates[0].agg
+        else {
+            panic!(
+                "count(*) FILTER must lower to count(<expr>), got {:?}",
+                aggregates[0].agg
+            );
+        };
+        let AggregateExpr::Sum {
+            arg: sum_arg,
+            distinct: false,
+        } = &aggregates[1].agg
+        else {
+            panic!("expected Sum, got {:?}", aggregates[1].agg);
+        };
+
+        // Both arguments are `CASE WHEN age > 30 THEN <arg> END` with no ELSE.
+        let mut kept_values = Vec::new();
+        for (label, expr) in [("count", count_arg), ("sum", sum_arg)] {
+            let Expr::Case {
+                branches,
+                otherwise,
+            } = expr
+            else {
+                panic!("{label} FILTER must lower to a CASE, got {expr:?}");
+            };
+            assert_eq!(branches.len(), 1, "{label}: exactly one WHEN");
+            assert!(
+                otherwise.is_none(),
+                "{label}: no ELSE — an excluded row must yield NULL"
+            );
+            let (when, then) = &branches[0];
+            assert!(
+                matches!(
+                    when,
+                    Expr::BinaryOp { op: BinaryOp::Gt, left, .. }
+                        if matches!(**left, Expr::Column(ref c) if c.name == "age")
+                ),
+                "{label}: the WHEN is the FILTER predicate over `age`, got {when:?}"
+            );
+            kept_values.push(then);
+        }
+        assert!(
+            matches!(
+                *kept_values[0],
+                Expr::Literal {
+                    value: ProximaValue::Int64(1),
+                    ..
+                }
+            ),
+            "count(*) FILTER counts a non-NULL marker, got {:?}",
+            kept_values[0]
+        );
+        assert!(
+            matches!(*kept_values[1], Expr::Column(ref c) if c.name == "id"),
+            "sum(id) FILTER keeps the `id` argument, got {:?}",
+            kept_values[1]
+        );
+
+        // Semantics over the `users` row [id, name, age]: the lowered argument is
+        // non-NULL exactly on the rows the filter keeps. A NULL predicate is not
+        // TRUE, so that row is excluded too (SQL three-valued logic).
+        let eval = |e: &Expr, age: ProximaValue| -> ProximaValue {
+            let row: proximadb_relational_types::RelationalRow = vec![
+                ProximaValue::Int64(7),
+                ProximaValue::String("x".into()),
+                age,
+            ];
+            e.eval(&row, proximadb_functions::builtins())
+                .unwrap_or_else(|err| panic!("eval: {err:?}"))
+        };
+        assert_eq!(
+            eval(count_arg, ProximaValue::Int32(40)),
+            ProximaValue::Int64(1)
+        );
+        assert_eq!(eval(count_arg, ProximaValue::Int32(30)), ProximaValue::Null);
+        assert_eq!(eval(count_arg, ProximaValue::Int32(20)), ProximaValue::Null);
+        assert_eq!(eval(count_arg, ProximaValue::Null), ProximaValue::Null);
+        assert_eq!(
+            eval(sum_arg, ProximaValue::Int32(40)),
+            ProximaValue::Int64(7)
+        );
+        assert_eq!(eval(sum_arg, ProximaValue::Int32(20)), ProximaValue::Null);
+        assert_eq!(eval(sum_arg, ProximaValue::Null), ProximaValue::Null);
+    }
+
+    /// The FILTER clause survives every position an aggregate call is lowered
+    /// from: GROUP BY projections, aggregates hoisted out of an arithmetic /
+    /// CASE projection, and an aggregate extracted from HAVING.
+    #[test]
+    fn aggregate_filter_clause_survives_group_by_projection_and_having() {
+        // GROUP BY projection.
+        let plan = lower("SELECT name, count(*) FILTER (WHERE age > 30) FROM users GROUP BY name");
+        let LogicalNode::Project { input, .. } = plan else {
+            panic!("expected Project");
+        };
+        let LogicalNode::Aggregate {
+            aggregates,
+            group_by,
+            ..
+        } = *input
+        else {
+            panic!("expected Aggregate");
+        };
+        assert_eq!(group_by.len(), 1);
+        assert_eq!(aggregates.len(), 1);
+        assert!(
+            matches!(
+                &aggregates[0].agg,
+                AggregateExpr::Count {
+                    arg: Some(Expr::Case { .. }),
+                    distinct: false
+                }
+            ),
+            "GROUP BY: filtered count keeps its CASE, got {:?}",
+            aggregates[0].agg
+        );
+
+        // Aggregates nested in arithmetic are hoisted individually.
+        let plan = lower(
+            "SELECT count(*) FILTER (WHERE age > 30) - count(*) FILTER (WHERE age <= 30) FROM users",
+        );
+        let LogicalNode::Project { input, .. } = plan else {
+            panic!("expected Project");
+        };
+        let LogicalNode::Aggregate { aggregates, .. } = *input else {
+            panic!("expected Aggregate");
+        };
+        assert_eq!(aggregates.len(), 2, "two hoisted aggregates");
+        assert!(
+            aggregates.iter().all(|a| matches!(
+                &a.agg,
+                AggregateExpr::Count {
+                    arg: Some(Expr::Case { .. }),
+                    distinct: false
+                }
+            )),
+            "hoisted filtered counts keep their CASE: {:?}",
+            aggregates
+        );
+
+        // HAVING: the filtered aggregate is extracted into the Aggregate node and
+        // compared as a post-aggregate Filter.
+        let plan =
+            lower("SELECT id FROM users GROUP BY id HAVING count(*) FILTER (WHERE age > 30) > 0");
+        let LogicalNode::Project { input, .. } = plan else {
+            panic!("expected Project");
+        };
+        let LogicalNode::Filter { input, .. } = *input else {
+            panic!("expected the HAVING as a post-aggregate Filter");
+        };
+        let LogicalNode::Aggregate { aggregates, .. } = *input else {
+            panic!("expected Aggregate");
+        };
+        assert!(
+            matches!(
+                &aggregates[0].agg,
+                AggregateExpr::Count {
+                    arg: Some(Expr::Case { .. }),
+                    distinct: false
+                }
+            ),
+            "HAVING: filtered count keeps its CASE, got {:?}",
+            aggregates[0].agg
+        );
+    }
+
+    /// `count(DISTINCT x) FILTER (WHERE p)` keeps DISTINCT over the filtered
+    /// argument: the excluded rows contribute NULL, which COUNT(DISTINCT) skips.
+    #[test]
+    fn aggregate_filter_clause_keeps_distinct() {
+        let plan = lower("SELECT count(DISTINCT name) FILTER (WHERE age > 30) FROM users");
+        let LogicalNode::Project { input, .. } = plan else {
+            panic!("expected Project");
+        };
+        let LogicalNode::Aggregate { aggregates, .. } = *input else {
+            panic!("expected Aggregate");
+        };
+        assert!(
+            matches!(
+                &aggregates[0].agg,
+                AggregateExpr::Count { arg: Some(Expr::Case { branches, otherwise: None }), distinct: true }
+                    if matches!(&branches[0].1, Expr::Column(c) if c.name == "name")
+            ),
+            "count(DISTINCT name) FILTER: {:?}",
+            aggregates[0].agg
+        );
+    }
+
+    /// A registry aggregate is not known to skip NULL inputs, so the CASE
+    /// rewrite is not proven equivalent for it: a FILTER on one is declined
+    /// (the caller answers 0A000 or falls back to an engine that applies the
+    /// clause), never lowered as if the FILTER were absent.
+    #[test]
+    fn aggregate_filter_clause_on_a_registry_aggregate_is_declined() {
+        let err = lower_sql(
+            "SELECT product(age) FILTER (WHERE age > 30) FROM users",
+            &catalog(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, FrontendError::Unsupported(m) if m.contains("FILTER")),
+            "got {err:?}"
+        );
+        // Negative control: the same aggregate without FILTER lowers.
+        lower("SELECT product(age) FROM users");
+    }
+
+    /// A FILTER clause on a scalar function is refused in every position the
+    /// frontend lowers a scalar call from — never lowered as the bare call.
+    #[test]
+    fn filter_clause_on_a_scalar_function_is_declined() {
+        for sql in [
+            "SELECT abs(age) FILTER (WHERE age > 30) FROM users",
+            "SELECT count(*) FROM users WHERE abs(age) FILTER (WHERE false) > 15",
+            "SELECT name, count(*) FROM users GROUP BY name \
+             HAVING length(name) FILTER (WHERE false) > 0",
+        ] {
+            let err = lower_sql(sql, &catalog()).unwrap_err();
+            assert!(
+                matches!(&err, FrontendError::Unsupported(m)
+                    if m.contains("FILTER specified") && m.contains("not an aggregate function")),
+                "`{sql}`: got {err:?}"
+            );
+        }
+        // Negative control: the same calls without FILTER lower.
+        lower("SELECT abs(age) FROM users");
+        lower("SELECT count(*) FROM users WHERE abs(age) > 15");
+    }
+
+    /// Negative control: without FILTER the aggregate sees every row — `count(*)`
+    /// stays `arg: None` (which the footer-count elision relies on) and `sum(id)`
+    /// takes the bare column.
+    #[test]
+    fn aggregate_without_filter_clause_keeps_the_plain_shape() {
+        let plan = lower("SELECT count(*), sum(id) FROM users");
+        let LogicalNode::Project { input, .. } = plan else {
+            panic!("expected Project");
+        };
+        let LogicalNode::Aggregate { aggregates, .. } = *input else {
+            panic!("expected Aggregate");
+        };
+        assert_eq!(aggregates.len(), 2);
+        assert!(
+            matches!(
+                &aggregates[0].agg,
+                AggregateExpr::Count {
+                    arg: None,
+                    distinct: false
+                }
+            ),
+            "unfiltered count(*) is count(*): {:?}",
+            aggregates[0].agg
+        );
+        assert!(
+            matches!(
+                &aggregates[1].agg,
+                AggregateExpr::Sum { arg: Expr::Column(c), distinct: false } if c.name == "id"
+            ),
+            "unfiltered sum(id) takes the bare column: {:?}",
+            aggregates[1].agg
+        );
     }
 
     #[test]
