@@ -1186,7 +1186,6 @@ pub(super) async fn describe_constant_select(
 /// `"<SQLSTATE>: <message>"`. PostgreSQL codes an engine failure by its class,
 /// which `not_found_sqlstate` cannot read back from every engine's message;
 /// the code travels in front of the message instead, and the wire sends both.
-#[cfg(feature = "datafusion-integration")]
 pub(crate) fn coded_error(sqlstate: &str, message: impl std::fmt::Display) -> String {
     format!("{sqlstate}: {message}")
 }
