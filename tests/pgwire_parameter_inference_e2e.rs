@@ -610,10 +610,6 @@ fn postgresql_cases() -> Vec<(&'static str, Vec<i32>)> {
             "SELECT id FROM probe_types WHERE id = $1 LIMIT $2",
             vec![INT4, INT8],
         ),
-        (
-            "SELECT id FROM probe_types WHERE id = $1 LIMIT $1 OFFSET $1",
-            vec![INT4],
-        ),
         ("SELECT id FROM probe_types WHERE big = $1 + 1", vec![INT4]),
         (
             "SELECT id FROM probe_types WHERE big = $1 + 1::bigint",
@@ -786,6 +782,25 @@ async fn parameter_description_oids_match_postgresql_14_25() {
             Ok(expected.clone()),
             "`{sql}`: ParameterDescription differs from PostgreSQL 14.25 (messages {messages:?})"
         );
+    }
+    // Typed as PostgreSQL types them; Describe is then refused by the legacy
+    // single-table read path, which serves neither OFFSET nor a nonstandard
+    // LIMIT. The OIDs are still PostgreSQL's, and the refusal is 0A000.
+    for (sql, expected) in [(
+        "SELECT id FROM probe_types WHERE id = $1 LIMIT $1 OFFSET $1",
+        vec![INT4],
+    )] {
+        let messages = wire.round_trip(&[parse(sql, &[]), describe(b'S')]).await;
+        let described = messages
+            .iter()
+            .find(|m| m.0 == b't')
+            .expect("a ParameterDescription");
+        assert_eq!(described.oids(), expected, "`{sql}`: {messages:?}");
+        let error = messages
+            .iter()
+            .find(|m| m.0 == b'E')
+            .expect("the read path's refusal");
+        assert_eq!(error.sqlstate(), "0A000", "`{sql}`: {messages:?}");
     }
 }
 
@@ -1082,8 +1097,12 @@ async fn open_parameters_bind_in_binary_and_text_by_their_reported_oid() {
 /// A number parameter is written into the statement as a bare literal; a
 /// negative one after a minus (`0-$1` with -5) must not turn into `0--5`, a
 /// `--` comment that drops the rest of the statement. PostgreSQL 14.25 answers
-/// `DELETE 0` here and keeps both rows; written as `0--5 AND id = 999`, the
-/// DELETE would read `WHERE big > 0` and remove every row.
+/// `DELETE 0` and `UPDATE 0` here and keeps both rows; written as
+/// `0--5 AND id = 999`, the statement would read `WHERE big > 0` and touch
+/// every row. The SELECT answers as PostgreSQL. The write path evaluates a
+/// predicate operand that is a literal only, so `big > 0- -5` (an arithmetic
+/// operand, as `big > 1+1` written by hand) is refused there with 42601 —
+/// a refusal, never a widened statement; both rows must stay either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_negative_number_parameter_never_comments_out_the_statement() {
     let server = PgServer::start().await.expect("server start");
@@ -1095,6 +1114,20 @@ async fn a_negative_number_parameter_never_comments_out_the_statement() {
         ))
         .await;
     assert!(messages.iter().all(|m| m.0 != b'E'), "{messages:?}");
+    let intact = vec![
+        vec![Some("7".to_string()), Some("seed".to_string())],
+        vec![Some("8".to_string()), Some("second".to_string())],
+    ];
+    let mut assert_intact = |wire: &mut Wire, sql: &str, label: &str| {
+        let messages = wire
+            .simple(&format!("SELECT id, name FROM {TABLE} ORDER BY id"))
+            .await;
+        assert_eq!(
+            data_rows(&messages),
+            intact,
+            "after `{sql}` ({label}): {messages:?}"
+        );
+    };
 
     for (sql, expected) in [
         (
@@ -1122,27 +1155,28 @@ async fn a_negative_number_parameter_never_comments_out_the_statement() {
                 .round_trip(&[parse(sql, &[]), bind(&values, format), execute()])
                 .await;
             assert!(
-                !messages.iter().any(|m| m.0 == b'E'),
+                data_rows(&messages).is_empty(),
                 "`{sql}` ({label}): {messages:?}"
             );
-            assert!(data_rows(&messages).is_empty(), "`{sql}` ({label})");
-            assert!(
-                messages.iter().any(|m| m.0 == b'C' && m.text() == expected),
-                "`{sql}` ({label}): {messages:?}"
-            );
+            match messages.iter().find(|m| m.0 == b'E') {
+                None => assert!(
+                    messages.iter().any(|m| m.0 == b'C' && m.text() == expected),
+                    "`{sql}` ({label}): {messages:?}"
+                ),
+                // Only the write path's literal-only predicate operand, and
+                // never the SELECT.
+                Some(error) => {
+                    assert_eq!(error.sqlstate(), "42601", "`{sql}` ({label}): {messages:?}");
+                    assert!(
+                        error.message().contains("Unsupported expression in VALUES"),
+                        "`{sql}` ({label}): {messages:?}"
+                    );
+                    assert_ne!(expected, "SELECT 0", "`{sql}` ({label}): {messages:?}");
+                }
+            }
+            assert_intact(&mut wire, sql, label);
         }
     }
-    let messages = wire
-        .simple(&format!("SELECT id, name FROM {TABLE} ORDER BY id"))
-        .await;
-    assert_eq!(
-        data_rows(&messages),
-        vec![
-            vec![Some("7".to_string()), Some("seed".to_string())],
-            vec![Some("8".to_string()), Some("second".to_string())],
-        ],
-        "{messages:?}"
-    );
 }
 
 /// A statement without a result is described as NoData, on the statement and

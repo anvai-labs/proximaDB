@@ -119,6 +119,8 @@ Measured with `pgwire_probe.py --compare` and `driver_matrix.py --compare`
   `2024-01-02 03:04:05-06`: `XX000: Insert failed: Invalid timestamp format`).
 * DDL inside a transaction is refused (`0A000: transactional DDL is not supported
   yet (ADR-018 P2.D)`), so the psycopg drivers run the matrix setup in autocommit.
+* The write path (`UPDATE`, `DELETE`) evaluates a predicate operand that is a literal only. A negative number parameter after a minus is written as `big > 0- -5` (never `0--5`, a comment that would drop the rest of the statement), and that arithmetic operand is refused with `42601: Parse error: Unsupported expression in VALUES` where PostgreSQL answers `UPDATE 0` / `DELETE 0`; no row is touched, and the read path evaluates the same predicate (`SELECT` answers `SELECT 0`). A hand-written `WHERE big > 1+1` is refused the same way.
+* The legacy single-table read path refuses `OFFSET` and a nonstandard `LIMIT` (`SELECT id FROM probe_types WHERE id = $1 LIMIT $1 OFFSET $1` → `0A000: legacy single-table SELECT cannot serve OFFSET or nonstandard LIMIT`); the parameters are typed as PostgreSQL types them (int4, int4) before the refusal.
 * A cast to a type the server has no `PgType` for (`char`, `time`, `interval`)
   reports PostgreSQL's OID and binds the value as text; the engine refuses the
   cast itself.

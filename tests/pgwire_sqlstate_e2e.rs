@@ -1698,30 +1698,32 @@ async fn a_from_less_select_sends_what_its_description_said() {
     let rows = extended(&client, "SELECT $1 + 1", &[Type::INT4], &[&41i32]).await;
     assert_eq!(rows[0].get::<_, i64>(0), 42);
 
-    // Undeclared, a parameter is inferred as text, and the description says so.
+    // Undeclared, a parameter is typed as PostgreSQL types it: the set
+    // operation's common type (PostgreSQL 14.25: int8, int8) and the
+    // description says so.
     let statement = client
         .prepare("SELECT $1 UNION ALL SELECT $2::BIGINT")
         .await
         .expect("prepare undeclared");
     assert_eq!(
         statement.params(),
-        &[Type::TEXT, Type::TEXT],
-        "undeclared parameters infer as text"
+        &[Type::INT8, Type::INT8],
+        "undeclared parameters take the set operation's common type"
     );
     assert_eq!(
         described(&statement)
             .iter()
             .map(|(_, ty)| ty.clone())
             .collect::<Vec<_>>(),
-        vec![Type::TEXT]
+        vec![Type::INT8]
     );
     let rows = client
-        .query(&statement, &[&"12".to_string(), &"34".to_string()])
+        .query(&statement, &[&12i64, &34i64])
         .await
-        .expect("text cells");
-    let mut got: Vec<String> = rows.iter().map(|row| row.get::<_, String>(0)).collect();
+        .expect("bigint cells");
+    let mut got: Vec<i64> = rows.iter().map(|row| row.get::<_, i64>(0)).collect();
     got.sort();
-    assert_eq!(got, vec!["12", "34"]);
+    assert_eq!(got, vec![12, 34]);
 
     // A parameter alone: described with its type, and of it.
     let statement = client
@@ -2610,14 +2612,35 @@ async fn parameter_counts_are_unsigned_sixteen_bit_numbers_and_a_short_message_i
         failures.push(format!("32768 declared types: {}", show(&answer)));
     }
 
-    // A statement naming the most parameters a Bind can carry is accepted, and
-    // its count is described with all sixteen bits (it was sent signed, as -1).
+    // A statement naming the most parameters a Bind can carry is within the
+    // limit; with none of them typed, PostgreSQL refuses it at Parse as any
+    // unreferenced open slot (42P18, the first parameter), and so does the
+    // server.
     let messages = conn
         .round_trip(&[parse("SELECT $65535", &[]), describe(b'S')])
         .await;
     let answer = wire_answer(&messages);
+    if answer
+        .error
+        .as_ref()
+        .map(|(code, message)| (code.as_str(), message.as_str()))
+        != Some(("42P18", "could not determine data type of parameter $1"))
+    {
+        failures.push(format!("65535 open parameters: {}", show(&answer)));
+    }
+
+    // The most declared types a Parse can carry is accepted, and its count is
+    // described with all sixteen bits (PostgreSQL sends it signed, as -1).
+    let mut body = cstr("");
+    body.extend(cstr("SELECT 1"));
+    put_i16(&mut body, 65_535u16 as i16);
+    for _ in 0..65_535 {
+        put_i32(&mut body, TEXT_OID);
+    }
+    let messages = conn.round_trip(&[(b'P', body), describe(b'S')]).await;
+    let answer = wire_answer(&messages);
     if answer.error.is_some() || answer.parameter_count != Some(65_535) {
-        failures.push(format!("65535 parameters: {}", show(&answer)));
+        failures.push(format!("65535 declared types: {}", show(&answer)));
     }
 
     // The most a Bind can carry is accepted.
