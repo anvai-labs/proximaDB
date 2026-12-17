@@ -3835,6 +3835,21 @@ jobs:
           PROXIMADB_METER_STRICT_UNSCOPED: "1"
         run: cargo nextest run -p proximadb-object-store --retries 0
 
+      - name: Strict provider meter reaches a dependent crate (ADR-100)
+        env:
+          CARGO_BUILD_JOBS: "2"
+          # ADR-100 D3: strict mode for a LANE. A dependency is built without
+          # cfg(test), so the object-store crate compiles its gate read out for
+          # every root-crate test and every server; only its test-only feature
+          # `strict-metering` (forwarded by the root feature of the same name)
+          # lets the variable reach it. This step builds one root integration
+          # test with the feature and the variable, on a store built as the leaf
+          # builders build one. The flush and materialize on the fake provider
+          # that strict mode protects run in the unit lane (they pass
+          # `with_strict(true)` themselves, so no feature is needed there).
+          PROXIMADB_METER_STRICT_UNSCOPED: "1"
+        run: cargo nextest run -p proximadb --features strict-metering --test meter_strict_lane --retries 0
+
       - name: Job timing (report)
         if: always()
         run: |

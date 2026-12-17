@@ -1010,7 +1010,11 @@ impl RecoveryManager {
         let engine = engines.get(collection_id).ok_or_else(|| {
             anyhow::anyhow!("No storage engine registered for collection {collection_id}")
         })?;
-        let collection_config = Self::recovery_collection_config(collection_id, storage_url).await;
+        let (collection_config, owner) =
+            Self::recovery_collection_config(collection_id, storage_url)
+                .await
+                .map(|(collection, owner)| (Some(collection), owner))
+                .unwrap_or_default();
         let mut hints = HashMap::new();
         hints.insert(
             "recovery_materialization_id".to_string(),
@@ -1035,7 +1039,8 @@ impl RecoveryManager {
             trigger_compaction: false,
             ..Default::default()
         };
-        let result = Self::flush_with_recovery_owner(engine.as_ref(), &params).await?;
+        let result =
+            Self::flush_with_recovery_owner(engine.as_ref(), &params, owner.as_deref()).await?;
         Self::record_recovered_bytes(collection_id, &result);
         Ok(result)
     }
@@ -1043,18 +1048,26 @@ impl RecoveryManager {
     /// WAL entries carry collection IDs. A different table may be named
     /// after that ID, so a name-first lookup could direct the replay and
     /// its provider bill to the wrong collection.
+    ///
+    /// Returns the config with the owner of the collection's recovery flush
+    /// (ADR-100 D3): a catalog hit carries its effective owner (a collection
+    /// that records none belongs to the default tenant); a collection the
+    /// catalog does not know has no owner at all (`None`, so its flush is the
+    /// operator line's `ownerless_collection`).
     async fn recovery_collection_config(
         collection_id: &str,
         storage_url: &str,
-    ) -> Option<crate::proto::proximadb_v1::Collection> {
+    ) -> Option<(crate::proto::proximadb_v1::Collection, Option<String>)> {
         if let Some(meta) = super::resolve_collection_meta_by_id_from_catalog(collection_id).await {
-            return Some(meta.collection);
+            let owner = proximadb_tenant::effective_owner(&meta.collection);
+            return Some((meta.collection, owner));
         }
         warn!(
             collection_id,
             "recovery has no catalog collection, using minimal config"
         );
         Self::create_minimal_collection_config(collection_id, storage_url)
+            .map(|collection| (collection, None))
     }
 
     /// Recovery bypasses the normal flush materializer. Open the scope at
@@ -1063,13 +1076,10 @@ impl RecoveryManager {
     async fn flush_with_recovery_owner(
         engine: &dyn UnifiedStorageFormat,
         params: &crate::storage::traits::FlushParameters,
+        owner: Option<&str>,
     ) -> Result<crate::storage::traits::FlushResult> {
-        let tenant = params
-            .collection_config
-            .as_ref()
-            .and_then(proximadb_tenant::tenant_id_of);
         crate::observability::io_trace::with_collection_scope(
-            tenant.as_deref(),
+            owner,
             "bg:recovery_flush",
             engine.do_flush(params),
         )
@@ -1120,8 +1130,11 @@ impl RecoveryManager {
             )
         })?;
 
-        let collection_config =
-            Self::recovery_collection_config(&file_info.collection_id, storage_url).await;
+        let (collection_config, owner) =
+            Self::recovery_collection_config(&file_info.collection_id, storage_url)
+                .await
+                .map(|(collection, owner)| (Some(collection), owner))
+                .unwrap_or_default();
 
         // Create flush parameters with REAL collection config
         //
@@ -1149,7 +1162,9 @@ impl RecoveryManager {
         };
 
         // Execute flush using the storage engine's do_flush method
-        let result = Self::flush_with_recovery_owner(engine.as_ref(), &flush_params).await?;
+        let result =
+            Self::flush_with_recovery_owner(engine.as_ref(), &flush_params, owner.as_deref())
+                .await?;
         Self::record_recovered_bytes(&file_info.collection_id, &result);
 
         Ok(result)

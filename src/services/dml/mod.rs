@@ -3080,6 +3080,58 @@ impl DmlService {
         tenant_context: Option<&TenantContext>,
         fence: &dyn crate::services::ddl::PublishFence,
     ) -> Result<String> {
+        // ADR-100 D3 (PR-2 review F4): the publication is the TABLE's work, so
+        // it runs under the table's owner — the namespace's tenant, else the
+        // tenant the publication is resolved for — whichever tenant issued the
+        // statement (an administrator materializing another tenant's table used
+        // to bill that tenant's writes to the administrator, and its metadata GC
+        // read the ambient request tenant). Detached from any request it used to
+        // run unscoped. A table nobody owns stays `ownerless_collection`.
+        let scope_tenant = tenant_context.map(|tc| tc.tenant_id.as_str());
+        let owner = self.materialize_owner(table_name, scope_tenant).await?;
+        crate::observability::io_trace::with_collection_scope(
+            owner.as_deref(),
+            "bg:materialize",
+            self.materialize_table_scoped(
+                bridge,
+                warehouse_root_url,
+                table_name,
+                tenant_context,
+                fence,
+            ),
+        )
+        .await
+    }
+
+    /// ADR-100 D3: the owner of a table's publication (see
+    /// [`Self::materialize_table_to_parquet_fenced`]): the namespace's tenant
+    /// when the catalog records one, else the tenant scope the publication is
+    /// resolved for.
+    async fn materialize_owner(
+        &self,
+        table_name: &str,
+        scope_tenant: Option<&str>,
+    ) -> Result<Option<String>> {
+        let (catalog, table_id) = self
+            .catalog_manager
+            .resolve_table_scoped(table_name, scope_tenant)
+            .await?;
+        Ok(catalog
+            .get_namespace(&table_id.namespace)
+            .await
+            .ok()
+            .and_then(|namespace| namespace.tenant_id)
+            .or_else(|| scope_tenant.map(str::to_string)))
+    }
+
+    async fn materialize_table_scoped(
+        &self,
+        bridge: &dyn ObjectStoreBridge,
+        warehouse_root_url: &str,
+        table_name: &str,
+        tenant_context: Option<&TenantContext>,
+        fence: &dyn crate::services::ddl::PublishFence,
+    ) -> Result<String> {
         use futures::{SinkExt, StreamExt};
 
         // Serialized per RESOLVED table with every other publisher (the live
@@ -3883,21 +3935,14 @@ impl DmlService {
         //     `metadata_prefix` only (DrPathBuilder-derived), clock-free, and
         //     best effort: a failure here never fails the publication.
         if !proximadb_iceberg_engine::retention::metadata_gc_disabled() {
-            // Use the namespace owner or the explicit tenant used to resolve
-            // this publication even when no request trace is bound.
-            let caller = crate::observability::io_trace::current_tenant();
-            let gc_tenant = ns_meta
-                .as_ref()
-                .and_then(|ns| ns.tenant_id.as_deref())
-                .or(scope_tenant)
-                .or(caller.as_deref());
-            let gc_work = bridge.gc_iceberg_metadata(&metadata_prefix, version, retained);
-            let gc_fut = crate::observability::io_trace::with_collection_scope(
-                gc_tenant,
-                "bg:metadata_gc",
-                gc_work,
-            );
-            match gc_fut.await {
+            // ADR-100 D3 (PR-2 review F4): the GC inherits the publication's
+            // owner scope (opened by `materialize_table_to_parquet_fenced`). It
+            // used to read the AMBIENT request tenant, which billed another
+            // tenant's GC to whoever issued the statement.
+            match bridge
+                .gc_iceberg_metadata(&metadata_prefix, version, retained)
+                .await
+            {
                 Ok(report) => {
                     if let Some(reason) = &report.skipped {
                         debug!(table = %table_name, version, "MATERIALIZE metadata GC skipped: {reason}");

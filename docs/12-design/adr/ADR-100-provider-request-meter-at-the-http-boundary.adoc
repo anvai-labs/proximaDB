@@ -103,7 +103,11 @@ calls `with_http_connector` today (grep of `src`, `crates`, `apps`).
 
 . **The meter is an `HttpConnector`.** `MeteringHttpConnector` wraps the default reqwest
   connector; its `HttpService::call` records one ledger entry per call, after the response
-  head arrives (or the transport fails), and returns the response unchanged.
+  head arrives (or the transport fails), and returns the response unchanged — status and body.
+  One tag is added (#2663): when an S3 whole-object GET answers with a range it was not asked for,
+  the connector inserts `UnsolicitedS3Partial` into the response extensions, and the ordered reader
+  rejects that response. It is a read-integrity check riding on the meter: it creates no entry and
+  changes no count.
   A dispatched call cancelled before its response head counts once under
   `transport` with its original attribution and zero response bytes. For
   example, a failed Iceberg manifest GET can cancel outstanding requests for
@@ -129,6 +133,11 @@ calls `with_http_connector` today (grep of `src`, `crates`, `apps`).
   `parse_url_opts` appears outside the factory file, and joins `make work-commit-check`.
 . **The GCS leaf backend** is the one path the connector cannot see (decision 3); until it is
   moved or instrumented it is listed as an exception in the guard and in this record.
+  *Partly metered since #2668:* `metered_gcs_media_client`
+  (`crates/storage/proximadb-object-store/src/provider_meter.rs`) wraps the JSON media client the
+  leaf uses for `read_pinned_range` (`src/storage/persistence/filesystem/gcs_store.rs`), so that
+  one read path crosses `call`. The backend's metadata plane, SDK uploads, LIST pages and deletes
+  still do not; the guard keeps its exception and PR-6's acceptance is not met.
 
 Rejected placements are under <<alternatives>>.
 
@@ -182,7 +191,12 @@ extended with per-`(provider, kind, status)` request counts and byte totals. The
 `…_provider_bytes_total{tenant_id, reason, provider, direction, tier}`. A metered request never
 carries an empty tenant: today's helpers map an empty tenant to `"default"`
 (`consumption_metrics.rs:668-672`), and the new family does not. An entry without a tenant is
-`_operator` with a reason. The route cost model reads the
+`_operator` with a reason. Nor does it carry `"default"` as a tenant (decision 4): one rule,
+`io_trace::normalize_owner`, decides for every scope, and a trace whose tenant is `default` owns its
+entries as the operator line with reason `default_tenant`. On a single-tenant server every
+request resolves to the default tenant, so all of that server's requests — its collections' reads,
+flushes and compactions — land on the operator line under `default_tenant`; the per-tenant label
+is not used there (owner-confirmed 2026-12-16). The route cost model reads the
 same snapshot (`io_trace.rs:2214-2222`), so cost-model requests and billed requests cannot
 diverge. This family is an in-memory Prometheus counter and resets when the process restarts. The
 durable metering writer (`src/metrics/metering_writer.rs:198`; module scope at `:4-30`, called
@@ -257,15 +271,28 @@ rows would go under `DrPathBuilder::operator_subprefix` (`:1388`).
   (`finalize_atomic_operation`), and metadata GC. A collection's work is owned by the collection's
   owner; a collection with no owner is `Operator("ownerless_collection")`. Work that serves no
   collection (the catalog root commit, the shared WAL manifest log, the event log, the metering
-  writer's own PUTs) runs in an operator scope with a named reason. A directory publish that
+  writer's own PUTs, the io-trace sink's and warehouse's own objects) runs in an operator scope
+  with a named reason. A directory publish that
   cannot resolve its tenant is skipped with a warning (TD-METERDIR-1 step 10), not run untenanted.
 . **Fail-closed rule.** Surfaces already refuse a request with no tenant (TD-METERDIR-1 step 14,
   #2600). At the boundary, a call with no trace is `Operator("unscoped")`: recorded, never
   failed (2026-11-28 answer 6). The operator line replaces the `"default"` fallback in the
-  billing observer. A test-only strict mode (a `PROXIMADB_METER_*` gate, tier *test-only*; its
-  name and row land in `docs/12-design/ENV_GATE_REGISTRY.adoc` with PR-1) makes an unscoped call
-  return an error, and the storage-touching integration lanes run with it on, so a missing scope
-  is a red test rather than an operator-line drift. The production alert is the owner's: operator
+  billing observer's provider family only: the legacy families it still emits (the per-tenant
+  object-store read meters, the write-byte estimates) keep their `"default"` label until PR-4 and
+  PR-5 switch the bills off them (open in TD-METERDIR-1). A test-only strict mode
+  (`PROXIMADB_METER_STRICT_UNSCOPED`, tier *test-only*; its row is in
+  `docs/12-design/ENV_GATE_REGISTRY.adoc`) makes an unscoped call return an error, so a missing
+  scope is a red test rather than an operator-line drift. *How a lane switches it on
+  (2026-12-14):* the gate is read only in a test build of the object-store crate, or in a build
+  carrying that crate's test-only cargo feature `strict-metering` (the root crate's feature of the
+  same name forwards to it). A dependency is built without `cfg(test)`, so without the feature no
+  other crate's tests and no server can turn strict mode on. A lane is built with
+  `--features strict-metering` and runs with the variable set to `1`: the feature only compiles
+  the read in, the variable turns it on, and a production build never reads it (a test holds the
+  feature out of every default list and out of the server build). The lanes that run it are the
+  object-store crate's suite and the root unit tests that drive a flush and a materialize on the
+  in-process fake provider (2026-12-14); the Azurite restart lane does not run it yet (open in
+  TD-METERDIR-1). The production alert is the owner's: operator
   share above 2% of requests over 15 minutes.
 . **Feature gating.** The meter and the billing observer are billing class: always on, never
   behind the perf `io-trace` feature (ADR-027 non-entanglement, restated at `io_trace.rs:2219-2222`).
@@ -312,7 +339,7 @@ Azurite job (`ci.yml:2937`, `object-store-restart-recovery`).
 
 | PR-2
 | Background scopes: flush, compaction and input retirement, directory publish, staged commit, metadata GC; operator scopes for catalog root, WAL manifest log, event log, metering writes.
-| Under strict mode, the storage integration lanes pass with zero unscoped calls; a flush on the fake provider has every entry owned by the collection's tenant; an ownerless collection's flush lands on `_operator/ownerless_collection`.
+| Under strict mode, the storage integration lanes pass with zero unscoped calls; a flush on the fake provider has every entry owned by the collection's tenant; an ownerless collection's flush lands on `_operator/ownerless_collection`. Status 2026-12-14: the flush is tested in the root unit lane, under strict mode, for two tenants at once, a default-tenant collection and an ownerless one; the integration lanes under strict mode are open (D3, TD-METERDIR-1).
 
 | PR-3
 | Captured-handle rebinding in `TracingObjectStore` and `ProximaScanExec`; `TracingObjectStore` stops counting.
@@ -362,18 +389,6 @@ before/after numbers from one recorded workload (a measured trace, per co-design
   classification test green (it is a unit test on recorded request shapes).
 
 [[pr1-notes]]
-== Notes (2026-12-11, review of PR-1 round 2)
-
-The storage authority the factory compares against is a hand-written mirror of how
-`object_store` 0.14.2's builders resolve an endpoint (`parse_url` semantics, then the
-`build` endpoint match). Neither built store exposes its resolved endpoint publicly
-(`AmazonS3.client` and `MicrosoftAzure.client` are private; only the credentials are
-`pub`), so the mirror is the only in-crate option. The drift tripwire is the
-destination-comparison test suite: the fake-provider tests assert, per URL shape, that
-the requests the built store actually sends carry the authority the mirror computed
-(zero `_operator/auth` entries, the owner billed). An `object_store` upgrade that
-changes endpoint resolution turns one of those tests red.
-
 == Notes (2026-12-10, PR-1)
 
 What PR-1 built, and where it departs from or settles what the text above leaves open.
@@ -425,9 +440,24 @@ What PR-1 built, and where it departs from or settles what the text above leaves
   would classify as `credential` (operator over-count, never a tenant over-charge).
 . *The strict gate* is `PROXIMADB_METER_STRICT_UNSCOPED` (tier test-only).
   `strict_unscoped_from_env` reads it in the object-store crate's unit test
-  build. CI runs that suite normally and in strict mode. A server integration
-  binary links the library build, where the helper returns false. Strict
-  integration needs an explicit test feature or factory injection.
+  build, and in any build carrying that crate's test-only feature
+  `strict-metering` (added 2026-12-14: the explicit test feature this note
+  asked for; D3 says how a lane switches strict mode on). A server integration
+  binary built without the feature links the library build, where the helper
+  returns false. CI runs the crate's suite normally and in strict mode, and one
+  root integration test with the feature and the variable.
+
+== Notes (2026-12-11, review of PR-1 round 2)
+
+The storage authority the factory compares against is a hand-written mirror of how
+`object_store` 0.14.2's builders resolve an endpoint (`parse_url` semantics, then the
+`build` endpoint match). Neither built store exposes its resolved endpoint publicly
+(`AmazonS3.client` and `MicrosoftAzure.client` are private; only the credentials are
+`pub`), so the mirror is the only in-crate option. The drift tripwire is the
+destination-comparison test suite: the fake-provider tests assert, per URL shape, that
+the requests the built store actually sends carry the authority the mirror computed
+(zero `_operator/auth` entries, the owner billed). An `object_store` upgrade that
+changes endpoint resolution turns one of those tests red.
 
 == PR-2 implementation scope (2026-12-12)
 
@@ -459,3 +489,82 @@ and write billing switches remain separate steps under D4.
 unsolicited partial responses in a response extension (`4a9210303`).
 `ProximaObjectStore::whole_response` reads the extension after decoding.
 Payload preservation is covered by the guarded-read tests.
+
+== PR-2 follow-up (2026-12-14)
+
+The first review of #2639 (NOT CLEAR on `e78bdc415`) was audited against the squash that merged.
+What this change closes, and the rules it fixes:
+
+. *One owner rule.* `io_trace::normalize_owner` decides, from a scope's tenant and operator reason,
+  who owns its provider requests; the sink's `capture`, the billing observer and every scope
+  primitive call it, so a request and its emission cannot disagree. A tenant is trimmed, and
+  whitespace, the reserved `_operator` segment, a blank reason and "no tenant at all" own
+  nothing: their requests are `_operator/unscoped` and strict mode refuses them. Before, a
+  billing scope with no owner passed strict mode (the shared warm replay opened one) and
+  `"_operator"` or `"   "` could be billed as a tenant. An owner is resolved once at scope entry
+  and stays on the trace, so a captured handle keeps it across a spawn.
+. *The default tenant is the operator line* (D2 above): reason `default_tenant`; owner-confirmed
+  2026-12-16.
+. *An owner already in scope always wins; only a collection that has no owner at all is
+  `_operator/ownerless_collection`.* A background task that holds a collection id and no owner —
+  a queued compaction task, a staged commit, its abort — reads the owner from the catalog by id
+  (`write_ahead_log::collection_owner_by_id`: the system scope of TD-COLLNAME-1, never a name;
+  its callers are listed in the runtime identity guard). The owner is the collection's effective
+  owner: a collection that records none belongs to the default tenant. A collection whose
+  recorded owners conflict has none.
+. *Every spawn keeps its owner.* HELIX's flush-triggered compaction and the detached prefix warm
+  rebind the caller's owner on their task; so does the metadata prefetch that the caching
+  filesystem detaches after every directory listing (its HEADs were unscoped on each listing —
+  found by the event-log test, not on the review's list of seven); the flush plan carries the
+  collection's owner, and recovery and the flush coordinator's direct engine flush open their
+  scope with it.
+. *A materialize publication is its table's work.* It runs under the table's owner (the
+  namespace's tenant, else the tenant scope it is resolved for), detached or not; its metadata GC
+  inherits that scope instead of reading the ambient request tenant, which billed another
+  tenant's GC to whoever issued the statement.
+. *The event log is an operator scope* (`event_log`), for its writes and its start-up scan. A
+  late entry of an operator scope keeps that reason rather than becoming `_operator/late`. Where
+  the log lives (stated 2026-12-17; how an event write is billed is still the owner's to decide):
+  `SharedServices::new` roots it at the storage config's `metadata_url`, where the catalog's
+  metadata lives, under `auditlog`, over that URL's filesystem (`EventLogConfig { base_dir:
+  join_storage_url(&metadata_url, AUDIT_LOG_DIR), ..Default::default() }`,
+  `src/network/shared_services.rs`). On a local catalog its writes issue no provider request; on
+  an object-store catalog each append is one stored object (one write per event; its indexes are
+  in memory). `EventLogConfig::retention_days` (default seven years) is declared and never read
+  by the engine, so nothing deletes events. Its writers are the audit sink, the agent checkpoint
+  store, the MCP backend, and the REST v2 and gRPC event-append endpoints.
+. *The io-trace sink and its warehouse are operator scopes* (`io_trace_sink`, `io_trace_warehouse`;
+  found by the second read of this change, 2026-12-16). Both write the server's own objects
+  (`_operator/io_trace/`, `_operator/warehouse/`) from detached periodic tasks, so every upload,
+  watermark read, listing and Parquet publish reached the provider unscoped; under strict mode the
+  warehouse even swallowed the refused watermark GET as "absent" and failed each pass on its
+  listing. Both are opt-in (`observability.io_trace_sink` with an object-store target).
+. *The catalog root is an operator scope* (`catalog_root`, owner-confirmed 2026-12-16). The catalog's own
+  files — `_syscat/…` and `metadata/…` under its storage URL — are the server's, so a change to
+  one is operator work whichever request caused it. The scope is added where the root crate hands
+  the catalog its filesystem (`LazyFilesystemResolver`, the one `CatalogFilesystemResolver`
+  composition point): a decorator there runs each change to such a key inside it. The catalog
+  crate stays unaware (it cannot depend on the trace crate; no layering edge is added). Two
+  things are deliberately not moved: a tenant's own row, which keeps the request's scope (a
+  tenant's DDL stays its bill), and reads, which stay with the caller that caused them (on a
+  boot, the boot).
+. *A server boot is one operator scope* (`boot`, owner-confirmed 2026-12-16). The provider requests a boot
+  issues — the writer epoch, the catalog load, recovery, the listings — belong to the operator:
+  nobody's tenant caused them. A collection's own recovery inside it opens that collection's
+  scope and keeps its owner. A storage lane under strict mode then needs exactly this one
+  allowance. The scope closes before the listeners bind: the server wraps `ProximaDB::new`,
+  `start()` wraps its I/O steps individually, and nothing wraps the listener bind, so the first
+  request is never served inside the boot scope (it does not rest on `tokio::spawn` dropping
+  task-locals; `the_boot_scope_ends_before_the_listeners_bind` holds it).
+. *The retirement sweep takes its directory's owner* (owner-confirmed 2026-12-16). The sidecar
+  (`retire-pending.json`) is per collection, so the owner is read from the directory's path
+  through the attribution engine, the rule the storage listing bills by: a directory that names
+  a tenant, or that a catalog row claims for one, is swept under that tenant. A directory no
+  tenant owns, or whose owner could not be established, is swept on the operator line under
+  `retirement_sweep` — never `ownerless_collection`, which means only a collection that has no
+  owner.
+. *Strict mode can be switched on by a lane*: the test-only feature `strict-metering` (D3).
+
+Still open after this change: the Azurite restart lane has not been run under strict mode
+(its one allowance, the boot scope, is in place); owner propagation for collection WAL
+discovery, reads and deletions outside the recovery flush.

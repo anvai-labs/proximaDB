@@ -33,32 +33,39 @@ use object_store::client::{
 use proximadb_storage_filesystem_types::ObjectAccessTier;
 use url::Url;
 
-/// Test-only gate (ENV_GATE_REGISTRY.adoc, tier *test-only* — never read in
-/// production paths): when `1`/`true` in a TEST build of this crate, a provider
-/// request with no owning billing scope fails instead of landing on
-/// `_operator/unscoped`. [`strict_unscoped_from_env`] reads it only under
-/// `#[cfg(test)]`; a production build compiles the read out entirely, so a
-/// production store always records (never fails) an unscoped request. Tests
-/// that need strict behaviour on a store built outside a test target pass
+/// Test-only gate (ENV_GATE_REGISTRY.adoc, tier *test-only* — never read in a
+/// production build): when `1`/`true`/`on` in a test build, a provider request
+/// with no owning billing scope fails instead of landing on `_operator/unscoped`.
+///
+/// How a lane switches it on: the gate is read only under `cfg(test)` of THIS
+/// crate or under the crate's test-only feature `strict-metering`. A dependency
+/// is built without `cfg(test)`, so the root crate's own test builds (and any
+/// integration lane) must be built with `--features strict-metering` (the root
+/// crate's feature of the same name forwards to it) AND set the variable; the
+/// feature only compiles the read in, the variable turns it on. Without the
+/// feature a production build compiles the read out entirely, so a production
+/// store always records (never fails) an unscoped request. A test on a store
+/// built outside a test target can also pass
 /// `ProviderStoreOptions::with_strict(true)` explicitly.
 pub const STRICT_UNSCOPED_ENV: &str = "PROXIMADB_METER_STRICT_UNSCOPED";
 
-/// Whether the strict-unscoped test mode is on for this process. Test builds
-/// only: see [`STRICT_UNSCOPED_ENV`].
-#[cfg(test)]
+/// Whether the strict-unscoped test mode is on for this process: test builds
+/// and builds with the test-only `strict-metering` feature. See
+/// [`STRICT_UNSCOPED_ENV`].
+#[cfg(any(test, feature = "strict-metering"))]
 pub fn strict_unscoped_from_env() -> bool {
     std::env::var(STRICT_UNSCOPED_ENV)
         .map(|v| parse_strict_flag(&v))
         .unwrap_or(false)
 }
 
-/// Production builds never read the gate: see [`STRICT_UNSCOPED_ENV`].
-#[cfg(not(test))]
+/// A production build never reads the gate: see [`STRICT_UNSCOPED_ENV`].
+#[cfg(not(any(test, feature = "strict-metering")))]
 pub fn strict_unscoped_from_env() -> bool {
     false
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "strict-metering"))]
 fn parse_strict_flag(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
 }

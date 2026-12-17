@@ -481,7 +481,19 @@ impl WALFlushCoordinator {
             // rather than the coordinator reaching past it to `do_flush`. The bytes
             // written are identical (`flush()` delegates to the same `do_flush`);
             // `trigger_compaction` is unset here, so no extra compaction is run.
-            engine.flush(flush_params).await?
+            //
+            // ADR-100 D3: under the collection's owner, as the materializer's
+            // flush is (this path bypasses `flush_materializer`), never in
+            // whatever task-local scope the caller happened to carry.
+            let owner = collection_metadata
+                .as_ref()
+                .and_then(proximadb_tenant::effective_owner);
+            crate::observability::io_trace::with_collection_scope(
+                owner.as_deref(),
+                "bg:flush",
+                engine.flush(flush_params),
+            )
+            .await?
         };
 
         info!(

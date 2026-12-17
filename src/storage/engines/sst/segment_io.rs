@@ -597,17 +597,29 @@ pub fn spawn_warm_prefixes(
         tracing::warn!("TD-TIER-1 SC4: residency warm skipped outside a runtime");
         return;
     };
+    // ADR-100 D3: the spawned warm keeps the caller's owner (the flush or
+    // compaction that granted residency), as `spawn_warm_object` does; with
+    // none in scope it is the operator line's, never unscoped.
+    let owner = crate::observability::io_trace::current_tenant();
     runtime.spawn(async move {
-        for prefix in prefixes {
-            let data_url = prefix.trim_end_matches('/').to_string();
-            let Ok(fs) = factory.get_filesystem(&data_url) else {
-                continue;
-            };
-            match warm_collection(fs.as_ref(), &data_url, CONCURRENCY).await {
-                Ok(report) => tracing::debug!("TD-TIER-1 SC4: warmed {data_url}: {report:?}"),
-                Err(error) => warn_rate_limited(&format!("warm of {data_url}: {error}")),
+        let warm = async {
+            for prefix in prefixes {
+                let data_url = prefix.trim_end_matches('/').to_string();
+                let Ok(fs) = factory.get_filesystem(&data_url) else {
+                    continue;
+                };
+                match warm_collection(fs.as_ref(), &data_url, CONCURRENCY).await {
+                    Ok(report) => tracing::debug!("TD-TIER-1 SC4: warmed {data_url}: {report:?}"),
+                    Err(error) => warn_rate_limited(&format!("warm of {data_url}: {error}")),
+                }
             }
-        }
+        };
+        crate::observability::io_trace::with_collection_scope(
+            owner.as_deref(),
+            "bg:warm_prefixes",
+            warm,
+        )
+        .await;
     });
 }
 
@@ -1054,6 +1066,45 @@ mod tests {
             "budgeted warm took {elapsed:.2}s, expected >= {minimum:.2}s"
         );
         set_warm_prefix_budgets(Vec::new());
+    }
+
+    /// ADR-100 D3 (PR-2 review F7): the detached prefix warm runs on its own
+    /// task and keeps the owner in scope where it was spawned (the flush or
+    /// compaction that granted residency). Before, the task carried no trace
+    /// and every request it issued reached storage unscoped.
+    #[tokio::test]
+    async fn the_spawned_prefix_warm_keeps_the_callers_owner() {
+        use crate::observability::io_trace::with_collection_scope;
+        use crate::storage::persistence::filesystem::FilesystemFactory;
+        use crate::storage::persistence::filesystem::test_object_store::TestObjectStore;
+
+        let store = TestObjectStore::new();
+        let mut factory = FilesystemFactory::create_default().await.expect("factory");
+        factory.register_test_backend("s3", store.clone());
+        let factory = Arc::new(factory);
+        let data_url = "s3://warm-prefix-meter/c1/data";
+        let _armed = arm(Path::new(data_url), "s3-warm-prefix-meter", 64 << 20);
+        let seeded = store.requests().len();
+
+        with_collection_scope(Some("warm-prefix-owner"), "bg:compaction", async {
+            spawn_warm_prefixes(factory, vec![data_url.to_string()]);
+        })
+        .await;
+
+        // Detached: wait for the warm to reach storage.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while store.requests().len() == seeded {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the spawned warm issued a request");
+        let requests = store.requests()[seeded..].to_vec();
+        let expected = Some(("warm-prefix-owner".to_string(), String::new()));
+        assert!(
+            requests.iter().all(|request| request.owner == expected),
+            "every request of the spawned warm keeps the caller's owner: {requests:?}"
+        );
     }
 
     /// F1 regression (SC6 measurement): the resident batched-prefetch path

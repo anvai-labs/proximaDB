@@ -1473,17 +1473,13 @@ impl UnifiedStorageFormat for HelixEngine {
             ));
             let levels = self.levels.clone();
             let guard = self.compaction_guard(&collection_dir);
-            tokio::spawn(async move {
-                // One compaction per collection at a time: if one is already
-                // running it will see these files on its next trigger.
-                let Some(_running) = compaction::acquire_compaction(guard, false).await else {
-                    debug!("HELIX: compaction already running for this collection; skipped");
-                    return;
-                };
-                if let Err(e) = compactor.compact_l0_to_l1(levels).await {
-                    warn!("Background compaction failed: {}", e);
-                }
-            });
+            // ADR-100 D3: the spawned compaction keeps the flush's owner.
+            compaction::spawn_l0_to_l1(
+                crate::observability::io_trace::current_tenant(),
+                compactor,
+                guard,
+                levels,
+            );
         }
 
         Ok(FlushResult {

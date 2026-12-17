@@ -3028,6 +3028,41 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
      not the metadata read: the test supplies `LocalFile` values directly, so a change
      to how identities are READ from a real file would not turn it red.
 
+== Notes (2026-12-14, audit of the ADR-100 PR-2 merge)
+
+ADR-100 PR-2 (#2639) was audited against its first review after it merged; the fixes are
+recorded in ADR-100 under "PR-2 follow-up (2026-12-14)". Three things that audit and a
+due-diligence pass found open are recorded HERE, each with the step that owns it. None is
+built in that change.
+
+* *Correction to the ninth-review notes above* (still nested under the 2026-12-10 notes): a file
+  modified in place keeps its device and inode; its size and modification time move, which is
+  what changes the `(LocalFile, bytes)` key it is grouped by. "(device, inode, size, mtime all
+  move)" overstates it.
+* *The operator-share alert does not exist.* The design (the alert fires when the operator
+  account exceeds 2% of requests over 15 minutes, above) and its acceptance item are in this
+  TD; no rule, recording or dashboard for it exists in this repository. Owner: this step (10).
+  When it is built it excludes `_operator/default_tenant`: by ADR-100 decision 1 a single-tenant server puts
+  every request there, so counted against the operator share it would fire on a healthy server.
+  Until it is built the operator line is observable only as the
+  `proximadb_object_store_provider_requests_total{tenant_id="_operator"}` share in Prometheus,
+  read by `reason` (`unscoped`, `ownerless_collection`, `default_tenant`, `wal_manifest_log`, …).
+* *The legacy meters still label a missing tenant `"default"`.* The provider family never
+  does (ADR-100 D2), but nine call sites in `src/metrics/consumption_metrics.rs` still map an
+  absent tenant to `"default"`: `record_object_store_op`, `record_storage_bytes`,
+  `record_churn_working_set_bytes`, `aggregate_tenant_storage`, `record_task_execution_time`,
+  the billing observer's legacy `t_id`, `record_kou_bytes`, `record_keu_units`, and the at-rest
+  gauge's `ksu_default` bucket. Owner: ADR-100 PR-4 (the read meters) and PR-5 (the write
+  estimates), which switch the bills off them; KOU and KEU are outside ADR-100 and keep the
+  label until their own meters are revised.
+* *Strict mode in the integration lanes.* The gate is switched on by a test-only cargo feature
+  (ADR-100 D3). The root unit lane now runs a flush and a materialize on the in-process fake
+  provider under strict mode; the Azurite restart lane (`object-store-restart-recovery`) has
+  not been run under it yet. Its one allowance is in place since 2026-12-16: a server boot runs
+  in a single operator scope (`boot`) and the catalog's own files under `catalog_root`, so the
+  requests a boot issues are visible on the operator line and strict mode passes them. Owner:
+  this step (10): run the lane with the feature and the variable.
+
 == Implementation evidence (2026-12-15)
 
 * ADR-100 PR-2 (https://github.com/anvai-labs/proximaDB/pull/2639[#2639],
@@ -3046,3 +3081,16 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   placement. See TD-CAT-11 for initialization without that override.
 * Independent inventory reconciliation and daily operational evidence remain
   separate acceptance gates.
+
+== Owner decisions (2026-12-16)
+
+* *Owner decision (2026-12-16): step 12.2b's independent inventory is the providers' own
+  per-object inventory reports* — S3 Inventory, Azure Blob Inventory and GCS Storage Insights —
+  behind one `InventorySource` interface, compared with the storage listing per tenant prefix
+  and per storage class. Rejected: a billing export (bucket-level only, so it cannot check a
+  tenant's share) and a second listing (not independent of the first).
+* *Owner decision (2026-12-16): create refuses a collection location outside every configured
+  storage root.* Today such a location makes the storage scan report it as uncovered, which
+  blocks every tenant's bill. Bring-your-own-bucket is deferred to its own design (per-tenant
+  credentials, egress, who pays the requests). Refusing is reversible; allowing is not. This is
+  a code change for a later PR; it is recorded here only.

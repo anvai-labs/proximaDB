@@ -1030,7 +1030,10 @@ type GlobalCatalogValue = Arc<tokio::sync::RwLock<Option<Arc<crate::catalog::Cat
 
 static GLOBAL_CATALOG: ResettableOnceLock<GlobalCatalogValue> = ResettableOnceLock::new();
 
-fn get_global_catalog() -> GlobalCatalogValue {
+/// The process-wide catalog slot WAL/recovery (and the ADR-100 background owner
+/// lookup) resolve collections from. `pub(crate)` so a test anywhere in the
+/// crate can save and restore it around a lookup it drives.
+pub(crate) fn get_global_catalog() -> GlobalCatalogValue {
     GLOBAL_CATALOG
         .get()
         .get_or_init(|| Arc::new(tokio::sync::RwLock::new(None)))
@@ -1099,6 +1102,27 @@ pub(crate) async fn list_collections_from_catalog() -> Vec<CatalogCollectionMeta
         return Vec::new();
     };
     collections_from_catalog_walk(catalog.as_ref()).await
+}
+
+/// ADR-100 D3: the tenant that owns a collection's BACKGROUND work, for the
+/// provider-request meter. A background task that holds a collection id and no
+/// owner in scope (a queued compaction task, a staged commit) reads the owner
+/// here, instead of billing the operator line's `ownerless_collection`.
+///
+/// This is TD-COLLNAME-1's system scope by id (`CollectionScope::System`: an id
+/// resolves to its collection whoever owns it), through the by-id resolver
+/// recovery and the flush driver already use. It never resolves a name. The
+/// identity guard (`proximadb-runtime`) lists every call.
+///
+/// The owner is `effective_owner`, not `tenant_id_of`: a collection that
+/// records no owner belongs to the default tenant (the ownership rule), so its
+/// work is the operator line's `default_tenant` and stays distinguishable from
+/// a collection nobody owns. `None` only for a collection the catalog does not
+/// know, or one whose recorded owners conflict; work on it is
+/// `_operator/ownerless_collection`.
+pub(crate) async fn collection_owner_by_id(collection_id: &str) -> Option<String> {
+    let meta = resolve_collection_meta_by_id_from_catalog(collection_id).await?;
+    proximadb_tenant::effective_owner(&meta.collection)
 }
 
 /// Resolve ONE collection, by its WAL collection id, for a flush trigger.

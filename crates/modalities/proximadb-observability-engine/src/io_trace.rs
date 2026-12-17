@@ -162,6 +162,106 @@ where
     Ok(out)
 }
 
+/// The reserved `tenant_id` label of the operator line (ADR-100 decision 4).
+/// The same segment as `proximadb_object_store::provider_meter::OPERATOR_TENANT`:
+/// the object-store crate and this one are siblings and share no crate that
+/// could own it, so the root crate holds the two equal by test.
+pub const OPERATOR_LINE: &str = "_operator";
+
+/// The `reason` a trace whose tenant is the legacy `default` label carries on
+/// the operator line (ADR-100 D2: the provider family never carries `default`
+/// as a tenant). Every request of a single-tenant server lands here.
+pub const DEFAULT_TENANT_REASON: &str = "default_tenant";
+
+/// The `reason` of a SERVER BOOT's provider requests (ADR-100 D3): the writer
+/// epoch, the catalog load, recovery, the listings a boot issues. Nobody's
+/// tenant caused them, so they belong to the operator, under their own name.
+/// Work inside the boot that is a collection's own (a recovery flush) opens
+/// that collection's scope and keeps its owner.
+pub const OPERATOR_REASON_BOOT: &str = "boot";
+
+/// ADR-100 D2: who owns a scope's provider requests — a tenant, or the
+/// operator line with the `reason` that names why. Resolved by ONE rule,
+/// [`normalize_owner`], which the sink (`capture`), the billing observer and every
+/// scope primitive share, so a request and its emission can never disagree.
+/// This owned form is what a trace keeps; [`OwnerRef`] is what the rule returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScopeOwner {
+    /// A tenant id: trimmed, non-empty, neither the reserved operator segment
+    /// nor the legacy `default` label.
+    Tenant(String),
+    /// The operator line (`_operator`), with its reason.
+    Operator(String),
+}
+
+impl ScopeOwner {
+    /// The tenant id, or the operator reason.
+    pub fn as_str(&self) -> &str {
+        match self {
+            ScopeOwner::Tenant(tenant) => tenant.as_str(),
+            ScopeOwner::Operator(reason) => reason.as_str(),
+        }
+    }
+}
+
+/// [`ScopeOwner`] borrowing its texts from the scope's own tenant and reason:
+/// the rule allocates nothing on the per-request path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerRef<'a> {
+    /// See [`ScopeOwner::Tenant`].
+    Tenant(&'a str),
+    /// See [`ScopeOwner::Operator`].
+    Operator(&'a str),
+}
+
+impl OwnerRef<'_> {
+    /// The tenant id, or the operator reason.
+    pub fn as_str(&self) -> &str {
+        match self {
+            OwnerRef::Tenant(tenant) => tenant,
+            OwnerRef::Operator(reason) => reason,
+        }
+    }
+
+    fn to_owned_owner(self) -> ScopeOwner {
+        match self {
+            OwnerRef::Tenant(tenant) => ScopeOwner::Tenant(tenant.to_string()),
+            OwnerRef::Operator(reason) => ScopeOwner::Operator(reason.to_string()),
+        }
+    }
+}
+
+/// ADR-100 D2/D3: THE owner rule. Which `(tenant_id, operator reason)` pair
+/// owns a scope's provider requests:
+///
+/// * a tenant id that is something — trimmed, non-empty, not the reserved
+///   `_operator` segment — owns as [`ScopeOwner::Tenant`];
+/// * the legacy `default` label owns as the operator line with reason
+///   [`DEFAULT_TENANT_REASON`] (D2: `default` is never a tenant of the
+///   provider family; a default-tenant trace still owns its requests);
+/// * otherwise a non-blank operator reason owns as [`ScopeOwner::Operator`];
+/// * otherwise the scope owns nothing (`None`): whitespace, `_operator` used as
+///   a tenant, a blank reason and "no tenant at all" are not owners. Their
+///   requests are `_operator/unscoped`, and strict mode refuses them.
+///
+/// Tenant ids are trimmed as [`proximadb_tenant`]'s ownership rule trims them.
+pub fn normalize_owner<'a>(
+    tenant_id: Option<&'a str>,
+    operator_reason: Option<&'a str>,
+) -> Option<OwnerRef<'a>> {
+    match tenant_id.map(str::trim).filter(|tenant| !tenant.is_empty()) {
+        Some(tenant) if tenant == OPERATOR_LINE => None,
+        Some(tenant) if tenant == proximadb_tenant::DEFAULT_TENANT => {
+            Some(OwnerRef::Operator(DEFAULT_TENANT_REASON))
+        }
+        Some(tenant) => Some(OwnerRef::Tenant(tenant)),
+        None => operator_reason
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(OwnerRef::Operator),
+    }
+}
+
 /// Per-query accumulator for the physical-dimension quantities the co-design
 /// cost model consumes. Held inside a [`tokio::task_local!`]; all counters are
 /// atomic so concurrent segment reads within one query aggregate correctly.
@@ -438,8 +538,13 @@ pub struct IoTrace {
     /// cache fair-sharing, and authorization joins. Unlike `tenant_id`, this
     /// stays numeric and is never derived from an alias.
     tenant_stable_id: Mutex<Option<u64>>,
-    /// Immutable operator attribution follows the handle across task boundaries.
-    operator_reason: Option<String>,
+    /// ADR-100 D2/D3: who owns this scope's provider requests, resolved ONCE at
+    /// scope entry by [`normalize_owner`] from the stamped tenant or the operator
+    /// reason, and immutable afterwards (it follows a captured handle across
+    /// task boundaries). `None`: this scope owns nothing — its provider
+    /// requests are `unscoped`, and strict mode refuses them — even when it is
+    /// a billing scope (`billing_scope` says only that it emits at its end).
+    owner: Option<ScopeOwner>,
     /// Inline background work changes provider ownership only. Keep the
     /// original query's meters on that query, including through cancellation.
     /// Captured handles retain this reference across task boundaries.
@@ -789,9 +894,18 @@ impl IoTrace {
         self.billing_scope.load(Ordering::Relaxed)
     }
 
+    /// ADR-100 D2/D3: the owner of this scope's provider requests, or `None`
+    /// when the scope owns nothing (see [`normalize_owner`]).
+    pub fn provider_owner(&self) -> Option<&ScopeOwner> {
+        self.owner.as_ref()
+    }
+
     /// Named operator owner, if this is an operator scope.
     pub fn operator_reason(&self) -> Option<&str> {
-        self.operator_reason.as_deref()
+        match self.owner.as_ref() {
+            Some(ScopeOwner::Operator(reason)) => Some(reason.as_str()),
+            _ => None,
+        }
     }
 
     /// ADR-100 D2: record one provider-request entry. `Err` when the trace has
@@ -2536,7 +2650,9 @@ where
 /// own PUTs, the catalog root). The SAME emission path as
 /// [`instrument_with_stable_tenant`] — no second scope primitive — with the
 /// operator reason stamped at entry, so the scope emits `_operator` with its
-/// `reason` and owns the provider entries issued inside it.
+/// `reason` and owns the provider entries issued inside it. The reason is
+/// trimmed; a blank one owns nothing (the scope is `unscoped`, and strict mode
+/// refuses it), so a reason is always named.
 pub async fn instrument_operator<F>(
     reason: impl Into<String>,
     route: impl Into<String>,
@@ -2548,9 +2664,24 @@ where
     instrument_inner(None, None, Some(reason.into()), true, route, future).await
 }
 
+/// ADR-100 D3: the server's boot, in one operator scope (see
+/// [`OPERATOR_REASON_BOOT`]). A scope opened inside it wins for its own work:
+/// a recovery flush keeps its collection's owner.
+pub async fn in_boot_scope<F>(future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    instrument_operator(OPERATOR_REASON_BOOT, "bg:boot", future).await
+}
+
 /// ADR-100 D3 (PR-2): the owner scope for background work on a collection.
 /// A tenant opens a tenant scope; a collection whose owner cannot be resolved
 /// is `Operator("ownerless_collection")` — recorded, alertable, never dropped.
+/// `tenant_id` is the collection's owner as the caller knows it (the flush
+/// plan's tenant, a task's captured tenant). It is stamped as given — engine
+/// side consumers key on `current_tenant()` — and [`normalize_owner`] decides the
+/// label: `default` is the operator line, and a shape that is not a tenant
+/// (blank, `_operator`) owns nothing here, so it is `ownerless_collection`.
 pub fn with_collection_scope<'a, F>(
     tenant_id: Option<&'a str>,
     route: &'a str,
@@ -2560,7 +2691,7 @@ where
     F: std::future::Future<Output: Send> + Send + 'a,
 {
     use futures::FutureExt;
-    match tenant_id.filter(|t| !t.is_empty()) {
+    match tenant_id.filter(|tenant| normalize_owner(Some(tenant), None).is_some()) {
         Some(tenant) => {
             instrument_inner(Some(tenant.to_string()), None, None, true, route, future).boxed()
         }
@@ -2612,8 +2743,13 @@ where
     } else {
         None
     };
+    // ADR-100 D2: the ONE owner rule decides at entry whether (and as what)
+    // this scope owns its provider requests. The stamped tenant below stays as
+    // given for the engine-side consumers of `current_tenant()`.
+    let owner = normalize_owner(tenant_id.as_deref(), operator_reason.as_deref())
+        .map(OwnerRef::to_owned_owner);
     let trace = Arc::new(IoTrace {
-        operator_reason,
+        owner,
         legacy_parent,
         ..IoTrace::new()
     });
@@ -2678,6 +2814,193 @@ where
             out
         })
         .await
+}
+
+/// ADR-100 D2: the owner rule, ungated so CI runs it.
+#[cfg(test)]
+mod normalize_owner_tests {
+    use super::{DEFAULT_TENANT_REASON, OPERATOR_LINE, OwnerRef, normalize_owner};
+
+    /// PR-2 review F6: whitespace, the reserved `_operator` segment and a blank
+    /// reason are not owners; `default` is the operator line; a tenant is
+    /// trimmed.
+    #[test]
+    fn the_owner_rule_refuses_what_is_not_a_tenant() {
+        assert_eq!(
+            normalize_owner(Some("  acme  "), None),
+            Some(OwnerRef::Tenant("acme"))
+        );
+        assert_eq!(
+            normalize_owner(Some("default"), None),
+            Some(OwnerRef::Operator(DEFAULT_TENANT_REASON))
+        );
+        assert_eq!(
+            normalize_owner(None, Some("  wal_manifest_log ")),
+            Some(OwnerRef::Operator("wal_manifest_log"))
+        );
+        for not_an_owner in [Some(""), Some("   "), Some("_operator")] {
+            assert_eq!(
+                normalize_owner(not_an_owner, None),
+                None,
+                "{not_an_owner:?}"
+            );
+        }
+        assert_eq!(normalize_owner(None, None), None);
+        assert_eq!(normalize_owner(None, Some(" \t")), None);
+        // A reserved segment never falls through to a reason it was paired with.
+        assert_eq!(normalize_owner(Some(OPERATOR_LINE), Some("x")), None);
+    }
+}
+
+/// ADR-100 D3 (PR-2 review F5): the provider ledger drains when the scope ENDS
+/// by completion, by DROP (a timeout, a lost `select!` arm, an abort) or by a
+/// PANIC. Before the drop guard, only the completed path closed the ledger, so
+/// a dropped or panicking scope lost every request it had already recorded —
+/// neither under its owner nor on the operator line.
+#[cfg(test)]
+mod provider_ledger_drain_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    type Seen = Arc<Mutex<Vec<(Option<String>, Option<String>, u64)>>>;
+
+    fn observer() -> Seen {
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        set_billing_observer(Some(Box::new(move |snap, tenant, reason| {
+            sink.lock().unwrap_or_else(|p| p.into_inner()).push((
+                tenant.map(str::to_string),
+                reason.map(str::to_string),
+                snap.provider_requests
+                    .iter()
+                    .map(|cell| cell.requests)
+                    .sum(),
+            ));
+        })));
+        seen
+    }
+
+    fn record_one() {
+        current_handle()
+            .expect("in scope")
+            .record_provider_request("s3", "put", "2xx", 1, 3, 0, "")
+            .expect("in-scope record");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_scope_drains_its_recorded_requests_to_its_owner() {
+        let seen = observer();
+        let scope =
+            instrument_with_stable_tenant(Some("t-drop".to_string()), None, "test", async {
+                record_one();
+                std::future::pending::<()>().await;
+                unreachable!()
+            });
+        // Dropped after it recorded, without completing: what a timeout or a
+        // lost `select!` arm does.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), scope)
+                .await
+                .is_err()
+        );
+        set_billing_observer(None);
+        assert_eq!(
+            *seen.lock().unwrap_or_else(|p| p.into_inner()),
+            vec![(Some("t-drop".to_string()), None, 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panicking_scope_drains_its_recorded_requests_to_its_owner() {
+        let seen = observer();
+        // A spawned task: tokio catches the panic at the task boundary, so the
+        // test observes it instead of dying, exactly as the server would.
+        let task = tokio::spawn(instrument_with_stable_tenant(
+            Some("t-panic".to_string()),
+            None,
+            "test",
+            async {
+                record_one();
+                panic!("intentional: the scope body panics after recording");
+            },
+        ));
+        let joined = task.await;
+        set_billing_observer(None);
+        assert!(
+            joined.as_ref().is_err_and(|error| error.is_panic()),
+            "the panic still propagates: {joined:?}"
+        );
+        assert_eq!(
+            *seen.lock().unwrap_or_else(|p| p.into_inner()),
+            vec![(Some("t-panic".to_string()), None, 1)]
+        );
+    }
+
+    /// An operator scope that is dropped keeps its named reason, and a request
+    /// through its captured handle afterwards is late under that reason.
+    #[tokio::test]
+    async fn a_dropped_operator_scope_keeps_its_reason() {
+        let seen = observer();
+        let handle = Arc::new(Mutex::new(None));
+        let slot = handle.clone();
+        let scope = instrument_operator("wal_manifest_log", "bg:wal_manifest", async move {
+            record_one();
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = current_handle();
+            std::future::pending::<()>().await;
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), scope)
+                .await
+                .is_err()
+        );
+        set_billing_observer(None);
+        assert_eq!(
+            *seen.lock().unwrap_or_else(|p| p.into_inner()),
+            vec![(None, Some("wal_manifest_log".to_string()), 1)]
+        );
+        // The ledger is closed: a later record is refused as late, not lost.
+        let trace = handle.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(
+            trace
+                .as_ref()
+                .is_some_and(|trace| trace.operator_reason() == Some("wal_manifest_log"))
+        );
+        trace
+            .expect("handle")
+            .record_provider_request("s3", "get", "2xx", 1, 0, 5, "")
+            .expect_err("the ledger is closed");
+    }
+}
+
+/// ADR-100 D3: the boot scope, ungated so CI runs it.
+#[cfg(test)]
+mod boot_scope_tests {
+    use super::{OPERATOR_REASON_BOOT, current_handle, in_boot_scope, with_collection_scope};
+
+    #[tokio::test]
+    async fn the_boot_scope_is_the_operators_and_a_collection_scope_inside_it_wins() {
+        let reason = in_boot_scope(async {
+            current_handle().and_then(|trace| trace.operator_reason().map(str::to_string))
+        })
+        .await;
+        assert_eq!(reason.as_deref(), Some(OPERATOR_REASON_BOOT));
+        let owner = in_boot_scope(async {
+            with_collection_scope(Some("acme"), "bg:recovery_flush", async {
+                current_handle().and_then(|trace| {
+                    trace
+                        .provider_owner()
+                        .map(|owner| owner.as_str().to_string())
+                })
+            })
+            .await
+        })
+        .await;
+        assert_eq!(
+            owner.as_deref(),
+            Some("acme"),
+            "the collection's scope wins inside the boot"
+        );
+    }
 }
 
 /// TD-PAXDIR-1 D7 wave and request tests: ungated, so CI runs them (the

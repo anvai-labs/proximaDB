@@ -50,13 +50,39 @@ fn first_warning(recent: &mut std::collections::VecDeque<u64>, url: &Url) -> boo
     true
 }
 
-fn record_factory_fallback(url: &Url) {
+/// `stage` of a refused store: [`FACTORY_FALLBACK_STORE_BUILD`] for a ranged
+/// reader that fell back to a full read, [`FACTORY_FALLBACK_SIDECAR_SKIP`] for
+/// a flush that skipped the NOVA sidecar (no read is degraded yet; every later
+/// read of that segment will be, and is counted where it happens).
+pub(crate) const FACTORY_FALLBACK_STORE_BUILD: &str = "store_build";
+pub(crate) const FACTORY_FALLBACK_SIDECAR_SKIP: &str = "sidecar_skip";
+
+/// The metered store for `url`, or `None` after a refusal is counted (under
+/// `stage`) and warned: the caller's full-read fallback (ADR-100 D1; the factory
+/// refuses one shape today).
+fn store_for_url_or_counted(
+    url: &Url,
+    stage: &str,
+) -> Option<(
+    std::sync::Arc<dyn object_store::ObjectStore>,
+    object_store::path::Path,
+)> {
+    match proximadb_object_store::store_for_url(url.as_str()) {
+        Ok(pair) => Some(pair),
+        Err(_) => {
+            record_factory_fallback(url, stage);
+            None
+        }
+    }
+}
+
+fn record_factory_fallback(url: &Url, stage: &str) {
     static WARNED: std::sync::Mutex<std::collections::VecDeque<u64>> =
         std::sync::Mutex::new(std::collections::VecDeque::new());
     if let Some(counter) =
         crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL.as_ref()
     {
-        counter.with_label_values(&["store_build"]).inc();
+        counter.with_label_values(&[stage]).inc();
     }
     if first_warning(&mut WARNED.lock().unwrap_or_else(|p| p.into_inner()), url) {
         tracing::warn!(
@@ -71,18 +97,30 @@ fn record_factory_fallback(url: &Url) {
 mod factory_fallback_tests {
     use super::*;
 
+    /// ADR-100 (PR-2 review F8): every site that asks the factory for a store
+    /// counts a refusal under its own stage — the two ranged readers that
+    /// degrade to a full read, and the flush that skips the sidecar (the cause
+    /// of every later full-read fallback for that segment). None is silent.
     #[tokio::test]
-    async fn both_full_read_fallbacks_are_counted_but_footer_skip_is_not() {
-        let counter = crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL
+    async fn every_refused_store_is_counted_under_its_stage() {
+        let family = crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL
             .as_ref()
-            .expect("registered fallback metric")
-            .with_label_values(&["store_build"]);
-        let before = counter.get();
+            .expect("registered fallback metric");
+        let build = family.with_label_values(&[FACTORY_FALLBACK_STORE_BUILD]);
+        let sidecar = family.with_label_values(&[FACTORY_FALLBACK_SIDECAR_SKIP]);
+        let (build_before, sidecar_before) = (build.get(), sidecar.get());
         let url = "unsupported-nova-test://b/x";
         assert!(read_selected_row_groups(url, &[0]).await.unwrap().is_none());
         assert!(read_version_keys(url).await.unwrap().is_none());
+        assert_eq!(build.get() - build_before, 2);
+        assert_eq!(sidecar.get(), sidecar_before);
         assert!(read_row_group_row_counts(url).await.unwrap().is_none());
-        assert_eq!(counter.get() - before, 2);
+        assert_eq!(
+            build.get() - build_before,
+            2,
+            "the sidecar skip is not a degraded read"
+        );
+        assert_eq!(sidecar.get() - sidecar_before, 1);
     }
 
     #[test]
@@ -134,12 +172,8 @@ pub(crate) async fn read_selected_row_groups(
     };
     // ADR-100 D1: the one metered factory maps the scheme to a concrete store
     // (file:// + memory:// unmetered; cloud schemes metered).
-    let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
-        Ok(pair) => pair,
-        Err(_) => {
-            record_factory_fallback(&url);
-            return Ok(None);
-        }
+    let Some((store, path)) = store_for_url_or_counted(&url, FACTORY_FALLBACK_STORE_BUILD) else {
+        return Ok(None);
     };
     let file_size = match store.head(&path).await {
         Ok(meta) => meta.size,
@@ -195,9 +229,12 @@ pub(crate) async fn read_row_group_row_counts(file_path: &str) -> Result<Option<
     let Some(url) = to_object_url(file_path) else {
         return Ok(None);
     };
-    let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
-        Ok(pair) => pair,
-        Err(_) => return Ok(None),
+    // ADR-100 (PR-2 review F8): the flush skips the sidecar when the metered
+    // factory refuses the URL. That is the cause of every later full-read
+    // fallback for the segment, so it is counted and warned here too, under
+    // its own stage.
+    let Some((store, path)) = store_for_url_or_counted(&url, FACTORY_FALLBACK_SIDECAR_SKIP) else {
+        return Ok(None);
     };
     let file_size = match store.head(&path).await {
         Ok(meta) => meta.size,
@@ -237,12 +274,8 @@ pub(crate) async fn read_version_keys(
     let Some(url) = to_object_url(file_path) else {
         return Ok(None);
     };
-    let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
-        Ok(pair) => pair,
-        Err(_) => {
-            record_factory_fallback(&url);
-            return Ok(None);
-        }
+    let Some((store, path)) = store_for_url_or_counted(&url, FACTORY_FALLBACK_STORE_BUILD) else {
+        return Ok(None);
     };
     let file_size = match store.head(&path).await {
         Ok(meta) => meta.size,

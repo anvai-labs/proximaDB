@@ -202,6 +202,95 @@ async fn test_finalize_atomic_operation() {
     );
 }
 
+/// ADR-100 D3 (PR-2 review F3/F7): a staged commit finalized with no owner in
+/// scope takes the owner of its collection from the catalog, by id, instead of
+/// the operator line's `ownerless_collection`; the staging cleanup of an abort
+/// does the same. Observed at the I/O boundary.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_staged_commit_without_an_owner_in_scope_takes_its_collections_owner() {
+    use crate::observability::io_trace::{current_handle, with_collection_scope};
+    use crate::storage::persistence::filesystem::test_object_store::TestObjectStore;
+
+    // A collection id no other test stages.
+    const COLLECTION: u64 = 9_100_000_011;
+    const OWNER: &str = "staged-owner-9111";
+
+    let catalog = crate::testing::GlobalCatalogGuard::install_owned_collection(
+        "staged-owner",
+        COLLECTION,
+        "owned-staged",
+        OWNER,
+    )
+    .await
+    .expect("catalog with the owned collection");
+
+    let store = TestObjectStore::new();
+    let mut filesystem_factory = FilesystemFactory::create(Default::default()).await.unwrap();
+    filesystem_factory.register_test_backend("s3", store.clone());
+    let scratch = tempfile::tempdir().unwrap();
+    let coordinator = TransactionCoordinator::new(
+        Arc::new(filesystem_factory),
+        Some(scratch.path().to_str().unwrap().to_string()),
+    )
+    .await
+    .unwrap();
+    let config = StagingConfig {
+        operation_type: TransactionStageType::Flush,
+        collection_id: Some(COLLECTION.to_string()),
+        base_url: format!("s3://stage-meter/{COLLECTION}"),
+        custom_staging_dir: Some("data".to_string()),
+        auto_cleanup: true,
+        max_orphaned_age_hours: 24,
+        ..Default::default()
+    };
+
+    // The flush writes staging inside its own scope ...
+    let committed = coordinator.begin_atomic_operation(&config).await.unwrap();
+    with_collection_scope(
+        Some(OWNER),
+        "bg:flush",
+        coordinator.write_to_staging(&committed.operation_id, "seg.pax", b"staged"),
+    )
+    .await
+    .unwrap();
+    // ... and finalizes with no owner in scope, as a detached caller would.
+    assert!(current_handle().is_none());
+    coordinator
+        .finalize_atomic_operation(&committed.operation_id)
+        .await
+        .expect("finalize");
+
+    let aborted = coordinator.begin_atomic_operation(&config).await.unwrap();
+    with_collection_scope(
+        Some(OWNER),
+        "bg:flush",
+        coordinator.write_to_staging(&aborted.operation_id, "seg.pax", b"staged"),
+    )
+    .await
+    .unwrap();
+    assert!(current_handle().is_none());
+    coordinator
+        .abort_atomic_operation(&aborted.operation_id, "test abort")
+        .await
+        .expect("abort");
+    catalog.restore().await;
+
+    let requests = store.requests();
+    let expected = Some((OWNER.to_string(), String::new()));
+    assert!(!requests.is_empty());
+    assert!(
+        requests.iter().all(|request| request.owner == expected),
+        "every staged-commit request belongs to the collection's tenant: {requests:?}"
+    );
+    assert!(
+        coordinator
+            .get_operation_status(&committed.operation_id)
+            .await
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn test_abort_atomic_operation() {
     // Use timestamp-based directory names to avoid URL parsing issues

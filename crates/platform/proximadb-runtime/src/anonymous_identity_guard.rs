@@ -221,6 +221,36 @@ mod tests {
         ),
     ];
 
+    /// Background owner lookups by collection id (ADR-100 D3): a task with no
+    /// owner in scope reads its collection's owner from the catalog — a
+    /// tenant-less read in the system scope, BY ID ONLY (TD-COLLNAME-1
+    /// `CollectionScope::System`: an id resolves to its collection whoever owns
+    /// it; never a name, which is unique only within a tenant). The resolver is
+    /// `write_ahead_log::collection_owner_by_id`; every caller is listed with
+    /// the work it attributes.
+    const ALLOWED_BACKGROUND_OWNER_LOOKUP: &[(&str, usize, &str)] = &[
+        (
+            "src/storage/persistence/write_ahead_log/mod.rs",
+            1,
+            "the resolver itself: the by-id catalog read recovery and the flush driver \
+             already use, returning the collection's effective owner",
+        ),
+        (
+            "src/storage/engines/sst/compaction.rs",
+            1,
+            "the compaction worker: a task queued with no owner in scope (boot, recovery, \
+             an unscoped caller) takes its collection's owner before compacting",
+        ),
+        (
+            "src/storage/transaction_coordinator.rs",
+            1,
+            "a staged commit or its abort with no owner in scope takes the operation's \
+             collection owner before it writes or deletes (the orphaned-staging cleanup \
+             passes no collection id, lands on ownerless_collection, and has no \
+             production caller)",
+        ),
+    ];
+
     /// Every route literal in the codebase with how it is held to the request
     /// tenant (an e2e test name, the scoping mechanism, or why it is not a
     /// tenant-facing route). A new route must be added here to pass.
@@ -1800,6 +1830,15 @@ mod tests {
             d = "default"
         );
         assert_eq!(borrowed_defaults(&defaults), 1);
+    }
+
+    #[test]
+    fn background_owner_lookups_are_all_listed() {
+        // Built so this file does not match itself.
+        check(
+            &format!("collection_owner_by_{}(", "id"),
+            ALLOWED_BACKGROUND_OWNER_LOOKUP,
+        );
     }
 
     #[test]
