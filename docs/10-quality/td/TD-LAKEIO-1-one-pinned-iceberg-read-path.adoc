@@ -6,27 +6,34 @@
 | Field | Value
 | Status | Open. Filed 2026-12-17.
 | Priority | P1
-| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D7; owning contract pgdatalake 06h (https://github.com/anvai-labs/pgdatalake/pull/403[#403])
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D7; owning contract pgdatalake 06h at https://github.com/anvai-labs/pgdatalake/blob/9f6c2c2fe5badd68bf9e61ea090feabd69e06a54/specs/lakehouse/modules/06h-lake-io-frame.md[`9f6c2c2fe5b`]
+| Depends on | 06h Group 5 (Reader crate)
+| Stop condition | Stop if the 02d oracle or row-policy parity cannot be met on either path; record the split instead.
 |===
 
 == Problem
 
 Two implementations read pinned Iceberg snapshots: the Anvai Reader
-(`integrations/anvai-reader`) and `crates/storage/proximadb-iceberg-engine`
-with `src/datafusion/engine_adapters/pinned_iceberg.rs`. Delete handling,
-field-ID projection, schema evolution and grant checks can diverge.
+(`integrations/anvai-reader`, opt-in) and `crates/storage/proximadb-iceberg-engine`
+with `src/datafusion/engine_adapters/pinned_iceberg.rs` (default server).
+Delete handling, field-ID projection, schema evolution, grant checks and
+ABAC enforcement can diverge.
 
 == Plan
 
-. Inventory the features of each path at a fixed revision: delete kinds,
-  schema evolution, partition transforms, statistics, credentials, caches.
-. Record the split. ProximaDB keeps the metadata spine and the writer
-  (ADR-098, ADR-099). Pinned reads of published tables move to Anvai, or
-  this TD records why a shape must stay native.
+. Inventory both paths at a fixed revision: delete kinds, schema evolution,
+  partition transforms, statistics, credentials, caches, and ABAC row-policy
+  and mask enforcement (ADR-097 S9). The Anvai README states governed access
+  with a row policy or mask needs a separately qualified route.
+. Record the split. `proximadb-iceberg-engine` stays the single Iceberg
+  writer and commit authority (ADR-097 D3). Pinned reads of published
+  tables move to Anvai only where parity holds, or this TD records why a
+  shape stays native.
 . Run the pgdatalake 02d oracle through both paths on the same pin with
   deletes before any route change.
 
 == Acceptance
 
-Both paths return identical typed results on the shared vectors, or one
-path is retired for the shapes the other covers.
+Both paths return identical typed results on the shared vectors, and
+row-policy and mask parity holds on a governed table, before any route
+change. Otherwise one path is retired only for the shapes the other covers.

@@ -1,30 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
-= TD-LAKEIO-4: Admission port as a byte budget
+= TD-LAKEIO-4: Admission and runtime ports over existing budgets
 
 [cols="1,3", options="header"]
 |===
 | Field | Value
 | Status | Open. Filed 2026-12-17.
 | Priority | P1
-| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D8; owning contract pgdatalake 06h (https://github.com/anvai-labs/pgdatalake/pull/403[#403])
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D8; owning contract pgdatalake 06h at https://github.com/anvai-labs/pgdatalake/blob/9f6c2c2fe5badd68bf9e61ea090feabd69e06a54/specs/lakehouse/modules/06h-lake-io-frame.md[`9f6c2c2fe5b`]
+| Depends on | 06h Groups 3 and 4 (contracts crate, ports)
+| Stop condition | Stop if the port would duplicate an existing budget rather than compose with it.
 |===
 
 == Problem
 
-`proximadb-memory-pool` pools objects. No byte budget covers execution
-reservations, retained Arrow batches and caches together, so idle caches
-cannot lend memory to joins and per-component caps multiply.
+Byte budgets exist separately: ADR-086 `CompactionMemoryBudget`,
+`native_tiles` limits and permits, and the Anvai `ReaderAdmission`
+(streams, batches, bytes). None spans execution reservations, retained
+Arrow batches and caches, so idle caches cannot lend memory and caps
+multiply. `proximadb-memory-pool` pools objects and is not a budget.
 
 == Plan
 
-. Implement the Anvai Admission port: one hard total per medium, an
-  evictable storage share and execution reservations that spill instead
-  of being evicted (Spark unified memory).
-. Charge Reader buffers through Arrow's buffer `claim` or custom
-  allocations, so the last reference releases the reservation.
-. Adapt the same budget to DataFusion's `MemoryPool` for the DataFusion route.
+. Implement 06h F5 over the existing budgets: reserve, shrink, release;
+  non-blocking with `Unavailable` refusal. Ratios and borrowing follow
+  pgdatalake 21a policy.
+. Release Reader batch charges on guard drop. Use Arrow `Buffer::claim`
+  only for accounting after a successful reservation, with one claimant;
+  DataFusion's `ArrowMemoryPool` re-claims and replaces the charge.
+. Implement 06h F6: no runtime nesting; Anvai decode runs on ProximaDB's
+  runtime through Spawn.
 
 == Acceptance
 
-Under a fixed total, a cache fill yields to a join build without failing
-the query. A retained slice keeps its charge until dropped.
+A refused reservation leaves zero tracked bytes. Under a fixed total, a
+cache fill yields to a join build without failing the query. A DataFusion
+re-claim leaves one charge.

@@ -1,32 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
-= TD-LAKEIO-5: Frame partition transforms in executors and the Python DataFrame
+= TD-LAKEIO-5: Frame partition transforms in ProximaDB and the Python DataFrame
 
 [cols="1,3", options="header"]
 |===
 | Field | Value
 | Status | Open. Filed 2026-12-17.
 | Priority | P2
-| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D4; owning contract pgdatalake 06h (https://github.com/anvai-labs/pgdatalake/pull/403[#403])
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D4; owning contract pgdatalake 06h at https://github.com/anvai-labs/pgdatalake/blob/9f6c2c2fe5badd68bf9e61ea090feabd69e06a54/specs/lakehouse/modules/06h-lake-io-frame.md[`9f6c2c2fe5b`]
+| Depends on | 06h Group 6 (Frame crate); ADR-101 acceptance for evidence
+| Stop condition | Stop if Frame execution cannot be reported separately from DataFusion and native execution.
 |===
 
 == Problem
 
 ProximaDB's Python DataFrame (`crates/binding/proximadb-embedded/src/python_dataframe.rs`)
 has no `mapInArrow`, `foreach` or `foreachPartition`, and its actions
-materialize. Spark users need partition transforms with defined retry
-and idempotency semantics.
+materialize. Partition transforms need defined retry and idempotency
+semantics.
 
 == Plan
 
-. Consume the Anvai Frame (pgdatalake 06h F3, F7, F8) for the narrow
-  prefix of a plan over each ScanUnit. Wide operators stay in DataFusion
-  or native operators.
-. Add lazy streaming actions to the Python DataFrame: `map_batches`,
-  `map_partitions`, `foreach_partition`, and `__arrow_c_stream__` export.
-. Report Frame, native and DataFusion execution separately (ADR-101).
+. Consume the Anvai Frame (06h F3, F7, F8) for the narrow prefix of a plan
+  over each ScanUnit, through the adapter crate (ADR-102 D2). Wide
+  operators stay in DataFusion or native operators.
+. Add lazy streaming actions to the Python DataFrame behind an optional
+  feature: `map_batches`, `map_partitions`, `foreach_partition`, and an
+  Arrow C stream export.
+. Report Frame, native and DataFusion execution separately (06h F10).
 
 == Acceptance
 
-The 06h Frame acceptance vectors pass in ProximaDB against PyIceberg plus
-Arrow, including empty partitions, revocation during a callback and a
-writer failure after partial output.
+The 06h Frame acceptance vectors pass in ProximaDB, including empty
+partitions, revocation during a callback and a writer failure after
+partial output.

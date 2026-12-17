@@ -10,6 +10,7 @@
 |Relates to|ADR-018 (pgwire/SQL parity roadmap — the conformance driver), ADR-033 (own the vertical, keep the standard at the interop seam), ADR-024 (single canonical data type — `ProximaValue`), ADR-034 (route cost model / `ComputeScheduler`), `CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19.adoc` ("vertical inside, standard outside")
 |Co-designed with|The "course-correction §5" guarantee — *shared logical plane, split physical plane* — which this ADR makes a frozen, ratcheted contract
 |Supersedes|—
+|Amendment proposed by|link:ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D6 (Proposed, 2026-12-17): Decision invariant 1 would return Arrow record batches from the existing `execute_sql_stream` (today `ExecutionStreamResult` streams `RelationalRow`), with typed cancellation and row-limit errors, and PGWire would consume it. Property 3 and "How to swap" step 2 would follow. Until accepted the row result stands. Tracked in link:../../10-quality/td/TD-LAKEIO-2-streaming-engine-seam.adoc[TD-LAKEIO-2].
 |Tracked under|TD-DFSEAM-1 (no-DataFusion build CI guard + the leakage ratchet). *Reconciled 2026-10-15, filed 2026-10-26:* **ID collision** — the register assigns TD-181 to the catalog-object OID migration (ADR-031); the guards now have their own entry, TD-DFSEAM-1. A `no-default-features` build entry exists in the CI feature matrix; a dedicated `datafusion::` leakage grep ratchet and a Volcano-only *test* run were not found — treat both Verification items 1 and 3 as open until a TD is filed. *(Filed 2026-10-26 as TD-DFSEAM-1; both remain open.)*
 |===
 
@@ -83,14 +84,6 @@ The four properties that make it swappable today:
 **Build coupling:** `datafusion = { optional = true }`; feature `datafusion-integration` (currently
 in `default`); disabling it compiles a Volcano-only build (`engine.rs` returns
 `FeatureDisabled` on the DF arm). Relational crates carry **no** DF dependency.
-
-[IMPORTANT]
-====
-**Amendment proposed by link:ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D6 (2026-12-17).**
-Invariant 1's result becomes a streaming `BatchStream` from
-`proximadb-execution-contracts`; row materialization moves to the PGWire
-adapter. Tracked in TD-LAKEIO-2. Until it lands the row result stands.
-====
 
 == Decision
 
