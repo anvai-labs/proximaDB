@@ -28,11 +28,13 @@ class TestMeter(unittest.TestCase):
 
         event = {"receipt": {"rows_read": 100}, "scan_coverage": [{"run": 1}]}
         row = dict(key="cold", pin=1, csv="abc", list_sha256="list", fixture_sha256="same",
-                   metadata_requests=5, data_requests=8, native=event, seconds=1.0)
+                   metadata_requests=5, data_requests=8, native=event, seconds=1.0,
+                   meters=[dict(run=1, grants=11)])
         reference = comparable([row])
         windows = comparable([row], compare_read_windows=True)
         self.assertEqual(windows, comparable([dict(row, data_requests=3)], compare_read_windows=True))
-        for diff in [dict(metadata_requests=4), dict(csv="other"), dict(pin=2)]:
+        for diff in [dict(metadata_requests=4), dict(csv="other"), dict(pin=2),
+                     dict(meters=[dict(run=1, grants=13)])]:
             self.assertNotEqual(windows, comparable([dict(row, **diff)], compare_read_windows=True))
         self.assertEqual(reference, comparable([dict(row, seconds=2.0)]))
         for change in [dict(pin=2), dict(csv="other"), dict(key="warm"),
@@ -292,6 +294,32 @@ class TestReadWindows(unittest.TestCase):
                     dict(process_bytes_at_finish=dict(end, extra=3))]:
             with self.assertRaises(ValueError):
                 window_samples([one, dict(two, **bad)], "budgeted", previous)
+
+    def test_sibling_snapshots_must_be_comparable(self):
+        from garage_pg import BYTE_FIELDS, window_samples
+
+        start = dict.fromkeys(BYTE_FIELDS, 0)
+        samples = [dict(read_settings=dict(window_growth="on", target_rows=8192),
+                        process_bytes_at_finish=dict(start, whole=a, range=b))
+                   for a, b in [(5, 4), (4, 5)]]
+        with self.assertRaises(ValueError):
+            window_samples(samples, "on", start)
+
+    def test_window_observations_require_grants_and_nonempty_bodies(self):
+        from garage_pg import BYTE_FIELDS, check_window_work
+
+        meter = dict(whole=2, ranges=4, grants=13)
+        valid = dict(dict.fromkeys(BYTE_FIELDS, 0), whole=2, range=3, stream=1)
+        check_window_work([meter], 8193, valid)
+        for diff in [dict(whole=0), dict(range=0), dict(stream=0), dict(disk=1),
+                     dict(handle=1), dict.fromkeys(BYTE_FIELDS, 0)]:
+            with self.assertRaises(ValueError):
+                check_window_work([meter], 8193, dict(valid, **diff))
+        for grants in [2, 11, 14]:
+            with self.assertRaises(ValueError):
+                check_window_work([dict(meter, grants=grants)], 8193, valid)
+        with self.assertRaises(ValueError):
+            check_window_work([dict(meter, whole=0)], 8193, valid)
 
 
 if __name__ == "__main__":

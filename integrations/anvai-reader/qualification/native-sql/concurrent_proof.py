@@ -18,10 +18,9 @@ from runner import fresh, port_environment, psql, write_json
 from scan_proof import check_conversion, drained
 
 
-def check_grants(samples, rows):
-    # This pin uses Arrow's default 1,024-row Parquet batches. Seven admission
-    # checks, then two per pull including EOF. File tails can add pulls.
-    minimum = 9 + 2 * ((rows + 1023) // 1024)
+def check_grants(samples, rows, *, target_rows=1024):
+    # Seven admission checks, then two per pull including EOF. File tails can add pulls.
+    minimum = 9 + 2 * ((rows + target_rows - 1) // target_rows)
     checks = samples[0]["grants"]
     require(checks >= minimum and checks % 2 == 1
             and all(m["grants"] == checks for m in samples),

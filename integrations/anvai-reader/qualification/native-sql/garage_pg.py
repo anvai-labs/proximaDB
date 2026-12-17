@@ -349,7 +349,26 @@ def window_samples(meters, mode, previous):
             # Join siblings may finish in either order. Never add cumulative snapshots.
             current[field] = max(current[field], value)
         stripped.append(sample)
+    require(any(sample["process_bytes_at_finish"] == current for sample in meters),
+            "inconsistent sibling snapshots")
     return stripped, current, {k: v - previous[k] for k, v in current.items()}
+
+
+def check_window_work(meters, delivered, delta):
+    from concurrent_proof import check_grants
+
+    # These controls have one scan or two identical, fully drained inputs.
+    rows, remainder = divmod(delivered, len(meters))
+    require(not remainder and rows > 0, "unexpected scan cardinality")
+    check_grants(meters, rows, target_rows=TARGET_ROWS)
+    whole = sum(m["whole"] for m in meters)
+    ranges = sum(m["ranges"] for m in meters)
+    # Bounded metadata streams use HTTP ranges. Every body is nonempty.
+    require(delta["whole"] >= whole and bool(delta["whole"]) == bool(whole)
+            and delta["range"] + delta["stream"] >= ranges
+            and delta["range"] > 0 and delta["stream"] > 0
+            and delta["disk"] == delta["handle"] == 0,
+            "process byte deltas disagree with Garage reads")
 
 
 def trial_settings(compare_cold_window, smoke, scan_coverage, compare_read_windows=False):
@@ -368,7 +387,9 @@ def comparable(results, *, compare_read_windows=False):
     """Ignore elapsed time, attempt IDs and interleaving of sibling meters."""
     return [
         [r["key"], r["pin"], r["fixture_sha256"], r["list_sha256"], r["csv"],
-         r["metadata_requests"], None if compare_read_windows else r["data_requests"],
+         r["metadata_requests"],
+         (sorted((m["run"], m["grants"]) for m in r["meters"])
+          if compare_read_windows else r["data_requests"]),
          r["native"]["receipt"],
          r["native"]["scan_coverage"]]
         for r in results
@@ -471,6 +492,7 @@ def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False,
                     samples = meters
                     if compare_read_windows:
                         samples, previous, delta = window_samples(meters, mode, previous)
+                        check_window_work(samples, delivered, delta)
                     if scan_coverage:
                         match_scans(ev, samples, key, scale, cold_window=cold_window)
                     results.append(
