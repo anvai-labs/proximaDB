@@ -263,6 +263,13 @@ async fn data_written_through_the_server_reaches_the_per_tenant_storage_figure()
     // --- One flush of each tenant's collection.
     rest.insert(ACME, ACME_DOCS, "acme-a", 40).await;
     db.force_flush_tenant_collection(ACME, ACME_DOCS).await?;
+    // The name resolves in the named tenant only: globex holds no acme_rest_bytes.
+    assert!(
+        db.force_flush_tenant_collection(GLOBEX, ACME_DOCS)
+            .await
+            .is_err(),
+        "another tenant's collection is not found by name"
+    );
     // Only acme's segments exist so far: they are acme's bytes on disk.
     let acme_first = pax_segments(tmp.path());
     assert_eq!(acme_first.len(), 1, "one flush writes one segment");
