@@ -6,7 +6,7 @@
 | Field | Value
 | Status | Open. Filed 2026-12-17.
 | Priority | P1
-| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D8; owning contract pgdatalake 06h at https://github.com/anvai-labs/pgdatalake/blob/9936bd0618c4e448dc86aa4b89edf13f45b44e9c/specs/lakehouse/modules/06h-lake-io-frame.md[`9936bd0618c`]
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D8; owning contracts pgdatalake 06h, 21a, 02d and 01k, with 06h at https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[`bd61f878f1c`]
 | Depends on | 06h Groups 3 and 4 (contracts crate, ports)
 | Stop condition | Stop if the port would duplicate an existing budget rather than compose with it.
 |===
@@ -28,7 +28,16 @@ multiply. `proximadb-memory-pool` pools objects and is not a budget.
   buffer or slice keeps its charge until dropped. ProximaDB does not
   `Buffer::claim` Reader buffers. ProximaDB funds the Reader's
   `ReaderAdmission` from its own memory envelope (06h F5, pgdatalake
-  01k), so a retained slice is counted once. DataFusion's
+  01k). Each reservation's resource class selects the ProximaDB budget
+  it charges. All buffers of a Reader batch share one reservation. A
+  DataFusion operator that keeps the batches it reserves, such as a sort
+  or a single-batch hash-join build, charges a Reader batch a second
+  time. The multi-batch hash-join build already reserves its copy first
+  and drops its inputs, which counts once (06h F5). Otherwise the double
+  charge stands as a conservative over-count, and ProximaDB's Admission
+  port implementation reports an upper bound per statement: the sum of
+  the peak retained bytes of every Reader plan whose output reaches an
+  input-reserving operator (06h F5). DataFusion's
   `arrow_buffer_pool` feature stays off; enabling it never claims Reader
   buffers, and a claim-based scheme needs a 06h change first.
 . Implement 06h F6: no runtime nesting; Anvai decode runs on ProximaDB's
@@ -39,4 +48,8 @@ multiply. `proximadb-memory-pool` pools objects and is not a budget.
 A refused reservation leaves zero tracked bytes. An evictable consumer
 asked to release frees its bytes before the requester is refused. A slice
 retained after the stream closes keeps its charge until dropped and is
-counted once in ProximaDB's envelope.
+counted once in ProximaDB's envelope when the operator reserves its copy
+while the Reader batch is charged and then drops every reference to it;
+otherwise the Admission port reports a double-charge bound of at least
+the Reader batches a sort holds, and no copy is ever resident unreserved.
+Each resource class charges the budget it selects.

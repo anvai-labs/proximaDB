@@ -6,7 +6,7 @@
 | Field | Value
 | Status | Open. Filed 2026-12-17.
 | Priority | P2
-| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D4, D7; owning contracts pgdatalake 23, 02c, 02e and 06h at https://github.com/anvai-labs/pgdatalake/blob/9936bd0618c4e448dc86aa4b89edf13f45b44e9c/specs/lakehouse/modules/06h-lake-io-frame.md[`9936bd0618c`]
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D4, D7; owning contracts pgdatalake 23, 02c, 02e, 01k and 06h at https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[`bd61f878f1c`]
 | Depends on | 06h F2 (ScanUnit) and Group 4 (Meter and ObjectIo ports)
 | Stop condition | Stop if ledger reconciliation fails or parallel tiles change the result multiset.
 |===
@@ -28,13 +28,18 @@ and serves only `ParquetScanOperator`.
 . Implement Anvai's Meter and ObjectIo ports with ProximaDB's metered
   client, so every Anvai object request produces one or more ADR-100
   ledger entries in the same read attempt's trace: one per HTTP attempt,
-  including client retries and LIST pages. Credential requests follow
-  ADR-100 D2a. Anvai receipts stay diagnostic.
+  including client retries and LIST pages beyond the first. Credential
+  requests follow ADR-100 D2a. An Anvai request issued on a helper thread
+  or a host `Spawn` task carries the read attempt's trace by capturing
+  `io_trace::current_handle()` on the authorizing task and re-entering it
+  with `io_trace::scope_with_handle`. Anvai receipts stay diagnostic.
 . Name one coalescing owner per path and one disk budget per node when
   ProximaDB and an Anvai cache share a host.
 . Make `native_tiles` scans multi-partition from host-minted ScanUnits
   over Anvai tiles in its own scheduler, or route them into the morsel
-  scheduler. Prove stable, disjoint coverage first.
+  scheduler. Prove stable, disjoint coverage first: ProximaDB, as the
+  minting host, rejects overlapping or duplicate coverage before dispatch,
+  and every 06h F2 refusal happens before any data-object request (06h F2).
 
 == Acceptance
 
@@ -42,4 +47,5 @@ On a mixed workload, for each Anvai read attempt, the ADR-100 entries
 attributed to it equal its Anvai requests plus the recorded client
 retries and LIST pages, with bytes matching. An unexplained difference
 fails. Multi-partition scans return the same multiset as one partition,
-including deletes and NULLs.
+including deletes and NULLs. An overlapping unit set is rejected before
+dispatch, and each 06h F2 refusal vector issues no data-object request.
