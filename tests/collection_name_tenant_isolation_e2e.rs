@@ -832,15 +832,7 @@ async fn same_named_collections_are_isolated_on_every_read_surface() {
         }
 
         // --- Arrow Flight.
-        let channel = tonic::transport::Endpoint::from_shared(format!(
-            "http://127.0.0.1:{}",
-            server.flight_port
-        ))
-        .expect("flight endpoint")
-        .connect()
-        .await
-        .expect("flight channel");
-        let mut flight = FlightServiceClient::new(channel);
+        let mut flight = tenant_scope::flight_client(server.flight_port).await;
         for how in ["name", "own id"] {
             let target = if how == "name" { X } else { own_id.as_str() };
             match flight_search_ids(&mut flight, tenant, target).await {

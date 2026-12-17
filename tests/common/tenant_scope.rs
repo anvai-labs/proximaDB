@@ -169,3 +169,16 @@ impl Rest {
         assert!(status.is_success(), "insert into {name}: {status} {body}");
     }
 }
+
+/// An Arrow Flight client to the in-process server's Flight port.
+#[allow(dead_code)]
+pub async fn flight_client(
+    port: u16,
+) -> arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel> {
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+        .expect("flight endpoint")
+        .connect()
+        .await
+        .expect("flight channel");
+    arrow_flight::flight_service_client::FlightServiceClient::new(channel)
+}

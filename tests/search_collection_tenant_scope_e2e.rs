@@ -33,7 +33,7 @@ use tokio::time::sleep;
 
 #[path = "common/tenant_scope.rs"]
 mod tenant_scope;
-use tenant_scope::{Observed, Rest, mask, normalise};
+use tenant_scope::{Observed, Rest, flight_client, mask, normalise};
 
 const DIM: usize = 4;
 const ACME: &str = "acme";
@@ -587,13 +587,7 @@ async fn search_resolution_is_scoped_to_the_request_tenant() {
     }
 
     // --- Arrow Flight DoGet `vector_search`.
-    let channel =
-        tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", server.flight_port))
-            .expect("flight endpoint")
-            .connect()
-            .await
-            .expect("flight channel");
-    let mut flight = FlightServiceClient::new(channel);
+    let mut flight = flight_client(server.flight_port).await;
     let mut flight_get = async |target: &str, tenant: &str| -> Observed {
         let ticket = Ticket {
             ticket: serde_json::to_vec(&json!({
@@ -954,13 +948,7 @@ async fn every_collection_surface_is_scoped_to_the_request_tenant() {
     }
 
     // --- Arrow Flight actions.
-    let channel =
-        tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", server.flight_port))
-            .expect("flight endpoint")
-            .connect()
-            .await
-            .expect("flight channel");
-    let mut flight = FlightServiceClient::new(channel);
+    let mut flight = flight_client(server.flight_port).await;
     let mut act = async |tenant: &str, kind: &str, body: Value, identifier: &str| -> Observed {
         let action = arrow_flight::Action {
             r#type: kind.to_string(),
@@ -1880,13 +1868,7 @@ async fn catalog_entries_introspection_and_lifecycle_are_tenant_scoped() {
     );
 
     // Flight schema lookup by a fully qualified name resolves within the caller.
-    let channel =
-        tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", server.flight_port))
-            .expect("flight endpoint")
-            .connect()
-            .await
-            .expect("flight channel");
-    let mut flight = FlightServiceClient::new(channel);
+    let mut flight = flight_client(server.flight_port).await;
     let mut schema_of = async |fqn: String| -> String {
         let descriptor =
             arrow_flight::FlightDescriptor::new_path(vec!["relational".to_string(), fqn]);
@@ -2517,13 +2499,7 @@ async fn flight_compact_collection_payload_carries_provenance() {
     let name = "acme_compact_provenance";
     rest.create(Some(ACME), &name, DIM).await;
 
-    let channel =
-        tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", server.flight_port))
-            .expect("flight endpoint")
-            .connect()
-            .await
-            .expect("flight channel");
-    let mut flight = FlightServiceClient::new(channel);
+    let mut flight = flight_client(server.flight_port).await;
 
     // Four insert+flush rounds stay UNDER the L0 count threshold (5): the
     // fixture deterministically holds 4 segments when FULL runs.

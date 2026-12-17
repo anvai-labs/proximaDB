@@ -7841,16 +7841,12 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
         tenant_id: Option<&str>,
     ) -> anyhow::Result<crate::proto::proximadb_v1::VectorOperationResponse> {
         // Resolved within the request tenant (absent ⇒ the default tenant).
-        let request_tenant = tenant_id
-            .filter(|t| !t.is_empty())
-            .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
-        let collection = self
-            .collection_port
-            .get_collection(collection_id, Some(request_tenant))
+        let collection_object_id = self
+            .collection_id_in_tenant(collection_id, tenant_id)
             .await?
             .ok_or_else(|| super::input_validation::CollectionNotFound::new(collection_id))?;
         let req = crate::proto::proximadb_v1::VectorGetRequest {
-            collection_id: collection.id,
+            collection_id: collection_object_id,
             vector_id: vector_id.to_string(),
             include_vector: Some(include_vector),
             include_metadata: Some(include_metadata),
@@ -7891,16 +7887,12 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
         // (TD-COLLNAME-1 PR-2): a named tenant's filtered hybrid search by name
         // resolved another tenant's collection there, failed the tenant check
         // of the listing below, and the caller dropped every BM25 candidate.
-        let request_tenant = tenant_id
-            .filter(|t| !t.is_empty())
-            .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
-        let collection = self
-            .collection_port
-            .get_collection(collection_id, Some(request_tenant))
+        let collection_object_id = self
+            .collection_id_in_tenant(collection_id, tenant_id)
             .await?
             .ok_or_else(|| super::input_validation::CollectionNotFound::new(collection_id))?;
         let resolved = self
-            .resolve_collection_object_id(&collection.id)
+            .resolve_collection_object_id(&collection_object_id)
             .await?
             .to_string();
 
