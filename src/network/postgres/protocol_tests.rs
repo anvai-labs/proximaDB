@@ -589,9 +589,78 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
     let out = substitute_placeholders_with("SELECT $1", &rendered[..1], &[Some("BOOLEAN")], &plain)
         .unwrap();
     assert_eq!(out, "SELECT CAST('true' AS BOOLEAN)");
+    // A number a client spells with a leading plus carries no sign to write:
+    // `+1` is `1`. Written as `+1`, the write path refused it (42601) where
+    // PostgreSQL inserts the row.
+    let out = substitute_placeholders_with(
+        "INSERT INTO t (a, b, c) VALUES ($1, $2, $3)",
+        &[
+            Some("+1".to_string()),
+            Some("+5".to_string()),
+            Some("false".to_string()),
+        ],
+        &[],
+        &[true, true, true],
+    )
+    .unwrap();
+    assert_eq!(out, "INSERT INTO t (a, b, c) VALUES (1, 5, false)");
+    let out = substitute_placeholders_with(
+        "SELECT 1+$1, 2 +$1, 1-$1",
+        &[Some("+5".to_string())],
+        &[],
+        &[true],
+    )
+    .unwrap();
+    assert_eq!(out, "SELECT 1+5, 2 +5, 1-5");
+    let out = substitute_placeholders_with(
+        "INSERT INTO t (a) VALUES ($1)",
+        &[Some("+1.5e1".to_string())],
+        &[],
+        &[true],
+    )
+    .unwrap();
+    assert_eq!(out, "INSERT INTO t (a) VALUES (1.5e1)");
 }
 
-/// ParameterDescription reports the OID of the type Bind decodes a value by.
+/// A double precision parameter used only as a row count is rounded at Bind
+/// as PostgreSQL rounds it when it coerces the count to bigint (half to
+/// even: 2.5 → 2, 3.5 → 4), and written as the integer; a parameter of another
+/// type, or used anywhere else, is left as sent.
+#[test]
+fn a_double_precision_row_count_is_rounded_half_to_even_at_bind() {
+    let rounded = |sql: &str, ty: PgType, value: &str| {
+        let mut rendered = vec![Some(value.to_string())];
+        let which = row_counts_rounded(sql, &mut rendered, &[ty]);
+        (rendered[0].clone().unwrap_or_default(), which)
+    };
+    let limit = "SELECT id FROM t ORDER BY id LIMIT +$1";
+    assert_eq!(rounded(limit, PgType::Float8, "2.5"), ("2".into(), vec![1]));
+    assert_eq!(rounded(limit, PgType::Float8, "3.5"), ("4".into(), vec![1]));
+    assert_eq!(rounded(limit, PgType::Float8, "0.5"), ("0".into(), vec![1]));
+    assert_eq!(rounded(limit, PgType::Float4, "1.5"), ("2".into(), vec![1]));
+    assert_eq!(rounded(limit, PgType::Float8, "2"), ("2".into(), vec![1]));
+    // Out of range or not a number: left for the engine to refuse.
+    assert_eq!(
+        rounded(limit, PgType::Float8, "1e30"),
+        ("1e30".into(), vec![])
+    );
+    assert_eq!(
+        rounded(limit, PgType::Float8, "NaN"),
+        ("NaN".into(), vec![])
+    );
+    // Another type, or the parameter used elsewhere too.
+    assert_eq!(
+        rounded(limit, PgType::Numeric, "2.5"),
+        ("2.5".into(), vec![])
+    );
+    assert_eq!(rounded(limit, PgType::Int8, "2"), ("2".into(), vec![]));
+    assert_eq!(
+        rounded("SELECT $1 LIMIT $1", PgType::Float8, "2.5"),
+        ("2.5".into(), vec![])
+    );
+}
+
+/// ParameterDescription reports the OID of the type Bind decodes a value by./// ParameterDescription reports the OID of the type Bind decodes a value by.
 /// The published plan path (`native-sql-tiles`) re-types an open parameter
 /// after Parse deduced it (`$1 + 1`: integer by PostgreSQL, bigint by that
 /// planner); the reported OID follows the re-typed one, and nothing else moves.

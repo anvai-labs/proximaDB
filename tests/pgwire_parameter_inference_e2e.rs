@@ -923,24 +923,45 @@ async fn undeducible_parameters_are_refused_as_postgresql_refuses_them() {
             "`{sql}`: a refused Parse stops at Sync"
         );
     }
-    // The messages are PostgreSQL 19.0's, verbatim (it names the parameter
-    // of a 42P08, never the two types).
-    for (sql, message) in [
+    // The messages, DETAIL and HINT fields are PostgreSQL 19.0's, verbatim:
+    // a 42P08 names the parameter in the message and the two types, the
+    // first determination first, in the DETAIL.
+    for (sql, message, detail, hint) in [
         (
             "SELECT $1 + $2",
             "operator is not unique: unknown + unknown",
+            "Could not choose a best candidate operator.",
+            "You might need to add explicit type casts.",
+        ),
+        (
+            "SELECT sum($1)",
+            "function sum(unknown) is not unique",
+            "Could not choose a best candidate function.",
+            "You might need to add explicit type casts.",
         ),
         (
             "SELECT $1 IS NULL",
             "could not determine data type of parameter $1",
+            "",
+            "",
         ),
         (
             "SELECT $1, $1::int4",
             "inconsistent types deduced for parameter $1",
+            "integer versus text",
+            "",
+        ),
+        (
+            "SELECT $1 WHERE $1",
+            "inconsistent types deduced for parameter $1",
+            "boolean versus text",
+            "",
         ),
     ] {
         let messages = wire.round_trip(&[parse(sql, &[]), describe(b'S')]).await;
         assert_eq!(messages[0].message(), message, "`{sql}`: {messages:?}");
+        assert_eq!(messages[0].field(b'D'), detail, "`{sql}`: {messages:?}");
+        assert_eq!(messages[0].field(b'H'), hint, "`{sql}`: {messages:?}");
     }
     // A slot declared open for a statement that names no parameter has
     // nothing to type it: PostgreSQL refuses it as any open slot, at the
@@ -1236,6 +1257,204 @@ async fn a_negative_number_parameter_never_comments_out_the_statement() {
     }
 }
 
+/// A number a client spells with a leading `+` is inserted as PostgreSQL
+/// inserts it (`+1`, `+5`, `false` → `INSERT 0 1`): the plus is not written
+/// into the statement, where the write path read `+1` as an expression it
+/// cannot serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plus_spelled_number_parameter_is_inserted_as_its_value() {
+    let server = PgServer::start().await.expect("server start");
+    let mut wire = seeded(&server).await;
+    for (label, values, format) in [
+        (
+            "text",
+            vec![
+                Some(b"+1".to_vec()),
+                Some(b"+5".to_vec()),
+                Some(b"false".to_vec()),
+            ],
+            0,
+        ),
+        (
+            "binary",
+            // `big` is int8 (eight bytes); a binary boolean is one byte, false 0.
+            // The same statement bound in binary (a fresh key), as the
+            // control: no text is written there.
+            vec![Some(binary_int4(2)), Some(binary_int8(6)), Some(vec![0u8])],
+            1,
+        ),
+    ] {
+        let messages = wire
+            .round_trip(&[
+                parse(
+                    "INSERT INTO probe_types (id, big, flag) VALUES ($1, $2, $3)",
+                    &[],
+                ),
+                bind(&values, format),
+                execute(),
+            ])
+            .await;
+        assert!(
+            !messages.iter().any(|m| m.0 == b'E'),
+            "`{label}`: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.0 == b'C' && m.text() == "INSERT 0 1"),
+            "`{label}`: {messages:?}"
+        );
+    }
+    // A fractional one too, and a plus against an operator in a predicate.
+    let messages = wire
+        .round_trip(&[
+            parse(
+                "INSERT INTO probe_types (id, fl, name) VALUES ($1, $2, $3)",
+                &[],
+            ),
+            bind(
+                &[
+                    Some(b"+9".to_vec()),
+                    Some(b"+1.5".to_vec()),
+                    Some(b"plus".to_vec()),
+                ],
+                0,
+            ),
+            execute(),
+        ])
+        .await;
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.0 == b'C' && m.text() == "INSERT 0 1"),
+        "{messages:?}"
+    );
+    let messages = wire
+        .simple("SELECT id, big, fl, name FROM probe_types ORDER BY id")
+        .await;
+    assert_eq!(
+        data_rows(&messages),
+        vec![
+            vec![Some("1".to_string()), Some("5".to_string()), None, None],
+            vec![Some("2".to_string()), Some("6".to_string()), None, None],
+            vec![
+                Some("7".to_string()),
+                Some("5000000000".to_string()),
+                Some("2.5".to_string()),
+                Some("seed".to_string())
+            ],
+            vec![
+                Some("9".to_string()),
+                None,
+                Some("1.5".to_string()),
+                Some("plus".to_string())
+            ],
+        ],
+        "{messages:?}"
+    );
+}
+
+/// `LIMIT +$1` is typed double precision as PostgreSQL types it, and the
+/// value is then taken as PostgreSQL takes a double precision LIMIT: coerced
+/// to bigint, rounded half to even (PostgreSQL 19.0 with three rows: 1.5 → 2
+/// rows, 2.5 → 2 rows, 3.5 → 3 rows, 0.5 → none), on the single-table reader
+/// and on the FROM-less path alike. A fractional literal is a numeric, which
+/// rounds half away from zero (`LIMIT 2.5` → 3 rows, `LIMIT 0.5` → 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_float_limit_parameter_is_rounded_as_postgresql_rounds_it() {
+    let server = PgServer::start().await.expect("server start");
+    let mut wire = seeded(&server).await;
+    for sql in [
+        "INSERT INTO probe_types (id) VALUES (8)",
+        "INSERT INTO probe_types (id) VALUES (9)",
+    ] {
+        let messages = wire.simple(sql).await;
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{sql}: {messages:?}");
+    }
+    let sql = "SELECT id FROM probe_types ORDER BY id LIMIT +$1";
+    let messages = wire.round_trip(&[parse(sql, &[]), describe(b'S')]).await;
+    assert_eq!(parameter_oids(&messages), Ok(vec![FLOAT8]), "{messages:?}");
+    let from_less = "SELECT 1 LIMIT +$1";
+    for (sql, label, values, format, expected) in [
+        (sql, "text 1.5", vec![Some(b"1.5".to_vec())], 0, 2),
+        (sql, "text 2.5", vec![Some(b"2.5".to_vec())], 0, 2),
+        (sql, "text 3.5", vec![Some(b"3.5".to_vec())], 0, 3),
+        (sql, "text 0.5", vec![Some(b"0.5".to_vec())], 0, 0),
+        (sql, "binary 1.5", vec![Some(binary_float8(1.5))], 1, 2),
+        (sql, "binary 0.5", vec![Some(binary_float8(0.5))], 1, 0),
+        (sql, "binary 2", vec![Some(binary_float8(2.0))], 1, 2),
+        (
+            from_less,
+            "from-less text 0.5",
+            vec![Some(b"0.5".to_vec())],
+            0,
+            0,
+        ),
+        (
+            from_less,
+            "from-less text 1.5",
+            vec![Some(b"1.5".to_vec())],
+            0,
+            1,
+        ),
+        (
+            from_less,
+            "from-less binary 0.5",
+            vec![Some(binary_float8(0.5))],
+            1,
+            0,
+        ),
+        (
+            from_less,
+            "from-less binary 2.5",
+            vec![Some(binary_float8(2.5))],
+            1,
+            1,
+        ),
+    ] {
+        let messages = wire
+            .round_trip(&[parse(sql, &[]), bind(&values, format), execute()])
+            .await;
+        assert!(
+            !messages.iter().any(|m| m.0 == b'E'),
+            "`{label}`: {messages:?}"
+        );
+        assert_eq!(
+            data_rows(&messages).len(),
+            expected,
+            "`{label}`: {messages:?}"
+        );
+    }
+    for (sql, expected) in [
+        ("SELECT id FROM probe_types ORDER BY id LIMIT 2.5", 3),
+        ("SELECT id FROM probe_types ORDER BY id LIMIT 0.5", 1),
+        ("SELECT id FROM probe_types ORDER BY id LIMIT 1.4", 1),
+    ] {
+        let messages = wire.simple(sql).await;
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{sql}: {messages:?}");
+        assert_eq!(data_rows(&messages).len(), expected, "{sql}: {messages:?}");
+    }
+}
+
+/// Parse, Describe(statement), Bind, Describe(portal), Execute of a
+/// statement without parameters; it must not be refused.
+async fn describe_both(wire: &mut Wire, sql: &str) -> Vec<Msg> {
+    let messages = wire
+        .round_trip(&[
+            parse(sql, &[]),
+            describe(b'S'),
+            bind(&[], 0),
+            describe(b'P'),
+            execute(),
+        ])
+        .await;
+    assert!(
+        !messages.iter().any(|m| m.0 == b'E'),
+        "`{sql}`: {messages:?}"
+    );
+    messages
+}
+
 /// A statement without a result is described as NoData, on the statement and
 /// on the portal, and the simple protocol sends only its CommandComplete
 /// (EmptyQueryResponse for the empty statement).
@@ -1282,19 +1501,7 @@ async fn describe_of_a_statement_without_a_result_is_no_data() {
         (";", None, b'I'),
         ("-- nothing", None, b'I'),
     ] {
-        let messages = wire
-            .round_trip(&[
-                parse(sql, &[]),
-                describe(b'S'),
-                bind(&[], 0),
-                describe(b'P'),
-                execute(),
-            ])
-            .await;
-        assert!(
-            !messages.iter().any(|m| m.0 == b'E'),
-            "`{sql}`: {messages:?}"
-        );
+        let messages = describe_both(&mut wire, sql).await;
         assert_eq!(
             describe_kinds(&messages),
             vec!["n".to_string(), "n".to_string()],
@@ -1321,19 +1528,7 @@ async fn describe_of_a_statement_without_a_result_is_no_data() {
         ("SHOW server_version", "T 1"),
         ("EXPLAIN SELECT 1", "T 1"),
     ] {
-        let messages = wire
-            .round_trip(&[
-                parse(sql, &[]),
-                describe(b'S'),
-                bind(&[], 0),
-                describe(b'P'),
-                execute(),
-            ])
-            .await;
-        assert!(
-            !messages.iter().any(|m| m.0 == b'E'),
-            "`{sql}`: {messages:?}"
-        );
+        let messages = describe_both(&mut wire, sql).await;
         assert_eq!(
             describe_kinds(&messages),
             vec![kind.to_string(), kind.to_string()],

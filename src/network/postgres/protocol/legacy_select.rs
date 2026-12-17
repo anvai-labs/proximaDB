@@ -412,6 +412,11 @@ impl LegacySelect {
     }
 
     /// Resolve LIMIT at execution, after Bind has substituted parameters.
+    /// PostgreSQL coerces the LIMIT expression to bigint: a fractional
+    /// literal is a numeric, rounded half away from zero (`LIMIT 2.5` lets 3
+    /// rows through, `LIMIT 0.5` one); a quoted string is cast as text, not
+    /// as a number. (A double precision parameter is rounded at Bind, half to
+    /// even, and arrives here as an integer.)
     pub(super) fn limit(&self) -> Result<Option<usize>, LegacySelectUnsupported> {
         let Some(expression) = &self.limit else {
             return Ok(None);
@@ -426,14 +431,22 @@ impl LegacySelect {
         let Expr::Value(value) = expression else {
             return Err(LegacySelectUnsupported("this LIMIT expression"));
         };
-        let rows = match &value.value {
-            Value::Number(number, _) => number.to_string(),
+        let (rows, number_literal) = match &value.value {
+            Value::Number(number, _) => (number.to_string(), true),
             Value::Null => return Ok(None),
-            Value::SingleQuotedString(number) => number.trim().to_owned(),
+            Value::SingleQuotedString(number) => (number.trim().to_owned(), false),
             _ => return Err(LegacySelectUnsupported("this LIMIT expression")),
         };
-        rows.parse::<i64>()
-            .ok()
+        let whole = match rows.parse::<i64>() {
+            Ok(rows) => Some(rows),
+            Err(_) if number_literal => rows
+                .parse::<f64>()
+                .ok()
+                .filter(|rows| rows.is_finite() && rows.abs() < i64::MAX as f64)
+                .map(|rows| rows.round() as i64),
+            Err(_) => None,
+        };
+        whole
             .and_then(|rows| usize::try_from(rows).ok())
             .map(Some)
             .ok_or(LegacySelectUnsupported("this LIMIT value"))
@@ -456,6 +469,46 @@ mod tests {
         assert_eq!(select.columns, ["c_id", "c_name"]);
         assert_eq!(select.column_label(0, "c_id"), "c_id");
         assert_eq!(select.column_label(1, "c_name"), "Customer Name");
+        Ok(())
+    }
+
+    /// PostgreSQL coerces the LIMIT expression to bigint: a fractional
+    /// literal is a numeric and is rounded half away from zero (PostgreSQL
+    /// 19.0 over five rows: `LIMIT 1.5` lets 2 through, `LIMIT 2.5` 3,
+    /// `LIMIT 0.5` 1), where this reader refused every fraction.
+    #[test]
+    fn legacy_limit_rounds_a_numeric_literal_as_postgresql_does() -> Result<()> {
+        assert_eq!(
+            LegacySelect::parse("SELECT * FROM t LIMIT 1.5")?.limit()?,
+            Some(2)
+        );
+        assert_eq!(
+            LegacySelect::parse("SELECT * FROM t LIMIT 2.5")?.limit()?,
+            Some(3)
+        );
+        assert_eq!(
+            LegacySelect::parse("SELECT * FROM t LIMIT 0.5")?.limit()?,
+            Some(1)
+        );
+        assert_eq!(
+            LegacySelect::parse("SELECT * FROM t LIMIT +3.75")?.limit()?,
+            Some(4)
+        );
+        assert_eq!(
+            LegacySelect::parse("SELECT * FROM t LIMIT 1e2")?.limit()?,
+            Some(100)
+        );
+        // A quoted string is not a float literal to PostgreSQL's bigint cast.
+        assert!(
+            LegacySelect::parse("SELECT * FROM t LIMIT '1.5'")?
+                .limit()
+                .is_err()
+        );
+        assert!(
+            LegacySelect::parse("SELECT * FROM t LIMIT -0.5")?
+                .limit()
+                .is_err()
+        );
         Ok(())
     }
 

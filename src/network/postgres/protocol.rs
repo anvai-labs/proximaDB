@@ -9002,9 +9002,9 @@ impl PostgresProtocol {
 
     /// The ParameterDescription OIDs of a statement's parameters: the OID the
     /// client declared, else the type PostgreSQL deduces from the statement
-    /// and the catalog types of its columns ([`super::param_inference`]). A
-    /// statement the parser does not accept keeps the text rule of TD-102
-    /// (`pgvector_params::infer_param_types`): the engine reports its error.
+    /// and the catalog types of its columns ([`super::param_inference`]). An
+    /// open parameter of a statement the parser does not accept is refused
+    /// (42P18), as one nothing types is.
     async fn deduce_parameter_types(
         &self,
         query: &str,
@@ -9021,10 +9021,9 @@ impl PostgresProtocol {
             return Ok(declared.to_vec());
         }
         let Some(plan) = plan(query) else {
-            let legacy = crate::network::postgres::pgvector_params::infer_param_types(query);
-            let mut oids = declared.to_vec();
-            oids.extend(legacy.into_iter().skip(oids.len()).map(|ty| ty.oid()));
-            return Ok(oids);
+            // Nothing deduces an open slot of a statement the parser does
+            // not read: it is refused (42P18) rather than guessed as text.
+            return super::param_inference::without_plan(query, declared);
         };
         let tenant = self.pgwire_resolve_read_tenant().await;
         let tenant = (!tenant.is_empty()).then_some(tenant.as_str());
@@ -9144,7 +9143,13 @@ impl PostgresProtocol {
             Ok(oids) => oids,
             Err(error) => {
                 return self
-                    .send_error("ERROR", error.sqlstate(), &error.message())
+                    .send_error_fields(
+                        "ERROR",
+                        error.sqlstate(),
+                        &error.message(),
+                        error.detail().as_deref(),
+                        error.hint(),
+                    )
                     .await;
             }
         };
@@ -9579,7 +9584,8 @@ impl PostgresProtocol {
         param_formats: &[i16],
         param_types: &[PgType],
     ) -> Result<String> {
-        let rendered = self.render_parameters(param_values, param_formats, param_types)?;
+        let mut rendered = self.render_parameters(param_values, param_formats, param_types)?;
+        row_counts_rounded(query, &mut rendered, param_types);
         // A boolean or number whose text is its literal is written as that
         // literal: the write path reads `'true'` as a string, not a boolean.
         let plain: Vec<bool> = rendered
@@ -9607,7 +9613,8 @@ impl PostgresProtocol {
         param_types: &[PgType],
         published: bool,
     ) -> Result<String> {
-        let rendered = self.render_parameters(param_values, param_formats, param_types)?;
+        let mut rendered = self.render_parameters(param_values, param_formats, param_types)?;
+        let rounded = row_counts_rounded(query, &mut rendered, param_types);
         let mut exact = Vec::with_capacity(rendered.len());
         for (ty, value) in param_types.iter().zip(&rendered) {
             exact.push(if *ty == PgType::Numeric {
@@ -9624,8 +9631,11 @@ impl PostgresProtocol {
         let casts = param_types
             .iter()
             .zip(&exact)
-            .map(|(ty, decimal)| {
-                if published && *ty == PgType::Varchar {
+            .enumerate()
+            .map(|(index, (ty, decimal))| {
+                if rounded.contains(&(index + 1)) {
+                    Some("BIGINT")
+                } else if published && *ty == PgType::Varchar {
                     Some("VARCHAR")
                 } else {
                     decimal.as_deref().or_else(|| Self::sql_type_of(ty))
@@ -10310,6 +10320,20 @@ impl PostgresProtocol {
 
     /// Send error response
     async fn send_error(&mut self, severity: &str, code: &str, message: &str) -> Result<()> {
+        self.send_error_fields(severity, code, message, None, None)
+            .await
+    }
+
+    /// [`Self::send_error`] with PostgreSQL's DETAIL (`D`) and HINT (`H`)
+    /// fields when the refusal has them.
+    async fn send_error_fields(
+        &mut self,
+        severity: &str,
+        code: &str,
+        message: &str,
+        detail: Option<&str>,
+        hint: Option<&str>,
+    ) -> Result<()> {
         // ADR-018 P2.D (TD-076): ANY ERROR inside an active transaction —
         // other than the aborted-transaction marker itself — FAILS the
         // transaction (PostgreSQL semantics: subsequent commands are ignored
@@ -10326,7 +10350,20 @@ impl PostgresProtocol {
             }
         }
         self.errors_sent = self.errors_sent.wrapping_add(1);
-        let len = 4 + 1 + severity.len() + 1 + 1 + code.len() + 1 + 1 + message.len() + 1 + 1;
+        let optional = |field: Option<&str>| field.map_or(0, |text| 1 + text.len() + 1);
+        let len = 4
+            + 1
+            + severity.len()
+            + 1
+            + 1
+            + code.len()
+            + 1
+            + 1
+            + message.len()
+            + 1
+            + 1
+            + optional(detail)
+            + optional(hint);
         self.write_buffer.put_u8(b'E');
         self.write_buffer.put_i32(len as i32);
         self.write_buffer.put_u8(b'S'); // Severity
@@ -10338,6 +10375,13 @@ impl PostgresProtocol {
         self.write_buffer.put_u8(b'M'); // Message
         self.write_buffer.put_slice(message.as_bytes());
         self.write_buffer.put_u8(0);
+        for (field, text) in [(b'D', detail), (b'H', hint)] {
+            if let Some(text) = text {
+                self.write_buffer.put_u8(field);
+                self.write_buffer.put_slice(text.as_bytes());
+                self.write_buffer.put_u8(0);
+            }
+        }
         self.write_buffer.put_u8(0); // Terminator
         self.flush_write_buffer().await
     }
@@ -10566,9 +10610,49 @@ fn substitute_placeholders(
     substitute_placeholders_with(query, rendered, casts, &[])
 }
 
+/// A real or double precision parameter used only as a row count (`LIMIT
+/// +$1`) is rounded at Bind as PostgreSQL rounds it when it coerces the count
+/// to bigint (`rint`: half to even, 2.5 → 2), and written as that integer.
+/// Written as the fraction, it read as a numeric literal, which rounds half
+/// away from zero (`LIMIT 2.5` → 3). Returns the parameters rounded.
+fn row_counts_rounded(
+    query: &str,
+    rendered: &mut [Option<String>],
+    param_types: &[PgType],
+) -> Vec<usize> {
+    let mut rounded = Vec::new();
+    for parameter in super::param_inference::row_count_parameters(query) {
+        let Some(index) = parameter.checked_sub(1) else {
+            continue;
+        };
+        if !matches!(
+            param_types.get(index),
+            Some(PgType::Float4 | PgType::Float8)
+        ) {
+            continue;
+        }
+        let Some(Some(text)) = rendered.get(index) else {
+            continue;
+        };
+        let Ok(value) = text.trim().parse::<f64>() else {
+            continue;
+        };
+        let whole = value.round_ties_even();
+        // Out of bigint's range (or not a number): left for the engine to
+        // refuse, as PostgreSQL refuses it (`bigint out of range`).
+        if !whole.is_finite() || whole < i64::MIN as f64 || whole >= i64::MAX as f64 {
+            continue;
+        }
+        rendered[index] = Some(format!("{}", whole as i64));
+        rounded.push(parameter);
+    }
+    rounded
+}
+
 /// A bound value the SQL layer reads as a literal of its own type, written
 /// without quotes: a boolean (`true`, `false`) or a number (a sign, digits,
-/// a fraction, an exponent). Nothing else a client sends is ever written raw.
+/// a fraction, an exponent; a leading `+` is dropped when written). Nothing
+/// else a client sends is ever written raw.
 fn plain_literal(ty: &PgType, text: &str) -> bool {
     match ty {
         PgType::Bool => matches!(text, "true" | "false"),
@@ -10678,11 +10762,13 @@ fn substitute_placeholders_with(
         let plain = cast.is_none() && plain.get(num - 1).copied().unwrap_or(false);
         // A signed bare number is set apart from the text before it: after a
         // minus, `-5` would otherwise read as `--5`, a comment to the end of
-        // the line that drops the rest of the statement (its WHERE).
+        // the line that drops the rest of the statement (its WHERE). A number
+        // a client spells with a leading plus is written without it (`+1` is
+        // `1`; written as `+1`, the write path refused it as an expression).
         let separate = plain
             && rendered[num - 1]
                 .as_deref()
-                .is_some_and(|value| value.starts_with(['-', '+']))
+                .is_some_and(|value| value.starts_with('-'))
             && query[last..start]
                 .chars()
                 .next_back()
@@ -10708,7 +10794,7 @@ fn substitute_placeholders_with(
                 if separate {
                     out.push(' ');
                 }
-                out.push_str(v);
+                out.push_str(v.strip_prefix('+').unwrap_or(v));
             }
             Some(v) => {
                 out.push('\'');

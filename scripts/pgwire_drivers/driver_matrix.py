@@ -203,6 +203,33 @@ async def run_asyncpg(dsn: str, run_id: int) -> int:
     return 0
 
 
+def run_dbapi_matrix(conn, driver: str, run_id: int) -> None:
+    """The matrix through a DB-API connection (psycopg2, psycopg 3): the
+    setup in autocommit — ProximaDB refuses DDL inside a transaction
+    (ADR-018 P2.D), PostgreSQL does not — then one transaction per case."""
+    conn.autocommit = True
+    with conn.cursor() as cur:
+        for statement in setup_statements():
+            cur.execute(statement)
+    conn.autocommit = False
+    for index, (name, sql, params) in enumerate(
+        [(n, s, p) for n, _, p, s in read_matrix(MATRIX)]
+    ):
+        values = [value_of(p, run_id + index) for p in params]
+        try:
+            with conn.cursor() as cur:
+                cur.execute(for_psycopg(sql), values)
+                if cur.description:
+                    detail = repr(cur.fetchall()[:1])
+                else:
+                    detail = cur.statusmessage
+            conn.commit()
+            emit(driver, name, "ok", detail)
+        except Exception as error:  # noqa: BLE001
+            conn.rollback()
+            emit(driver, name, outcome(error), f"{type(error).__name__}: {error}")
+
+
 def run_psycopg2(dsn: str, run_id: int) -> int:
     import psycopg2
     import psycopg2.extras
@@ -210,30 +237,8 @@ def run_psycopg2(dsn: str, run_id: int) -> int:
     # psycopg2 adapts no `uuid.UUID` until its adapter is registered.
     psycopg2.extras.register_uuid()
     conn = psycopg2.connect(dsn)
-    # The DDL of the setup runs in autocommit: ProximaDB refuses DDL inside a
-    # transaction (ADR-018 P2.D), PostgreSQL does not.
-    conn.autocommit = True
     try:
-        with conn.cursor() as cur:
-            for statement in setup_statements():
-                cur.execute(statement)
-        conn.autocommit = False
-        for index, (name, sql, params) in enumerate(
-            [(n, s, p) for n, _, p, s in read_matrix(MATRIX)]
-        ):
-            values = [value_of(p, run_id + index) for p in params]
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(for_psycopg(sql), values)
-                    if cur.description:
-                        detail = repr(cur.fetchall()[:1])
-                    else:
-                        detail = cur.statusmessage
-                conn.commit()
-                emit("psycopg2", name, "ok", detail)
-            except Exception as error:  # noqa: BLE001
-                conn.rollback()
-                emit("psycopg2", name, outcome(error), f"{type(error).__name__}: {error}")
+        run_dbapi_matrix(conn, "psycopg2", run_id)
     finally:
         conn.close()
     return 0
@@ -243,28 +248,7 @@ def run_psycopg3(dsn: str, run_id: int) -> int:
     import psycopg
 
     with psycopg.connect(dsn) as conn:
-        # The DDL of the setup runs in autocommit: ProximaDB refuses DDL
-        # inside a transaction (ADR-018 P2.D), PostgreSQL does not.
-        conn.autocommit = True
-        for statement in setup_statements():
-            conn.execute(statement)
-        conn.autocommit = False
-        for index, (name, sql, params) in enumerate(
-            [(n, s, p) for n, _, p, s in read_matrix(MATRIX)]
-        ):
-            values = [value_of(p, run_id + index) for p in params]
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(for_psycopg(sql), values)
-                    if cur.description:
-                        detail = repr(cur.fetchall()[:1])
-                    else:
-                        detail = cur.statusmessage
-                conn.commit()
-                emit("psycopg3", name, "ok", detail)
-            except Exception as error:  # noqa: BLE001
-                conn.rollback()
-                emit("psycopg3", name, outcome(error), f"{type(error).__name__}: {error}")
+        run_dbapi_matrix(conn, "psycopg3", run_id)
     return 0
 
 
