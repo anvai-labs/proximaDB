@@ -294,6 +294,14 @@ class TestReadWindows(unittest.TestCase):
                     dict(process_bytes_at_finish=dict(end, extra=3))]:
             with self.assertRaises(ValueError):
                 window_samples([one, dict(two, **bad)], "budgeted", previous)
+        # A bool or a float at or above the previous total satisfies the
+        # monotonic comparison; only the strict type check rejects it.
+        base = dict(whole=1, range=0, stream=0, memory=0, disk=0, handle=0)
+        for counts in [dict(base, range=True), dict(base, range=12.0),
+                       dict(base, whole=1.0)]:
+            with self.assertRaises(ValueError):
+                window_samples([dict(run=1, read_settings=settings,
+                                     process_bytes_at_finish=counts)], "budgeted", base)
 
     def test_sibling_snapshots_must_be_comparable(self):
         from garage_pg import BYTE_FIELDS, window_samples

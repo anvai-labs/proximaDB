@@ -363,12 +363,17 @@ def check_window_work(meters, delivered, delta):
     check_grants(meters, rows, target_rows=TARGET_ROWS)
     whole = sum(m["whole"] for m in meters)
     ranges = sum(m["ranges"] for m in meters)
-    # Bounded metadata streams use HTTP ranges. Every body is nonempty.
+    # Bounded metadata streams use HTTP ranges. Process byte totals are not
+    # Garage's byte totals: a one-byte body already satisfies bytes >= reads.
+    # What this pins is that every metered read has a nonempty body (bytes >=
+    # count, and bytes are present exactly when reads are), that the host did
+    # range and stream reads, and that nothing went through disk or handles.
     require(delta["whole"] >= whole and bool(delta["whole"]) == bool(whole)
             and delta["range"] + delta["stream"] >= ranges
             and delta["range"] > 0 and delta["stream"] > 0
             and delta["disk"] == delta["handle"] == 0,
-            "process byte deltas disagree with Garage reads")
+            "process byte totals do not show a nonempty body for every Garage "
+            "read, positive range and stream bytes, and zero disk and handle bytes")
 
 
 def trial_settings(compare_cold_window, smoke, scan_coverage, compare_read_windows=False):

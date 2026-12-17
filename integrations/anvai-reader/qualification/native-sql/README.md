@@ -1081,12 +1081,19 @@ snapshot and set `lakehouse.decode_batch_rows` before opening the FDW scan.
 
 ## Parquet read windows
 
-Set `PROXIMADB_ANVAI_WINDOW_GROWTH` on the qualification host to override
-the embedded reader at enrollment for either local or Garage scans. The
-supported values are `off`, `on`, `auto`, `budgeted` and `bulk`. Omit the
+Set `PROXIMADB_ANVAI_WINDOW_GROWTH` in the environment of
+`proximadb-native-qualify` to override the embedded reader at enrollment.
+The supported values are `off`, `on`, `auto`, `budgeted` and `bulk`. Omit the
 variable to inherit the reader's choice. Unknown values, empty strings
 and extra whitespace fail enrollment. This is a trusted host preference.
-SQL clients cannot change it.
+SQL clients cannot change it. The standard Python driver builds a clean
+child environment from a whitelist that omits the variable, so one exported
+in an operator shell is dropped and the host inherits `off`. It reaches a
+host only through `garage_pg.py --compare-read-windows`, which runs each
+mode on a fresh Garage host and also fixes `PROXIMADB_ANVAI_BATCH_ROWS` at
+8,192; through `concurrent_proof.py --budgeted`, which selects `budgeted`;
+or through a direct launch of the host binary with the variable set, the
+only route for a local scan.
 
 See [qualification and results](READ_WINDOWS.md) for fresh process controls,
 the corresponding PostgreSQL setting, and the scope of the byte counters.
