@@ -3880,6 +3880,19 @@ mod tests {
         assert_eq!(error("SELECT $1 IS NULL").detail(), None);
     }
 
+    /// The ParameterDescription is never shorter than the highest `$N` the
+    /// text names: a slot the walk never reaches (a construct it does not
+    /// model) is refused (42P18), never left out of the description.
+    #[test]
+    fn a_slot_the_walk_never_reaches_is_refused() {
+        let mut plan = plan("SELECT $1::int4").expect("parses");
+        plan.highest = 3;
+        assert_eq!(
+            resolve(&plan, &[], &probe_columns()),
+            Err(InferenceError::Indeterminate { parameter: 2 })
+        );
+    }
+
     /// A name resolves as the server resolves it against the names the
     /// catalog stores in the case they were created with: quoted exactly,
     /// unquoted by its lowercase spelling or else the one column equal to it
