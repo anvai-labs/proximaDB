@@ -6465,6 +6465,11 @@ fn select_item_is_elidable_aggregate(item: &SelectItem) -> bool {
         _ => return false,
     };
     if let SqlExpr::Function(f) = expr {
+        // A FILTER clause reads column data, so `count(*) FILTER (WHERE p)` is
+        // not answerable from footer statistics.
+        if f.filter.is_some() {
+            return false;
+        }
         let n = f.name.to_string().to_ascii_lowercase();
         matches!(n.rsplit('.').next().unwrap_or(&n), "count" | "min" | "max")
     } else {

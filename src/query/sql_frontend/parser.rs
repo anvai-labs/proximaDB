@@ -709,6 +709,13 @@ impl SqlFrontendParser {
 
             SqlExpr::Function(func) => {
                 let name = func.name.to_string();
+                // `Expr::AggCall` has no place for a FILTER clause; refuse it
+                // rather than aggregate over every row.
+                if func.filter.is_some() {
+                    return Err(anyhow!(
+                        "aggregate FILTER clause is not supported here: {name}"
+                    ));
+                }
                 // In sqlparser 0.59, args is FunctionArguments enum
                 let arg_list = match &func.args {
                     sqlparser::ast::FunctionArguments::List(func_arg_list) => &func_arg_list.args,

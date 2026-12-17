@@ -343,3 +343,217 @@ async fn native_decline_attributes_to_datafusion_floor_not_the_declined_primary(
          declined native engine). Learned cells: {cells:?}"
     );
 }
+
+/// Every row of a SELECT, each cell as text (`NULL` for SQL NULL), or the
+/// server's error.
+async fn rows(client: &Client, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    let messages = client
+        .simple_query(sql)
+        .await
+        .map_err(|e| explain_err(&e))?;
+    Ok(messages
+        .iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some(
+                (0..r.len())
+                    .map(|i| r.get(i).map_or_else(|| "NULL".to_string(), str::to_string))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Compare a result to PostgreSQL's, numerically where both cells are numbers
+/// (`1500` and `1500.0` are the same answer) and textually otherwise.
+fn rows_match(got: &[Vec<String>], want: &[&[&str]]) -> bool {
+    got.len() == want.len()
+        && got.iter().zip(want).all(|(g, w)| {
+            g.len() == w.len()
+                && g.iter()
+                    .zip(w.iter())
+                    .all(|(g, w)| match (g.parse::<f64>(), w.parse::<f64>()) {
+                        (Ok(a), Ok(b)) => (a - b).abs() < 1e-9,
+                        _ => g == w,
+                    })
+        })
+}
+
+/// `agg(...) FILTER (WHERE p)` must aggregate only the rows where `p` is TRUE.
+/// The relational frontend used to drop the clause, so `count(*) FILTER (WHERE
+/// flag)` answered the unfiltered count on every engine that consumes its
+/// lowering. The expected values are PostgreSQL 19.0's answers over the same
+/// seven rows (row 7 has a NULL flag, which a FILTER excludes like FALSE). The
+/// probe set runs on the native table (Volcano), then again after MATERIALIZE
+/// (Parquet-backed: DataFusion, and native-over-parquet for the unfiltered
+/// scalar shapes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aggregate_filter_clause_matches_postgresql_on_every_route() {
+    let server = PgServer::start().await.expect("server start");
+    let (client, conn) = tokio_postgres::connect(&server.conn_str(), tokio_postgres::NoTls)
+        .await
+        .expect("tokio-postgres connect");
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            eprintln!("pgwire connection error: {e}");
+        }
+    });
+
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let t = format!("aggfilter_{suffix}");
+    client
+        .simple_query(&format!(
+            "CREATE TABLE {t} (id INT PRIMARY KEY, grp INT, big BIGINT, \
+             fl DOUBLE PRECISION, flag BOOLEAN)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("CREATE: {}", explain_err(&e)));
+    client
+        .simple_query(&format!(
+            "INSERT INTO {t} (id, grp, big, fl, flag) VALUES \
+             (1, 10, 100, 1.5, true), (2, 10, 200, 2.5, false), \
+             (3, 20, 300, 3.5, true), (4, 20, 400, 4.5, false), \
+             (5, 30, 500, 5.5, true), (6, 30, 600, 6.5, true), \
+             (7, 30, 700, 7.5, NULL)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("INSERT: {}", explain_err(&e)));
+
+    // (query, PostgreSQL 19.0 answer).
+    let probes: Vec<(String, Vec<&[&str]>)> = vec![
+        (
+            format!(
+                "SELECT count(*) FILTER (WHERE flag) AS c1, count(*) FILTER (WHERE NOT flag) AS c2, \
+                 sum(big) FILTER (WHERE flag) AS s1, sum(big) AS s2, count(*) AS c3 FROM {t}"
+            ),
+            vec![&["4", "2", "1500", "2800", "7"]],
+        ),
+        (
+            format!(
+                "SELECT grp, count(*) FILTER (WHERE flag) AS flagged, \
+                 sum(big) FILTER (WHERE flag) AS flagged_sum, count(*) AS total \
+                 FROM {t} GROUP BY grp ORDER BY grp"
+            ),
+            vec![
+                &["10", "1", "100", "2"],
+                &["20", "1", "300", "2"],
+                &["30", "2", "1100", "3"],
+            ],
+        ),
+        (
+            format!(
+                "SELECT grp, count(*) FILTER (WHERE flag) FROM {t} GROUP BY grp \
+                 HAVING count(*) FILTER (WHERE flag) = 2 ORDER BY grp"
+            ),
+            vec![&["30", "2"]],
+        ),
+        (
+            format!(
+                "SELECT grp, sum(big) FILTER (WHERE NOT flag) FROM {t} GROUP BY grp \
+                 HAVING sum(big) FILTER (WHERE NOT flag) > 300 ORDER BY grp"
+            ),
+            vec![&["20", "400"]],
+        ),
+        (
+            format!(
+                "SELECT count(DISTINCT grp) FILTER (WHERE flag), avg(fl) FILTER (WHERE flag), \
+                 min(fl) FILTER (WHERE grp = 10), max(fl) FILTER (WHERE flag), \
+                 count(big) FILTER (WHERE id > 2) AS c2 FROM {t}"
+            ),
+            vec![&["3", "4.25", "1.5", "6.5", "5"]],
+        ),
+        (
+            format!(
+                "SELECT count(*) FILTER (WHERE flag) + count(*) FILTER (WHERE NOT flag) FROM {t}"
+            ),
+            vec![&["6"]],
+        ),
+        (
+            format!(
+                "SELECT count(*) FILTER (WHERE flag = NULL), sum(big) FILTER (WHERE false) FROM {t}"
+            ),
+            vec![&["0", "NULL"]],
+        ),
+        (
+            format!("SELECT sum(big) FILTER (WHERE id > 2) FROM {t} WHERE flag"),
+            vec![&["1400"]],
+        ),
+        (
+            format!("SELECT count(*) FILTER (WHERE flag IS NULL) FROM {t}"),
+            vec![&["1"]],
+        ),
+    ];
+    // Shapes some route does not serve: the FILTER must be applied or the query
+    // refused with 0A000 — never answered as if the clause were absent.
+    // `bool_or` is not lowered natively (unfiltered it answers `true`), and
+    // `IS NOT TRUE` is not lowered by the relational frontend (unfiltered: 7).
+    let applied_or_refused: Vec<(String, Vec<&[&str]>)> = vec![
+        (
+            format!("SELECT bool_or(NOT flag) FILTER (WHERE grp = 30) FROM {t}"),
+            vec![&["f"]],
+        ),
+        (
+            format!("SELECT count(*) FILTER (WHERE flag IS NOT TRUE) FROM {t}"),
+            vec![&["3"]],
+        ),
+    ];
+
+    // Every mismatch on both routes is collected, then reported together.
+    let mut mismatches: Vec<String> = Vec::new();
+    for label in ["native table", "materialized table"] {
+        if label == "materialized table" {
+            client
+                .simple_query(&format!("ALTER TABLE {t} MATERIALIZE"))
+                .await
+                .unwrap_or_else(|e| panic!("MATERIALIZE: {}", explain_err(&e)));
+            sleep(Duration::from_millis(500)).await;
+        }
+        for (sql, want) in &probes {
+            match rows(&client, sql).await {
+                Ok(got) if rows_match(&got, want) => {}
+                Ok(got) => mismatches.push(format!(
+                    "{label}: `{sql}` returned {got:?}, PostgreSQL 19 returns {want:?}"
+                )),
+                Err(e) => mismatches.push(format!("{label}: `{sql}` failed: {e}")),
+            }
+        }
+        for (sql, want) in &applied_or_refused {
+            match client.simple_query(sql).await {
+                Err(e) if e.as_db_error().is_some_and(|d| d.code().code() == "0A000") => {}
+                Err(e) => mismatches.push(format!(
+                    "{label}: `{sql}` failed with {} (want PostgreSQL's answer or 0A000)",
+                    explain_err(&e)
+                )),
+                Ok(messages) => {
+                    let got: Vec<Vec<String>> = messages
+                        .iter()
+                        .filter_map(|m| match m {
+                            SimpleQueryMessage::Row(r) => Some(
+                                (0..r.len())
+                                    .map(|i| {
+                                        r.get(i).map_or_else(|| "NULL".to_string(), str::to_string)
+                                    })
+                                    .collect(),
+                            ),
+                            _ => None,
+                        })
+                        .collect();
+                    let boolean_false = got == [vec!["false".to_string()]];
+                    if !rows_match(&got, want) && !boolean_false {
+                        mismatches.push(format!(
+                            "{label}: `{sql}` returned {got:?}, PostgreSQL 19 returns {want:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "aggregate FILTER answers differ from PostgreSQL 19:\n{}",
+        mismatches.join("\n")
+    );
+}
