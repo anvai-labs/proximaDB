@@ -491,7 +491,7 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 | link:ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103]
 | Distribution substrate: worker pools on proven infrastructure and object-store stage exchange
 | Proposed (2026-12-17)
-| Fills ADR-102 D5: scale up, then narrow fan-out on host-minted ScanUnits, then stage exchange through object storage with per-attempt commit markers; executors from a worker-pool port on Kubernetes (EKS, AKS), EC2 or ECS; Ballista deferred behind a measured trigger. Proposes amending ADR-054 §7.3–7.4 and the Ballista blueprint's P2. TD-DIST-1 gates acceptance on evidence.
+| Resolves ADR-102 D5 for DataFusion-planned and Frame fragments: scale up, then narrow fan-out on host-minted ScanUnits with host-certified coverage, then governed stage exchange through object storage with per-attempt commit markers; executors from a warm worker pool on Kubernetes (EKS, AKS), coordinated commercially; Ballista deferred behind a measured trigger. Proposes amending RFC-0003, ADR-052, ADR-054 §2.3 and §7.3–7.4, and the Ballista blueprint's Decision, P2 and P3; native operators stay under ADR-054 §7.2. TD-DIST-1 gates acceptance on evidence.
 
 | link:ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083]
 | Consolidated catalog identity model — the composite is the SOLE canonical identity; retire the global u64

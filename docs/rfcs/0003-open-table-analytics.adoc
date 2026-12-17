@@ -6,6 +6,8 @@
 
 == Recommendation
 
+NOTE: link:../12-design/adr/ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103] (Proposed, 2026-12-17) would, on acceptance, evaluate object-store stage exchange on worker pools first instead of Ballista, and replace the Ballista submission client with a substrate-neutral submission interface. This RFC's distribution rules and Scale and recovery gate stand.
+
 Use DataFusion for relational planning and as the reference physical executor for analytical SQL. Make an unmaterialized ProximaDB table, a published Iceberg snapshot and a supported external Delta version eligible inputs to the same join. A user should be able to run that join through pgwire without first copying each source to a preferred format. Eligibility requires a reader that can prove visibility, types and access policy for that particular read.
 
 Invest first in getting fewer bytes to the operators and in bounding the cost of loading and opening tables. A native scan, join or fused operator earns a place under the DataFusion plan when it gives correct answers and a repeatable end-to-end gain over the best existing provider on identical input. Keep the legacy native route available for its current callers and as a diagnostic control. Evaluate Ballista first for remote execution after the local contracts pass. These requirements guide P3/P5/P6 and the later scale-out review. Release order remains with the link:../current/ROADMAP.adoc[roadmap].
