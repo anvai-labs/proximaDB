@@ -15,7 +15,9 @@ replays them against the server's inference; this script talks to live servers.
     parameter_corpus.py compare --port 5433 CORPUS.tsv [...]
 
 Both servers need `probe_types(id int4, big int8, fl float8, flag bool,
-name text, ts timestamp, u uuid)`; `compare` creates it when it is missing.
+name text, ts timestamp, u uuid)` and `"Users"(id int8, "userName" text,
+"createdAt" timestamp)` (quoted mixed-case names); both modes create a missing
+one.
 A case is `match` (the same answer), `limit` (one side refuses where the other
 answers, or both refuse with different SQLSTATEs) or `WRONG` (both report OIDs
 and they differ): WRONG is never acceptable, since a driver encodes the value
@@ -32,10 +34,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import pgwire_probe as wire  # noqa: E402
 
-PROBE_TABLE = (
-    "CREATE TABLE probe_types (id INT, big BIGINT, fl DOUBLE PRECISION, flag BOOLEAN, "
-    "name TEXT, ts TIMESTAMP, u UUID)"
-)
+PROBE_TABLES = [
+    (
+        "SELECT id FROM probe_types LIMIT 1",
+        "CREATE TABLE probe_types (id INT, big BIGINT, fl DOUBLE PRECISION, flag BOOLEAN, "
+        "name TEXT, ts TIMESTAMP, u UUID)",
+    ),
+    (
+        'SELECT id FROM "Users" LIMIT 1',
+        'CREATE TABLE "Users" (id BIGINT, "userName" TEXT, "createdAt" TIMESTAMP)',
+    ),
+]
 
 
 def answer(conn: wire.Conn, sql: str) -> str:
@@ -114,9 +123,9 @@ def main() -> int:
     args = parser.parse_args()
     conn = wire.Conn(args.host, args.port, args.user, args.database)
     try:
-        if wire.error_code(conn.simple("SELECT id FROM probe_types LIMIT 1")):
-            if wire.error_code(conn.simple(PROBE_TABLE)):
-                print("could not create probe_types", file=sys.stderr)
+        for check, create in PROBE_TABLES:
+            if wire.error_code(conn.simple(check)) and wire.error_code(conn.simple(create)):
+                print(f"could not run {create}", file=sys.stderr)
                 return 2
         status = 0
         for path in args.corpus:

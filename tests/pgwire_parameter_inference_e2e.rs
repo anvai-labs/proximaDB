@@ -1434,6 +1434,23 @@ async fn a_float_limit_parameter_is_rounded_as_postgresql_rounds_it() {
         assert!(!messages.iter().any(|m| m.0 == b'E'), "{sql}: {messages:?}");
         assert_eq!(data_rows(&messages).len(), expected, "{sql}: {messages:?}");
     }
+    // `LIMIT $1` is bigint: a text value that is not an integer is refused as
+    // PostgreSQL refuses it (22P02), not read as the fraction it spells.
+    let sql = "SELECT id FROM probe_types ORDER BY id LIMIT $1";
+    let messages = wire
+        .round_trip(&[
+            parse(sql, &[]),
+            describe(b'S'),
+            bind(&[Some(b"2.5".to_vec())], 0),
+            execute(),
+        ])
+        .await;
+    assert_eq!(
+        parameter_oids(&messages),
+        Err("22P02".to_string()),
+        "{messages:?}"
+    );
+    assert!(data_rows(&messages).is_empty(), "{messages:?}");
 }
 
 /// Parse, Describe(statement), Bind, Describe(portal), Execute of a
@@ -1602,4 +1619,94 @@ async fn startup_parameter_status_names_what_postgresql_names() {
     // Without an application_name in the startup packet, the name is empty.
     let plain = Wire::connect(&server, None).await;
     assert_eq!(parameter_status(&plain.startup)["application_name"], "");
+}
+
+/// A table and columns created with quoted mixed-case names (as Sequelize,
+/// Prisma and TypeORM create them) keep their case in the catalog, and an open
+/// parameter against such a column is typed by it, as PostgreSQL 19.0 types
+/// it, then bound in binary by that type: INSERT, SELECT and UPDATE. A
+/// `public.` qualified name is typed the same (the write path then refuses the
+/// qualified name, 42P01, as it did before parameters were typed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quoted_mixed_case_column_types_its_parameter() {
+    let server = PgServer::start().await.expect("server start");
+    let mut wire = Wire::connect(&server, None).await;
+    let created = wire
+        .simple(
+            r#"CREATE TABLE "Users" (id BIGINT PRIMARY KEY, "userName" TEXT, "createdAt" TIMESTAMP)"#,
+        )
+        .await;
+    assert!(!created.iter().any(|m| m.0 == b'E'), "{created:?}");
+    for (sql, oids, values, tag) in [
+        (
+            r#"INSERT INTO "Users" (id, "userName") VALUES ($1, $2)"#,
+            vec![INT8, TEXT],
+            vec![Some(binary_int8(1)), Some(b"ann".to_vec())],
+            "INSERT 0 1",
+        ),
+        (
+            r#"INSERT INTO "Users" (id, "userName", "createdAt") VALUES ($1, $2, $3)"#,
+            vec![INT8, TEXT, TIMESTAMP],
+            vec![
+                Some(binary_int8(2)),
+                Some(b"cy".to_vec()),
+                Some(binary_timestamp()),
+            ],
+            "INSERT 0 1",
+        ),
+        (
+            r#"UPDATE "Users" SET "userName" = $1 WHERE id = $2"#,
+            vec![TEXT, INT8],
+            vec![Some(b"bo".to_vec()), Some(binary_int8(1))],
+            "UPDATE 1",
+        ),
+        (
+            r#"SELECT id FROM "Users" WHERE "userName" = $1"#,
+            vec![TEXT],
+            vec![Some(b"bo".to_vec())],
+            "SELECT 1",
+        ),
+    ] {
+        let messages = wire
+            .round_trip(&[parse(sql, &[]), describe(b'S'), bind(&values, 1), execute()])
+            .await;
+        assert_eq!(parameter_oids(&messages), Ok(oids), "`{sql}`: {messages:?}");
+        assert!(
+            messages.iter().any(|m| m.0 == b'C' && m.text() == tag),
+            "`{sql}`: {messages:?}"
+        );
+    }
+    let messages = wire
+        .simple(r#"SELECT id, "userName" FROM "Users" ORDER BY id"#)
+        .await;
+    assert_eq!(
+        data_rows(&messages),
+        vec![
+            vec![Some("1".to_string()), Some("bo".to_string())],
+            vec![Some("2".to_string()), Some("cy".to_string())],
+        ],
+        "{messages:?}"
+    );
+    for (sql, oids) in [
+        (
+            r#"INSERT INTO public."Users" (id, "userName") VALUES ($1, $2)"#,
+            vec![INT8, TEXT],
+        ),
+        (
+            r#"SELECT id FROM public."Users" WHERE "createdAt" < $1"#,
+            vec![TIMESTAMP],
+        ),
+    ] {
+        let messages = wire.round_trip(&[parse(sql, &[]), describe(b'S')]).await;
+        assert_eq!(parameter_oids(&messages), Ok(oids), "`{sql}`: {messages:?}");
+    }
+    // PostgreSQL folds an unquoted name, so `"username"` names no column:
+    // the parameter is refused rather than typed.
+    let messages = wire
+        .round_trip(&[parse(
+            r#"SELECT id FROM "Users" WHERE "username" = $1"#,
+            &[],
+        )])
+        .await;
+    assert!(parameter_oids(&messages).is_err(), "{messages:?}");
 }

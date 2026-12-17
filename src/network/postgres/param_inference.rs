@@ -42,10 +42,10 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     AccessExpr, Array, Assignment, BinaryOperator, DataType, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, LimitClause, NamedWindowExpr,
-    ObjectName, ObjectNamePart, OrderByKind, Query, Select, SelectItem, SetExpr, Statement,
-    Subscript, TableFactor, TableWithJoins, UnaryOperator, Value, Values, Visit, Visitor,
-    WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
+    FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, LimitClause,
+    NamedWindowExpr, ObjectName, ObjectNamePart, OrderByKind, Query, Select, SelectItem, SetExpr,
+    Statement, Subscript, TableFactor, TableWithJoins, UnaryOperator, Value, Values, Visit,
+    Visitor, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
 };
 use sqlparser::ast::{visit_expressions, visit_relations};
 use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
@@ -278,9 +278,10 @@ pub(crate) struct ColumnTypes {
 }
 
 impl ColumnTypes {
-    /// Record a table's columns as the catalog lists them, keyed by the name
-    /// an unquoted reference folds to. A table the catalog does not know keeps
-    /// no entry, so its columns type nothing.
+    /// Record a table's columns as the catalog lists them (names in the case
+    /// the catalog stores), keyed by the table name as a reference folds it.
+    /// A table the catalog does not know keeps no entry, so its columns type
+    /// nothing.
     pub(crate) fn add_table(
         &mut self,
         table: &str,
@@ -290,13 +291,29 @@ impl ColumnTypes {
             .insert(table.to_string(), columns.into_iter().collect());
     }
 
-    fn column_named(&self, table: &str, column: &str) -> Option<i32> {
-        self.tables
-            .get(table)?
-            .iter()
-            .find(|(name, _)| name.as_str() == column)
-            .map(|(_, oid)| *oid)
+    fn column_named(&self, table: &str, column: &Ident) -> Option<i32> {
+        find_column(self.tables.get(table)?, column).copied()
     }
+}
+
+/// The column a reference names, as the server resolves it against the names
+/// the catalog stores (which keep the case they were created with): a quoted
+/// name matches exactly; an unquoted one matches its lowercase spelling, or
+/// else the one column that equals it ignoring case. Two such columns name
+/// none, so the reference types nothing.
+fn find_column<'a, T>(columns: &'a [(String, T)], column: &Ident) -> Option<&'a T> {
+    let folded = fold(column);
+    if let Some((_, found)) = columns.iter().find(|(name, _)| *name == folded) {
+        return Some(found);
+    }
+    if column.quote_style.is_some() {
+        return None;
+    }
+    let mut matching = columns
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(&folded));
+    let (_, found) = matching.next()?;
+    matching.next().is_none().then_some(found)
 }
 
 /// A refusal PostgreSQL's analyzer raises while deducing a parameter's type.
@@ -409,28 +426,37 @@ pub(crate) fn resolve(
     resolver.finish(plan.highest)
 }
 
-/// `schema.table` as written, without quotes; empty when a part is not a name.
+/// `schema.table` folded as a reference (`public.` dropped, as the default
+/// schema names the same table); empty when a part is not a name.
 fn relation_name(name: &ObjectName) -> String {
-    let parts: Vec<&str> = name
+    let mut parts: Vec<String> = name
         .0
         .iter()
         .map(|part| match part {
-            ObjectNamePart::Identifier(ident) => ident.value.as_str(),
-            ObjectNamePart::Function(_) => "",
+            ObjectNamePart::Identifier(ident) => fold(ident),
+            ObjectNamePart::Function(_) => String::new(),
         })
         .collect();
-    if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
+    if parts.is_empty() || parts.iter().any(String::is_empty) {
         return String::new();
+    }
+    if parts.len() == 2 && parts[0] == "public" {
+        parts.remove(0);
     }
     parts.join(".")
 }
 
-/// The last identifier of an object name, folded as a reference.
-fn last_part(name: &ObjectName) -> Option<String> {
+/// The last identifier of an object name.
+fn last_ident(name: &ObjectName) -> Option<&Ident> {
     match name.0.last()? {
-        ObjectNamePart::Identifier(ident) => Some(fold(ident)),
+        ObjectNamePart::Identifier(ident) => Some(ident),
         ObjectNamePart::Function(_) => None,
     }
+}
+
+/// The last identifier of an object name, folded as a reference.
+fn last_part(name: &ObjectName) -> Option<String> {
+    last_ident(name).map(fold)
 }
 
 /// A column reference as the analyzer folds it: an unquoted identifier is
@@ -574,10 +600,8 @@ impl<'a> Resolver<'a> {
     /// An open parameter whose first determination this walk cannot make:
     /// refused at the end (42P18). A typed one keeps its type.
     fn refuse(&mut self, expr: &Expr) {
-        if let Some(parameter) = direct_parameter(expr)
-            && matches!(self.slot(parameter), Slot::Unknown | Slot::Unseen)
-        {
-            self.slots[parameter - 1] = Slot::Refused;
+        if let Some(parameter) = direct_parameter(expr) {
+            self.refuse_parameter(parameter);
         }
     }
 
@@ -633,14 +657,11 @@ impl<'a> Resolver<'a> {
         for scope in self.scopes.iter().rev() {
             match parts {
                 [column] => {
-                    let folded = fold(column);
                     let mut unknown_relation = false;
                     for (_, relation) in &scope.relations {
                         match self.relation_columns(relation) {
                             Some(columns) => {
-                                if let Some((_, ty)) =
-                                    columns.iter().find(|(name, _)| *name == folded)
-                                {
+                                if let Some(ty) = find_column(&columns, column) {
                                     return *ty;
                                 }
                             }
@@ -658,15 +679,9 @@ impl<'a> Resolver<'a> {
                         .iter()
                         .find(|(alias, _)| *alias == qualifier)
                     {
-                        let folded = fold(column);
                         return self
                             .relation_columns(relation)
-                            .and_then(|columns| {
-                                columns
-                                    .iter()
-                                    .find(|(name, _)| *name == folded)
-                                    .map(|(_, ty)| *ty)
-                            })
+                            .and_then(|columns| find_column(&columns, column).copied())
                             .unwrap_or(Ty::Opaque);
                     }
                 }
@@ -1077,8 +1092,15 @@ impl<'a> Resolver<'a> {
     ) -> Inferred<()> {
         match factor {
             TableFactor::Table {
-                name, alias, args, ..
+                name,
+                alias,
+                args,
+                sample,
+                ..
             } if args.is_none() => {
+                if let Some(sample) = sample {
+                    self.table_sample(sample)?;
+                }
                 let relation = relation_name(name);
                 let own = relation.rsplit('.').next().unwrap_or("").to_string();
                 let alias_name = alias.as_ref().map_or(own, |alias| fold(&alias.name));
@@ -1311,8 +1333,8 @@ impl<'a> Resolver<'a> {
         let listed: Vec<Ty> = columns
             .iter()
             .map(|name| {
-                last_part(name)
-                    .and_then(|column| self.columns.column_named(&table, &column))
+                last_ident(name)
+                    .and_then(|column| self.columns.column_named(&table, column))
                     .map_or(Ty::Opaque, Ty::Known)
             })
             .collect();
@@ -1332,9 +1354,13 @@ impl<'a> Resolver<'a> {
                 SetExpr::Values(values) => {
                     self.push_scope(Vec::new());
                     for row in &values.rows {
-                        for (index, cell) in row.content.iter().enumerate() {
-                            self.assign(cell, column(index))?;
-                        }
+                        let pairs: Vec<(Ty, &Expr)> = row
+                            .content
+                            .iter()
+                            .enumerate()
+                            .map(|(index, cell)| (column(index), cell))
+                            .collect();
+                        self.assign_together(&pairs)?;
                     }
                     self.pop_scope();
                 }
@@ -1365,9 +1391,7 @@ impl<'a> Resolver<'a> {
         if let Some(OnInsert::OnConflict(on_conflict)) = on
             && let OnConflictAction::DoUpdate(update) = &on_conflict.action
         {
-            for assignment in &update.assignments {
-                self.assignment(assignment)?;
-            }
+            self.assignments(&update.assignments)?;
             if let Some(selection) = &update.selection {
                 self.boolean(selection)?;
             }
@@ -1419,37 +1443,53 @@ impl<'a> Resolver<'a> {
         for item in returning.unwrap_or(&[]) {
             self.select_item(item)?;
         }
-        for assignment in assignments {
-            self.assignment(assignment)?;
-        }
+        self.assignments(assignments)?;
         self.resolve_deferred()?;
         self.deferred.pop();
         self.pop_scope();
         Ok(())
     }
 
-    fn assignment(&mut self, assignment: &Assignment) -> Inferred<()> {
-        match &assignment.target {
-            sqlparser::ast::AssignmentTarget::ColumnName(name) => {
-                let ty = self.name_type(name);
-                self.assign(&assignment.value, ty)
-            }
-            // `SET (a, b) = ($1, $2)`: each value takes its column's type.
-            sqlparser::ast::AssignmentTarget::Tuple(names) => match row_items(&assignment.value) {
-                Some(values) if values.len() == names.len() => {
-                    for (name, value) in names.iter().zip(values) {
-                        let ty = self.name_type(name);
-                        self.assign(value, ty)?;
+    /// `SET a = e, (b, c) = (f, g)`: every value is read before any is
+    /// coerced to its column (`transformUpdateTargetList`), so a parameter
+    /// two columns of different types type is inconsistent (42P08).
+    fn assignments(&mut self, assignments: &[Assignment]) -> Inferred<()> {
+        let mut pairs: Vec<(Ty, &Expr)> = Vec::new();
+        for assignment in assignments {
+            match &assignment.target {
+                sqlparser::ast::AssignmentTarget::ColumnName(name) => {
+                    pairs.push((self.name_type(name), &assignment.value));
+                }
+                // `SET (a, b) = ($1, $2)`: each value takes its column's type.
+                sqlparser::ast::AssignmentTarget::Tuple(names) => {
+                    match row_items(&assignment.value) {
+                        Some(values) if values.len() == names.len() => {
+                            for (name, value) in names.iter().zip(values) {
+                                pairs.push((self.name_type(name), value));
+                            }
+                        }
+                        _ => {
+                            self.expr(&assignment.value)?;
+                            self.refuse_all(&assignment.value);
+                        }
                     }
-                    Ok(())
                 }
-                _ => {
-                    self.expr(&assignment.value)?;
-                    self.refuse_all(&assignment.value);
-                    Ok(())
-                }
-            },
+            }
         }
+        self.assign_together(&pairs)
+    }
+
+    /// Read every value, then coerce each to its target, as PostgreSQL
+    /// transforms a row (or a SET list) before it coerces it.
+    fn assign_together(&mut self, pairs: &[(Ty, &Expr)]) -> Inferred<()> {
+        let mut types = Vec::with_capacity(pairs.len());
+        for (_, value) in pairs {
+            types.push(self.expr(value)?);
+        }
+        for ((target, value), ty) in pairs.iter().zip(types) {
+            self.meet(value, ty, *target, false)?;
+        }
+        Ok(())
     }
 
     fn delete(
@@ -1473,6 +1513,40 @@ impl<'a> Resolver<'a> {
             relations.extend(self.relations_of(using)?);
         }
         self.write_body(relations, selection, returning, &[])
+    }
+
+    /// `TABLESAMPLE SYSTEM (p) REPEATABLE (seed)`: the built-in methods take
+    /// a real percentage and the seed is double precision
+    /// (`transformRangeTableSample`); any other sampling form refuses its
+    /// open parameters.
+    fn table_sample(&mut self, sample: &sqlparser::ast::TableSampleKind) -> Inferred<()> {
+        use sqlparser::ast::{TableSampleKind, TableSampleMethod};
+        let (TableSampleKind::BeforeTableAlias(sample) | TableSampleKind::AfterTableAlias(sample)) =
+            sample;
+        let builtin = matches!(
+            sample.name,
+            Some(TableSampleMethod::System | TableSampleMethod::Bernoulli)
+        ) && sample.bucket.is_none()
+            && sample.offset.is_none()
+            && sample
+                .quantity
+                .as_ref()
+                .is_some_and(|quantity| quantity.unit.is_none());
+        let seed = sample
+            .seed
+            .as_ref()
+            .map(|seed| Expr::Value(seed.value.clone()));
+        let quantity = sample.quantity.as_ref().map(|quantity| &quantity.value);
+        for (expr, oid) in [(quantity, oid::FLOAT4), (seed.as_ref(), oid::FLOAT8)] {
+            let Some(expr) = expr else { continue };
+            if builtin {
+                self.assign(expr, Ty::Known(oid))?;
+            } else {
+                self.expr(expr)?;
+                self.refuse(expr);
+            }
+        }
+        Ok(())
     }
 
     /// Make a level's relations visible: the CTEs in scope come first, as a
@@ -2377,7 +2451,27 @@ impl<'a> Resolver<'a> {
             return self.unknown_function(&args);
         }
         if AGGREGATES.contains(&name.as_str()) {
-            return self.aggregate(&name, &args, function);
+            let ty = self.aggregate(&name, &args, function)?;
+            // `array_agg(x ORDER BY e)`: the ordering entries are target-list
+            // entries, sorted after the arguments (`transformAggregateCall`).
+            if let FunctionArguments::List(list) = &function.args {
+                for clause in &list.clauses {
+                    match clause {
+                        FunctionArgumentClause::OrderBy(entries) => {
+                            for entry in entries {
+                                self.target(&entry.expr)?;
+                            }
+                        }
+                        // Not PostgreSQL syntax: nothing it names is typed.
+                        other => {
+                            for parameter in parameters_in(other) {
+                                self.refuse_parameter(parameter);
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(ty);
         }
         if let FunctionArguments::List(list) = &function.args
             && (list.duplicate_treatment.is_some() || !list.clauses.is_empty())
@@ -3622,6 +3716,16 @@ mod tests {
 
     fn probe_columns() -> ColumnTypes {
         let mut columns = ColumnTypes::default();
+        // `CREATE TABLE "Users" (id BIGINT, "userName" TEXT, "createdAt"
+        // TIMESTAMP)`: the catalog keeps the names' case.
+        columns.add_table(
+            "Users",
+            [
+                ("id".to_string(), oid::INT8),
+                ("userName".to_string(), oid::TEXT),
+                ("createdAt".to_string(), oid::TIMESTAMP),
+            ],
+        );
         columns.add_table(
             T,
             [
@@ -3774,6 +3878,71 @@ mod tests {
             Some("Could not choose a best candidate function.")
         );
         assert_eq!(error("SELECT $1 IS NULL").detail(), None);
+    }
+
+    /// A name resolves as the server resolves it against the names the
+    /// catalog stores in the case they were created with: quoted exactly,
+    /// unquoted by its lowercase spelling or else the one column equal to it
+    /// ignoring case. `public.` names the same table.
+    #[test]
+    fn a_column_is_found_by_the_case_the_catalog_stores() {
+        let mut columns = ColumnTypes::default();
+        columns.add_table(
+            "Users",
+            [
+                ("id".to_string(), oid::INT8),
+                ("userName".to_string(), oid::TEXT),
+                ("createdAt".to_string(), oid::TIMESTAMP),
+            ],
+        );
+        columns.add_table(
+            "mixt",
+            [
+                ("Id".to_string(), oid::INT4),
+                ("Ab".to_string(), oid::TEXT),
+                ("AB".to_string(), oid::INT8),
+            ],
+        );
+        let infer = |sql: &str| {
+            let plan = plan(sql).unwrap_or_else(|| panic!("`{sql}` parses"));
+            resolve(&plan, &[], &columns).map_err(|error| error.sqlstate())
+        };
+        for (sql, expected) in [
+            (
+                r#"INSERT INTO "Users" (id, "userName") VALUES ($1, $2)"#,
+                vec![oid::INT8, oid::TEXT],
+            ),
+            (
+                r#"SELECT id FROM "Users" WHERE "userName" = $1"#,
+                vec![oid::TEXT],
+            ),
+            (
+                r#"UPDATE "Users" SET "userName" = $1 WHERE id = $2"#,
+                vec![oid::TEXT, oid::INT8],
+            ),
+            (
+                r#"SELECT u.id FROM "Users" u WHERE u."createdAt" < $1"#,
+                vec![oid::TIMESTAMP],
+            ),
+            (
+                r#"SELECT "Users".id FROM public."Users" WHERE "Users".id = $1"#,
+                vec![oid::INT8],
+            ),
+            ("SELECT 1 FROM MixT WHERE id = $1", vec![oid::INT4]),
+            ("SELECT 1 FROM public.mixt WHERE ID = $1", vec![oid::INT4]),
+            (r#"SELECT 1 FROM mixt WHERE "Ab" = $1"#, vec![oid::TEXT]),
+        ] {
+            assert_eq!(infer(sql), Ok(expected), "{sql}");
+        }
+        for sql in [
+            // PostgreSQL folds `username` to a name no column has.
+            r#"SELECT id FROM "Users" WHERE "username" = $1"#,
+            r#"SELECT 1 FROM mixt WHERE "id" = $1"#,
+            // Two columns equal `ab` ignoring case: neither is chosen.
+            "SELECT 1 FROM mixt WHERE ab = $1",
+        ] {
+            assert_eq!(infer(sql), Err("42P18"), "{sql}");
+        }
     }
 
     /// A pgvector distance is read (the generic dialect cannot, the
@@ -4309,18 +4478,22 @@ mod tests {
         }
     }
 
-    /// The corpus files and the most known limits each may hold: the number
-    /// only falls. A case that starts to match is promoted to `match` in its
-    /// file and the number is lowered with it.
-    const CORPORA: &[(&str, &str, usize)] = &[
+    /// The corpus files, each with its case count and its known-limit count:
+    /// both are pinned, so a dropped case, a new limit or a promoted one fails
+    /// until the counts (and the files' headers) are updated on purpose. The
+    /// limit count only falls: a case that starts to match is promoted to
+    /// `match` in its file and the count is lowered with it.
+    const CORPORA: &[(&str, &str, usize, usize)] = &[
         (
             "param_inference_pg19_corpus.tsv",
             include_str!("testdata/param_inference_pg19_corpus.tsv"),
-            42,
+            416,
+            45,
         ),
         (
             "param_inference_pg19_grid.tsv",
             include_str!("testdata/param_inference_pg19_grid.tsv"),
+            1468,
             226,
         ),
     ];
@@ -4329,7 +4502,7 @@ mod tests {
     fn the_corpus_answers_as_postgresql_19_does_or_is_a_known_limit() {
         let mut failures = Vec::new();
         let mut regenerated = Vec::new();
-        for (file, corpus, ceiling) in CORPORA {
+        for (file, corpus, expected_cases, expected_limits) in CORPORA {
             let mut limits = 0;
             let mut cases = 0;
             for line in corpus.lines() {
@@ -4361,10 +4534,10 @@ mod tests {
                     }
                 }
             }
-            assert!(cases > 0, "{file} is empty");
-            if limits > *ceiling {
+            if (cases, limits) != (*expected_cases, *expected_limits) {
                 failures.push(format!(
-                    "{file}: {limits} known limits, more than the ceiling {ceiling}"
+                    "{file}: {cases} cases and {limits} known limits, pinned at \
+                     {expected_cases} and {expected_limits}"
                 ));
             }
         }

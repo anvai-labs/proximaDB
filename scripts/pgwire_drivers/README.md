@@ -103,14 +103,27 @@ system Python.
 ## Known differences from PostgreSQL 19.0 on this server
 
 Measured with `pgwire_probe.py --compare` and `driver_matrix.py --compare`.
-Where the server's parameter answer differs from PostgreSQL's, it refuses the
-statement at Parse (42P18) rather than report a type PostgreSQL would not; it
-never reports a different OID for a statement PostgreSQL types. The cases are
-listed, each with its reason, in the corpus files below; the rest of this list
-is elsewhere in the server.
+Where the server cannot deduce a parameter's type as PostgreSQL deduces it,
+it refuses the statement at Parse (42P18) rather than guess. One exception
+is a column whose type the server itself has no PostgreSQL twin for: a
+parameter compared with or written into it takes the type the server
+describes that column with (its RowDescription type), which is the type the
+server binds and stores it as:
+
+| column | PostgreSQL 19.0 | this server |
+|---|---|---|
+| `jsonb` | 3802 `jsonb` | 114 `json` |
+| `varchar(n)` | 1043 `varchar` | 25 `text` |
+| `char(n)` | 1042 `bpchar` | 25 `text` |
+| `time` | 1083 `time` | 25 `text` |
+
+A driver encodes the value by the OID it is told, so the value arrives in the
+form the server reads. The cases are listed, each with its reason, in the
+corpus files below; the rest of this list is elsewhere in the server.
 
 The ParameterDescription corpus. `src/network/postgres/testdata/param_inference_pg19_corpus.tsv`
-holds the 388 statements of the PR #2727 review and
+holds the 416 statements of the PR #2727 review (on `probe_types` and on a
+table with quoted mixed-case names, `"Users"("userName", "createdAt")`) and
 `param_inference_pg19_grid.tsv` a generated grid of operators, the function
 table, aggregates and statement shapes, each with PostgreSQL 19.0's answer to
 Parse with no declared types (the OIDs, or the SQLSTATE of its refusal) and a
@@ -118,8 +131,8 @@ status, `match` or `limit` with its reason. The unit test
 `param_inference::tests::the_corpus_answers_as_postgresql_19_does_or_is_a_known_limit`
 replays both against the server's inference: a WRONG OID (both answer OIDs,
 and they differ) fails it, so does a `match` that stops matching or a `limit`
-that starts to (promote it), and the number of limits per file is a ceiling
-that only falls. `parameter_corpus.py record --port <PostgreSQL>` re-records
+that starts to (promote it); each file's case count and limit count are
+pinned (416 and 45, 1468 and 226), and the limit count only falls. `parameter_corpus.py record --port <PostgreSQL>` re-records
 the answers; `parameter_corpus.py compare --port 5433` asks a running server.
 Most limits are statements PostgreSQL refuses at Parse for a reason the server
 does not check there (operator or function existence, column existence,
@@ -176,6 +189,29 @@ parameter:
   network-address operators and functions (`<<`, `inet + int8`, `host($1)`),
   and a table function or an unknown table in FROM. A parameter that only
   such a context would type is refused even when PostgreSQL would answer.
+* Not refused where PostgreSQL refuses (known limits): a reference read
+  before its parameter was typed and never coerced, such as
+  `$1 IS NULL OR id = $1` (PostgreSQL 42P08 "could not determine data type",
+  the server int4), and `$1 IN (id, big)` (PostgreSQL compares with each
+  column in turn, 42P08; the server types the list's common type, int8). A
+  row (`VALUES ($1, $1)` into int4 and int8 columns) and a SET list
+  (`SET id = $1, big = $1`) are read whole before they are coerced, and refused
+  with 42P08 as PostgreSQL refuses them.
+* The catalog relations (`information_schema.tables`/`columns`, `pg_class`,
+  `pg_namespace`): PostgreSQL types `WHERE table_name = $1` as `name` (19);
+  the server refuses it (42P18), because its catalog emulation answers those
+  relations wrongly for a bound value (`information_schema` returns no rows,
+  `pg_class` ignores the predicate, `pg_namespace` does not exist), and a
+  typed parameter would only make a wrong answer look right.
+* A missing table or column: PostgreSQL 42P01 / 42703, the server 42P18 (it
+  does not check existence at Parse).
+* A refusal carries PostgreSQL's SQLSTATE, message, DETAIL and HINT but no
+  `P` (position) field.
+* A bound `LIMIT` that is negative, out of bigint's range, NaN or infinite
+  is refused with 0A000 where PostgreSQL answers 2201W or 22003, and an
+  integer one written `0x3` or `1_0` (which PostgreSQL reads) with 22P02. A
+  bigint `LIMIT $1` bound as the text `'2.5'` is refused with PostgreSQL's
+  22P02.
 * A statement with an open parameter that neither SQL dialect reads is refused
   at Parse with 42601 and the parser's reason (PostgreSQL refuses a statement
   it cannot parse so; it may type one the parser does not read, such as

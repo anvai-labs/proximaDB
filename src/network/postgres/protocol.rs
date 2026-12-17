@@ -9037,7 +9037,7 @@ impl PostgresProtocol {
                         list.iter()
                             .map(|column| {
                                 (
-                                    column.name.to_ascii_lowercase(),
+                                    column.name.clone(),
                                     super::relational_pipeline::pg_type_for(&column.data_type)
                                         .oid(),
                                 )
@@ -9469,9 +9469,12 @@ impl PostgresProtocol {
         let bound_query = match bound {
             Ok(q) => q,
             Err(e) => {
-                let code = e
-                    .downcast_ref::<SqlAdmissionError>()
-                    .map_or("22P03", SqlAdmissionError::sqlstate);
+                let code = if e.is::<InvalidIntegerText>() {
+                    "22P02"
+                } else {
+                    e.downcast_ref::<SqlAdmissionError>()
+                        .map_or("22P03", SqlAdmissionError::sqlstate)
+                };
                 return self.send_error("ERROR", code, &e.to_string()).await;
             }
         };
@@ -9585,7 +9588,7 @@ impl PostgresProtocol {
         param_types: &[PgType],
     ) -> Result<String> {
         let mut rendered = self.render_parameters(param_values, param_formats, param_types)?;
-        row_counts_rounded(query, &mut rendered, param_types);
+        row_counts_rounded(query, &mut rendered, param_types)?;
         // A boolean or number whose text is its literal is written as that
         // literal: the write path reads `'true'` as a string, not a boolean.
         let plain: Vec<bool> = rendered
@@ -9614,7 +9617,7 @@ impl PostgresProtocol {
         published: bool,
     ) -> Result<String> {
         let mut rendered = self.render_parameters(param_values, param_formats, param_types)?;
-        let rounded = row_counts_rounded(query, &mut rendered, param_types);
+        let rounded = row_counts_rounded(query, &mut rendered, param_types)?;
         let mut exact = Vec::with_capacity(rendered.len());
         for (ty, value) in param_types.iter().zip(&rendered) {
             exact.push(if *ty == PgType::Numeric {
@@ -10610,30 +10613,53 @@ fn substitute_placeholders(
     substitute_placeholders_with(query, rendered, casts, &[])
 }
 
+/// A bound text value its parameter's integer type does not read
+/// (PostgreSQL's `int8in`: 22P02).
+#[derive(Debug, thiserror::Error)]
+#[error("invalid input syntax for type {type_name}: \"{text}\"")]
+struct InvalidIntegerText {
+    type_name: &'static str,
+    text: String,
+}
+
 /// A real or double precision parameter used only as a row count (`LIMIT
 /// +$1`) is rounded at Bind as PostgreSQL rounds it when it coerces the count
 /// to bigint (`rint`: half to even, 2.5 → 2), and written as that integer.
 /// Written as the fraction, it read as a numeric literal, which rounds half
-/// away from zero (`LIMIT 2.5` → 3). Returns the parameters rounded.
+/// away from zero (`LIMIT 2.5` → 3). An integer row count whose text is not
+/// an integer (`'2.5'`) is refused as PostgreSQL refuses it (22P02) rather
+/// than read as that literal. Returns the parameters rounded.
 fn row_counts_rounded(
     query: &str,
     rendered: &mut [Option<String>],
     param_types: &[PgType],
-) -> Vec<usize> {
+) -> std::result::Result<Vec<usize>, InvalidIntegerText> {
     let mut rounded = Vec::new();
     for parameter in super::param_inference::row_count_parameters(query) {
         let Some(index) = parameter.checked_sub(1) else {
             continue;
         };
-        if !matches!(
-            param_types.get(index),
-            Some(PgType::Float4 | PgType::Float8)
-        ) {
-            continue;
-        }
         let Some(Some(text)) = rendered.get(index) else {
             continue;
         };
+        let type_name = match param_types.get(index) {
+            Some(PgType::Float4 | PgType::Float8) => None,
+            Some(PgType::Int2) => Some("smallint"),
+            Some(PgType::Int4) => Some("integer"),
+            Some(PgType::Int8) => Some("bigint"),
+            _ => continue,
+        };
+        if let Some(type_name) = type_name {
+            let digits = text.trim();
+            let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(InvalidIntegerText {
+                    type_name,
+                    text: text.clone(),
+                });
+            }
+            continue;
+        }
         let Ok(value) = text.trim().parse::<f64>() else {
             continue;
         };
@@ -10646,7 +10672,7 @@ fn row_counts_rounded(
         rendered[index] = Some(format!("{}", whole as i64));
         rounded.push(parameter);
     }
-    rounded
+    Ok(rounded)
 }
 
 /// A bound value the SQL layer reads as a literal of its own type, written

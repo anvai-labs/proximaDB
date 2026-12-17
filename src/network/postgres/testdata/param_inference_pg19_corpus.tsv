@@ -1,6 +1,8 @@
-# ParameterDescription corpus (the 388 statements of the PR #2727 review): PostgreSQL 19.0's answer to a Parse with no declared
-# types, then Describe of the statement, on
+# ParameterDescription corpus (416 statements: the 388 of the PR #2727 review, then 28 from its second round): PostgreSQL 19.0's
+# answer to a Parse with no declared types, then Describe of the statement, on
 #   CREATE TABLE probe_types (id int4, big int8, fl float8, flag bool, name text, ts timestamp, u uuid)
+#   CREATE TABLE "Users" (id int8, "userName" text, "createdAt" timestamp)
+# 45 of them are known limits (pinned with the case count in the test).
 # Columns (tab-separated): PostgreSQL's answer (OIDs, '-' for none, E:<SQLSTATE> for a refusal),
 # status (match | limit), statement, reason (required for a limit).
 # Recorded (and replayable against a live server) with scripts/pgwire_drivers/parameter_corpus.py.
@@ -393,3 +395,31 @@ E:42883	limit	SELECT $1 + ARRAY[1]	both refuse: PostgreSQL 42883, the server 42P
 E:42883	limit	SELECT id FROM probe_types WHERE id = ANY (ARRAY[$1, $2])	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
 E:42883	limit	SELECT id FROM probe_types WHERE id = ANY (VALUES ($1), ($2))	both refuse: PostgreSQL 42883, the server 42601
 23	match	SELECT id FROM probe_types WHERE id = ANY (SELECT big FROM probe_types WHERE id = $1)	
+20,25	match	INSERT INTO "Users" (id, "userName") VALUES ($1, $2)	
+20,25,1114	match	INSERT INTO "Users" VALUES ($1, $2, $3)	
+25	match	SELECT id FROM "Users" WHERE "userName" = $1	
+1114,20	match	SELECT "userName" FROM "Users" WHERE "createdAt" < $1 AND id = $2	
+25,20	match	UPDATE "Users" SET "userName" = $1 WHERE id = $2	
+25,20	match	DELETE FROM "Users" WHERE "userName" = $1 RETURNING id + $2	
+25	match	SELECT u.id FROM "Users" u WHERE u."userName" LIKE $1	
+25	match	SELECT "Users".id FROM "Users" WHERE "Users"."userName" = $1	
+20	match	SELECT id FROM public."Users" WHERE id = $1	
+E:42703	limit	SELECT id FROM "Users" WHERE "username" = $1	both refuse: PostgreSQL 42703 (no such column), the server 42P18; the server does not check that a column exists at Parse
+20	match	SELECT id FROM public.probe_types WHERE big = $1	
+23,25	match	INSERT INTO public.probe_types (id, name) VALUES ($1, $2)	
+701,23	match	UPDATE public.probe_types SET fl = $1 WHERE id = $2	
+1114	match	DELETE FROM public.probe_types WHERE ts < $1	
+2950	match	SELECT probe_types.id FROM public.probe_types WHERE probe_types.u = $1	
+700	match	SELECT id FROM probe_types TABLESAMPLE SYSTEM ($1)	
+701	match	SELECT id FROM probe_types TABLESAMPLE BERNOULLI (10) REPEATABLE ($1)	
+20	match	SELECT array_agg(id ORDER BY big + $1) FROM probe_types	
+701	match	SELECT string_agg(name, ',' ORDER BY fl * $1) FROM probe_types	
+E:42P08	match	INSERT INTO probe_types (id, big) VALUES ($1, $1)	
+23,20	match	INSERT INTO probe_types (id, big) VALUES ($1, $2), ($2, $1)	
+E:42P08	match	UPDATE probe_types SET id = $1, big = $1	
+E:42P08	match	UPDATE probe_types SET (id, big) = ($1, $1)	
+23	match	UPDATE probe_types SET id = $1, big = $1 + 1	
+E:42P08	limit	SELECT id FROM probe_types WHERE $1 IS NULL OR id = $1	PostgreSQL refuses (42P08) a reference read before the type was deduced and never coerced (IS NULL); the server types the parameter by its later use
+23	match	SELECT id FROM probe_types WHERE id = $1 OR $1 IS NULL	
+E:42P08	limit	SELECT id FROM probe_types WHERE $1 IN (id, big)	PostgreSQL compares the parameter with each column in turn and refuses the second type (42P08); the server types it by the common type of the list
+23	match	SELECT id FROM probe_types WHERE $1 IN (id, id)	

@@ -630,7 +630,7 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
 fn a_double_precision_row_count_is_rounded_half_to_even_at_bind() {
     let rounded = |sql: &str, ty: PgType, value: &str| {
         let mut rendered = vec![Some(value.to_string())];
-        let which = row_counts_rounded(sql, &mut rendered, &[ty]);
+        let which = row_counts_rounded(sql, &mut rendered, &[ty]).expect("a row count");
         (rendered[0].clone().unwrap_or_default(), which)
     };
     let limit = "SELECT id FROM t ORDER BY id LIMIT +$1";
@@ -655,12 +655,31 @@ fn a_double_precision_row_count_is_rounded_half_to_even_at_bind() {
     );
     assert_eq!(rounded(limit, PgType::Int8, "2"), ("2".into(), vec![]));
     assert_eq!(
+        rounded(limit, PgType::Int8, " -3 "),
+        (" -3 ".into(), vec![])
+    );
+    // An integer row count whose text is not an integer is refused (22P02),
+    // never read as the fraction it spells.
+    for (ty, text, name) in [
+        (PgType::Int8, "2.5", "bigint"),
+        (PgType::Int4, "1e3", "integer"),
+        (PgType::Int2, "", "smallint"),
+    ] {
+        let mut rendered = vec![Some(text.to_string())];
+        let refused =
+            row_counts_rounded("SELECT 1 LIMIT $1", &mut rendered, &[ty]).expect_err("refused");
+        assert_eq!(
+            refused.to_string(),
+            format!("invalid input syntax for type {name}: \"{text}\"")
+        );
+    }
+    assert_eq!(
         rounded("SELECT $1 LIMIT $1", PgType::Float8, "2.5"),
         ("2.5".into(), vec![])
     );
 }
 
-/// ParameterDescription reports the OID of the type Bind decodes a value by./// ParameterDescription reports the OID of the type Bind decodes a value by.
+/// ParameterDescription reports the OID of the type Bind decodes a value by.
 /// The published plan path (`native-sql-tiles`) re-types an open parameter
 /// after Parse deduced it (`$1 + 1`: integer by PostgreSQL, bigint by that
 /// planner); the reported OID follows the re-typed one, and nothing else moves.

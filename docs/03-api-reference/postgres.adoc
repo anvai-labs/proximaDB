@@ -107,8 +107,12 @@ line below names the test that proves it.
   needs for `\d` (`tests/pgwire_psql_introspection_e2e.rs`). A parameter whose type the client left
   open is typed as PostgreSQL 19 deduces it (a cast, the expression it is compared with, the column an
   INSERT writes into) and refused with PostgreSQL's SQLSTATE when nothing types it; where the server
-  cannot deduce a type as PostgreSQL does it refuses with 42P18 rather than report another (the known
-  limits are listed in `scripts/pgwire_drivers/README.md`); a statement without
+  cannot deduce a type as PostgreSQL does it refuses with 42P18 rather than guess; a quoted
+  mixed-case name (`"userName"`) matches the catalog's name exactly, an unquoted one as PostgreSQL
+  folds it. A column the server types without a PostgreSQL twin gives its parameter the server's type
+  (`jsonb` → `json` 114; `varchar`, `char`, `time` → `text` 25) where PostgreSQL reports the column's
+  own (3802, 1043, 1042, 1083); this and the other known limits are listed in
+  `scripts/pgwire_drivers/README.md`; a statement without
   a result is described as NoData; the startup `ParameterStatus` values are PostgreSQL's
   (`tests/pgwire_parameter_inference_e2e.rs`; asyncpg 0.31, pgx v5.7.5, psycopg2, psycopg 3 and pgjdbc
   42.7.5 are run against the server and against PostgreSQL 19.0 by the scripts under
