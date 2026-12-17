@@ -223,3 +223,18 @@ class OverlapTest(unittest.TestCase):
             mutate(*data)
             with self.assertRaises(ValueError):
                 verify(*data, "query", 1, 3, 13)
+
+
+class TestPairedWindows(unittest.TestCase):
+    def test_only_expected_settings_and_no_process_attribution(self):
+        from concurrent_proof import paired_samples
+
+        settings = dict(window_growth="budgeted", target_rows=1024)
+        base = dict(run=1, read_settings=settings)
+        self.assertEqual(paired_samples([base]), [dict(run=1)])
+        self.assertIn("read_settings", base)
+        for extra in [dict(read_settings=None), dict(process_bytes_at_finish={}),
+                      dict(read_settings=dict(settings, window_growth="off")),
+                      dict(read_settings=dict(settings, target_rows=8192))]:
+            with self.assertRaises(ValueError):
+                paired_samples([base, dict(base, **extra)])

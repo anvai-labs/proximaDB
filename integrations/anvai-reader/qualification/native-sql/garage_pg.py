@@ -327,27 +327,57 @@ def mismatch(root, folder, binary, stock, scale, out, fixture, layout):
     )
 
 
-def trial_settings(compare_cold_window, smoke, scan_coverage):
+READ_WINDOWS = ("off", "budgeted", "bulk", "auto", "on")
+TARGET_ROWS = 8192
+BYTE_FIELDS = ("whole", "range", "stream", "memory", "disk", "handle")
+
+
+def window_samples(meters, mode, previous):
+    """Split optional diagnostics from strict scan meters on a dedicated serial host."""
+    require(meters and mode in READ_WINDOWS, "missing read window trial")
+    expected = dict(window_growth=mode, target_rows=TARGET_ROWS)
+    current = previous.copy()
+    stripped = []
+    for meter in meters:
+        sample = meter.copy()
+        require(same_json(sample.pop("read_settings", None), expected), "wrong read settings")
+        counts = sample.pop("process_bytes_at_finish", None)
+        require(isinstance(counts, dict) and counts.keys() == previous.keys(),
+                "missing or unknown byte counters")
+        for field, value in counts.items():
+            require(type(value) is int and value >= previous[field], "invalid byte counter")
+            # Join siblings may finish in either order. Never add cumulative snapshots.
+            current[field] = max(current[field], value)
+        stripped.append(sample)
+    return stripped, current, {k: v - previous[k] for k, v in current.items()}
+
+
+def trial_settings(compare_cold_window, smoke, scan_coverage, compare_read_windows=False):
     """Inventory, ranges and whole-manifest overlap for each fresh host."""
+    if compare_read_windows:
+        require(scan_coverage and not smoke and not compare_cold_window,
+                "read window comparison needs its own complete scan evidence")
+        return [(True, True, False) for _ in READ_WINDOWS]
     if compare_cold_window:
         require(scan_coverage and not smoke, "window comparison needs complete scan evidence")
         return [(True, True, enabled) for enabled in (False, True, True, False)]
     return [(True, True, False), (False, True, False), (True, False, False), (False, False, False)]
 
 
-def comparable(results):
+def comparable(results, *, compare_read_windows=False):
     """Ignore elapsed time, attempt IDs and interleaving of sibling meters."""
     return [
         [r["key"], r["pin"], r["fixture_sha256"], r["list_sha256"], r["csv"],
-         r["metadata_requests"], r["data_requests"], r["native"]["receipt"],
+         r["metadata_requests"], None if compare_read_windows else r["data_requests"],
+         r["native"]["receipt"],
          r["native"]["scan_coverage"]]
         for r in results
     ]
 
 
 def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False,
-        compare_cold_window=False):
-    trials = trial_settings(compare_cold_window, smoke, scan_coverage)
+        compare_cold_window=False, compare_read_windows=False):
+    trials = trial_settings(compare_cold_window, smoke, scan_coverage, compare_read_windows)
     folder = folder.resolve()
     fresh(out)
     f, digest = freeze_fixture(folder / f"layout-{scale}a" / "fixture.json", out)
@@ -365,6 +395,8 @@ def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False,
             "scale": scale,
             "smoke": smoke,
             **({"compare_cold_window": True} if compare_cold_window else {}),
+            **({"read_windows": READ_WINDOWS, "target_rows": TARGET_ROWS}
+               if compare_read_windows else {}),
             "scan_coverage": scan_coverage,
             "fixture_sha256": digest,
             "table_uuid": f["table_uuid"],
@@ -383,6 +415,9 @@ def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False,
             label = f"pin-{layout['pin']}-inventory-{int(reuse)}-ranges-{int(ranges)}"
             if compare_cold_window:
                 label += f"-trial-{index}-window-{int(cold_window)}"
+            if compare_read_windows:
+                mode = READ_WINDOWS[index]
+                label += f"-read-{mode}"
             arm = out / label
             fresh(arm)
             require(sha(binary) == program, "qualification binary changed")
@@ -390,6 +425,10 @@ def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False,
                 root, arm, binary, scale, stock, folder, digest, layout, reuse, ranges,
                 scan_coverage=scan_coverage, cold_window=cold_window,
             )
+            if compare_read_windows:
+                host.env["PROXIMADB_ANVAI_WINDOW_GROWTH"] = mode
+                host.env["PROXIMADB_ANVAI_BATCH_ROWS"] = str(TARGET_ROWS)
+                previous = dict.fromkeys(BYTE_FIELDS, 0)
             results = []
             with host.running() as child, host.meters.open() as log:
                 first = 1
@@ -429,8 +468,11 @@ def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False,
                         cold = data
                     first += scans
                     gets = sum(m["whole"] + m["ranges"] for m in meters)
+                    samples = meters
+                    if compare_read_windows:
+                        samples, previous, delta = window_samples(meters, mode, previous)
                     if scan_coverage:
-                        match_scans(ev, meters, key, scale, cold_window=cold_window)
+                        match_scans(ev, samples, key, scale, cold_window=cold_window)
                     results.append(
                         {
                             "arm": label,
@@ -443,6 +485,7 @@ def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False,
                             "data_requests": data,
                             "requests": gets,
                             "meters": meters,
+                            **({"byte_delta": delta} if compare_read_windows else {}),
                             "native": ev,
                             "csv": row["csv_sha"],
                         },
@@ -455,11 +498,12 @@ def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False,
             )
             if scan_coverage:
                 check_arm(host, results)
-            if compare_cold_window:
-                workload = comparable(results)
+            if compare_cold_window or compare_read_windows:
+                workload = comparable(results, compare_read_windows=compare_read_windows)
                 if reference is None:
                     reference = workload
                 require(same_json(reference, workload), "window comparison changed work or answers")
+            if compare_cold_window:
                 observations.append(dict(
                     arm=label, pin=layout["pin"], manifests=layout["manifests"],
                     window=cold_window, cold_open_us=results[0]["meters"][0]["open_us"],
@@ -483,4 +527,5 @@ if __name__ == "__main__":
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--scan-coverage", action="store_true")
     parser.add_argument("--compare-cold-window", action="store_true")
+    parser.add_argument("--compare-read-windows", action="store_true")
     run(**vars(parser.parse_args()))

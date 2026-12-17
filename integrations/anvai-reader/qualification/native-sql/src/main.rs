@@ -16,7 +16,10 @@ use proximadb::{
     datafusion::native_tiles::{BoundInput, Limits, NativeQuery, Receipt},
     query::execution::native_published::{BindingError, NativeAttemptLog, PublishedHost},
 };
-use proximadb_anvai_reader::reader::published_reader::DecodeBatchRows;
+use proximadb_anvai_reader::{
+    AnvaiReaderScan,
+    reader::published_reader::{DecodeBatchRows, ReadWindowGrowth},
+};
 use proximadb_catalog::CatalogTableSchema;
 use proximadb_runtime::OwnedPortIdentity;
 use serde::Deserialize;
@@ -174,14 +177,50 @@ fn parse_batch_rows(value: Option<&str>) -> Result<DecodeBatchRows> {
     DecodeBatchRows::new(rows).context("PROXIMADB_ANVAI_BATCH_ROWS outside reader limits")
 }
 
-fn server_batch_rows() -> Result<DecodeBatchRows> {
-    let value = std::env::var_os("PROXIMADB_ANVAI_BATCH_ROWS");
-    parse_batch_rows(
-        value
-            .as_deref()
-            .map(|s| s.to_str().context("invalid PROXIMADB_ANVAI_BATCH_ROWS"))
-            .transpose()?,
-    )
+/// Snapshotted once per trusted enrollment. Never parse these from SQL.
+#[derive(Clone, Copy, Debug)]
+struct ReadSettings {
+    rows: DecodeBatchRows,
+    growth: Option<ReadWindowGrowth>,
+}
+
+impl ReadSettings {
+    fn parse(rows: Option<&str>, growth: Option<&str>) -> Result<Self> {
+        use serde::de::value::{Error, StrDeserializer};
+        let growth = growth
+            .map(|s| {
+                ReadWindowGrowth::deserialize(StrDeserializer::<Error>::new(s))
+                    .map_err(|_| anyhow::anyhow!("invalid PROXIMADB_ANVAI_WINDOW_GROWTH"))
+            })
+            .transpose()?;
+        Ok(Self {
+            rows: parse_batch_rows(rows)?,
+            growth,
+        })
+    }
+
+    fn load() -> Result<Self> {
+        fn setting(key: &str) -> Result<Option<String>> {
+            std::env::var_os(key)
+                .map(|v| {
+                    v.into_string()
+                        .map_err(|_| anyhow::anyhow!("invalid {key}"))
+                })
+                .transpose()
+        }
+        Self::parse(
+            setting("PROXIMADB_ANVAI_BATCH_ROWS")?.as_deref(),
+            setting("PROXIMADB_ANVAI_WINDOW_GROWTH")?.as_deref(),
+        )
+    }
+
+    fn apply(self, scan: AnvaiReaderScan) -> AnvaiReaderScan {
+        let scan = scan.with_decode_batch_rows(self.rows);
+        match self.growth {
+            Some(growth) => scan.with_read_window_growth(growth),
+            None => scan,
+        }
+    }
 }
 
 // The physical explanations support investigation, never execution proof.

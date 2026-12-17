@@ -252,3 +252,26 @@ fn already_captured_limits_observe_peer_revocation_independently() {
     host.grant.live.store(false, Ordering::Release);
     assert!((primary.cancelled)());
 }
+
+#[test]
+fn read_settings_are_independent_and_fail_closed() {
+    use super::{ReadSettings, ReadWindowGrowth::*};
+    let current = ReadSettings::parse(None, None).unwrap();
+    assert_eq!(current.rows.get(), 1024);
+    assert_eq!(current.growth, None);
+    for (name, mode) in [
+        ("off", Off),
+        ("on", On),
+        ("auto", Auto),
+        ("budgeted", Budgeted),
+        ("bulk", Bulk),
+    ] {
+        let parsed = ReadSettings::parse(Some("8192"), Some(name)).unwrap();
+        assert_eq!(parsed.rows.get(), 8192);
+        assert_eq!(parsed.growth, Some(mode));
+    }
+    for invalid in ["", "true", "On", "unbounded", "budgeted "] {
+        assert!(ReadSettings::parse(None, Some(invalid)).is_err());
+    }
+    assert!(ReadSettings::parse(Some("1"), Some("off")).is_err());
+}
