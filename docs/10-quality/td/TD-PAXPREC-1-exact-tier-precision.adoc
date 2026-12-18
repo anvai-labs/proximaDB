@@ -77,3 +77,27 @@ The rerank-precision track amends this direction once gate G1 of
 link:TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1] shows whether a
 finer rerank tier buys recall. Until then the direction below and the shipped default differ;
 take the Status row as the current state.
+
+== Gate G1 read (2026-12-18)
+
+link:TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1] measured gate G1 in
+memory: a shortlist is chosen by the one-plane RaBitQ code and re-ranked by distances computed
+from each stored precision. At the default shortlist on SIFT1M the code holds 1.0000 of the
+true neighbours; re-ranked from SQ8 the cascade keeps 0.9880, from FP16 0.9990, from the top two
+bytes of f32 0.9990 and from exact f32 0.9990.; the most significant byte alone keeps 0.1340. On
+a 384-d cosine corpus (Hacker News MiniLM): shortlist 0.9980, SQ8 0.9830, FP16 0.9930, top two
+bytes 0.9910, exact 0.9980., most significant byte alone 0.7750. Ledger row
+`quant_probe_rerank_precision_g1`.
+
+What this decides for this TD:
+
+* A finer rerank tier buys recall. The SQ8 rerank, not the shortlist, is where the default
+  cascade loses recall at the default pool, so the exact final polish in ADR-104 D7 has a case.
+* A 16-bit tier recovers almost all of it on both corpora; a transposed tier built from the top
+  two bytes of f32 is the candidate for the transposed-tier spike of ADR-104. One byte does not.
+* The polish reads the tier hot, so it cannot live in a cold access tier; the three modes below
+  (lossy only, cold exact tier, exact polish) still need their amendment. That is the
+  rerank-precision track's first PR. Until then the Status row is the current state.
+
+Evidence record: link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[Quantization
+evidence matrix, 2026-12-18].

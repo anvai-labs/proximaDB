@@ -1717,3 +1717,202 @@ hardware = "Local loopback PGWire with immutable local Iceberg v2 data. Evidence
 date = "2026-12-14"
 version = "ProximaDB a3b4659182a2c6daf5cbc1dbb7824592baf268a1; AnvaiReader 06df1ddb89b076b3aae2f19b67e26b927db82207"
 notes = "Binary SHA-256 dc3d063102035a6211c9b6924e407934af127fccec77ed91462fe091701754cd. Statement ledger SHA-256 3c6bd787fd817827942dad6854bd090a263453573764101d59295082d29a29cc. All output hashes also match the earlier pinned reader 3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e. The SF10 pg103 block remains open. This claim covers the pinned local data and binaries."
+
+[[claims]]
+id = "quant_matrix_default_cascade_sift10000"
+claim = "Default PAX cascade (RaBitQ scan, SQ8 rerank) on SIFT, 128-d, Euclidean, top-10, unfiltered, the first 10,000 vectors flushed as 1 uncompacted L0 segments, 100 queries, the engine's survivor range cache disarmed so that every query pays its own survivor fetch: warm recall@10 0.9890, 3.0 GETs/query, 1.96 MB/query, 1000 survivors kept per segment; first query after the flush 3 GETs, 1.96 MB. With the caches as shipped and the same 100 queries repeated: 1.0 GETs, 0.74 MB per warm query, recall@10 0.9890. Local file store (local I/O profile) on a shared development machine: latency is not claimed."
+metric = "recall@10, GETs/query and bytes/query (warm and first query)"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc",
+  "docs/10-quality/benchmarks/BENCHMARKS.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=10000 PROXIMADB_SIFT_QUERIES=100 PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_pool_sweep_eval -- --ignored --exact --nocapture --test-threads=1; PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=10000 PROXIMADB_SIFT_QUERIES=100 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_top_k_eval -- --ignored --exact --nocapture --test-threads=1"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
+date = "2026-12-18"
+version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+
+[[claims]]
+id = "quant_matrix_default_cascade_sift100000"
+claim = "Default PAX cascade (RaBitQ scan, SQ8 rerank) on SIFT, 128-d, Euclidean, top-10, unfiltered, the first 100,000 vectors flushed as 5 uncompacted L0 segments, 100 queries, the engine's survivor range cache disarmed so that every query pays its own survivor fetch: warm recall@10 0.9870, 19.3 GETs/query, 14.47 MB/query, 1000 survivors kept per segment; first query after the flush 20 GETs, 16.86 MB. With the caches as shipped and the same 100 queries repeated: 4.2 GETs, 3.75 MB per warm query, recall@10 0.9870. Local file store (local I/O profile) on a shared development machine: latency is not claimed."
+metric = "recall@10, GETs/query and bytes/query (warm and first query)"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc",
+  "docs/10-quality/benchmarks/BENCHMARKS.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000 PROXIMADB_SIFT_QUERIES=100 PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_pool_sweep_eval -- --ignored --exact --nocapture --test-threads=1; PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000 PROXIMADB_SIFT_QUERIES=100 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_top_k_eval -- --ignored --exact --nocapture --test-threads=1"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
+date = "2026-12-18"
+version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+
+[[claims]]
+id = "quant_matrix_default_cascade_sift1000000"
+claim = "Default PAX cascade (RaBitQ scan, SQ8 rerank) on SIFT, 128-d, Euclidean, top-10, unfiltered, the first 1,000,000 vectors flushed as 9 uncompacted L0 segments, 100 queries, the engine's survivor range cache disarmed so that every query pays its own survivor fetch: warm recall@10 0.9870, 124.5 GETs/query, 67.13 MB/query, 1112 survivors kept per segment; first query after the flush 142 GETs, 68.72 MB. With the caches as shipped and the same 100 queries repeated: 102.1 GETs, 56.31 MB per warm query, recall@10 0.9870. Local file store (local I/O profile) on a shared development machine: latency is not claimed."
+metric = "recall@10, GETs/query and bytes/query (warm and first query)"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc",
+  "docs/10-quality/benchmarks/BENCHMARKS.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=1000000 PROXIMADB_SIFT_QUERIES=100 PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_pool_sweep_eval -- --ignored --exact --nocapture --test-threads=1; PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=1000000 PROXIMADB_SIFT_QUERIES=100 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_top_k_eval -- --ignored --exact --nocapture --test-threads=1"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
+date = "2026-12-18"
+version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+
+[[claims]]
+id = "quant_matrix_shortlist_pinned_sweep"
+claim = "Survivors kept per segment pinned per arm with PROXIMADB_PAX_RABITQ_POOL on SIFT, top-10, 100 queries, the survivor range cache disarmed, every arm warmed immediately before it is measured, recall@10 by survivors kept per segment: 10,000 rows: 1000 → recall@10 0.9890; 50 → recall@10 0.9200; 200 → recall@10 0.9860; 100,000 rows: 1000 → recall@10 0.9870; 50 → recall@10 0.9480; 200 → recall@10 0.9860; 1,000,000 rows: 1112 → recall@10 0.9870; 50 → recall@10 0.9110; 200 → recall@10 0.9830; 1000 → recall@10 0.9870. This is the sweep TD-FPRUNE-1 could not run: its arms varied the k·mult term, which at top-10 never exceeds the 1,000 floor."
+metric = "recall@10 by pinned shortlist size"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc",
+  "docs/10-quality/benchmarks/BENCHMARKS.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=1000000 PROXIMADB_SIFT_QUERIES=100 PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_pool_sweep_eval -- --ignored --exact --nocapture --test-threads=1 (repeat with PROXIMADB_SIFT_N=10000, PROXIMADB_SIFT_N=100000)"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
+date = "2026-12-18"
+version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+
+[[claims]]
+id = "quant_matrix_filter_region_g4"
+claim = "Filter-column region (PROXIMADB_PAX_WRITE_FILTER_REGION) off against on, SIFT, top-10, 100 queries, warm, the survivor range cache disarmed, every partition count flushed twice identically except for the region's write gate; bytes per query and recall@10: 10,000 rows: selectivity 0.010: 3.38 MB off → 2.31 MB on (-32%), recall@10 0.9980 off and 0.9980 on; selectivity 0.125: 3.41 MB off → 2.35 MB on (-31%), recall@10 0.9960 off and 0.9960 on; selectivity 0.500: 3.38 MB off → 2.32 MB on (-32%), recall@10 0.9920 off and 0.9920 on; 100,000 rows: selectivity 0.010: 29.60 MB off → 18.77 MB on (-37%), recall@10 0.9940 off and 0.9940 on; selectivity 0.125: 28.86 MB off → 18.06 MB on (-37%), recall@10 0.9880 off and 0.9880 on; selectivity 0.500: 27.49 MB off → 16.67 MB on (-39%), recall@10 0.9880 off and 0.9880 on; 1,000,000 rows: selectivity 0.010: 246.82 MB off → 136.71 MB on (-45%), recall@10 0.9930 off and 0.9930 on; selectivity 0.125: 195.68 MB off → 86.01 MB on (-56%), recall@10 0.9850 off and 0.9850 on; selectivity 0.500: 182.91 MB off → 72.99 MB on (-60%), recall@10 0.9840 off and 0.9840 on. No hit crossed the filter boundary in any arm."
+metric = "warm bytes/query and recall@10, filter region off vs on, at three selectivities"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc",
+  "docs/10-quality/benchmarks/BENCHMARKS.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=1000000 PROXIMADB_SIFT_QUERIES=100 PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_selectivity_eval -- --ignored --exact --nocapture --test-threads=1 (repeat with PROXIMADB_SIFT_N=10000, PROXIMADB_SIFT_N=100000)"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
+date = "2026-12-18"
+version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+
+[[claims]]
+id = "quant_matrix_sift_top100"
+claim = "Default cascade on SIFT at top-100, unfiltered, 100 queries, the engine's caches as shipped: 10,000 rows: recall@100 0.9946, 10000 survivors per segment, warm 1.0 GETs/query and 0.74 MB/query, first query 3 GETs and 2.02 MB; 100,000 rows: recall@100 0.9925, 10000 survivors per segment, warm 8.2 GETs/query and 6.54 MB/query, first query 21 GETs and 18.56 MB; 1,000,000 rows: recall@100 0.9922, 10000 survivors per segment, warm 145.8 GETs/query and 119.97 MB/query, first query 165 GETs and 140.07 MB."
+metric = "recall@100, GETs/query, bytes/query"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc",
+  "docs/10-quality/benchmarks/BENCHMARKS.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=1000000 PROXIMADB_SIFT_QUERIES=100 PROXIMADB_SIFT_TOP_K=100 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_top_k_eval -- --ignored --exact --nocapture --test-threads=1 (repeat with PROXIMADB_SIFT_N=10000, PROXIMADB_SIFT_N=100000)"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
+date = "2026-12-18"
+version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+
+[[claims]]
+id = "quant_probe_rerank_precision_g1"
+claim = "In-memory probe (gate G1): a shortlist chosen by the one-plane RaBitQ code is re-ranked by distances computed from each stored precision; recall@10 of the true neighbours, SIFT, 100 queries, at the largest shortlist evaluated: N=10,000 (pool 1000): In shortlist 1.0000, SQ8 0.9890, FP16 1.0000, Top 1 byte 0.3150, Top 2 bytes (bFloat16) 1.0000, Exact f32 1.0000; N=100,000 (pool 1000): In shortlist 0.9970, SQ8 0.9880, FP16 0.9970, Top 1 byte 0.2240, Top 2 bytes (bFloat16) 0.9970, Exact f32 0.9970; N=1,000,000 (pool 10000): In shortlist 1.0000, SQ8 0.9880, FP16 0.9990, Top 1 byte 0.1340, Top 2 bytes (bFloat16) 0.9990, Exact f32 0.9990. On the 384-d MiniLM corpus (cosine): In shortlist 0.9980, SQ8 0.9830, FP16 0.9930, Top 1 byte 0.7750, Top 2 bytes (bFloat16) 0.9910, Exact f32 0.9980. SQ8 is the tier the cascade re-ranks from; the finer tiers are what it would gain from a finer re-rank. Recall only."
+metric = "recall@10 after rerank from each stored precision (in memory)"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=1000000 PROXIMADB_SIFT_QUERIES=100 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_probe_truncated_rerank -- --ignored --exact --nocapture --test-threads=1 (repeat with PROXIMADB_SIFT_N=10000, PROXIMADB_SIFT_N=100000); quant_probe_truncated_rerank_parquet with PROXIMADB_QUANT_MATRIX_PARQUET and PROXIMADB_QUANT_MATRIX_PARQUET_ROWS=300000"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
+date = "2026-12-18"
+version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+
+[[claims]]
+id = "quant_probe_two_plane"
+claim = "In-memory probe: the sign plane alone against the sign plane plus a magnitude-class plane (one more bit per dimension) at equal shortlist sizes; recall@10 of the true neighbours inside the shortlist, before any rerank, SIFT, 100 queries, at the smallest shortlist evaluated: 10,000 rows, pool 100: 0.9720 → 1.0000; 100,000 rows, pool 100: 0.8690 → 0.9910; 1,000,000 rows, pool 100: 0.7150 → 0.9770. Recall only."
+metric = "shortlist recall@10, one plane vs two, at equal pool"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=1000000 PROXIMADB_SIFT_QUERIES=100 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_probe_two_plane -- --ignored --exact --nocapture --test-threads=1 (repeat with PROXIMADB_SIFT_N=10000, PROXIMADB_SIFT_N=100000)"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
+date = "2026-12-18"
+version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+
+[[claims]]
+id = "quant_probe_prefix_scan_g3"
+claim = "In-memory probe (gate G3): recall@10 of the true neighbours inside a shortlist chosen from only the first part of the rotated RaBitQ code, SIFT, 100 queries, at the largest shortlist evaluated: 10,000 rows, pool 1000: whole code 1.0000, half 0.9950, quarter 0.7900, eighth 0.4260; 100,000 rows, pool 1000: whole code 0.9970, half 0.8330, quarter 0.2430, eighth 0.0690; 1,000,000 rows, pool 10000: whole code 1.0000, half 0.9390, quarter 0.2940, eighth 0.0640. Recall only."
+metric = "shortlist recall@10 by fraction of the code read"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=1000000 PROXIMADB_SIFT_QUERIES=100 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_probe_prefix_recall -- --ignored --exact --nocapture --test-threads=1 (repeat with PROXIMADB_SIFT_N=10000, PROXIMADB_SIFT_N=100000)"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
+date = "2026-12-18"
+version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+
+[[claims]]
+id = "quant_rerank_tier_gate_negative_control"
+claim = "Negative control: PROXIMADB_PAX_RERANK_QUANT does not reach the default cascade. With the survivor range cache disarmed, one flush per gate value read the same bytes per query and returned the same recall@10: 10,000 rows: sq8 1.96 MB / recall@10 0.9890, fp16 1.96 MB / recall@10 0.9890, f32 1.96 MB / recall@10 0.9890; 100,000 rows: sq8 14.47 MB / recall@10 0.9870, fp16 14.47 MB / recall@10 0.9870, f32 14.47 MB / recall@10 0.9870; 1,000,000 rows: sq8 67.13 MB / recall@10 0.9870, fp16 67.13 MB / recall@10 0.9870, f32 67.13 MB / recall@10 0.9870. Region B is always encoded as SQ8 (finish_coalesced); the gate selects an in-block stripe."
+metric = "warm bytes/query and recall@10 by rerank-tier gate value (negative control)"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=1000000 PROXIMADB_SIFT_QUERIES=100 PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_rerank_tier_eval -- --ignored --exact --nocapture --test-threads=1 (repeat with PROXIMADB_SIFT_N=10000, PROXIMADB_SIFT_N=100000)"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
+date = "2026-12-18"
+version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+
+[[claims]]
+id = "quant_matrix_hn_minilm_384d_cosine"
+claim = "Default PAX cascade on the Hacker News MiniLM corpus (384-d, cosine), 299,900 rows as 9 uncompacted L0 segments, 100 held-out queries, top-10, the engine's caches as shipped, warm: recall@10 0.9810, 108.0 GETs/query, 97.03 MB/query, 1000 survivors per segment; first query after the flush 145 GETs, 83.18 MB. Local file store on a shared development machine: latency is not claimed."
+metric = "recall@10, GETs/query, bytes/query on a 384-d cosine corpus"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc",
+  "docs/10-quality/benchmarks/BENCHMARKS.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_QUANT_MATRIX_PARQUET=<hackernews_part_1_of_1.parquet> PROXIMADB_QUANT_MATRIX_PARQUET_ROWS=300000 PROXIMADB_SIFT_QUERIES=100 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_parquet_corpus_eval -- --ignored --exact --nocapture --test-threads=1"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
+date = "2026-12-18"
+version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+
+[[claims]]
+id = "ann_quality_eval_ci_scale"
+claim = "ANN quality eval (output and trajectory rubric) at the CI ratchet's scale, SIFT 10,000 rows, 100 queries: unfiltered recall@10 0.9890 over 100 queries and recall@100 0.9946; filtered recall@10 1/100 → 0.9980, 1/8 → 0.9960, 1/2 → 0.9920; every query took the ANN path and no hit crossed the filter. GETs and bytes per query, unfiltered: first 3 GETs / 1.96 MB, warm 1.0 GETs / 0.74 MB; filtered (1/100): first 4 GETs / 3.31 MB, warm 2.0 GETs / 2.07 MB."
+metric = "recall@10, recall@100, filter violations, route, GETs and bytes per query"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc",
+]
+bench_source = "tests/ann_quality_eval.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=10000 PROXIMADB_SIFT_QUERIES=100 PROXIMADB_RECALL_DATASET_REQUIRED=1 cargo test --release --features io-trace -p proximadb --test ann_quality_eval -- --nocapture --test-threads=1"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
+date = "2026-12-18"
+version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
