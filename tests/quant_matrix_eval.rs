@@ -247,9 +247,11 @@ async fn emit_cold_and_warm(
 ///
 /// The sweep recorded in TD-FPRUNE-1 varied the `k·mult` term, which at top-10
 /// is always at or below the 1,000 floor, so its arms computed the same pool.
-/// Here each arm sets `PROXIMADB_PAX_RABITQ_POOL`; the engine reads it on every
-/// search, and the cell records the pool that was actually used. The default
-/// pool is reported first (its cold cell too). Every arm is warmed immediately
+/// Here each arm sets `PROXIMADB_PAX_RABITQ_POOL`, which pins the survivors kept
+/// from each segment; the engine reads it on every search, and the cell records
+/// the per-segment pool it used. The default pool is reported first (its cold
+/// cell too). The pinned sizes are 5, 20 and 100 times top-k, the 1,000 floor
+/// and the default's own per-segment size. Every arm is warmed immediately
 /// before it is measured, so no arm reads more or less because of the arm that
 /// ran before it. The survivor range cache must be disarmed: with it armed the
 /// default arm repeats the ranges of its own cold cell and warm-up and reads
@@ -276,10 +278,13 @@ async fn quant_matrix_pool_sweep_eval() -> Result<()> {
     emit_cold_and_warm(&flushed, &corpus, top_k, EUCLIDEAN, default_arm).await?;
 
     // `None` is the default formula and is reported first, as the reference.
+    let default_pool = harness::cell_header(&corpus, &flushed, top_k, EUCLIDEAN, "warm")
+        .pool_m
+        .unwrap_or(top_k);
     let pinned: BTreeSet<usize> = [5usize, 20, 100]
         .map(|mult| mult * top_k)
         .into_iter()
-        .chain([1000, n.div_ceil(100)])
+        .chain([1000, default_pool])
         .filter(|pool| *pool >= top_k)
         .map(|pool| pool.min(n))
         .collect();
@@ -289,7 +294,7 @@ async fn quant_matrix_pool_sweep_eval() -> Result<()> {
     for pool in arms {
         pin(pool);
         let header = harness::cell_header(&corpus, &flushed, top_k, EUCLIDEAN, "warm");
-        eprintln!("arm pool={:?}", header.pool_m);
+        eprintln!("arm pool per segment={:?}", header.pool_m);
         let warm = harness::measure_warm(&flushed, &corpus, &gt, top_k, EUCLIDEAN).await?;
         emit_cell(default_arm(header), warm)?;
     }

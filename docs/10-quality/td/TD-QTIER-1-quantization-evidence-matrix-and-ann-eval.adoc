@@ -59,9 +59,14 @@ instead of starting a second harness.
 * The corpus, the dimension, `top_k` and the filter partitioning are parameters of the legs;
   in the CI ratchet they are constants.
 * A pinned shortlist needs no engine change. `PROXIMADB_PAX_RABITQ_POOL` is read on every
-  search, so a sweep sets it between arms in one process and each cell records the pool the
-  engine reports for that arm. The explicit policy value (per-request, per-collection, then
-  the legacy formula) is the shortlist-policy track's seam, not this one.
+  search, so a sweep sets it between arms on one flush and each cell records the pool the engine
+  reports for that arm. The pool is per segment: the engine evaluates
+  `M = max(k·mult, ceil(n·rate), min)` with the row count of each segment
+  (`pax_rabitq_pool_for_top_k(k, region.n_rows())`), and the override pins that per-segment
+  value. A cell's `pool_m` is therefore the survivors kept from each segment. With 1M rows in
+  nine segments the default keeps about 1,112 from each; pinning 10,000 keeps nine times the
+  default, not the default. The explicit policy value (per-request, per-collection, then the
+  legacy formula) is the shortlist-policy track's seam, not this one.
 * Every cell carries a `cache` label. Arms that are compared with each other are measured
   `warm`, after an unmeasured warm-up pass; each leg also emits one `cold` cell (the first query
   after the flush). In a sweep every arm is warmed immediately before it is measured: without it
@@ -121,7 +126,7 @@ instead of starting a second harness.
 | Filter | none; 1%; 12.5%; 50% selectivity
 | Tier-1 | RaBitQ sign plane (default); SQ8; raw f32 exact; later: refinement plane, product quantization
 | Rerank tier | SQ8 (default); FP16; exact
-| Shortlist | pinned M at k·5, k·20, k·100, 1000, 1% of n
+| Shortlist | per segment: the default formula; pinned at k·5, k·20, k·100, the 1,000 floor and the default's own size
 |===
 
 === Gates
