@@ -194,30 +194,40 @@ cargo run -p proximadb-ann-bench -- io-cost \
 cargo run -p proximadb-ann-bench -- io-cost \
   --parquet /path/to/vectors.parquet --rows 300000
 
-# Arms: pin the survivor pool, choose the rerank tier, add a filter
+# Arms: pin the survivor pool, choose the tier-1 codec, add a filter
 cargo run -p proximadb-ann-bench -- io-cost --sift-dir /path/to/your/vectors --pool 500
-cargo run -p proximadb-ann-bench -- io-cost --sift-dir /path/to/your/vectors --rerank fp16
+cargo run -p proximadb-ann-bench -- io-cost --sift-dir /path/to/your/vectors --quant sq8
 cargo run -p proximadb-ann-bench -- io-cost --sift-dir /path/to/your/vectors --filter-partitions 100
+
+# Price a query that repeats nothing: disarm the engine's survivor range cache
+PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 cargo run -p proximadb-ann-bench -- io-cost \
+  --sift-dir /path/to/your/vectors
 ```
 
 | Option | Effect |
 |---|---|
 | `--rows`, `--queries`, `--top-k` | Rows to insert, queries to run, results per query (defaults 100000, 100, 10) |
 | `--pool M` | Pins the survivor pool: how many rows the code scan keeps for reranking |
-| `--rerank sq8\|fp16\|f32` | The precision the rerank tier is stored at |
-| `--quant rabitq\|sq8\|rawf32` | The tier-1 codec written at flush |
+| `--quant rabitq\|sq8\|rawf32` | The tier-1 codec written at flush (`PROXIMADB_PAX_VECTOR_QUANT`) |
+| `--rerank sq8\|fp16\|f32` | The value of `PROXIMADB_PAX_RERANK_QUANT`. On the default RaBitQ layout the cascade re-ranks from Region B, which is always stored as SQ8, so this option changes no cell there; it reaches an in-block stripe that the block-reader path uses |
 | `--filter-partitions P` | Tags every row with one of P partitions and restricts each query to its own |
 | `--id-column`, `--vector-column` | Parquet column names (defaults `id`, `vector`) |
 
 For a Parquet corpus the last `--queries` rows are held out as queries, so a
-query is never its own neighbour. Each run needs a fresh command: the codec and
-rerank tier are chosen at flush, so changing them means flushing again.
+query is never its own neighbour. Each run needs a fresh command: the tier-1
+codec is chosen at flush, so changing it means flushing again.
 
 The cell reports `recall_at_k`, `gets_per_query`, `bytes_per_query`,
 `bytes_per_get`, `p50_us`, `p95_us`, the route the engine took, the pool it
-used, and the flush time. It is a measurement on one machine: compare cells from
-the same machine and the same run, and do not quote one as a service-level
-figure.
+used, the flush time, `tier_bytes_per_query` (bytes per query by cascade tier)
+and `survivor_cache` (whether the engine's survivor range cache was armed). The
+`warm` cell runs the same queries again. With that cache armed, a repeated query
+finds its survivor ranges cached, so a warm cell can read fewer survivor bytes
+than any query seen for the first time would; set
+`PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0` to price each query on its own.
+
+It is a measurement on one machine: compare cells from the same machine and the
+same run, and do not quote one as a service-level figure.
 
 ### Run the CI ratchet itself
 

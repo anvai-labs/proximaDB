@@ -11,7 +11,7 @@
 | Field | Value
 | Status | **In Progress** (filed 2026-12-18). First PR: the shared harness module, the matrix legs, three in-memory recall probes, the ANN quality eval, the ledger rows it can measure, and the documentation corrections. Open until gate G0 below is met.
 | Priority | **HIGH.** Every later default change in the quantization program cites a cell of this matrix. Without the matrix those changes are assertions.
-| Component | `src/bench/io_cost.rs` (new); `tests/sift_pax_recall_ratchet_test.rs`; `apps/proximadb-ann-bench`; `tests/ann_quality_eval.rs` (new); the pool seam in `src/storage/engines/sst/segment_format.rs`; `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`; `docs/10-quality/benchmarks/BENCHMARKS.adoc`
+| Component | `src/bench/io_cost.rs` (new); `tests/quant_matrix_eval.rs` (new); `tests/ann_quality_eval.rs` (new); `tests/sift_pax_recall_ratchet_test.rs`; `apps/proximadb-ann-bench`; `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`; `docs/10-quality/benchmarks/BENCHMARKS.adoc` |
 | Relates to | link:../../12-design/adr/ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104] (the decision record); link:TD-VECEVAL-1-io-cost-eval-harness-is-not-shipped.adoc[TD-VECEVAL-1] (this implements its design); link:TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1]; link:TD-RECALL-1-codesign-pax-scan-wrong-distances.adoc[TD-RECALL-1]; link:TD-PAXPREC-1-exact-tier-precision.adoc[TD-PAXPREC-1]; ADR-062; ADR-065; ADR-089
 |===
 
@@ -66,12 +66,29 @@ instead of starting a second harness.
   `warm`, after an unmeasured warm-up pass; each leg also emits one `cold` cell (the first query
   after the flush). In a sweep every arm is warmed immediately before it is measured: without it
   the arm sharing the warm-up's shortlist reads less for a reason unrelated to its size.
+* Every cell says whether the engine's survivor range cache was armed (`survivor_cache`). That
+  cache (ADR-065 Q3) serves a survivor range only to a query that repeats it. A harness that
+  measures the same queries twice is such a query, so with the cache armed a warm cell can read
+  no survivor bytes at all while the same query seen for the first time reads most of the rerank
+  region. Whether that happens depends on whether the distinct ranges of the query set fit the
+  cache budget, which is a property of the query set and not of the read plan. Legs whose arms
+  differ in their survivor ranges (the shortlist sweep, the rerank tiers, the filter region off
+  and on) therefore refuse to run unless the cache is disarmed with
+  `PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0`; the legs that report the shipped configuration (the
+  top-k leg and the Parquet corpus) refuse to run with it disarmed. The engine creates its
+  warm-tier caches once per process, so each leg runs in a process of its own, as it does under
+  nextest. In one process the first collection flushed was served from the cache and the later
+  ones were not.
+* Bytes per query describe the local-disk profile. Survivor ranges are planned for the backend's
+  I/O size (`IopsBudget::for_path`), and every cell here is a `file://` store. On object storage
+  the same query is planned for that backend's target block size. GET counts and recall do not
+  depend on it; bytes per query do not transfer.
 * What `cold` does and does not price. The engine arms its warm-tier caches by default
   (segment invariants 256 MB, survivors 1024 MB; TD-CACHE-4), and the whole RaBitQ code region
   lives in the invariants cache. With one collection in a harness the code scan is therefore
   resident before the first query, so the `cold` cell prices the survivor fetch, the filter pass
-  and rehydration, never the code scan. `tier_bytes_per_query` shows this directly: the
-  `InvariantIndex` tier is absent from every cell. A multi-collection or cache-disabled run is
+  and rehydration, never the code scan. `tier_bytes_per_query` shows this directly: the code
+  scan tier (`IdxA`) is absent from every cell. A multi-collection or cache-disabled run is
   needed to price the scan; that is an open item of this TD.
 * Every cell records `l0_segments`. With compaction off the engine's L0 admission stop (ten
   files) rejects the eleventh flush, so the harness sizes its batches for at most nine segments:
@@ -87,8 +104,10 @@ instead of starting a second harness.
 * JSON per cell: `corpus_n`, `dim`, `top_k`, `nprobe`, `budget_target_bytes`, `recall_at_k`,
   `gets_per_query`, `bytes_per_query`, `bytes_per_get`, `compute_ms_per_query`, `p50_us`,
   `p95_us`, `tier1`, `rerank_tier`, `pool_m`, `route`, `filter_selectivity`,
-  `filter_violations`, `flush_s`, `compaction_s`, `cache`, `filter_region`,
-  `tier_bytes_per_query`. Flush wall time is recorded per cell. Compaction wall time is NOT
+  `filter_violations`, `flush_s`, `cache`, `filter_region`, `l0_segments`, `survivor_cache`,
+  `tier_bytes_per_query`, `stage_us_per_query`. Flush wall time is recorded per cell.
+  `tier_bytes_per_query` is bytes per query by cascade tier and `stage_us_per_query` is wall
+  microseconds per query by stage, from the engine's own stage timers. Compaction wall time is NOT
   yet measured: it needs a harness that drives a compaction, and it stays an open item of this
   TD.
 

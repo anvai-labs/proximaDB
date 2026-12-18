@@ -11,7 +11,7 @@
 //!
 //! Engine legs (the production flush and the real search dispatch):
 //!   `quant_matrix_pool_sweep_eval`      G2  shortlist size pinned per arm
-//!   `quant_matrix_top_k_eval`               top-k 10 and 100
+//!   `quant_matrix_top_k_eval`               top-k 10 or 100, caches as shipped
 //!   `quant_matrix_rerank_tier_eval`         does the rerank-tier gate reach the cascade?
 //!   `quant_matrix_selectivity_eval`     G4  filter selectivity 1%, 12.5%, 50%, with
 //!                                           the filter-column region off and on
@@ -32,11 +32,27 @@
 //! `cold` cell (the first query) as the reference, and cells say how many bytes
 //! each cascade tier read.
 //!
+//! Cells also say whether the engine's survivor range cache was armed. It
+//! serves a survivor range only to a query that repeats it, so a harness that
+//! measures the same queries twice reads fewer survivor bytes the second time
+//! whenever its distinct ranges fit the cache budget, and none fewer when they
+//! do not. Legs whose arms differ in their survivor ranges (the shortlist
+//! sweep, the rerank tiers, the filter region off and on) therefore refuse to
+//! run unless the cache is disarmed with
+//! `PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0`; the legs that report the shipped
+//! configuration (`quant_matrix_top_k_eval`, the Parquet corpus) refuse to run
+//! with it disarmed. Each leg is meant to run in a process of its own, because
+//! the engine creates these caches once per process:
+//!   PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 cargo test --release --features io-trace \
+//!       -p proximadb --test quant_matrix_eval quant_matrix_pool_sweep_eval \
+//!       -- --ignored --exact --nocapture --test-threads=1
+//!
 //! Env knobs (test-only):
 //!   PROXIMADB_SIFT_DATASET_DIR            dir holding the SIFT corpus (unset: skip)
 //!   PROXIMADB_SIFT_N                      rows to insert (sweeps default to 100k)
 //!   PROXIMADB_SIFT_QUERIES                query cap (default 100)
-//!   PROXIMADB_SIFT_TOP_K                  top-k for the single-cell legs (default 10)
+//!   PROXIMADB_SIFT_TOP_K                  top-k of the top-k leg (default 10)
+//!   PROXIMADB_SURVIVOR_CACHE_BUDGET_MB    0 disarms the engine's survivor range cache
 //!   PROXIMADB_QUANT_MATRIX_PARQUET        Parquet corpus path for the Parquet leg
 //!   PROXIMADB_QUANT_MATRIX_PARQUET_ROWS   rows of it to insert (default 300,000)
 //!
@@ -181,6 +197,23 @@ fn default_arm(header: CellHeader) -> CellHeader {
     }
 }
 
+/// Fail unless the engine's survivor range cache is in the state this leg
+/// needs (see the module doc). The cache is created once per process, so the
+/// check reads the gate the engine read, not a setting of this test.
+fn require_survivor_cache(armed: bool) -> Result<()> {
+    ensure!(
+        harness::survivor_cache_armed() == armed,
+        "this leg needs the engine's survivor range cache {}: run it with PROXIMADB_SURVIVOR_CACHE_BUDGET_MB={}",
+        if armed { "armed" } else { "disarmed" },
+        if armed {
+            "unset or a positive budget"
+        } else {
+            "0"
+        },
+    );
+    Ok(())
+}
+
 /// Measure one flushed arm and emit its cold cell, then (after a warm-up) its
 /// warm cell. Returns the warm cell. `decorate` labels what the arm varies.
 async fn emit_cold_and_warm(
@@ -218,10 +251,13 @@ async fn emit_cold_and_warm(
 /// search, and the cell records the pool that was actually used. The default
 /// pool is reported first (its cold cell too). Every arm is warmed immediately
 /// before it is measured, so no arm reads more or less because of the arm that
-/// ran before it.
+/// ran before it. The survivor range cache must be disarmed: with it armed the
+/// default arm repeats the ranges of its own cold cell and warm-up and reads
+/// no survivor bytes, which a smaller shortlist cannot.
 #[tokio::test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_pool_sweep_eval() -> Result<()> {
+    require_survivor_cache(false)?;
     let top_k = top_k();
     let Some(corpus) = load_sift(None)? else {
         return Ok(());
@@ -261,10 +297,15 @@ async fn quant_matrix_pool_sweep_eval() -> Result<()> {
     Ok(())
 }
 
-/// top-k 10 and 100 on one flushed corpus at the default shortlist.
+/// top-k 10 or 100 (`PROXIMADB_SIFT_TOP_K`) on a flush of its own, with the
+/// engine's caches as shipped. This is the leg that reports the shipped
+/// configuration; the other legs disarm the survivor range cache so that their
+/// arms are comparable. Run it once per top-k, in a process per top-k.
 #[tokio::test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_top_k_eval() -> Result<()> {
+    require_survivor_cache(true)?;
+    let top_k = top_k();
     let Some(corpus) = load_sift(None)? else {
         return Ok(());
     };
@@ -272,9 +313,7 @@ async fn quant_matrix_top_k_eval() -> Result<()> {
     harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
     let dir = tempfile::TempDir::new()?;
     let flushed = flushed(&corpus, &dir, "quant_matrix_top_k").await?;
-    for k in [10usize, 100] {
-        emit_cold_and_warm(&flushed, &corpus, k, EUCLIDEAN, default_arm).await?;
-    }
+    emit_cold_and_warm(&flushed, &corpus, top_k, EUCLIDEAN, default_arm).await?;
     Ok(())
 }
 
@@ -286,10 +325,13 @@ async fn quant_matrix_top_k_eval() -> Result<()> {
 /// `proximadb-storage-common/src/pax_block.rs`). The gate selects an in-block
 /// stripe that the block-reader path uses. The leg therefore reports whether
 /// the three arms read the same bytes. The recall a finer rerank tier would buy
-/// is measured by `quant_probe_truncated_rerank`.
+/// is measured by `quant_probe_truncated_rerank`. The survivor range cache must
+/// be disarmed: with it armed the first flush repeats its warm-up's ranges and
+/// reads fewer survivor bytes than the second, for a reason that is not the tier.
 #[tokio::test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_rerank_tier_eval() -> Result<()> {
+    require_survivor_cache(false)?;
     let top_k = top_k();
     let Some(corpus) = load_sift(None)? else {
         return Ok(());
@@ -338,10 +380,13 @@ async fn quant_matrix_rerank_tier_eval() -> Result<()> {
 /// flushed twice, identically except for the filter-column region's write gate
 /// (`PROXIMADB_PAX_WRITE_FILTER_REGION`, off by default): the off arm answers the
 /// filter from full row blocks, the on arm from the filter column alone. Recall
-/// must be equal and every hit must satisfy the filter in both.
+/// must be equal and every hit must satisfy the filter in both. The survivor
+/// range cache must be disarmed, so that the two arms pay the same survivor
+/// fetch and differ in the filter pass alone.
 #[tokio::test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_selectivity_eval() -> Result<()> {
+    require_survivor_cache(false)?;
     let top_k = top_k();
     harness::set_gate("PROXIMADB_PAX_RERANK_QUANT", Some("sq8"));
     harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
@@ -399,6 +444,7 @@ async fn quant_matrix_selectivity_eval() -> Result<()> {
 #[tokio::test]
 #[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_parquet_corpus_eval() -> Result<()> {
+    require_survivor_cache(true)?;
     let Some(corpus) = load_parquet_corpus()? else {
         return Ok(());
     };
