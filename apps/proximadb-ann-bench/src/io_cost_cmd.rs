@@ -272,8 +272,11 @@ pub async fn run(args: IoCostArgs) -> Result<()> {
     let ground_truth = corpus.ground_truth(top_k, metric)?;
     let (cold, warm) =
         harness::cold_and_warm(&flushed, &corpus, &ground_truth, top_k, metric).await?;
-    // The cells are labelled with the gates the engine read, whichever way
-    // they were set.
+    // The cells are labelled with the gates the environment holds, whichever way they
+    // were set. The label is the value, not the engine's resolution of it: an
+    // unrecognised value falls back inside the engine, and a region kill-switch
+    // overrides the codec, without either showing up here. The cell's own bytes are
+    // the evidence; re-run without the export to confirm a label you did not set.
     let gate_or =
         |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_string());
     let label = |cache: &str| CellHeader {

@@ -104,9 +104,9 @@ For scale: the SQ8 codes of the whole corpus are `n × dim` bytes, 1.28 MB at 10
 12.8 MB at 100k and 128 MB at 1M. A query's survivor fetch, as a fraction of the
 whole rerank region:
 
-* 10,000 rows: 1.23 MB of 1.28 MB (96%), to re-rank 1,000 rows (1000 from each of 1 segment) whose SQ8 codes are 0.13 KB.
-* 100,000 rows: 10.72 MB of 12.80 MB (84%), to re-rank 5,000 rows (1000 from each of 5 segments) whose SQ8 codes are 0.64 KB.
-* 1,000,000 rows: 59.44 MB of 128.00 MB (46%), to re-rank 10,008 rows (1112 from each of 9 segments) whose SQ8 codes are 1.28 KB.
+* 10,000 rows: 1.23 MB of 1.28 MB (96%), to re-rank 1,000 rows (1000 from each of 1 segment) whose SQ8 codes are 0.13 MB.
+* 100,000 rows: 10.72 MB of 12.80 MB (84%), to re-rank 5,000 rows (1000 from each of 5 segments) whose SQ8 codes are 0.64 MB.
+* 1,000,000 rows: 59.44 MB of 128.00 MB (46%), to re-rank 10,008 rows (1112 from each of 9 segments) whose SQ8 codes are 1.28 MB.
 
 === Where the time goes (indicative)
 
@@ -382,11 +382,11 @@ G4, the filter-column region (through the engine)::
 
 == Observations about the read path (recorded, not fixed)
 
-* *10,000 rows, unfiltered, warm.* A query reads 1.96 MB: 1.23 MB of survivor payload (62%) to re-rank 1,000 rows whose SQ8 codes are 0.13 KB, and 0.74 MB to return 10 rows.
+* *10,000 rows, unfiltered, warm.* A query reads 1.96 MB: 1.23 MB of survivor payload (62%) to re-rank 1,000 rows whose SQ8 codes are 0.13 MB, and 0.74 MB to return 10 rows; the fetch reads more than the codes it needs because ranges are planned on the backend's block size.
 * *10,000 rows, Region B* (the survivor ranges planned, fetched and re-ranked) accounts for at most 0.1 ms of a 2.0 ms query (at most 5% of its wall time), so the SQ8 rerank alone is a smaller share still, on the same shared machine.
-* *100,000 rows, unfiltered, warm.* A query reads 14.47 MB: 10.72 MB of survivor payload (74%) to re-rank 5,000 rows whose SQ8 codes are 0.64 KB, and 3.75 MB to return 10 rows.
+* *100,000 rows, unfiltered, warm.* A query reads 14.47 MB: 10.72 MB of survivor payload (74%) to re-rank 5,000 rows whose SQ8 codes are 0.64 MB, and 3.75 MB to return 10 rows; the fetch reads more than the codes it needs because ranges are planned on the backend's block size.
 * *100,000 rows, Region B* (the survivor ranges planned, fetched and re-ranked) accounts for at most 0.8 ms of a 12.3 ms query (at most 6% of its wall time), so the SQ8 rerank alone is a smaller share still, on the same shared machine.
-* *1,000,000 rows, unfiltered, warm.* A query reads 67.13 MB: 59.44 MB of survivor payload (89%) to re-rank 10,008 rows whose SQ8 codes are 1.28 KB, and 7.69 MB to return 10 rows.
+* *1,000,000 rows, unfiltered, warm.* A query reads 67.13 MB: 59.44 MB of survivor payload (89%) to re-rank 10,008 rows whose SQ8 codes are 1.28 MB, and 7.69 MB to return 10 rows; the fetch reads more than the codes it needs because ranges are planned on the backend's block size.
 * *1,000,000 rows, Region B* (the survivor ranges planned, fetched and re-ranked) accounts for at most 3.8 ms of a 43.1 ms query (at most 9% of its wall time), so the SQ8 rerank alone is a smaller share still, on the same shared machine.
 * *10,000 rows, filtered, warm.* With the filter-column region off the filter pass reads 1.07 to 1.08 MB per query at every selectivity measured; with it on, 0.00 to 0.01 MB.
 * *100,000 rows, filtered, warm.* With the filter-column region off the filter pass reads 10.83 to 10.93 MB per query at every selectivity measured; with it on, 0.01 to 0.09 MB.

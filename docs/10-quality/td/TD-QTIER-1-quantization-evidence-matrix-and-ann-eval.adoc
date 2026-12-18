@@ -124,8 +124,11 @@ instead of starting a second harness.
   `filter_violations`, `flush_s`, `cache`, `filter_region`, `l0_segments`, `survivor_cache`,
   `hits_outside_corpus`, `tier_bytes_per_query`, `stage_us_per_query`. Flush wall time is
   recorded per cell.
-  `tier_bytes_per_query` is bytes per query by cascade tier and `stage_us_per_query` is wall
-  microseconds per query by stage, from the engine's own stage timers. Compaction wall time is NOT
+  `tier_bytes_per_query` is bytes per query by cascade tier. `stage_us_per_query` is microseconds
+  per query by stage, from the engine's own stage accumulators: each is summed over the per-segment
+  cascades a query runs, several at a time, so it is task time rather than wall time and a stage's
+  share of `search` is an upper bound (the region-B timer also spans planning and fetching the
+  survivor ranges, not the re-rank alone). Compaction wall time is NOT
   yet measured: it needs a harness that drives a compaction, and it stays an open item of this
   TD.
 
