@@ -1850,6 +1850,52 @@ impl SqlFrontendParser {
         }
     }
 
+    /// The value of constant integer arithmetic: `+`, `-` and `*` over
+    /// integer literals and quoted integer text (an untyped literal, which
+    /// PostgreSQL reads as the other operand's integer type — how a bound
+    /// parameter arrives). `None` when the expression is anything else; an
+    /// error when the arithmetic overflows a 64-bit integer.
+    fn fold_integer_constant(expr: &SqlExpr) -> Result<Option<i64>> {
+        let overflow = || anyhow!("integer out of range");
+        Ok(match expr {
+            SqlExpr::Nested(inner) => Self::fold_integer_constant(inner)?,
+            SqlExpr::Value(value) => match &value.value {
+                Value::Number(number, _) => number.parse::<i64>().ok(),
+                Value::SingleQuotedString(text) => crate::services::dml::pg_trim_space(text)
+                    .parse::<i64>()
+                    .ok(),
+                _ => None,
+            },
+            SqlExpr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr,
+            } => match Self::fold_integer_constant(expr)? {
+                Some(value) => Some(value.checked_neg().ok_or_else(overflow)?),
+                None => None,
+            },
+            SqlExpr::UnaryOp {
+                op: UnaryOperator::Plus,
+                expr,
+            } => Self::fold_integer_constant(expr)?,
+            SqlExpr::BinaryOp { left, op, right } => {
+                let apply: fn(i64, i64) -> Option<i64> = match op {
+                    BinaryOperator::Plus => i64::checked_add,
+                    BinaryOperator::Minus => i64::checked_sub,
+                    BinaryOperator::Multiply => i64::checked_mul,
+                    _ => return Ok(None),
+                };
+                let (Some(left), Some(right)) = (
+                    Self::fold_integer_constant(left)?,
+                    Self::fold_integer_constant(right)?,
+                ) else {
+                    return Ok(None);
+                };
+                Some(apply(left, right).ok_or_else(overflow)?)
+            }
+            _ => None,
+        })
+    }
+
     /// Keep the numeric token until the predicate is resolved to its column
     /// type. Converting it to a float here can change an integer or decimal comparison.
     fn convert_predicate_literal(&self, expression: &SqlExpr) -> Result<SqlValueLiteral> {
@@ -1884,6 +1930,15 @@ impl SqlFrontendParser {
                 Value::Number(number, _) => (number.clone(), None),
                 _ => return self.convert_expr_to_dml_literal(expression),
             },
+            // Constant integer arithmetic (`0 - -5`, or `0 - $1` once Bind has
+            // put the value in as `'-5'`) is evaluated here, as PostgreSQL
+            // folds it; any other arithmetic is refused, never read as text.
+            SqlExpr::BinaryOp { .. } => {
+                let value = Self::fold_integer_constant(operand)?.ok_or_else(|| {
+                    anyhow!("only constant integer arithmetic is supported in this WHERE predicate")
+                })?;
+                (value.to_string(), None)
+            }
             SqlExpr::Cast { expr, .. } => {
                 let target = ExactPredicateCast::from_expr(operand)
                     .ok_or_else(|| anyhow!("unsupported cast in WHERE predicate"))?;
@@ -2754,6 +2809,45 @@ mod tests {
                 assert_eq!(table_name, "agent_store");
             }
             other => panic!("expected delete statement, got {other:?}"),
+        }
+    }
+
+    /// Constant integer arithmetic on a predicate's right side is evaluated
+    /// (`0 - -5` is 5, and so is `0 - '-5'`, a bound `$1` of `-5`); other
+    /// arithmetic is refused, and an overflow is an error.
+    #[test]
+    fn parse_select_where_clause_folds_constant_integer_arithmetic() {
+        let parser = SqlFrontendParser::new();
+        let value = |sql: &str| {
+            let wc = parser
+                .parse_select_where_clause(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .expect("has WHERE");
+            match &wc.conditions[0] {
+                Condition::Comparison { value, .. } => value.clone(),
+                other => panic!("{sql}: {other:?}"),
+            }
+        };
+        for (sql, expected) in [
+            ("SELECT id FROM t WHERE fl > 0 - -5", 5),
+            ("SELECT id FROM t WHERE fl > 0-'-5'", 5),
+            ("SELECT id FROM t WHERE fl > 0 - ' -5 '", 5),
+            ("SELECT id FROM t WHERE fl > -(2 * 3 + 1)", -7),
+            ("SELECT id FROM t WHERE fl > (10 - 4) - 1", 5),
+        ] {
+            assert!(
+                matches!(value(sql), SqlValueLiteral::Integer(v) if v == expected),
+                "{sql}: {:?}",
+                value(sql)
+            );
+        }
+        for sql in [
+            "SELECT id FROM t WHERE fl > 1.5 * 2",
+            "SELECT id FROM t WHERE fl > 4 / 2",
+            "SELECT id FROM t WHERE fl > 0 - 'x'",
+            "SELECT id FROM t WHERE fl > 9223372036854775807 + 1",
+        ] {
+            assert!(parser.parse_select_where_clause(sql).is_err(), "{sql}");
         }
     }
 

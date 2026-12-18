@@ -1326,7 +1326,15 @@ pub fn cast_value(v: &ProximaValue, target: &ProximaType) -> Result<ProximaValue
         (PV::Int64(n), PT::Float32) => PV::Float32(*n as f32),
         // Float widening
         (PV::Float32(f), PT::Float64) => PV::Float64(*f as f64),
-        (PV::Float64(f), PT::Float32) => PV::Float32(*f as f32),
+        // A finite value a REAL cannot hold (it would become infinity, or,
+        // being non-zero, zero) is out of range, as in PostgreSQL's float84.
+        (PV::Float64(f), PT::Float32) => {
+            let real = *f as f32;
+            if (f.is_finite() && real.is_infinite()) || (*f != 0.0 && real == 0.0) {
+                return Err(ExprError::ArithmeticOverflow);
+            }
+            PV::Float32(real)
+        }
         // String conversions
         (PV::String(s), PT::Int64) => {
             PV::Int64(s.parse::<i64>().map_err(|_| ExprError::UnsupportedCast {
@@ -1462,6 +1470,28 @@ mod tests {
                 .map(ProximaValue::Boolean)
                 .unwrap_or(ProximaValue::Null),
         ]
+    }
+
+    /// A double that a REAL cannot hold is out of range (22003 upstream),
+    /// never stored as `inf` or `0`.
+    #[test]
+    fn double_to_real_refuses_overflow_and_underflow() {
+        for value in [1e300, -1e300, 1e-50, -1e-50] {
+            assert!(
+                matches!(
+                    cast_value(&ProximaValue::Float64(value), &ProximaType::Float32),
+                    Err(ExprError::ArithmeticOverflow)
+                ),
+                "{value}"
+            );
+        }
+        for value in [0.0, 1.5, f64::INFINITY] {
+            let cast = cast_value(&ProximaValue::Float64(value), &ProximaType::Float32);
+            assert!(
+                matches!(cast, Ok(ProximaValue::Float32(_))),
+                "{value}: {cast:?}"
+            );
+        }
     }
 
     // --- Schema -----------------------------------------------------------
