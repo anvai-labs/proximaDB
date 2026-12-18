@@ -807,11 +807,21 @@ impl PaxSplitReader {
             }
             (0xff, ColumnRole::Vector) => {
                 // TD-OLAP-1 Test 2.4: f32 vector stripe decode
-                let vectors = reader.decode_f32_vec_stripe(cid).ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "PAX: vector column {name} (id {cid}) decode failed"
-                    ))
-                })?;
+                // Strict, and the cause is carried: a RaBitQ stripe written with a
+                // rotation this build rejects must reach the caller as the re-ingest
+                // instruction rather than as a generic "decode failed".
+                let vectors = reader
+                    .decode_f32_vec_stripe_strict(cid)
+                    .map_err(|cause| {
+                        DataFusionError::Execution(format!(
+                            "PAX: vector column {name} (id {cid}) cannot be read: {cause:#}"
+                        ))
+                    })?
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(format!(
+                            "PAX: vector column {name} (id {cid}) is absent"
+                        ))
+                    })?;
                 Arc::new(Self::decode_f32_vectors_to_arrow(
                     vectors,
                     field.data_type(),
