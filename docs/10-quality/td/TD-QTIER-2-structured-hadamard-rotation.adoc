@@ -1,0 +1,200 @@
+= TD-QTIER-2: RaBitQ rotation — a structured Walsh–Hadamard transform replaces the dense matrix, behind a fail-closed seed base
+:status: Implemented — lands with this change; the end-to-end flush ledger entry is open
+:filed: 2026-12-18
+:priority: P2 (flush and compaction CPU, cold-start latency, and a format break that must be on record)
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Implemented (2026-12-18).** Codes whose seed base is not the current one are rejected when they are read. Open: the end-to-end flush measurement that turns the indicative encode numbers below into a `measured` ledger entry.
+| Component | `crates/horizontal/proximadb-codec/src/baseline/functions/` (`rotation.rs`, `rabitq.rs`); `crates/storage/proximadb-block-format/src/` (`coalesced_rabitq.rs`, `writer.rs`, `reader.rs`, `ranged.rs`, `lib.rs`); `crates/storage/proximadb-storage-common/src/` (`spill_regions.rs`, `ranged_segment.rs`); `src/index/axis/indexes/dual_store_ivf.rs`.
+| Relates to | link:TD-FLUSH-5-flush-encode-single-threaded.adoc[TD-FLUSH-5] (names the O(dim²) rotation as the flush hotspot), link:../../12-design/adr/ADR-062-coalesced-rabitq-header-self-describing-footer-pax-layout.adoc[ADR-062] (the Region A layout this keeps), link:../../12-design/adr/ADR-065-clustered-tier-regions-single-segment.adoc[ADR-065], link:../../12-design/adr/ADR-070-axis-not-needed-for-codesign-collections.adoc[ADR-070] (scan the codes, build no index)
+|===
+
+== Problem
+
+Every RaBitQ code was written after multiplying the vector by a seeded dense
+`dim × dim` matrix. Building it costs `O(dim³)` per thread (it is regenerated
+from the seed and never persisted), applying it costs `O(dim²)` per vector, and
+the thread-local cache copied the whole matrix on every call. TD-FLUSH-5 named
+that apply as the hotspot of a 43.9 s flush. The cost grows with the square of
+the embedding width, and 384, 768 and 1536 are the common widths: the same
+encode that takes 8 µs per vector at 128-d takes 495 µs at 768-d and 2.2 ms at
+1536-d (numbers below).
+
+== Change
+
+* One `Rotation` type in the codec crate, chosen by the dimension once the seed
+  is accepted:
+  ** **Structured** — a two-layer randomized Walsh–Hadamard transform
+     `W₂ · D₂ · W₁ · D₁`. `W₁` is block-diagonal; `W₂` is the same transform over
+     a seeded coordinate permutation, so every output depends on every input;
+     `D₁`, `D₂` are seeded sign diagonals. `O(dim · log block)` per apply,
+     `O(dim)` of state. The block is the largest power-of-two divisor of the
+     dimension, so nothing is padded (padding to a power of two would add a
+     third to every code).
+  ** **Dense** — the previous matrix, unchanged, for dimensions whose largest
+     power-of-two divisor is below 64 (96-d, 100-d, …).
+* `build_rotation_cached` hands out a shared handle instead of copying a matrix.
+* The estimators, the query LUT, the region layout and the in-block stripe layout
+  are untouched: only which rotation the seed denotes changes.
+* The AXIS binary tier's padded single-layer Hadamard (sign vector, butterfly,
+  residual rotation) moved into the same module without change, so the tree has
+  one Hadamard implementation. That tier keeps its own transform because its
+  packed codes are persisted in the IVF cold tier without a rotation marker.
+
+== Seed base (fail-closed)
+
+A stored seed is `base ^ column_id`, and the base now says which rotation wrote
+the codes:
+
+[cols="1,1,2", options="header"]
+|===
+| Base | Value | Meaning
+
+| v1
+| `0x9E37_79B9_7F4A_7C15`
+| The dense rotation. Not applied by this build.
+
+| v2
+| v1 with bit 63 set
+| The rotation selected by the dimension (above). Every writer uses it.
+|===
+
+Every writer derives its seed from the one current base: the coalesced region
+encoder, the in-block stripe encoder and the spill encoder. Every reader
+rejects anything else where the bytes are parsed:
+
+* Coalesced Region A — `CoalescedRaBitQHeader::parse` and
+  `RaBitQRegion::from_bytes` return an error ending in "re-ingest the collection
+  to rewrite its codes". The coarse probe falls back to the whole-region scan on
+  a header it cannot parse, and that scan returns the same error.
+* In-block stripe — `PaxBlockReader::rabitq_rank` and `BlockLayout::rabitq_rank`
+  now return a `Result` and fail with the same error; reconstructing such a code
+  yields nothing instead of a coarse stand-in.
+
+A v1 base and an unknown base are both rejected; a bare seed (no base) is
+rejected too, so the codec cannot be driven by a seed that was never written.
+
+== Breaking change (accepted pre-GA, 2026-12-18)
+
+What breaks:: Every RaBitQ code written before this change, in either PAX layout
+(coalesced Region A and the legacy in-block stripe).
+
+Symptom:: Reading such a segment fails closed. A search over it returns the
+error above (coalesced: when Region A is parsed; in-block: from the rank call).
+Reconstruction of those codes returns nothing. No code is ever ranked with a
+rotation it was not written with.
+
+What to do:: Re-ingest every collection written by an earlier build, or re-flush
+it from a source that still holds the vectors.
+
+Unsupported:: Mixed-version deploys and rollbacks across this change. A
+pre-change binary reads a v2 seed as a bare seed and ranks with its own dense
+matrix, which would return silently wrong neighbours; that is why the base lives
+in the stored seed and the move is a clean break rather than a dual reader.
+
+Fixtures:: None. The tree carries no binary PAX fixtures; test corpora are
+written when the tests run.
+
+== Evidence (2026-12-18, one Apple Silicon machine)
+
+Recall comes from the repository's own harnesses. The timings are a kernel-level
+regression guard measured with one standalone driver built against both versions
+of the codec; they are not an end-to-end claim and are not in the evidence ledger.
+
+Through the production cascade — the SIFT PAX harnesses in
+`tests/sift_pax_recall_ratchet_test.rs`, run before and after on the same machine:
+
+[cols="3,1,1", options="header"]
+|===
+| Leg | Before (`develop`) | After
+
+| Cascade recall@10, N=100k, 1,000 queries (both block layouts)
+| 0.9896
+| 0.9896
+
+| Filtered cascade recall@10, N=10k, 8 partitions (both variants)
+| 0.9960
+| 0.9960
+
+| Coalesced scan-and-rerank eval, SIFT1M, 100 queries
+| 0.9890
+| 0.9890
+|===
+
+The 1M eval reads the same 93 range GETs per query and persists the same bytes
+(752.49 B per row); its flush moved from 7.7 s to 6.5 s in one run. That eval
+fails its own GET-budget assertion (93 against 60) on `develop` as well, for a
+reason unrelated to the rotation; the recall line is still printed.
+
+Shortlist recall@10 on SIFT, codec level, 100 queries, four column seeds averaged
+(an exact rerank of the pool cannot recover a neighbour the pool missed):
+
+[cols="1,1,1,1", options="header"]
+|===
+| Corpus | Pool | Dense (before) | Structured (after)
+
+| 100k vectors
+| 100
+| 0.873
+| 0.869
+
+| 100k vectors
+| 1,000
+| 0.997
+| 0.999
+
+| 1M vectors
+| 100
+| 0.704
+| 0.740
+
+| 1M vectors
+| 1,000
+| 0.975
+| 0.981
+|===
+
+The two rotations are within the seed-to-seed spread of each other (0.850–0.882
+at pool 100 across seeds for either kind). A three-layer variant was measured as
+well and showed no consistent gain over two layers, so it was not adopted.
+
+`encode_into` cost per vector, single thread, release build, best of three:
+
+[cols="1,1,1", options="header"]
+|===
+| Dimension | Dense (before) | Structured (after)
+
+| 128 (real SIFT vectors)
+| 8.1 µs
+| 1.7–1.9 µs
+
+| 384
+| 99 µs
+| 5.3 µs
+
+| 768
+| 495 µs
+| 10.9 µs
+
+| 1536
+| 2.22 ms
+| 22 µs
+|===
+
+The dense fallback is byte-identical to the previous encoder for a fixed seed:
+at 96-d, 100-d and 32-d the distance, the inverse factor and the sign bits are
+reproduced exactly (`dense_fallback_encodes_what_the_previous_encoder_wrote`).
+The seed itself changes with the base, so those dimensions are re-ingested like
+the others.
+
+== Open
+
+* End-to-end flush and compaction wall time through the ledger's `flush_e2e_verify`
+  protocol, as a `measured` entry. The 1M SIFT eval prints `flush_ms` and is the
+  nearest existing instrument.
+* The AXIS binary tier on the structured rotation needs a rotation marker in the
+  IVF cold tier (a state-version bump) before its codes can change.
+* A SIMD butterfly, selected through the hardware crates, only if a flush trace
+  still shows the rotation as a material share.
