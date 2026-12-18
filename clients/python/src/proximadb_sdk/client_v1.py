@@ -5,6 +5,7 @@ This client uses the v1 proto messages that align with the server's unified hand
 """
 
 import logging
+import warnings
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -51,6 +52,16 @@ class ProximaDBClientV1:
         timeout: float = 30.0,
         **kwargs,
     ):
+        # TD-SDK-3: the v1 protocol client is deprecated; the supported surface
+        # is the v2 client, ``proximadb_sdk.ProximaDBClient``. Mirrors the
+        # ``ProximaDBClientLegacy`` constructor warning.
+        warnings.warn(
+            "ProximaDBClientV1 (the v1 protocol client) is deprecated — use "
+            "ProximaDBClient (the v2 client) instead. See TD-SDK-3.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
         self.base_url = url
         self.timeout = timeout
         self.protocol = protocol
@@ -1552,4 +1563,15 @@ class ProximaDBClientV1:
 # Convenience function for backwards compatibility
 def create_client_v1(**kwargs) -> ProximaDBClientV1:
     """Create a v1 protocol client"""
-    return ProximaDBClientV1(**kwargs)
+    # The constructor already warns; re-raising from here attributes the warning to
+    # the factory's caller instead of to this SDK-internal construction site.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        client = ProximaDBClientV1(**kwargs)
+    warnings.warn(
+        "create_client_v1() is deprecated — it builds the v1 protocol client; use "
+        "proximadb_sdk.ProximaDBClient (the v2 client) instead. See TD-SDK-3.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return client

@@ -49,6 +49,8 @@ from .._generated.rest.api.graphs import get_graph as _gen_get_graph
 from .._generated.rest.api.graphs import get_graph_stats as _gen_get_graph_stats
 from .._generated.rest.api.graphs import get_node as _gen_get_node
 from .._generated.rest.api.graphs import list_graphs as _gen_list_graphs
+from .._generated.rest.api.graphs import query_edges as _gen_query_edges
+from .._generated.rest.api.graphs import query_nodes as _gen_query_nodes
 from .._generated.rest.api.graphs import traverse_graph as _gen_traverse_graph
 from .._generated.rest.api.health import get_health as _gen_get_health
 from .._generated.rest.api.health import get_liveness as _gen_get_liveness
@@ -69,6 +71,8 @@ from .._generated.rest.models.create_edge_request import CreateEdgeRequest
 from .._generated.rest.models.create_graph_request import CreateGraphRequest
 from .._generated.rest.models.create_node_request import CreateNodeRequest
 from .._generated.rest.models.explain_query_request import ExplainQueryRequest
+from .._generated.rest.models.graph_edge_query import GraphEdgeQuery
+from .._generated.rest.models.graph_node_query import GraphNodeQuery
 from .._generated.rest.models.insert_records_request import InsertRecordsRequest
 from .._generated.rest.models.query_request import QueryRequest
 from .._generated.rest.models.scan_records_request import ScanRecordsRequest
@@ -331,6 +335,28 @@ def create_edge(graph_id: str, body: dict[str, Any]) -> RestCall:
 def traverse_graph(graph_id: str, body: dict[str, Any]) -> RestCall:
     model = _from_dict(TraverseRequest, body)
     return _normalize(_gen_traverse_graph._get_kwargs(graph_id=graph_id, body=model))
+
+
+def query_nodes(graph_id: str, body: dict[str, Any]) -> RestCall:
+    # The generated ``GraphNodeQuery`` defaults ``limit=100`` while the facade
+    # omits ``limit`` when the caller passes None; a model round-trip would
+    # silently page every unbounded query at 100. Bind the spec-governed
+    # method+URL and send the facade's body verbatim (the ``create_node`` form).
+    return _path_only(
+        lambda **_kw: _gen_query_nodes._get_kwargs(graph_id=graph_id, **_kw),
+        body,
+        GraphNodeQuery,
+    )
+
+
+def query_edges(graph_id: str, body: dict[str, Any]) -> RestCall:
+    # Same raw-body rationale as ``query_nodes`` (``GraphEdgeQuery`` also
+    # defaults ``limit=100``).
+    return _path_only(
+        lambda **_kw: _gen_query_edges._get_kwargs(graph_id=graph_id, **_kw),
+        body,
+        GraphEdgeQuery,
+    )
 
 
 def get_node(graph_id: str, node_id: str) -> RestCall:

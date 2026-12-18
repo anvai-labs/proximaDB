@@ -25,20 +25,15 @@ Pure stdlib (urllib) — no pip install.
 
 from __future__ import annotations
 
-import hashlib
-import json
-import math
 import os
-import time
-import urllib.error
-import urllib.request
-from datetime import datetime
+import sys
 from pathlib import Path
 
+# Add demo root to path for the shared copilot harness (utils import)
+demo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+sys.path.insert(0, demo_root)
 
-def iso_ms(iso: str) -> int:
-    """Parse a generate_data ISO timestamp to epoch milliseconds."""
-    return int(datetime.fromisoformat(iso).timestamp() * 1000)
+from utils.copilot_harness import Harness  # noqa: E402
 
 BASE = os.environ.get("PROXIMADB_URL", "http://localhost:5678").rstrip("/")
 DATA = Path(os.environ.get("DATA", Path(__file__).parent / "data"))
@@ -46,50 +41,16 @@ EMB_DIM = 256
 SIG_COLL = "mfg_fault_signatures"
 LOG_COLL = "mfg_maintenance_logs"
 
-
-# ── tiny REST client (stdlib) ───────────────────────────────────────────────────
-def _req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(f"{BASE}{path}", data=data, method=method,
-                                 headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            return r.status, json.loads(r.read() or b"{}")
-    except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"{}")
-
-
-def api(method: str, path: str, body: dict | None = None, label: str = "") -> dict:
-    t = time.time()
-    status, resp = _req(method, path, body)
-    ms = (time.time() - t) * 1000
-    ok = 200 <= status < 300
-    if label:
-        mark = "✓" if ok else "✗"
-        print(f"     [API {mark}] {method} {path}  ({status}, {ms:.0f} ms)")
-    if not ok and status not in (404, 409):
-        print(f"           ↳ {json.dumps(resp)[:200]}")
-    return resp
-
-
-def embed(text: str, dim: int = EMB_DIM) -> list[float]:
-    """Deterministic bag-of-tokens hash embedding (demo only; production uses a real
-    embedder). Stable across runs — unlike Python's salted hash()."""
-    v = [0.0] * dim
-    for tok in text.lower().replace(",", " ").replace(".", " ").split():
-        h = int(hashlib.md5(tok.encode()).hexdigest(), 16)
-        v[h % dim] += 1.0
-    norm = math.sqrt(sum(x * x for x in v)) or 1.0
-    return [round(x / norm, 6) for x in v]
-
-
-def unwrap(v):
-    """ProximaDB returns props as typed `{type, value}` wrappers — pull the value."""
-    return v["value"] if isinstance(v, dict) and "value" in v else v
-
-
-def _load(name: str):
-    return json.loads((DATA / name).read_text())
+# Shared copilot plumbing (REST client, hash embedding, prop unwrap, dataset
+# load) bound to this vertical's constants. This vertical keeps its own
+# tighter request timeout and echoes unexpected error bodies.
+_harness = Harness(base_url=BASE, data_dir=DATA, emb_dim=EMB_DIM,
+                   separators=(",", "."), timeout=15, echo_errors=True)
+api = _harness.api
+embed = _harness.embed
+unwrap = _harness.unwrap
+iso_ms = _harness.iso_ms
+_load = _harness._load
 
 
 # ── setup + load (REAL ProximaDB writes) ────────────────────────────────────────
