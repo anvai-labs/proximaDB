@@ -124,7 +124,8 @@ pub fn score_rerank_row(
 /// kernels the coalesced cascade's rerank uses — so no decoded `Vec<f32>` is
 /// materialized per candidate. [`score_rerank_row`] is the scalar reference for
 /// this function (the tests compare them) and still serves FP16 rows. Fails
-/// closed on a width mismatch instead of silently scoring a prefix.
+/// closed when the query is narrower than the stored width, for either tier,
+/// instead of silently scoring a prefix.
 fn score_sq8_row_fused(
     codes: &[u8],
     query: &[f32],
@@ -198,6 +199,16 @@ pub(crate) fn score_rerank_rows_from_stripe(
     };
 
     let dim = entry.dim as usize;
+    // Check the query width here, once, rather than relying on the SQ8 kernels to
+    // report it: FP16 rows are scored by the scalar reference, which zips the row
+    // against the query and would score a prefix of a wider row as if it were the
+    // whole one, returning a plausible distance for a comparison that never happened.
+    if query.len() < dim {
+        bail!(
+            "rerank width {dim} does not match the query width {}",
+            query.len()
+        );
+    }
     let stride = if entry.quant_kind == QUANT_FP16 {
         dim * 2
     } else {
@@ -714,9 +725,9 @@ impl<'a> PaxBlockReader<'a> {
     /// ONLY the candidate rows (4× footprint, no GET to an external f32 tier), so
     /// the precise pass is cheap. Null and out-of-range rows are skipped. Returns
     /// `None` if the rerank column is absent or not SQ8/FP16-encoded, or if the
-    /// query is narrower than the stored width (a row is never scored from a
-    /// prefix) — the caller then falls back to the RaBitQ-coarse order (or a
-    /// full-f32 tier, when present).
+    /// query is narrower than the stored width (for either tier, a row is never
+    /// scored from a prefix) — the caller then falls back to the RaBitQ-coarse
+    /// order (or a full-f32 tier, when present).
     pub fn rerank_rows(
         &self,
         emb_idx: usize,
@@ -2005,6 +2016,54 @@ mod tests {
         Ok(())
     }
 
+    /// The same fail-closed rule for the other rerank tier. The SQ8 path catches a
+    /// narrow query in its kernels; the FP16 path goes through the scalar reference,
+    /// which zips the row against the query and would score `dim` coordinates of a
+    /// longer row as if the row were `query.len()` wide.
+    #[test]
+    fn fp16_rerank_row_width_mismatch_fails_closed() -> Result<()> {
+        const DIM: usize = 16;
+        let params = proximadb_codec::Sq8Params {
+            scale: 0.0,
+            offset: 0.0,
+            vmin: 0.0,
+            vmax: 0.0,
+        };
+        // `[validity bitmap][rows of dim halfs]`, all rows present.
+        let mut stripe = vec![0xffu8; DIM.div_ceil(8)];
+        for row in 0..8usize {
+            for lane in 0..DIM {
+                let value = half::f16::from_f32((row * 3 + lane) as f32 * 0.25);
+                stripe.extend(value.to_le_bytes());
+            }
+        }
+        let entry = crate::vparam::VectorParamEntry {
+            column_id: col_id::RERANK_BASE,
+            dim: DIM as u32,
+            quant_kind: QUANT_FP16,
+            params,
+        };
+        let rows = [0usize, 3, 7];
+        let narrow_query = vec![0.5; DIM - 1];
+        for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
+            let error = score_rerank_rows_from_stripe(
+                &entry,
+                None,
+                &stripe,
+                8,
+                &narrow_query,
+                &rows,
+                metric,
+            )
+            .expect_err("a narrow query must not be scored against a wider row");
+            assert!(
+                error.to_string().contains("does not match the query width"),
+                "{metric:?}: unexpected error: {error}"
+            );
+        }
+        Ok(())
+    }
+
     /// FP16 rerank rows keep the scalar path and score exactly as before.
     #[test]
     fn fp16_rerank_rows_still_use_the_scalar_path() -> Result<()> {
@@ -2846,7 +2905,15 @@ mod tests {
                 whole.windows(2).all(|pair| pair[0].1 <= pair[1].1),
                 "rerank_rows is not nearest first ({metric:?})"
             );
-            for ((row, by_hand), (_, fused)) in scalar.iter().zip(&whole) {
+            // Compare each row's own distance, not the distance at the same index:
+            // the two lists are sorted by their own values, so a defect that moves
+            // row labels between distances (while keeping the distances) leaves the
+            // index-wise sequence identical and would pass unseen.
+            let by_row: std::collections::HashMap<usize, f32> = scalar.iter().copied().collect();
+            for (row, fused) in &whole {
+                let by_hand = by_row.get(row).unwrap_or_else(|| {
+                    panic!("row {row} scored by rerank_rows is absent from the hand-decoded stripe ({metric:?})")
+                });
                 assert!(
                     (f64::from(*by_hand) - f64::from(*fused)).abs() <= tolerance(*fused),
                     "row {row}: scalar {by_hand} against fused {fused} ({metric:?})"
