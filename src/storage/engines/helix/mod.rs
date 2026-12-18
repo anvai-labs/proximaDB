@@ -102,7 +102,6 @@ use tracing::{debug, info, warn};
 // Core modules
 pub mod clustering;
 pub mod compaction;
-pub mod eventlog_integration;
 pub mod extraction;
 pub mod hilbert_curve;
 pub mod liquid_clustering;

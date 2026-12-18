@@ -47,6 +47,18 @@ its flush input from `params.vector_records`; guard unit tests (absent config, e
 `pax_vector_format:off` tag alone ⇒ no AXIS; explicit config ⇒ dispatch; missing manager ⇒ no-op); a
 recording-`IndexEngine` spy pins dispatch via both the explicit handle and the boot-registered global fallback.
 
+*Dedup round 5 (2026-12-18).* Part of the "cleanly deletable" set in §2 is gone, liveness re-proved first.
+`helix/eventlog_integration.rs` deleted whole — its `HelixFlushHandler` was a namesake of a private type in
+`storage/common/flush_handler_trait.rs`, not the one the factory built. `engines/event_log_integration.rs`
+(`EventLogNotifier`, `SstEventLogNotifier`, `EventLogNotifierFactory`) deleted whole: nothing constructed its
+types. `SstFlushHandler::notify_flush_complete` deleted (zero callers). The four per-engine `FlushHandler`
+stand-ins in `flush_handler_trait.rs` (NOVA / SWIFT / HELIX / RAPTOR — `can_compact_files` answered
+`Ok(true)`, `compact_files` logged and answered `Ok(())` without compacting) are replaced by one declining
+handler: every caller of `FlushHandlerFactory::create` passes `SST`, so they were unreachable. Still live and
+kept: `sst/flush_eventlog_integration.rs`, whose `can_compact_files` `discover_compactable_files` reaches
+through the factory. Noted, not changed: the SST adapter's `compact_files` only logs and calls
+`notify_compaction_complete` with a zero vector count, and nothing calls it on the live path.
+
 == 2. Work
 
 [cols="1,3,1"]

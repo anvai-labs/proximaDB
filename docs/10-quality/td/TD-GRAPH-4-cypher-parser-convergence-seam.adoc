@@ -172,6 +172,17 @@ drifted twin.
    for these lists: the seam parser does NOT require eof, so acceptance means
    full consumption (`rest` empty), never a bare `Ok`.
 
+   READ-ENTRY CLEANUP 2026-12-18 (dedup round 5): the retained-but-dead read
+   surface recorded under STEP 3 is removed. `parse_to_compiled_pattern` had
+   zero callers; with it went the retired read helpers behind it, the
+   hand-written lexer (`Token`, `LocatedToken`, `CypherLexer`) and the
+   test-only `CypherVisitor` / `QueryValidator` — no non-test caller for any of
+   them, in this crate or through the root crate's `query::parsers`
+   re-exports, which were pruned to match. `cypher_parser.rs` shrank from 2,264
+   to 465 lines. Unchanged and still pinned by the corpus: `CypherParser::parse`
+   (the seam entry), the conversion layer, `ExecutableGraphQuery*`,
+   `cypher_to_graph_query`.
+
 == Non-goals
 
 Deleting the seam grammar (rejected — owner decision), and merging the READ path into the

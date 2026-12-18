@@ -107,7 +107,6 @@ src/storage/engines/impls/helix/
 ├── unified_strategy_reader.rs          # Strategy-based reading
 ├── unified_metadata_serializer.rs      # Metadata serialization
 ├── progressive_search.rs               # Progressive search implementation
-├── eventlog_integration.rs             # EventLog/AXIS integration
 ├── flush_with_quantization.rs          # Quantized flush operations (legacy)
 ├── metrics.rs                          # Performance metrics tracking
 └── benchmarks.rs                       # Performance benchmarks
