@@ -472,6 +472,27 @@ impl LegacySelect {
 mod tests {
     use super::*;
 
+    /// Arithmetic in a WHERE is the AST reader's to evaluate or refuse: the
+    /// text reader compared `0 - -5` as a string and matched no row.
+    #[test]
+    fn arithmetic_in_where_requires_the_ast_reader() -> Result<()> {
+        for sql in [
+            "SELECT id FROM t WHERE fl > 0 - -5",
+            "SELECT id FROM t WHERE fl > 1.5 * 2",
+            "SELECT id FROM t WHERE fl > 4 / 2 AND id = 1",
+            "SELECT id FROM t WHERE name = 'a' || 'b'",
+        ] {
+            assert!(LegacySelect::parse(sql)?.requires_where_ast, "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM t WHERE fl > -5",
+            "SELECT id FROM t WHERE id = 1 OR fl < 2",
+        ] {
+            assert!(!LegacySelect::parse(sql)?.requires_where_ast, "{sql}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn legacy_projection_keeps_catalog_columns_and_output_names() -> Result<()> {
         let wildcard = LegacySelect::parse("SELECT * FROM customers")?;
