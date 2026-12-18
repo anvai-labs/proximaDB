@@ -10342,6 +10342,8 @@ fn column_literals_are_range_checked_and_read_as_postgresql_reads_them() {
     use SqlValueLiteral as L;
     let int = |literal: L, ty: ProximaType| DmlService::literal_to_column_integer(&literal, &ty);
     let real = |literal: L| DmlService::literal_to_column_float(&literal, &ProximaType::Float32);
+    let int_of_float =
+        |literal: L| DmlService::literal_to_column_float(&literal, &ProximaType::Float64);
     let state = |result: Result<ProximaValue>| match result {
         Ok(value) => format!("ok: {value:?}"),
         Err(error) => format!("{}: {error}", dml3_sqlstate(&error)),
@@ -10429,8 +10431,14 @@ fn column_literals_are_range_checked_and_read_as_postgresql_reads_them() {
             ProximaType::Int64,
             ProximaValue::Int64(i64::MAX),
         ),
-        (L::Float(2.5), ProximaType::Int32, ProximaValue::Int32(3)),
-        (L::Float(-2.5), ProximaType::Int32, ProximaValue::Int32(-3)),
+        // A float4/float8 value (an explicit float literal or a typed float
+        // parameter) rounds half to EVEN, as PostgreSQL's float→int
+        // assignment cast does: 2.5 → 2, 3.5 → 4. A NUMERIC literal with
+        // the same fraction is the exact text below and rounds half away.
+        (L::Float(2.5), ProximaType::Int32, ProximaValue::Int32(2)),
+        (L::Float(-2.5), ProximaType::Int32, ProximaValue::Int32(-2)),
+        (L::Float(0.5), ProximaType::Int64, ProximaValue::Int64(0)),
+        (L::Float(3.5), ProximaType::Int64, ProximaValue::Int64(4)),
         (L::Float(3.4999), ProximaType::Int16, ProximaValue::Int16(3)),
         (
             L::String(" 7".into()),
@@ -10462,11 +10470,82 @@ fn column_literals_are_range_checked_and_read_as_postgresql_reads_them() {
         );
     }
 
-    // REAL: a finite value it cannot hold is 22003, not `inf` or `0`.
+    // The exact NUMERIC token (what the parser keeps for a number wider
+    // than i64, or that an f64 cannot represent): -9223372036854775809 is
+    // out of range, never wrapped to i64::MIN; a .5 fraction above 2^53
+    // still rounds half away from zero, as NUMERIC does.
+    for (literal, expected) in [
+        (
+            L::NumericText("-9223372036854775809".into()),
+            "22003: bigint out of range",
+        ),
+        (
+            L::NumericText("-9223372036854775808.0".into()),
+            "ok: Int64(-9223372036854775808)",
+        ),
+        (
+            L::NumericText("-9223372036854775809.0".into()),
+            "22003: bigint out of range",
+        ),
+        (
+            L::NumericText("-9223372036854775808.5".into()),
+            "22003: bigint out of range",
+        ),
+        (
+            L::NumericText("4611686018427387904.5".into()),
+            "ok: Int64(4611686018427387905)",
+        ),
+        (
+            L::NumericText("-4611686018427387904.5".into()),
+            "ok: Int64(-4611686018427387905)",
+        ),
+        (
+            L::NumericText("9007199254740992.5".into()),
+            "ok: Int64(9007199254740993)",
+        ),
+        (L::NumericText("1e2".into()), "ok: Int64(100)"),
+        (L::NumericText("2.5e0".into()), "ok: Int64(3)"),
+        (L::NumericText(".5".into()), "ok: Int64(1)"),
+        (L::NumericText("-.5".into()), "ok: Int64(-1)"),
+        (L::NumericText("1e309".into()), "22003: bigint out of range"),
+        (
+            L::NumericText("2147483647.5".into()),
+            "ok: Int64(2147483648)",
+        ),
+    ] {
+        assert_eq!(
+            state(int(literal.clone(), ProximaType::Int64)),
+            expected,
+            "{literal:?}"
+        );
+    }
+
+    // DOUBLE PRECISION: a NUMERIC literal beyond the double range is 22003
+    // (`1e309`), as PostgreSQL raises; the `inf` spelling as TEXT is
+    // float8in's own and is stored.
+    assert!(
+        state(int_of_float(L::NumericText("1e309".into()))).starts_with("22003: "),
+        "1e309 into DOUBLE PRECISION"
+    );
+    assert!(
+        state(int_of_float(L::Float(f64::INFINITY))).starts_with("22003: "),
+        "an explicit infinity is refused too"
+    );
+    assert_eq!(
+        state(int_of_float(L::String("inf".into()))),
+        state(Ok(ProximaValue::Float64(f64::INFINITY)))
+    );
+
+    // REAL: a finite value it cannot hold — too large or too small to stay
+    // representable — is 22003, as PostgreSQL 19 answers for `1e300` and
+    // `1e-50` alike, never `inf` or `0`.
     for literal in [
         L::Float(1e300),
         L::Float(-1e300),
         L::Float(1e-50),
+        L::Float(1e-46),
+        L::Float(-1e-50),
+        L::Float(1e-300),
         L::String("1e300".into()),
     ] {
         assert!(
@@ -10474,6 +10553,21 @@ fn column_literals_are_range_checked_and_read_as_postgresql_reads_them() {
             "{literal:?}"
         );
     }
+    // A REAL literal is parsed f32-first: within 1 ulp of the f32 overflow
+    // threshold PostgreSQL stores FLT_MAX, and only past it refuses.
+    assert_eq!(
+        state(real(L::NumericText("3.4028235677973366e38".into()))),
+        state(Ok(ProximaValue::Float32(f32::MAX)))
+    );
+    assert_eq!(
+        state(real(L::NumericText("3.4028235677973365e38".into()))),
+        state(Ok(ProximaValue::Float32(f32::MAX)))
+    );
+    assert!(
+        state(real(L::NumericText("3.4028235677973367e38".into()))).starts_with("22003: "),
+        "past the f32 threshold"
+    );
+    assert!(state(real(L::NumericText("1e-50".into()))).starts_with("22003: "));
     assert_eq!(
         state(real(L::Float(1.5))),
         state(Ok(ProximaValue::Float32(1.5)))

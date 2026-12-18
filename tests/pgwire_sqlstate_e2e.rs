@@ -4205,18 +4205,22 @@ async fn integer_ranges_null_parameters_and_constant_arithmetic_answer_as_postgr
     ] {
         // PostgreSQL's code and message; an INSERT's message carries the
         // server's "Insert failed: " prefix (a difference this test leaves).
-        let answer = simple(&client, &sql).await;
-        let (code, text) = answer.error.clone().unwrap_or_default();
-        assert_eq!(code, "22003", "{sql}: {}", show(&answer));
+        let (code, text) = simple_error(&client, &sql).await;
+        assert_eq!(code, "22003", "{sql}");
         assert!(
             text == message || text == format!("Insert failed: {message}"),
-            "{sql}: {}",
-            show(&answer)
+            "{sql}: {text}"
         );
     }
+    // A REAL too large or too small to stay representable: PostgreSQL 19
+    // refuses `1e300`, `1e-46`, `-1e-50` and `1e-300` alike (22003, "… is out
+    // of range for type real"), never storing `inf` or `0`.
     for sql in [
         format!("INSERT INTO {table} (id, r) VALUES (11, 1e300)"),
         format!("INSERT INTO {table} (id, r) VALUES (11, 1e-50)"),
+        format!("INSERT INTO {table} (id, r) VALUES (11, 1e-46)"),
+        format!("INSERT INTO {table} (id, r) VALUES (11, -1e-50)"),
+        format!("INSERT INTO {table} (id, r) VALUES (11, 1e-300)"),
     ] {
         let answer = simple(&client, &sql).await;
         assert_eq!(
@@ -4343,4 +4347,389 @@ async fn integer_ranges_null_parameters_and_constant_arithmetic_answer_as_postgr
     .await;
     assert_eq!(answer.error, None, "{}", show(&answer));
     assert_eq!(answer.tags, vec!["0".to_string()], "no row updated");
+}
+
+/// A predicate with NULL — in the column, in the literals, in the bound
+/// parameters, in the `BETWEEN` bounds — follows PostgreSQL's three-valued
+/// logic over both protocols: unknown matches no row, `IN (…, NULL)` is true
+/// only through its other values, and `NOT IN (…, NULL)` and `NOT BETWEEN`
+/// with a NULL bound are never true. `CAST(text AS integer)` in a DO UPDATE
+/// reads the text as `int4in` does (white space skipped). The answers are
+/// PostgreSQL 19's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn null_predicates_follow_three_valued_logic() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let table = unique("nv");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, v INT); \
+             INSERT INTO {table} (id, v) VALUES (1, NULL), (2, 5), (3, NULL), (4, 7)"
+        ))
+        .await
+        .expect("create and fill");
+
+    let ids = |rows: &[Vec<Option<String>>]| -> Vec<i64> {
+        rows.iter()
+            .map(|row| row[0].as_deref().unwrap().parse().unwrap())
+            .collect()
+    };
+    for (sql, expected) in [
+        // Unknown never matches — including the negations.
+        (
+            format!("SELECT id FROM {table} WHERE v <> 5 ORDER BY id"),
+            vec![4],
+        ),
+        (
+            format!("SELECT id FROM {table} WHERE v != 5 ORDER BY id"),
+            vec![4],
+        ),
+        (
+            format!("SELECT id FROM {table} WHERE v NOT IN (5) ORDER BY id"),
+            vec![4],
+        ),
+        (
+            format!("SELECT id FROM {table} WHERE v NOT BETWEEN 5 AND 6 ORDER BY id"),
+            vec![4],
+        ),
+        (
+            format!("SELECT id FROM {table} WHERE v BETWEEN 5 AND 6 ORDER BY id"),
+            vec![2],
+        ),
+        // A NULL literal: still unknown.
+        (
+            format!("SELECT id FROM {table} WHERE v <> NULL ORDER BY id"),
+            vec![],
+        ),
+        (
+            format!("SELECT id FROM {table} WHERE v > NULL ORDER BY id"),
+            vec![],
+        ),
+        // A NULL BETWEEN bound: the whole predicate is unknown.
+        (
+            format!("SELECT id FROM {table} WHERE v BETWEEN NULL AND 7 ORDER BY id"),
+            vec![],
+        ),
+        (
+            format!("SELECT id FROM {table} WHERE v NOT BETWEEN NULL AND 7 ORDER BY id"),
+            vec![],
+        ),
+        (
+            format!("SELECT id FROM {table} WHERE v NOT BETWEEN 5 AND NULL ORDER BY id"),
+            vec![],
+        ),
+        // IN: true only through its other values; NOT IN with a NULL: never.
+        (
+            format!("SELECT id FROM {table} WHERE v IN (5, NULL) ORDER BY id"),
+            vec![2],
+        ),
+        (
+            format!("SELECT id FROM {table} WHERE v IN (NULL) ORDER BY id"),
+            vec![],
+        ),
+        (
+            format!("SELECT id FROM {table} WHERE v NOT IN (5, NULL) ORDER BY id"),
+            vec![],
+        ),
+    ] {
+        let answer = simple(&client, &sql).await;
+        assert_eq!(answer.error, None, "{}: {}", sql, show(&answer));
+        assert_eq!(ids(&answer.rows), expected, "{sql}");
+    }
+    for (sql, params, expected) in [
+        (
+            "SELECT id FROM {t} WHERE v <> $1 ORDER BY id",
+            vec![Some("5")],
+            vec![4],
+        ),
+        (
+            "SELECT id FROM {t} WHERE v <> $1 ORDER BY id",
+            vec![None],
+            vec![],
+        ),
+        (
+            "SELECT id FROM {t} WHERE v = $1 ORDER BY id",
+            vec![None],
+            vec![],
+        ),
+        (
+            "SELECT id FROM {t} WHERE v NOT BETWEEN $1 AND $2 ORDER BY id",
+            vec![Some("5"), Some("6")],
+            vec![4],
+        ),
+        (
+            "SELECT id FROM {t} WHERE v NOT BETWEEN $1 AND $2 ORDER BY id",
+            vec![Some("5"), None],
+            vec![],
+        ),
+        (
+            "SELECT id FROM {t} WHERE v NOT IN ($1, $2) ORDER BY id",
+            vec![Some("5"), None],
+            vec![],
+        ),
+    ] {
+        let sql = sql.replace("{t}", &table);
+        let answer = ask!(conn, parse(&sql, &[]), bind(&params, &[]), execute());
+        assert_eq!(answer.error, None, "{}: {}", sql, show(&answer));
+        assert_eq!(ids(&answer.rows), expected, "{sql}");
+    }
+
+    // UPDATE and DELETE with an unknown predicate touch no row; a NULL bind on
+    // the SET side stores NULL.
+    for sql in [
+        format!("UPDATE {table} SET v = 0 WHERE v <> NULL"),
+        format!("UPDATE {table} SET v = 0 WHERE v NOT IN (NULL)"),
+        format!("DELETE FROM {table} WHERE v NOT BETWEEN NULL AND 9"),
+    ] {
+        let answer = simple(&client, &sql).await;
+        assert_eq!(answer.error, None, "{}: {}", sql, show(&answer));
+        assert_eq!(answer.tags, vec!["0".to_string()], "{sql}");
+    }
+    let sql = format!("UPDATE {table} SET v = $1 WHERE id = 2");
+    let answer = ask!(conn, parse(&sql, &[]), bind(&[Some(" 6 ")], &[]), execute());
+    assert_eq!(answer.error, None, "{sql}: {}", show(&answer));
+    let (_, rows) = simple_answer(&client, &format!("SELECT v FROM {table} WHERE id = 2")).await;
+    assert_eq!(rows, vec![vec![Some("6".to_string())]]);
+
+    // `CAST(text AS integer)` in a DO UPDATE reads the text as `int4in` does.
+    simple_answer(
+        &client,
+        &format!("INSERT INTO {table} (id, v) VALUES (9, 1)"),
+    )
+    .await;
+    let sql = format!(
+        "INSERT INTO {table} (id, v) VALUES (9, 1) \
+         ON CONFLICT (id) DO UPDATE SET v = ' 7 '::INT"
+    );
+    simple_answer(&client, &sql).await;
+    let (_, rows) = simple_answer(&client, &format!("SELECT v FROM {table} WHERE id = 9")).await;
+    assert_eq!(rows, vec![vec![Some("7".to_string())]], "{sql}");
+}
+
+/// Exact NUMERIC literals, float-typed parameters, and typed integer
+/// parameters on the write path, each against PostgreSQL 19's answer:
+/// `-9223372036854775809` into a BIGINT is 22003 (it used to be wrapped to
+/// i64::MIN by an f64 parse); a `.5` fraction above 2^53 still rounds half
+/// away from zero (an f64 parse lost it); a float4/float8-typed parameter
+/// rounds half to EVEN; a typed-int4 TEXT-format parameter whose text is not
+/// an integer is 22P02 at Bind. `+7` stores 7; `1e309` into DOUBLE PRECISION
+/// is 22003; a fold with NULL answers no row, not an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_numerics_float_rounding_and_typed_integer_parameters() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let table = unique("bt2");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, b BIGINT, i INT, s SMALLINT, r REAL, d DOUBLE PRECISION, fl INT)"
+        ))
+        .await
+        .expect("create");
+
+    // B1: the magnitude just past i64 must not wrap through an f64.
+    for sql in [
+        format!("INSERT INTO {table} (id, b) VALUES (1, -9223372036854775809)"),
+        format!("INSERT INTO {table} (id, b) VALUES (1, -9223372036854775809.0)"),
+        format!("INSERT INTO {table} (id, b) VALUES (1, -9223372036854775808.5)"),
+        format!("UPDATE {table} SET b = -9223372036854775809 WHERE id = 1"),
+    ] {
+        assert_eq!(simple_error(&client, &sql).await.0, "22003", "{sql}");
+    }
+    // Bound: untyped (inferred from the column) and typed int8. PostgreSQL
+    // infers the untyped parameter as bigint and refuses at Bind (22003);
+    // a fraction-free magnitude past i64 is an overflow, never a not-a-number.
+    let sql = format!("INSERT INTO {table} (id, b) VALUES (1, $1)");
+    for types in [&[][..], &[Type::INT8][..]] {
+        let answer = ask!(
+            conn,
+            parse(&sql, types),
+            bind(&[Some("-9223372036854775809")], &[]),
+            execute()
+        );
+        assert_eq!(
+            answer.error.as_ref().map(|e| e.0.as_str()),
+            Some("22003"),
+            "{sql} ({types:?})"
+        );
+    }
+    let (_, rows) = simple_answer(&client, &format!("SELECT count(*) FROM {table}")).await;
+    assert_eq!(rows, vec![vec![Some("0".to_string())]], "nothing stored");
+    // In range: -9223372036854775808 itself stores.
+    let answer = simple(
+        &client,
+        &format!("INSERT INTO {table} (id, b) VALUES (2, -9223372036854775808)"),
+    )
+    .await;
+    assert_eq!(answer.error, None, "{}", show(&answer));
+
+    // B3: a .5 fraction above 2^53 rounds half away from zero, exactly.
+    for (sql, stored) in [
+        (
+            format!("INSERT INTO {table} (id, b) VALUES (3, 4611686018427387904.5)"),
+            "4611686018427387905",
+        ),
+        (
+            format!("INSERT INTO {table} (id, b) VALUES (4, -4611686018427387904.5)"),
+            "-4611686018427387905",
+        ),
+        (
+            format!("INSERT INTO {table} (id, b) VALUES (5, 9007199254740992.5)"),
+            "9007199254740993",
+        ),
+    ] {
+        simple_answer(&client, &sql).await;
+    }
+    let (_, rows) = simple_answer(
+        &client,
+        &format!("SELECT id, b FROM {table} WHERE id IN (3, 4, 5) ORDER BY id"),
+    )
+    .await;
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Some("3".to_string()),
+                Some("4611686018427387905".to_string())
+            ],
+            vec![
+                Some("4".to_string()),
+                Some("-4611686018427387905".to_string())
+            ],
+            vec![Some("5".to_string()), Some("9007199254740993".to_string())],
+        ]
+    );
+
+    // B2: a float-typed parameter rounds half to EVEN (2.5 → 2, 0.5 → 0,
+    // -2.5 → -2, 3.5 → 4), text and binary alike.
+    client
+        .batch_execute(&format!(
+            "INSERT INTO {table} (id, b, i, s) VALUES (6, 7, 7, 7)"
+        ))
+        .await
+        .expect("seed 7s");
+    // Text-format float-typed parameters (float8/float4 oids), exactly as a
+    // driver binds them.
+    let sql =
+        format!("UPDATE {table} SET b = $1::float8, i = $2::float4, s = $3::float8 WHERE id = 6");
+    let answer = ask!(
+        conn,
+        parse(&sql, &[Type::FLOAT8, Type::FLOAT4, Type::FLOAT8]),
+        bind(&[Some("2.5"), Some("2.5"), Some("0.5")], &[]),
+        execute()
+    );
+    assert_eq!(answer.error, None, "{}: {}", sql, show(&answer));
+    let (_, rows) = simple_answer(
+        &client,
+        &format!("SELECT b, i, s FROM {table} WHERE id = 6"),
+    )
+    .await;
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("2".to_string()),
+            Some("2".to_string()),
+            Some("0".to_string())
+        ]]
+    );
+    // A NUMERIC literal with the same fraction rounds half AWAY (2.5 → 3):
+    // the two kinds stay distinct end to end.
+    let answer = simple(&client, &format!("UPDATE {table} SET b = 2.5 WHERE id = 6")).await;
+    assert_eq!(answer.error, None, "{}", show(&answer));
+    let (_, rows) = simple_answer(&client, &format!("SELECT b FROM {table} WHERE id = 6")).await;
+    assert_eq!(rows, vec![vec![Some("3".to_string())]]);
+
+    // B4: a typed-int4 TEXT-format parameter that is not an integer is
+    // 22P02 at Bind, with PostgreSQL's message.
+    for value in ["2.5", "7.0"] {
+        let sql = format!("INSERT INTO {table} (id) VALUES ($1)");
+        let answer = ask!(
+            conn,
+            parse(&sql, &[Type::INT4]),
+            bind(&[Some(value)], &[]),
+            execute()
+        );
+        assert_eq!(
+            answer.error,
+            Some((
+                "22P02".to_string(),
+                format!("invalid input syntax for type integer: \"{value}\""),
+            )),
+            "{value:?}: {}",
+            show(&answer)
+        );
+    }
+
+    // +7 stores 7; 1e309 into DOUBLE PRECISION is 22003.
+    simple_answer(
+        &client,
+        &format!("INSERT INTO {table} (id, i) VALUES (8, +7)"),
+    )
+    .await;
+    let (_, rows) = simple_answer(&client, &format!("SELECT i FROM {table} WHERE id = 8")).await;
+    assert_eq!(rows, vec![vec![Some("7".to_string())]]);
+    let sql = format!("INSERT INTO {table} (id, d) VALUES (9, 1e309)");
+    assert_eq!(simple_error(&client, &sql).await.0, "22003", "{sql}");
+
+    // A fold with NULL answers no row, not an error.
+    client
+        .batch_execute(&format!(
+            "INSERT INTO {table} (id, fl) VALUES (10, 1), (11, 2)"
+        ))
+        .await
+        .expect("seed fl");
+    for sql in [
+        format!("SELECT id FROM {table} WHERE id = 0 - NULL"),
+        format!("SELECT id FROM {table} WHERE fl > 1 + NULL"),
+    ] {
+        assert!(simple_answer(&client, &sql).await.1.is_empty(), "{sql}");
+    }
+    let sql = format!("SELECT id FROM {table} WHERE fl > 0-$1");
+    let answer = ask!(conn, parse(&sql, &[]), bind(&[None], &[]), execute());
+    assert_eq!(answer.error, None, "{sql}: {}", show(&answer));
+    assert!(answer.rows.is_empty(), "{}: {}", sql, show(&answer));
+
+    // NULL column values never match a negated predicate.
+    let t2 = unique("nt");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {t2} (id INT PRIMARY KEY, txt TEXT, fl INT); \
+             INSERT INTO {t2} (id, txt, fl) VALUES (1, NULL, NULL), (2, 'b', 2), (3, 'abc', 8)"
+        ))
+        .await
+        .expect("null-column table");
+    for (sql, expected) in [
+        ("SELECT id FROM {t} WHERE txt <> 'b' ORDER BY id", vec![3]),
+        (
+            "SELECT id FROM {t} WHERE txt NOT LIKE 'a%' ORDER BY id",
+            vec![2],
+        ),
+        (
+            "SELECT id FROM {t} WHERE txt LIKE '%' ORDER BY id",
+            vec![2, 3],
+        ),
+        (
+            "SELECT id FROM {t} WHERE fl NOT BETWEEN 1 AND 5 ORDER BY id",
+            vec![3],
+        ),
+        (
+            "SELECT id FROM {t} WHERE fl NOT IN (1, 2, 3) ORDER BY id",
+            vec![3],
+        ),
+    ] {
+        let sql = sql.replace("{t}", &t2);
+        let answer = simple(&client, &sql).await;
+        assert_eq!(answer.error, None, "{}: {}", sql, show(&answer));
+        let got: Vec<i64> = answer
+            .rows
+            .iter()
+            .map(|row| row[0].as_deref().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(got, expected, "{sql}");
+    }
+
+    // `^` in a legacy WHERE is refused, never silently empty.
+    let sql = format!("SELECT id FROM {t2} WHERE fl > 2 ^ 3");
+    assert_eq!(simple_error(&client, &sql).await.0, "0A000", "{sql}");
 }

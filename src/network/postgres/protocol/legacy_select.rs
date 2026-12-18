@@ -319,6 +319,7 @@ impl LegacySelect {
                         | BinaryOperator::Multiply
                         | BinaryOperator::Divide
                         | BinaryOperator::Modulo
+                        | BinaryOperator::PGExp
                         | BinaryOperator::StringConcat,
                     ..
                 } => {

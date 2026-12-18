@@ -27,6 +27,60 @@ pub(super) fn integer_overflow(ty: &PgType, value: &str) -> bool {
         .all(|b| b.is_ascii_digit())
 }
 
+/// Whether `ty` is one of the integer parameter types whose text is read by
+/// an `*in` function that accepts nothing but a (white-space-trimmed)
+/// integer.
+pub(super) fn integer_param_type(ty: &PgType) -> bool {
+    matches!(ty, PgType::Int2 | PgType::Int4 | PgType::Int8)
+}
+
+fn integer_type_name(ty: &PgType) -> &'static str {
+    match ty {
+        PgType::Int2 => "smallint",
+        PgType::Int4 => "integer",
+        _ => "bigint",
+    }
+}
+
+/// The SQLSTATE and message PostgreSQL's integer input functions raise for
+/// `text`, or `None` when it is accepted: surrounding white space skipped, an
+/// optional sign and digits only; a value outside the parameter's width is
+/// 22003, anything else 22P02.
+pub(super) fn integer_param_error(ty: &PgType, text: &str) -> Option<(String, String)> {
+    let type_name = integer_type_name(ty);
+    let parsed: std::result::Result<i64, _> = text
+        .trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000B}' | '\u{000C}'))
+        .parse();
+    match parsed {
+        Ok(value) => {
+            let in_range = match ty {
+                PgType::Int2 => i16::try_from(value).is_ok(),
+                PgType::Int4 => i32::try_from(value).is_ok(),
+                _ => true,
+            };
+            if in_range {
+                None
+            } else {
+                Some(("22003".to_string(), format!("{type_name} out of range")))
+            }
+        }
+        // `int4in` reports a number it cannot hold — whatever the magnitude —
+        // as out of range, and only non-numeric text as invalid input.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+            ) =>
+        {
+            Some(("22003".to_string(), format!("{type_name} out of range")))
+        }
+        Err(_) => Some((
+            "22P02".to_string(),
+            format!("invalid input syntax for type {type_name}: \"{}\"", text),
+        )),
+    }
+}
+
 /// A PostgreSQL receive function that could not consume its fixed-width
 /// value reports a protocol violation. Leftover bytes after a valid value
 /// are an invalid binary representation. Variable-length types have their
