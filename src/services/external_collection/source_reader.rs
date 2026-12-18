@@ -290,16 +290,16 @@ fn read_parquet_batches(
         .collect())
 }
 
-/// The same read, surfacing every decode error and optionally limited to the
-/// first `max_row_groups` row groups. Used by the I/O-cost benchmark harness
+/// The same read, surfacing every decode error and optionally limited to a
+/// range of row groups. Used by the I/O-cost benchmark harness
 /// (`crate::bench::io_cost`), which reads a prefix of a large Parquet corpus
 /// and must not silently lose batches.
 pub(crate) fn read_parquet_batches_strict(
     path: &std::path::Path,
     columns: Option<&[String]>,
-    max_row_groups: Option<usize>,
+    row_groups: std::ops::Range<usize>,
 ) -> Result<Vec<RecordBatch>> {
-    read_parquet_batches_inner(path, columns, max_row_groups)?
+    read_parquet_batches_inner(path, columns, Some(row_groups))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(Into::into)
 }
@@ -324,7 +324,7 @@ pub(crate) fn parquet_row_group_row_counts(path: &std::path::Path) -> Result<Vec
 fn read_parquet_batches_inner(
     path: &std::path::Path,
     columns: Option<&[String]>,
-    max_row_groups: Option<usize>,
+    row_groups: Option<std::ops::Range<usize>>,
 ) -> Result<parquet::arrow::arrow_reader::ParquetRecordBatchReader> {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use std::fs::File;
@@ -345,8 +345,8 @@ fn read_parquet_batches_inner(
         }
         None => builder,
     };
-    let reader = match max_row_groups {
-        Some(count) => projected.with_row_groups((0..count).collect()).build()?,
+    let reader = match row_groups {
+        Some(range) => projected.with_row_groups(range.collect()).build()?,
         None => projected.build()?,
     };
     Ok(reader)

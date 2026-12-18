@@ -10,12 +10,14 @@
 //! the CI recall ratchets use, so a number measured here and a number CI gates
 //! on cannot come from different code.
 //!
-//! It prints one `IO_COST_JSON {..}` line (the machine-readable cell) followed by
-//! a readable summary on stderr. A cell is a measurement on one machine, not a
-//! service-level figure; a performance claim cites a `measured` ledger entry.
+//! It prints two `IO_COST_JSON {..}` lines, the machine-readable cells for the
+//! first query after the flush (`cold`) and for the queries after a warm-up
+//! pass (`warm`), each followed by a readable summary on stderr. A cell is a
+//! measurement on one machine, not a service-level figure; a performance claim
+//! cites a `measured` ledger entry.
 
 use anyhow::{Context, Result, bail, ensure};
-use proximadb::bench::io_cost::{self as harness, CellHeader, Corpus};
+use proximadb::bench::io_cost::{self as harness, CellHeader, Corpus, set_gate};
 use proximadb::compute::distance_computation::DistanceMetric;
 use std::path::{Path, PathBuf};
 
@@ -173,18 +175,6 @@ pub fn print_help() {
     println!("  --filter-partitions <P>   Restrict each query to its own partition of P");
 }
 
-/// Set or clear an engine gate. Called before the engine exists, on the main
-/// thread, so no other thread is reading the environment.
-fn set_gate(name: &str, value: Option<&str>) {
-    // SAFETY: single-threaded start-up; the engine is created afterwards.
-    unsafe {
-        match value {
-            Some(value) => std::env::set_var(name, value),
-            None => std::env::remove_var(name),
-        }
-    }
-}
-
 fn work_dir() -> Result<PathBuf> {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -248,47 +238,52 @@ pub async fn run(args: IoCostArgs) -> Result<()> {
     );
 
     let work = work_dir()?;
-    let storage_base = format!("file://{}", work.join("corpus").display());
-    let flushed = corpus.flush(metric, storage_base, FLUSH_BATCH).await?;
-    let pool =
-        proximadb::storage::engines::sst::segment_format::pax_rabitq_pool_for_top_k(top_k, n);
-    let accumulator = harness::measure_cell(&flushed, &corpus, top_k, metric).await?;
-    let cell = accumulator.into_cell(CellHeader {
-        corpus: corpus.name.clone(),
-        corpus_n: n,
-        dim: corpus.dimension(),
-        metric: format!("{metric:?}").to_lowercase(),
-        top_k,
+    let flushed = corpus
+        .flush(
+            metric,
+            format!("file://{}", work.join("corpus").display()),
+            FLUSH_BATCH,
+        )
+        .await?;
+    let ground_truth = corpus.ground_truth(top_k, metric)?;
+    let (cold, warm) =
+        harness::cold_and_warm(&flushed, &corpus, &ground_truth, top_k, metric).await?;
+    let label = |cache: &str| CellHeader {
         tier1: args.quant.clone().unwrap_or_else(|| "default".into()),
         rerank_tier: args.rerank.clone().unwrap_or_else(|| "default".into()),
-        pool_m: Some(pool),
         filter_selectivity: args.filter_partitions.map(|count| 1.0 / f64::from(count)),
-        flush_s: Some(flushed.flush_s),
-        ..Default::default()
-    });
-    cell.emit()?;
-    eprintln!(
-        "io-cost: {} rows x {} dims, {} queries, top-{}: recall = {:.4}, GETs/query = {:.1}, \
-         bytes/query = {:.0}, p50/p95 = {}/{} us, route = {}, pool = {}, flush = {:.1} s",
-        cell.corpus_n,
-        cell.dim,
-        cell.queries,
-        cell.top_k,
-        cell.recall_at_k,
-        cell.gets_per_query,
-        cell.bytes_per_query,
-        cell.p50_us,
-        cell.p95_us,
-        cell.route,
-        cell.pool_m
-            .map_or_else(|| "?".to_string(), |pool| pool.to_string()),
-        cell.flush_s.unwrap_or(0.0),
-    );
+        ..harness::cell_header(&corpus, &flushed, top_k, metric, cache)
+    };
+    let cells = [
+        (cold.into_cell(label("cold")), "cold"),
+        (warm.into_cell(label("warm")), "warm"),
+    ];
+    for (cell, cache) in cells {
+        cell.emit()?;
+        eprintln!(
+            "io-cost ({cache}): {} rows x {} dims, {} queries, top-{}: recall {:.4}, \
+             {:.2} GETs/query, {:.2} MiB/query, p50/p95 {}/{} us, route {}, pool {}, \
+             flush {:.1} s",
+            cell.corpus_n,
+            cell.dim,
+            cell.queries,
+            cell.top_k,
+            cell.recall_at_k,
+            cell.gets_per_query,
+            cell.bytes_per_query / 1e6,
+            cell.p50_us,
+            cell.p95_us,
+            cell.route,
+            cell.pool_m
+                .map_or_else(|| "?".to_string(), |pool| pool.to_string()),
+            cell.flush_s.unwrap_or(0.0),
+        );
+        ensure!(
+            cell.filter_violations == 0,
+            "{} hit(s) crossed the filter boundary",
+            cell.filter_violations
+        );
+    }
     let _ = std::fs::remove_dir_all(&work);
-    ensure!(
-        cell.filter_violations == 0,
-        "{} hit(s) crossed the filter boundary",
-        cell.filter_violations
-    );
     Ok(())
 }

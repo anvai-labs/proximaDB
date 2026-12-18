@@ -46,7 +46,7 @@
 //! don't leak. `set_var` is `unsafe` (edition 2024).
 
 use proximadb::compute::distance_computation::DistanceMetric;
-use proximadb::core::search::{BlockPruneConfig, BlockPruneMode, SearchMode, SearchParams};
+use proximadb::core::search::{BlockPruneConfig, SearchMode};
 use proximadb::observability::io_trace::{
     VectorAccessPath, VectorCachePolicy, VectorSearchIntent, VectorStorageScope,
 };
@@ -61,10 +61,9 @@ use proximadb::storage::engines::sst::segment_format::{
 };
 use proximadb::storage::engines::sst::survivor_range_cache::SurvivorRangeCache;
 use proximadb::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
-use proximadb::storage::traits::{
-    FlushParameters, StorageQueryContext, StorageQueryMetadata, UnifiedStorageEngine,
-};
+use proximadb::storage::traits::{FlushParameters, StorageQueryContext, UnifiedStorageEngine};
 use proximadb_block_format::{RankMetric, VectorQuant};
+use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
 use proximadb_records::{EmbeddingCell, ProximaRecord};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -221,83 +220,67 @@ fn next_object_id() -> String {
 }
 
 fn collection(id: &str, base_location: String) -> Collection {
-    Collection {
-        // The collection NAME, not a decimal catalog object id — a known defect
-        // tracked by TD-SIFTCOMPACT-1 and deliberately not fixed here.
-        //
-        // The live reason, stated first because the history below explains a
-        // decision whose original justification has lapsed: the id is left as a
-        // name because changing it is not needed and is not free. With the tag,
-        // minting is behaviour-neutral for compaction -- but `get_data_dir` keys
-        // the on-disk layout off `Collection.id`, so minting would move every
-        // temp path for the three CI-carried ratchets that share this helper. No
-        // gain, a re-baseline to verify. If a future change needs the decimal id
-        // here, mint it and re-run those three.
-        //
-        // History, corrected: with the `compaction:off` tag added below, minting an
-        // id here is BEHAVIOUR-NEUTRAL. `should_trigger_compaction` returns
-        // Ok(None) on `!resolve_compaction_armed(tags)` before anything else, and
-        // `params.get_collection_object_id()` is only reached inside the
-        // compaction-due block -- so compaction does not run with or without a
-        // valid id, and the id is never parsed. An earlier revision of this
-        // comment said "these tests do not survive it", which was true BEFORE the
-        // tag and is the justification it used for leaving the name in place.
-        //
-        // What the tag does cost is the attribution experiment: it is what makes
-        // TD-SIFTCOMPACT-1's follow-up un-runnable without dropping the tag, and
-        // it means that TD's "mint an id" step is now safe but no longer
-        // sufficient. The history below is kept because it is why the name is
-        // still here.
-        //
-        // Historically: with a valid id compaction actually ran, and the sibling
-        // ratchet then died on
-        // the FIRST query at `assert_single_vector_access` with ZERO recorded
-        // accesses — no ANN proof is emitted. "No proof emitted" is the
-        // observation; "the cascade declined on the compacted segment" is one of
-        // four candidate explanations and is NOT established -- TD-SIFTCOMPACT-1
-        // lists them and rates the most likely as a harness artifact (that
-        // experiment had no compaction-quiescence barrier either, the same defect
-        // retracted in TD-IVF2ENGAGE-1). So the assertion stays strict because a
-        // zero-proof query is a real signal either way, not because a product
-        // defect has been demonstrated.
-        //
-        // What IS fixed here is the silence: `compaction:off` below states that
-        // these arms measure an uncompacted layout, instead of achieving it by a
-        // swallowed admission error. Behaviour-preserving — compaction does not
-        // run today either.
-        id: id.to_string(),
-        config: Some(CollectionConfig {
-            name: id.to_string(),
-            dimension: DIMENSION as u32,
-            distance_metric: Some(DistanceMetric::Euclidean as i32),
-            storage_engine: Some(StorageEngine::Sst as i32),
-            // States what these arms measure. Without it, compaction is ARMED by
-            // default (`AppendBulk`) and only fails to run because admission
-            // rejects the non-decimal id above — an accident, not a decision.
-            // The IVF2 ratchet builds its Collection inline and is unaffected:
-            // it wants compaction and asserts `compaction_ran`.
-            tags: vec!["compaction:off".to_string()],
-            ..Default::default()
-        }),
-        storage_assignment: Some(StorageAssignment {
-            base_location,
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
+    // The collection NAME, not a decimal catalog object id — a known defect
+    // tracked by TD-SIFTCOMPACT-1 and deliberately not fixed here.
+    //
+    // The live reason, stated first because the history below explains a
+    // decision whose original justification has lapsed: the id is left as a
+    // name because changing it is not needed and is not free. With the tag,
+    // minting is behaviour-neutral for compaction -- but `get_data_dir` keys
+    // the on-disk layout off `Collection.id`, so minting would move every
+    // temp path for the three CI-carried ratchets that share this helper. No
+    // gain, a re-baseline to verify. If a future change needs the decimal id
+    // here, mint it and re-run those three.
+    //
+    // History, corrected: with the `compaction:off` tag added below, minting an
+    // id here is BEHAVIOUR-NEUTRAL. `should_trigger_compaction` returns
+    // Ok(None) on `!resolve_compaction_armed(tags)` before anything else, and
+    // `params.get_collection_object_id()` is only reached inside the
+    // compaction-due block -- so compaction does not run with or without a
+    // valid id, and the id is never parsed. An earlier revision of this
+    // comment said "these tests do not survive it", which was true BEFORE the
+    // tag and is the justification it used for leaving the name in place.
+    //
+    // What the tag does cost is the attribution experiment: it is what makes
+    // TD-SIFTCOMPACT-1's follow-up un-runnable without dropping the tag, and
+    // it means that TD's "mint an id" step is now safe but no longer
+    // sufficient. The history below is kept because it is why the name is
+    // still here.
+    //
+    // Historically: with a valid id compaction actually ran, and the sibling
+    // ratchet then died on
+    // the FIRST query at `assert_single_vector_access` with ZERO recorded
+    // accesses — no ANN proof is emitted. "No proof emitted" is the
+    // observation; "the cascade declined on the compacted segment" is one of
+    // four candidate explanations and is NOT established -- TD-SIFTCOMPACT-1
+    // lists them and rates the most likely as a harness artifact (that
+    // experiment had no compaction-quiescence barrier either, the same defect
+    // retracted in TD-IVF2ENGAGE-1). So the assertion stays strict because a
+    // zero-proof query is a real signal either way, not because a product
+    // defect has been demonstrated.
+    //
+    // What IS fixed here is the silence: `compaction:off` below states that
+    // these arms measure an uncompacted layout, instead of achieving it by a
+    // swallowed admission error. Behaviour-preserving — compaction does not
+    // run today either.
+    // The shared harness builds the same collection the ratchets always built:
+    // the name as id, SIFT's dimension, Euclidean, SST, and the tag below.
+    proximadb::bench::io_cost::sst_collection(
+        id,
+        DIMENSION,
+        DistanceMetric::Euclidean,
+        // States what these arms measure. Without it, compaction is ARMED by
+        // default (`AppendBulk`) and only fails to run because admission
+        // rejects the non-decimal id above — an accident, not a decision.
+        // The IVF2 ratchet builds its Collection inline and is unaffected:
+        // it wants compaction and asserts `compaction_ran`.
+        vec!["compaction:off".to_string()],
+        base_location,
+    )
 }
 
 fn vector_record(i: u32, v: Vec<f32>) -> VectorRecord {
-    VectorRecord {
-        id: vid(i),
-        vector: v,
-        metadata: HashMap::new(),
-        version: Some(1),
-        timestamp: Some(i as i64),
-        updated_at: None,
-        expires_at: None,
-        source: None,
-    }
+    proximadb::bench::io_cost::vector_record(vid(i), v, i as i64)
 }
 
 /// One production flush. Thin wrapper over the shared harness, so the ratchet
@@ -2290,39 +2273,23 @@ async fn run_sift_filtered_cascade_ratchet() {
             .map(|(i, _)| vid(*i as u32))
             .collect();
 
-        // The REAL dispatch, with the filter the gate keys on.
-        let ctx = StorageQueryContext {
-            search_params: Arc::new(SearchParams {
-                query_vectors: Some(vec![query.clone()]),
-                top_k: Some(TOP_K as u16),
-                distance_metric: Some(DistanceMetric::Euclidean),
-                search_mode: SearchMode::Approximate { nprobe: None },
-                filter_expression: Some(
-                    proximadb_filter_expression::FilterExpression::Comparison {
-                        field: "partition".to_string(),
-                        operator: proximadb_filter_expression::ComparisonOperator::Equals,
-                        value: serde_json::json!(p),
-                    },
-                ),
-                block_prune: BlockPruneConfig {
-                    radius_k: 0.0,
-                    force_exact: false,
-                    mode: BlockPruneMode::Ratio,
-                    ratio: 1.0,
-                    min_keep: 1,
-                    max_keep: 0,
-                    min_blocks_override: Some(0),
-                },
-                ..Default::default()
-            }),
-            collection: Arc::new(collection.clone()),
-            metadata: StorageQueryMetadata {
-                collection_id: collection.id.clone(),
-                ..Default::default()
-            },
-            user_context: None,
-            tenant_context: None,
-        };
+        // The REAL dispatch, with the filter the gate keys on. The shared
+        // harness builds the context (pass-through block prune, as always here).
+        let ctx = proximadb::bench::io_cost::query_context(
+            &collection,
+            proximadb::bench::io_cost::QuerySpec::new(
+                query.clone(),
+                TOP_K,
+                DistanceMetric::Euclidean,
+                SearchMode::Approximate { nprobe: None },
+            )
+            .with_filter(Some(FilterExpression::Comparison {
+                field: "partition".to_string(),
+                operator: ComparisonOperator::Equals,
+                value: serde_json::json!(p),
+            })),
+        )
+        .expect("a valid query context");
         let results = engine
             .search_vectors_unified(&ctx)
             .await
@@ -2550,22 +2517,15 @@ fn get_counts_query_ctx(
     query: Vec<f32>,
     mode: SearchMode,
 ) -> StorageQueryContext {
-    StorageQueryContext {
-        search_params: Arc::new(SearchParams {
-            query_vectors: Some(vec![query]),
-            top_k: Some(TOP_K as u16),
-            distance_metric: Some(DistanceMetric::Euclidean),
-            search_mode: mode,
-            ..Default::default()
-        }),
-        collection: Arc::new(collection.clone()),
-        metadata: StorageQueryMetadata {
-            collection_id: collection.id.clone(),
-            ..Default::default()
-        },
-        user_context: None,
-        tenant_context: None,
-    }
+    // This arm sends the engine's DEFAULT block prune, not the pass-through
+    // one the ratchets above use; the spec names it so the two cannot be
+    // confused.
+    proximadb::bench::io_cost::query_context(
+        collection,
+        proximadb::bench::io_cost::QuerySpec::new(query, TOP_K, DistanceMetric::Euclidean, mode)
+            .with_block_prune(BlockPruneConfig::default()),
+    )
+    .expect("a valid query context")
 }
 
 async fn traced_query(
