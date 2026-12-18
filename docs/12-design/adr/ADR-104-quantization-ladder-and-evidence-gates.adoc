@@ -102,7 +102,7 @@ the old rotation is rejected instead of being mis-ranked. This is an accepted pr
 segments written before it must be re-ingested, and mixed-version deploys across it are
 unsupported. Track record: link:../../10-quality/td/TD-QTIER-2-structured-hadamard-rotation.adoc[TD-QTIER-2], under
 link:../../10-quality/td/TD-FLUSH-5-flush-encode-single-threaded.adoc[TD-FLUSH-5], which
-already names the O(D²) rotation as the flush hotspot. Shipped 2026-12-18: the review of
+already names the O(D²) rotation as the flush hotspot. Lands with this wave (2026-12-18, in the change stacked under this record): the review of
 that change also closed the record-rebuild path, where compaction takes the rows it
 writes, so a rejected stripe fails the rebuild instead of returning rows without
 embeddings.

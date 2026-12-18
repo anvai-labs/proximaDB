@@ -1281,8 +1281,15 @@ pub fn segment_batch_size(rows: usize, batch_size: usize) -> usize {
     batch_size.max(1).max(rows.div_ceil(MAX_L0_SEGMENTS))
 }
 
-/// The survivors the cascade keeps from one segment, as the engine computes it
-/// (`try_pax_cascade` in `src/storage/engines/sst/segment_format.rs`).
+/// The survivors the cascade keeps from one segment, as the engine computes it.
+///
+/// This mirrors two expressions in `try_pax_cascade`
+/// (`src/storage/engines/sst/segment_format.rs`, the `survivors` match at the head of the
+/// Region-B stage): the filtered arm is
+/// `pax_rabitq_pool_for_top_k(k, allow.len().max(1)).max(k).min(allow.len().max(1))` and the
+/// unfiltered arm `pax_rabitq_pool_for_top_k(k, region.n_rows()).max(k)`. Change one and this
+/// must change with it: the engine exposes no accessor for the number it used, so a cell's
+/// `pool_m` would drift silently and only its bytes would show it.
 ///
 /// Unfiltered, it is the engine's pool formula for a segment of `segment_rows`
 /// rows, at least `top_k`. Filtered, the engine sizes the pool from the rows
@@ -1308,6 +1315,11 @@ pub fn survivors_per_segment(
 /// a top-`top_k` query with no filter: the per-segment pool times the number of
 /// segments a harness flush creates. The in-memory probes take this as their
 /// largest shortlist, so their "default" is the engine's default.
+///
+/// The segment count comes from [`segment_batch_size`] at the harness's own batch size
+/// (20,000, what [`Corpus::flush`] is called with in this repository's evals). A caller
+/// that flushes in different batches gets a different default, which is the point: the
+/// engine sizes the pool per segment.
 pub fn engine_default_shortlist(rows: usize, top_k: usize) -> usize {
     let batch = segment_batch_size(rows, 20_000);
     survivors_per_segment(top_k, batch, None) * rows.div_ceil(batch.max(1))
@@ -1695,6 +1707,10 @@ mod tests {
 
     #[test]
     fn survivors_per_segment_follows_the_engine() {
+        // The engine's pool function reads its override gates, so these literals assume
+        // they are unset (they are, in CI's unit lane). Exporting
+        // PROXIMADB_PAX_RABITQ_POOL into the test environment is meant to break this
+        // test, not to be silently ignored.
         // Unfiltered: the formula for the segment's rows, at least top_k.
         assert_eq!(survivors_per_segment(10, 20_000, None), 1000);
         assert_eq!(survivors_per_segment(10, 111_112, None), 1112);
@@ -1710,6 +1726,7 @@ mod tests {
 
     #[test]
     fn probe_shortlist_sizes_end_at_the_engine_default() {
+        // Same precondition as the test above: the pool gates are unset.
         // 100k rows land in five segments of 1,000 survivors: 5,000 in all.
         assert_eq!(
             probe_shortlist_sizes(10, 100_000),

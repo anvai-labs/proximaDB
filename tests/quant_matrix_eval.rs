@@ -57,9 +57,11 @@
 //!   PROXIMADB_QUANT_MATRIX_PARQUET_ROWS   rows of it to insert (default 300,000)
 //!
 //! The arms change existing engine gates between flushes or between query loops,
-//! when no search is in flight. Every engine leg takes the harness's process-wide
-//! leg lock first (`serial_leg`), so the file is safe under `cargo test` as well
-//! as under nextest, which isolates each test in its own process. The checks that
+//! when no search is in flight, and the in-memory probes read the pool gate through the
+//! engine's own pool function. Every engine leg takes the harness's process-wide
+//! leg lock first (`serial_leg`), the probes included (they read the pool gate through
+//! the engine's pool function), so the file is safe under `cargo test` as well as under
+//! nextest, which isolates each test in its own process. The checks that
 //! need no dataset are unit tests of the harness library, where CI runs them.
 
 use anyhow::{Context, Result, ensure};
@@ -717,6 +719,7 @@ fn emit_probe_rows(
 #[test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 fn quant_probe_prefix_recall() -> Result<()> {
+    let _serial = harness::serial_leg();
     let top_k = top_k();
     let Some(corpus) = load_sift(None)? else {
         return Ok(());
@@ -748,6 +751,7 @@ fn quant_probe_prefix_recall() -> Result<()> {
 #[test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 fn quant_probe_two_plane() -> Result<()> {
+    let _serial = harness::serial_leg();
     let top_k = top_k();
     let Some(corpus) = load_sift(None)? else {
         return Ok(());
@@ -871,6 +875,7 @@ fn truncated_rerank_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()>
 #[test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 fn quant_probe_truncated_rerank() -> Result<()> {
+    let _serial = harness::serial_leg();
     let Some(corpus) = load_sift(None)? else {
         return Ok(());
     };
@@ -883,6 +888,7 @@ fn quant_probe_truncated_rerank() -> Result<()> {
 #[test]
 #[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
 fn quant_probe_truncated_rerank_parquet() -> Result<()> {
+    let _serial = harness::serial_leg();
     let Some(corpus) = load_parquet_corpus()? else {
         return Ok(());
     };
