@@ -522,7 +522,7 @@ pub fn query_context(collection: &Collection, spec: QuerySpec) -> Result<Storage
 
 /// One returned row: its id and its rehydrated metadata.
 #[derive(Debug, Clone)]
-pub struct SearchHit {
+pub struct MeasuredHit {
     pub id: String,
     pub metadata: HashMap<String, ProximaValue>,
 }
@@ -530,7 +530,7 @@ pub struct SearchHit {
 /// One unified search through the real dispatch, with its I/O trace snapshot.
 #[derive(Debug)]
 pub struct MeasuredSearch {
-    pub hits: Vec<SearchHit>,
+    pub hits: Vec<MeasuredHit>,
     pub elapsed_us: u64,
     pub snapshot: IoTraceSnapshot,
 }
@@ -553,13 +553,13 @@ pub async fn search(
     engine: &SstEngine,
     collection: &Collection,
     spec: QuerySpec,
-) -> Result<Vec<SearchHit>> {
+) -> Result<Vec<MeasuredHit>> {
     let ctx = query_context(collection, spec)?;
     let results = engine
         .search_vectors_unified(&ctx)
         .await
         .with_context(|| format!("search on {}", collection.id))?;
-    Ok(results.into_iter().map(SearchHit::from).collect())
+    Ok(results.into_iter().map(MeasuredHit::from).collect())
 }
 
 /// Run `search_vectors_unified` inside an `io_trace` scope and return its hits
@@ -582,13 +582,13 @@ pub async fn measured_search(
     })
     .await?;
     Ok(MeasuredSearch {
-        hits: scoped.0.into_iter().map(SearchHit::from).collect(),
+        hits: scoped.0.into_iter().map(MeasuredHit::from).collect(),
         elapsed_us: started.elapsed().as_micros() as u64,
         snapshot: scoped.1,
     })
 }
 
-impl From<OptimizedSearchRecord> for SearchHit {
+impl From<OptimizedSearchRecord> for MeasuredHit {
     fn from(record: OptimizedSearchRecord) -> Self {
         Self {
             id: record.id,
@@ -642,6 +642,45 @@ pub struct IoCostCell {
     /// How many uncompacted L0 segments the corpus was flushed into. GETs per
     /// query depend on it, so cells are compared only at equal counts.
     pub l0_segments: Option<usize>,
+    /// Whether the engine's survivor range cache was armed. See
+    /// [`survivor_cache_armed`].
+    pub survivor_cache: Option<bool>,
+    /// Wall microseconds per query, by stage: `search` is the whole query as
+    /// the harness timed it; the others are the engine's own stage timers
+    /// (TD-RDSTRAT-13): `cascade` is the whole cascade, and `probe_rank` (the
+    /// coarse-probe rank), `rerank` (the SQ8 rerank of the survivors),
+    /// `fetch_decode` (the top-k row fetch and decode) and `rehydrate` are its
+    /// attributed parts. A stage that took no time is omitted. They show which
+    /// stage a change moves; they are not a service-level figure.
+    pub stage_us_per_query: BTreeMap<String, f64>,
+}
+
+/// The engine's cascade stage timers, in the order they are accumulated.
+const STAGE_LABELS: [&str; 5] = [
+    "cascade",
+    "probe_rank",
+    "rerank",
+    "fetch_decode",
+    "rehydrate",
+];
+
+/// Whether the engine's survivor range cache is armed in this process, as the
+/// engine decides it: from `PROXIMADB_SURVIVOR_CACHE_BUDGET_MB`, armed when unset
+/// or positive.
+///
+/// The cache is created once per process and serves a survivor range only to a
+/// query that repeats it exactly. A harness that measures the same queries twice
+/// therefore reads fewer survivor bytes the second time whenever the distinct
+/// ranges of its query set fit the budget, and none fewer when they do not. That
+/// is a property of the query set, not of the engine's read plan, so arms whose
+/// survivor ranges differ (a shortlist sweep, the filter region off and on, the
+/// rerank tiers) are compared only with the cache disarmed. [`cell_header`]
+/// records the state in every cell.
+pub fn survivor_cache_armed() -> bool {
+    std::env::var("PROXIMADB_SURVIVOR_CACHE_BUDGET_MB")
+        .ok()
+        .and_then(|mb| mb.parse::<u64>().ok())
+        .is_none_or(|mb| mb > 0)
 }
 
 /// The engine's cascade cache tiers in trace-index order, so a cell can name
@@ -688,6 +727,7 @@ pub struct CellAccumulator {
     filter_violations: u64,
     routes: HashMap<String, usize>,
     tier_bytes: [u64; PAX_TIER_COUNT],
+    stage_us: [u64; STAGE_LABELS.len()],
 }
 
 impl CellAccumulator {
@@ -711,7 +751,7 @@ impl CellAccumulator {
         measured: &MeasuredSearch,
         ground_truth: &HashSet<String>,
         k: usize,
-        passes_filter: Option<&dyn Fn(&SearchHit) -> bool>,
+        passes_filter: Option<&dyn Fn(&MeasuredHit) -> bool>,
     ) {
         self.elapsed_us.push(measured.elapsed_us);
         self.gets = self.gets.saturating_add(measured.snapshot.get_ops);
@@ -727,6 +767,15 @@ impl CellAccumulator {
         self.compute_ms = self
             .compute_ms
             .saturating_add(measured.snapshot.total_compute_ms());
+        for (slot, us) in self.stage_us.iter_mut().zip([
+            measured.snapshot.cascade_total_us,
+            measured.snapshot.ivf_probe_rank_us,
+            measured.snapshot.region_b_rerank_us,
+            measured.snapshot.region_d_fetch_decode_us,
+            measured.snapshot.rehydrate_us,
+        ]) {
+            *slot = slot.saturating_add(us);
+        }
         for hit in measured.hits.iter().take(k) {
             if ground_truth.contains(&hit.id) {
                 self.hits += 1;
@@ -792,6 +841,18 @@ impl CellAccumulator {
         sorted.sort_unstable();
         let gets_per_query = self.per_query(self.gets);
         let bytes_per_query = self.per_query(self.bytes);
+        let search_us = self.elapsed_us.iter().sum();
+        let stage_us_per_query: BTreeMap<String, f64> =
+            std::iter::once(("search", self.per_query(search_us)))
+                .chain(
+                    STAGE_LABELS
+                        .iter()
+                        .zip(self.stage_us)
+                        .filter(|(_, us)| *us > 0)
+                        .map(|(label, us)| (*label, self.per_query(us))),
+                )
+                .map(|(label, us)| (label.to_string(), us))
+                .collect();
         IoCostCell {
             corpus: header.corpus,
             corpus_n: header.corpus_n,
@@ -826,6 +887,8 @@ impl CellAccumulator {
             cache: header.cache,
             filter_region: header.filter_region,
             l0_segments: header.l0_segments,
+            survivor_cache: header.survivor_cache,
+            stage_us_per_query,
             tier_bytes_per_query: PAX_TIER_LABELS
                 .iter()
                 .enumerate()
@@ -866,6 +929,9 @@ pub struct CellHeader {
     pub filter_region: Option<bool>,
     /// How many uncompacted L0 segments the corpus was flushed into.
     pub l0_segments: Option<usize>,
+    /// Whether the engine's survivor range cache is armed. See
+    /// [`survivor_cache_armed`].
+    pub survivor_cache: Option<bool>,
 }
 
 /// The query the harness sends for row `query_index` of `corpus`: approximate
@@ -1272,14 +1338,14 @@ async fn measure_queries(
         let measured = measured_search(&flushed.engine, &flushed.collection, spec).await?;
         let row_of = Arc::clone(&row_of);
         let passes = wanted.map(|tag| {
-            move |hit: &SearchHit| {
+            move |hit: &MeasuredHit| {
                 row_of
                     .get(hit.id.as_str())
                     .and_then(|index| corpus.partition_of(*index))
                     .is_some_and(|partition| partition == tag)
             }
         });
-        let check = passes.as_ref().map(|f| f as &dyn Fn(&SearchHit) -> bool);
+        let check = passes.as_ref().map(|f| f as &dyn Fn(&MeasuredHit) -> bool);
         accumulator.record(&measured, &ground_truth[query_index], top_k, check);
     }
     Ok(accumulator)
@@ -1339,6 +1405,7 @@ pub fn cell_header(
         flush_s: Some(flushed.flush_s),
         cache: Some(cache.into()),
         l0_segments: Some(flushed.l0_segments),
+        survivor_cache: Some(survivor_cache_armed()),
         ..Default::default()
     }
 }
@@ -1396,7 +1463,7 @@ mod tests {
 
     #[test]
     fn accumulator_recall_counts_hits_in_the_top_k() -> Result<()> {
-        let hit = |id: &str| SearchHit {
+        let hit = |id: &str| MeasuredHit {
             id: id.to_string(),
             metadata: HashMap::new(),
         };
@@ -1413,7 +1480,7 @@ mod tests {
         assert_eq!(accumulator.queries(), 1);
         assert_eq!(accumulator.filter_violations(), 0);
         // A hit outside the filter is a violation even when it is a true neighbour.
-        let only_v9 = |hit: &SearchHit| hit.id != "v1";
+        let only_v9 = |hit: &MeasuredHit| hit.id != "v1";
         accumulator.record(&measured, &truth, 2, Some(&only_v9));
         assert_eq!(accumulator.filter_violations(), 1);
         // A snapshot with no vector access reports the route `none`.
