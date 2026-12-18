@@ -10,7 +10,19 @@ use std::process;
 use anyhow::Result;
 use proximadb::bench::{ANNBenchConfig, ANNBenchmarksRunner, BuildParams, SearchParams};
 
+mod io_cost_cmd;
+
 fn main() -> Result<()> {
+    // `io-cost` is the recall-and-I/O-cost subcommand (TD-VECEVAL-1, TD-QTIER-1);
+    // everything else is the ANN-benchmarks runner.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("io-cost") {
+        let args = io_cost_cmd::IoCostArgs::parse_from(&argv[2..])?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        return runtime.block_on(io_cost_cmd::run(args));
+    }
     let args = parse_args();
 
     println!("ProximaDB ANN-Benchmarks Runner");
@@ -209,6 +221,13 @@ fn print_help() {
     println!("  --nprobe <N>             IVF number of centroids to probe");
     println!();
     println!("  --help                   Print this help message");
+    println!();
+    println!("IO-COST SUBCOMMAND (recall and I/O cost on a corpus you choose):");
+    println!(
+        "  proximadb-ann-bench io-cost --sift-dir <DIR> [--rows N] [--pool M] [--rerank sq8|fp16|f32]"
+    );
+    println!("  proximadb-ann-bench io-cost --parquet <FILE> [--top-k K]");
+    println!("  (proximadb-ann-bench io-cost --help lists every option)");
     println!();
     println!("EXAMPLES:");
     println!("  ann-benchmarks --dataset sift --algorithm hnsw");

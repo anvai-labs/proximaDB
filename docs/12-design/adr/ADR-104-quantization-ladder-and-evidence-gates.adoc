@@ -152,6 +152,11 @@ from the exact tier in the same wave as rehydration. Mode 3 reads the tier hot, 
 collection's exact tier cannot sit in a cold access tier (ADR-036). The default does not
 change until gate G1 shows a recall gain from a finer rerank tier.
 
+None of the modes is selectable through `PROXIMADB_PAX_RERANK_QUANT` on today's default
+layout. That gate selects an in-block stripe; Region B, which the cascade reranks from, is
+always SQ8. A finer rerank tier on the default path is therefore new writer and reader work
+in the rerank-precision track, measured first by the in-memory truncated-rerank probe.
+
 === D8. Product quantization completes; INT8 is fixed
 
 Product quantization becomes a real trained codec: nearest-centroid encoding against the
@@ -186,16 +191,20 @@ correctness records on this surface are fixed first. No new DSL.
 
 Every kernel, rotation, trainer, decoder and harness step this program needs is met by
 promoting something already in the tree, and review does not accept a second implementation
-beside an existing one. The ones identified at decision time: the NEON and AVX2 affine-u8
-rerank kernels (`crates/foundation/proximadb-distance-kernel/src/affine_u8.rs`, no callers
-today); the fused INT8, INT4 and binary decoders
-(`crates/storage/proximadb-storage-common/src/fused_quantization.rs`, test-only consumers);
-the Walsh–Hadamard private to the AXIS binary tier
+beside an existing one. The ones identified at decision time: the fused SIMD SQ8
+rerank kernel the cascade already uses (`sq8::l2_squared` in
+`crates/horizontal/proximadb-codec/src/baseline/functions/sq8.rs`; the dot and norm
+kernels for cosine and inner product go beside it); the fused INT8, INT4 and binary
+decoders (`crates/storage/proximadb-storage-common/src/fused_quantization.rs`, test-only
+consumers); the Walsh–Hadamard private to the AXIS binary tier
 (`src/index/axis/indexes/dual_store_ivf.rs`); the SIMD k-means
 (`crates/foundation/proximadb-clustering-kernel`); the pooled SIMD batch distance
 (`UnifiedDistanceCompute`); the per-byte query lookup table; and the existing per-collection
 override, region-presence, ratchet-test and ledger patterns. Kernel selection goes through
-the hardware crates, never a new ad-hoc feature check.
+the hardware crates, never a new ad-hoc feature check. Where two copies of one kernel
+exist, the live one is extended and the duplicate is a consolidation candidate, not a
+wiring target: `affine_u8.rs` in the distance kernel repeats `sq8::l2_squared` and has no
+caller.
 
 == Consequences
 

@@ -285,6 +285,47 @@ fn read_parquet_batches(
     path: &std::path::Path,
     columns: Option<&[String]>,
 ) -> Result<Vec<RecordBatch>> {
+    Ok(read_parquet_batches_inner(path, columns, None)?
+        .filter_map(|r| r.ok())
+        .collect())
+}
+
+/// The same read, surfacing every decode error and optionally limited to the
+/// first `max_row_groups` row groups. Used by the I/O-cost benchmark harness
+/// (`crate::bench::io_cost`), which reads a prefix of a large Parquet corpus
+/// and must not silently lose batches.
+pub(crate) fn read_parquet_batches_strict(
+    path: &std::path::Path,
+    columns: Option<&[String]>,
+    max_row_groups: Option<usize>,
+) -> Result<Vec<RecordBatch>> {
+    read_parquet_batches_inner(path, columns, max_row_groups)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+/// Rows in each row group of a Parquet file, in file order. Used by the
+/// I/O-cost harness to read only the row groups a row limit needs.
+pub(crate) fn parquet_row_group_row_counts(path: &std::path::Path) -> Result<Vec<i64>> {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use std::fs::File;
+
+    let file = File::open(path)
+        .with_context(|| format!("open external Parquet file '{}'", path.display()))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    Ok(builder
+        .metadata()
+        .row_groups()
+        .iter()
+        .map(|group| group.num_rows())
+        .collect())
+}
+
+fn read_parquet_batches_inner(
+    path: &std::path::Path,
+    columns: Option<&[String]>,
+    max_row_groups: Option<usize>,
+) -> Result<parquet::arrow::arrow_reader::ParquetRecordBatchReader> {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use std::fs::File;
 
@@ -292,7 +333,7 @@ fn read_parquet_batches(
         .with_context(|| format!("open external Parquet file '{}'", path.display()))?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?.with_batch_size(READ_BATCH_SIZE);
 
-    let reader = match columns {
+    let projected = match columns {
         Some(names) => {
             let schema = builder.schema();
             let indices: Vec<usize> = names
@@ -300,11 +341,15 @@ fn read_parquet_batches(
                 .filter_map(|name| schema.index_of(name).ok())
                 .collect();
             let mask = parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), indices);
-            builder.with_projection(mask).build()?
+            builder.with_projection(mask)
         }
-        None => builder.build()?,
+        None => builder,
     };
-    Ok(reader.filter_map(|r| r.ok()).collect())
+    let reader = match max_row_groups {
+        Some(count) => projected.with_row_groups((0..count).collect()).build()?,
+        None => projected.build()?,
+    };
+    Ok(reader)
 }
 
 /// Extract full records for the wanted ids from one batch: `oid` from the id
@@ -366,7 +411,7 @@ fn extract_full_records(
 /// table's metadata columns commonly use; nulls and unsupported types (lists,
 /// structs, the vector column) yield `None` so they are simply omitted from
 /// `props`. Nested/struct decoding is a later slice.
-fn arrow_cell_to_proxima_value(array: &ArrayRef, row: usize) -> Option<ProximaValue> {
+pub(crate) fn arrow_cell_to_proxima_value(array: &ArrayRef, row: usize) -> Option<ProximaValue> {
     if array.is_null(row) {
         return None;
     }
@@ -446,7 +491,7 @@ fn extract_records(
 /// Decode the vector column (FixedSizeList preferred, List fallback) to
 /// `Vec<Vec<f32>>`. Mirrors `columnar_query_reader.rs`.
 #[cfg_attr(not(feature = "axis"), allow(dead_code))]
-fn extract_vectors(
+pub(crate) fn extract_vectors(
     col: &arrow_array::ArrayRef,
     num_rows: usize,
     column_name: &str,
