@@ -166,7 +166,9 @@ the "prod"-labeled volume in this census was inline test scaffolding).
 - 2026-12-18 (dedup round 5) — the rest of the progressive-stages chain that #11 + #28 classed
   "prod-dead" is retired: the `storage::engines::universal` module (9 files), `core::search::`
   `engine_benchmarks`, `integrated_search_optimization` and `progressive_search_pipeline` with
-  their test module, and `examples/universal_adapter_demo.rs` — 14 files, 7,491 lines. By path,
+  `optimization_tests.rs` (which also tested three surviving modules — each retains equivalent
+  inline tests, so nothing lost its only coverage) and `examples/universal_adapter_demo.rs`
+  — 14 files, 7,491 lines. By path,
   the only importers anywhere (benches and examples included) were the example and the test
   module; `UnifiedProgressiveSearchPipeline` was constructed only by an optimizer that nothing
   constructs, `StorageEngineBenchmark` by nothing. Rule applied: a file was deleted whole only

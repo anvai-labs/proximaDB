@@ -160,13 +160,7 @@
 //! - **Compaction Logic**: Shares compaction strategies with SST
 //! - **Reader Patterns**: Borrows efficient reading patterns from SST
 //!
-//! ### 3. Universal Adapter Integration (`universal::`)
-//! - **Progressive Search**: Uses universal's Binary → INT8 → PQ → FP32 pipeline
-//! - **Distance Computation**: All searches go through UniversalDistanceAdapter
-//! - **Format Conversion**: Automatic conversion between hierarchical and flat formats
-//! - **Hardware Optimization**: SIMD acceleration via universal adapter
-//!
-//! ### 4. Compute Module Integration (`compute::`)
+//! ### 3. Compute Module Integration (`compute::`)
 //! - **Quantization**: Replaced local quantization_blocks with unified `StorageQuantizationEngine`
 //! - **Distance Metrics**: Full suite of 13 metrics from `UnifiedDistanceCompute`
 //! - **Memory Management**: Shared `VectorMemoryPool` for buffer reuse
