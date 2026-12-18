@@ -9507,6 +9507,29 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
 async fn dml3_counter_fixture(
     temp_dir: &tempfile::TempDir,
 ) -> (DmlService, crate::query::sql_frontend::SqlFrontendParser) {
+    let (dml, parser) = native_table_fixture(
+        temp_dir,
+        "CREATE TABLE ctr (id BIGINT NOT NULL, email TEXT, counter BIGINT, note TEXT, \
+         PRIMARY KEY (id), UNIQUE (email), CHECK (counter >= 0));",
+    )
+    .await;
+    let seed = parser
+        .parse_dml(
+            "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'a', 10, 'n1'), (2, 'b', 20, 'n2');",
+        )
+        .expect("parse seed")
+        .expect("dml");
+    dml.execute(seed).await.expect("seed");
+    (dml, parser)
+}
+
+/// A DML service over a native catalog in `temp_dir`, a WAL-backed record
+/// store, and the one table `create_table` declares.
+#[cfg(test)]
+async fn native_table_fixture(
+    temp_dir: &tempfile::TempDir,
+    create_table: &str,
+) -> (DmlService, crate::query::sql_frontend::SqlFrontendParser) {
     use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
@@ -9525,10 +9548,7 @@ async fn dml3_counter_fixture(
     .expect("create namespace");
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
-        .parse_ddl(
-            "CREATE TABLE ctr (id BIGINT NOT NULL, email TEXT, counter BIGINT, note TEXT, \
-             PRIMARY KEY (id), UNIQUE (email), CHECK (counter >= 0));",
-        )
+        .parse_ddl(create_table)
         .expect("parse create")
         .expect("ddl");
     ddl.execute(ddl_stmt).await.expect("create table");
@@ -9546,13 +9566,6 @@ async fn dml3_counter_fixture(
         record_store,
         Arc::new(PlannedOnlyTableWriteExecutor::new()),
     );
-    let seed = parser
-        .parse_dml(
-            "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'a', 10, 'n1'), (2, 'b', 20, 'n2');",
-        )
-        .expect("parse seed")
-        .expect("dml");
-    dml.execute(seed).await.expect("seed");
     (dml, parser)
 }
 
@@ -11424,44 +11437,12 @@ fn column_literals_are_range_checked_and_read_as_postgresql_reads_them() {
 /// WHERE is evaluated.
 #[tokio::test]
 async fn writes_refuse_out_of_range_values_and_where_handles_null_and_arithmetic() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl(
-            "CREATE TABLE bt (id INT NOT NULL, s SMALLINT, r REAL, fl INT, PRIMARY KEY (id));",
-        )
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(temp_dir.path().join("bt.wal"))
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager,
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let (dml, parser) = native_table_fixture(
+        &temp_dir,
+        "CREATE TABLE bt (id INT NOT NULL, s SMALLINT, r REAL, fl INT, PRIMARY KEY (id));",
+    )
+    .await;
     let run = |sql: &str| {
         let statement = parser
             .parse_dml(sql)
