@@ -178,7 +178,7 @@ declared as ratchet constants that are raised and never lowered.
 == Results of the first run (2026-12-18)
 
 One release build with `--features io-trace` on a local development machine (Apple M1 Max, 64 GB, macOS 26.2),
-tree `97fda4e27`. Every table of the run is in
+tree `e4412c55d`. Every table of the run is in
 link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence record], and the
 ledger rows are `quant_matrix_*`, `quant_probe_*` and `ann_quality_eval_ci_scale` in
 `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`. This section records the three probes and what
@@ -194,11 +194,11 @@ and on at three selectivities, and the rerank-tier gate as a negative control.
 |===
 | Probe | Question | What it read (recall@10 of the true neighbours, 100 queries)
 
-| Rerank precision (gate G1) | How much recall does a finer rerank tier buy over SQ8? | SIFT, at the default shortlist (1,000 at 10k, 1,000 at 100k, 10,000 at 1M): the one-plane code holds 1.0000 / 0.9970 / 1.0000; re-ranked from SQ8 0.9890 / 0.9880 / 0.9880; from FP16 1.0000 / 0.9970 / 0.9990; from the top two bytes of f32 1.0000 / 0.9970 / 0.9990; from exact f32 1.0000 / 0.9970 / 0.9990; from the most significant byte alone 0.3150 / 0.2240 / 0.1340 (10k / 100k / 1M). On the 384-d cosine corpus: code 0.9980, SQ8 0.9830, FP16 0.9930, top two bytes 0.9910, exact 0.9980, one byte 0.7750.
+| Rerank precision (gate G1) | How much recall does a finer rerank tier buy over SQ8? | SIFT, at the default shortlist (1,000 at 10k, 5,000 at 100k, 10,008 at 1M): the one-plane code holds 1.0000 / 1.0000 / 1.0000; re-ranked from SQ8 0.9890 / 0.9890 / 0.9880; from FP16 1.0000 / 1.0000 / 0.9990; from the top two bytes of f32 1.0000 / 1.0000 / 0.9990; from exact f32 1.0000 / 1.0000 / 0.9990; from the most significant byte alone 0.3160 / 0.2160 / 0.1320 (10k / 100k / 1M). On the 384-d cosine corpus: code 1.0000, SQ8 0.9810, FP16 0.9900, top two bytes 0.9890, exact 0.9980, one byte 0.7730.
 
-| A second bit plane | Does a sign plane plus a magnitude-class plane rank better than the sign plane alone at the same shortlist? | SIFT, shortlist of 100 rows: 0.9720 with the sign plane, 1.0000 with both planes, at 10k; 0.8690 with the sign plane, 0.9910 with both planes, at 100k; 0.7150 with the sign plane, 0.9770 with both planes, at 1M.
+| A second bit plane | Does a sign plane plus a magnitude-class plane rank better than the sign plane alone at the same shortlist? | SIFT, shortlist of 100 rows: 0.9770 with the sign plane, 0.9990 with both planes, at 10k; 0.8720 with the sign plane, 0.9960 with both planes, at 100k; 0.7400 with the sign plane, 0.9730 with both planes, at 1M.
 
-| A prefix of the code (gate G3) | How well does a prefix of the rotated code rank? | SIFT, shortlist of 10,000 rows at 1M: whole code 1.0000, first half 0.9390, first quarter 0.2940, first eighth 0.0640. Shortlist of 1,000 at 100k: 0.9970, 0.8330, 0.2430, 0.0690. Shortlist of 1,000 at 10k: 1.0000, 0.9950, 0.7900, 0.4260.
+| A prefix of the code (gate G3) | How well does a prefix of the rotated code rank? | SIFT, shortlist of 10,008 rows at 1M: whole code 1.0000, first half 0.9630, first quarter 0.3330, first eighth 0.0610. Shortlist of 5,000 at 100k: 1.0000, 0.9950, 0.7000, 0.2250. Shortlist of 1,000 at 10k: 1.0000, 0.9950, 0.8440, 0.3900.
 |===
 
 === What the readings decide
