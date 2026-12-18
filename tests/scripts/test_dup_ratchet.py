@@ -3,7 +3,8 @@
 The aggregate ratchet must fail when duplication exceeds baseline + tolerance,
 pass when comfortably under, and never silently pass on a missing baseline.
 The per-clone gate must pass on the committed fingerprint baseline and fail as
-soon as clones are absent from it (or the baseline is missing).
+soon as clones are absent from it (or the baseline is missing), and a refresh of
+that baseline must be additive unless pruning is asked for.
 These run the real census (a few seconds each) — keep the count small.
 """
 
@@ -19,9 +20,9 @@ BASELINE = REPO / "docs" / "10-quality" / "DUP_RATCHET_BASELINE.json"
 CLONE_BASELINE = REPO / "docs" / "10-quality" / "DUP_CLONE_BASELINE.json"
 
 
-def run_mode(mode):
+def run_mode(mode, *extra):
     return subprocess.run(
-        [sys.executable, str(SCRIPT), "--mode", mode],
+        [sys.executable, str(SCRIPT), "--mode", mode, *extra],
         capture_output=True,
         text=True,
         cwd=REPO,
@@ -142,6 +143,32 @@ class CloneGateContract(unittest.TestCase):
         result = run_mode("new-clones")
         self.assertNotEqual(result.returncode, 0, "missing baseline must fail, not pass")
         self.assertIn("dup-clone-baseline", result.stderr)
+
+    def _plant_unrelated_fingerprint(self):
+        # Stands for a clone that lives on another open branch: the baseline is
+        # seeded with the PRs that were open when the gate was introduced.
+        document = json.loads(CLONE_BASELINE.read_text())
+        document["fingerprints"]["f" * 16] = 1
+        CLONE_BASELINE.write_text(json.dumps(document, indent=2) + "\n")
+
+    def test_refresh_keeps_fingerprints_that_are_not_in_this_tree(self):
+        # A refresh on one branch must not un-seed another. Control for this
+        # test: the prune variant below drops the same fingerprint.
+        self._plant_unrelated_fingerprint()
+        result = run_mode("update-clone-baseline")
+        self.assertEqual(result.returncode, 0, f"refresh must succeed: {result.stderr}")
+        kept = json.loads(CLONE_BASELINE.read_text())["fingerprints"]
+        self.assertIn("f" * 16, kept, "a refresh dropped a fingerprint that is not in this tree")
+        self.assertIn("kept", result.stdout)
+
+    def test_refresh_with_prune_drops_fingerprints_that_left_the_tree(self):
+        self._plant_unrelated_fingerprint()
+        result = run_mode("update-clone-baseline", "--prune")
+        self.assertEqual(result.returncode, 0, f"pruning refresh must succeed: {result.stderr}")
+        kept = json.loads(CLONE_BASELINE.read_text())["fingerprints"]
+        self.assertNotIn("f" * 16, kept, "--prune must drop fingerprints that are not in this tree")
+        self.assertGreater(len(kept), 8000, "pruning must keep this tree's own fingerprints")
+        self.assertIn("dropped", result.stdout)
 
 
 if __name__ == "__main__":

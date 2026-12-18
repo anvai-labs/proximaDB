@@ -206,7 +206,7 @@ proto-check:
 # memory and fails if it drifts from the committed docs/openapi/proximadb-openapi.yaml.
 # Mirrors the proto-sync generated-artifact gate. Regenerate with:
 #   UPDATE_OPENAPI_SPEC=1 cargo test -p proximadb --test openapi_spec_gen
-.PHONY: dup-report dup-exact-scan dup-exact-baseline dup-report-renamed dup-ratchet-report dup-ratchet-check dup-ratchet-baseline dup-new-clones-check dup-clone-baseline
+.PHONY: dup-report dup-exact-scan dup-exact-baseline dup-report-renamed dup-ratchet-report dup-ratchet-check dup-ratchet-baseline dup-new-clones-check dup-clone-baseline dup-clone-baseline-prune
 # One definition of the census configuration: every dup-* target below scans the same
 # tree the same way and differs only in the clone KIND it reports and what it is compared
 # against. Methodology: docs/10-quality/DUPLICATION_CENSUS_2026_10_20.md.
@@ -265,9 +265,16 @@ dup-new-clones-check: ## Fail if any exact clone is absent from the per-clone fi
 	@echo "🧹 duplication new-clone check..."
 	python3 scripts/dup_ratchet.py --mode new-clones
 
-dup-clone-baseline: ## Refresh the per-clone fingerprint baseline (with justification, same PR)
-	@echo "🧹 refreshing the per-clone fingerprint baseline..."
+# Additive on purpose: a refresh on one branch must not drop the fingerprints of clones
+# that live on another open branch (the baseline was seeded with the PRs open when the
+# gate was introduced). Pruning is the deliberate, separate action.
+dup-clone-baseline: ## Add this tree's exact-clone fingerprints to the baseline (with justification, same PR)
+	@echo "🧹 adding this tree's fingerprints to the per-clone baseline..."
 	python3 scripts/dup_ratchet.py --mode update-clone-baseline
+
+dup-clone-baseline-prune: ## Rewrite the per-clone baseline to exactly this tree's fingerprints
+	@echo "🧹 rewriting the per-clone fingerprint baseline from this tree alone..."
+	python3 scripts/dup_ratchet.py --mode update-clone-baseline --prune
 
 verify-openapi-spec:
 	@echo "🧬 Validating OpenAPI spec ↔ handler drift (spec-from-code)..."

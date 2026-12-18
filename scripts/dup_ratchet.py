@@ -23,13 +23,22 @@ span or by deleting one of its copies. Only the first is a problem to fix; the
 other two, and a justified first, are settled by refreshing the baseline in the
 same PR. A failing run prints the offending clones.
 
+A refresh is ADDITIVE: it adds the fingerprints of this tree and keeps every
+fingerprint already committed, including ones whose clones are not in this
+tree (work that lives on another branch, or clones this branch removed).
+Several branches refresh in parallel here, and a wholesale rewrite on one of
+them would un-seed the others. `--prune` is the deliberate way to drop
+fingerprints whose clones are gone.
+
 Modes:
     --mode check                  aggregate gate: compare against the baseline (CI gate)
     --mode report                 print the current aggregate numbers
     --mode update-baseline        rewrite the aggregate baseline with current numbers
     --mode new-clones             per-clone gate: fail on any exact clone that is absent
                                   from the fingerprint baseline (CI gate)
-    --mode update-clone-baseline  rewrite the fingerprint baseline, then re-run the gate
+    --mode update-clone-baseline  add this tree's fingerprints to the baseline, then re-run
+                                  the gate (--prune also drops fingerprints whose clones are
+                                  no longer in this tree)
 """
 
 import argparse
@@ -58,8 +67,7 @@ NEW_CLONE_REMEDY = (
     "clone was edited in lock-step in all its copies; or (3) an existing clone was split or "
     "re-merged by an edit inside its span, or by deleting one of its copies. For (2) and (3), "
     "and for a justified (1), refresh the fingerprint baseline with `make dup-clone-baseline` "
-    "in the same PR and say which case it was; the refresh prints how many fingerprints were "
-    "added and removed."
+    "in the same PR and say which case it was; the refresh reports how many fingerprints it added."
 )
 
 
@@ -100,6 +108,24 @@ def committed_fingerprints() -> dict:
     return fingerprints
 
 
+def read_fingerprints() -> dict:
+    """The fingerprints in the baseline file, or {} when it is missing or unreadable."""
+    try:
+        document = json.loads(CLONE_BASELINE.read_text())
+    except (OSError, ValueError):
+        return {}
+    fingerprints = document.get("fingerprints") if isinstance(document, dict) else None
+    return fingerprints if isinstance(fingerprints, dict) else {}
+
+
+def write_fingerprints(fingerprints: dict) -> None:
+    """Write the baseline in jscpd's own format (sorted keys, two-space indent)."""
+    CLONE_BASELINE.write_text(
+        json.dumps({"version": 1, "fingerprints": dict(sorted(fingerprints.items()))}, indent=2)
+        + "\n"
+    )
+
+
 def report_new_clones() -> int:
     """Print the clones the scan marked as new (the report is written even when it fails)."""
     try:
@@ -119,8 +145,9 @@ def report_new_clones() -> int:
     return len(new)
 
 
-def run_clone_gate(update: bool) -> int:
+def run_clone_gate(update: bool, prune: bool = False) -> int:
     target = "dup-exact-baseline" if update else "dup-exact-scan"
+    before = read_fingerprints() if update else None
     committed = None if update else committed_fingerprints()
     result = subprocess.run(["make", "-s", target], capture_output=True, text=True)
     show_tail(result)
@@ -141,11 +168,25 @@ def run_clone_gate(update: bool) -> int:
         )
         sys.exit(NEW_CLONE_REMEDY)
     if update:
-        # `show_tail` printed jscpd's own "N fingerprints added, M removed" line: the
-        # ADDED count is what this PR must justify.
+        # jscpd rewrote the file from this tree alone. Restore the fingerprints that
+        # were committed but are not in this tree unless the caller asked to prune.
+        scanned = read_fingerprints()
+        if not scanned:
+            write_fingerprints(before)
+            sys.exit(
+                "the exact-clone scan produced no fingerprints, so the baseline was left as it "
+                "was; see the output above"
+            )
+        added = sorted(set(scanned) - set(before))
+        vanished = sorted(set(before) - set(scanned))
+        if vanished and not prune:
+            write_fingerprints({**before, **scanned})
+        kept = "dropped" if prune else "kept (pass --prune to drop them)"
         print(
-            f"per-clone baseline updated: {len(committed_fingerprints())} exact-clone "
-            f"fingerprints ({CLONE_BASELINE}); re-checking the gate against it..."
+            f"per-clone baseline updated: {len(added)} fingerprint(s) added, "
+            f"{len(vanished)} no longer in this tree {kept}; {len(read_fingerprints())} "
+            f"committed ({CLONE_BASELINE}). Every ADDED fingerprint is a clone this PR must "
+            "justify. Re-checking the gate..."
         )
         return run_clone_gate(update=False)
     print(f"OK (no exact clone outside the {len(committed)} committed fingerprints)")
@@ -165,10 +206,20 @@ def main() -> None:
         ],
         required=True,
     )
+    parser.add_argument(
+        "--prune",
+        action="store_true",
+        help="with --mode update-clone-baseline: also drop fingerprints whose clones are no "
+        "longer in this tree",
+    )
     args = parser.parse_args()
 
     if args.mode in ("new-clones", "update-clone-baseline"):
-        sys.exit(run_clone_gate(update=args.mode == "update-clone-baseline"))
+        sys.exit(
+            run_clone_gate(
+                update=args.mode == "update-clone-baseline", prune=args.mode == "update-clone-baseline" and args.prune
+            )
+        )
 
     total = run_census()
     pct = total["percentage"]

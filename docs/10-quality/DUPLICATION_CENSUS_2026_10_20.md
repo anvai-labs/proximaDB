@@ -190,9 +190,9 @@ Measured on develop @ `f0d47d60b` with jscpd 5.4.3: 11,660 clones, 132,561 dupli
   PR can trip the cap while the percentage still has slack.
 - *Per-clone gate* — `make dup-new-clones-check`: every **exact** clone's fingerprint must be in
   `DUP_CLONE_BASELINE.json` (8,486 fingerprints: 8,444 from the census and 42 seeded, see below). A new copy-paste fails even while the line cap has
-  headroom. Refresh with `make dup-clone-baseline` only alongside a justification in the same PR;
-  the refresh prints how many fingerprints were added and removed, and the added count is what the
-  PR explains.
+  headroom. Refresh with `make dup-clone-baseline` only alongside a justification in the same PR.
+  The refresh is additive — it adds this tree's fingerprints and reports how many — and every
+  added fingerprint is what the PR explains.
 
 Properties established by experiment (the pass/fail ones are pinned in `tests/scripts/test_dup_ratchet.py`):
 
@@ -208,14 +208,16 @@ Properties established by experiment (the pass/fail ones are pinned in `tests/sc
   in lock-step in all its copies (maintenance that duplicated code forces, an IDE rename applied to a
   name present in several copies); (3) an existing clone split or re-merged by an edit inside its span
   or by deleting one of its copies — the shape a PR that only removes duplication is in. (2) and (3)
-  are settled by refreshing the baseline in the same PR; the refresh prints how many fingerprints
-  were added and removed.
+  are settled by refreshing the baseline in the same PR.
 - The floor is the census floor: 50 tokens, which is six lines of Rust. A shorter copy is not a clone
   to either gate.
 - The baseline was **seeded with the PRs that were open when the gate was introduced** (#2723,
   #2738, #2739, #2740, #2741): their merge results added 42 exact-clone fingerprints, recorded up
-  front so that work which predated the gate was not blocked by it. Entries for a PR that never
-  merges are inert and drop out at the next refresh.
+  front so that work which predated the gate was not blocked by it.
+- A refresh is additive for the same reason: branches refresh in parallel here, and a wholesale
+  rewrite on one of them would drop the seeds of the others. Fingerprints whose clones are gone
+  stay in the baseline until someone prunes deliberately (`make dup-clone-baseline-prune`); an
+  entry for a PR that never merges is inert until then.
 - Known blind spots, shared with the aggregate ratchet: jscpd honours `.gitignore` even for tracked
   files (14 tracked sources are invisible to both gates), and it skips files larger than its default
   `--max-size` of 1 MB (`clients/rust/src/genrest.rs`).
