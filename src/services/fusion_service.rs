@@ -735,15 +735,21 @@ impl FusionService {
             && !spec.text_query.is_empty()
         {
             // The full-text index map is keyed by collection id (TD-COLLNAME-1): a document
-            // collection named in the spec is resolved in the request tenant; one the tenant
-            // may not resolve contributes nothing (fail-closed, like a missing index).
+            // collection named in the spec is resolved in the request tenant, as the vector
+            // collection is above. One a named tenant may not resolve contributes nothing
+            // (fail-closed, like a missing index); with no named tenant an unresolved
+            // identifier stays as given (an embedded caller passes the id it resolved).
             let document_key = match spec.collection.as_deref() {
                 None => Some(collection.clone()),
-                Some(named) => {
-                    self.vector
-                        .collection_id_in_tenant(named, Some(&tenant_str))
-                        .await?
-                }
+                Some(named) => match self
+                    .vector
+                    .collection_id_in_tenant(named, Some(&tenant_str))
+                    .await?
+                {
+                    Some(id) => Some(id),
+                    None if named_tenant.is_some() => None,
+                    None => Some(named.to_string()),
+                },
             };
             if let Some(document_key) = document_key {
                 let doc_source = self.document.expand(

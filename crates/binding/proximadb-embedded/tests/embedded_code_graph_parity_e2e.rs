@@ -170,11 +170,24 @@ fn embedded_fusion_search_document_modality_contributes() {
     index
         .add_document(doc_solo.as_str(), "machine learning algorithm")
         .expect("add solo doc");
+    // Seed under the key production reads (TD-COLLNAME-1: the map is keyed by
+    // collection id), derived by the same helper the hybrid indexer uses.
+    let collection_port: std::sync::Arc<dyn proximadb_runtime::CollectionPort> =
+        db.shared_services().collection_service.clone();
+    let index_key = tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(proximadb::network::hybrid_search::hybrid_index_key(
+            Some(&collection_port),
+            VEC_COLLECTION,
+            proximadb_tenant::DEFAULT_TENANT,
+        ))
+        .expect("index key lookup")
+        .expect("the collection resolves in the default tenant");
     db.shared_services()
         .fulltext_indexes
         .write()
         .expect("fulltext lock")
-        .insert(VEC_COLLECTION.to_string(), index);
+        .insert(index_key, index);
 
     let (items, _stats) = db
         .fusion_search(

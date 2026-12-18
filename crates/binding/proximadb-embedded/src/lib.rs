@@ -4065,6 +4065,21 @@ impl EmbeddedProximaDB {
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                     Box::new(std::io::Error::other(e.to_string()))
                 })?;
+            // The document leg (only with a text query) reads the full-text
+            // index under the id of the collection the library's tenant
+            // resolves, the same way.
+            let document_target = match document_collection.as_deref() {
+                _ if !text_query.as_deref().is_some_and(|t| !t.trim().is_empty()) => None,
+                Some(named) => Some(
+                    self.vector_ops_identifier(named)
+                        .await
+                        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                            Box::new(std::io::Error::other(e.to_string()))
+                        })?
+                        .into_owned(),
+                ),
+                None => Some(vector_target.to_string()),
+            };
             let service = FusionService::new(
                 self.shared_services.vector_operations_service.clone(),
                 self.shared_services.graph_service.clone(),
@@ -4109,11 +4124,7 @@ impl EmbeddedProximaDB {
                     .filter(|t| !t.trim().is_empty())
                     .map(|t| DocumentFusionSpec {
                         text_query: t.clone(),
-                        // Defaults to the collection as the caller named it,
-                        // as before the vector seed was resolved to an id.
-                        collection: document_collection
-                            .clone()
-                            .or_else(|| Some(vector_collection.to_string())),
+                        collection: document_target.clone(),
                         weight: document_weight.unwrap_or(1.0),
                         k: None,
                     }),

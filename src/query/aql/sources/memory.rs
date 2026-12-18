@@ -352,7 +352,21 @@ impl AqlSource for MemoryAqlSource {
 
         if let (Some(backend), Some(text)) = (&self.lexical, &scope.query_text) {
             let lex_start = Instant::now();
-            match backend.bm25_search(&scope.collection, text).await {
+            // The BM25 index map is keyed by collection id (TD-COLLNAME-1):
+            // resolve the key in the scope the semantic leg searched (internal
+            // execution ⇒ the default tenant). A collection the scope cannot
+            // resolve has no lexical leg.
+            let lexical_tenant = ctx
+                .resolution_tenant(&scope.collection)?
+                .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
+            let lexical = match backend
+                .scope_collection(&scope.collection, lexical_tenant)
+                .await
+            {
+                Ok(index_key) => backend.bm25_search(&index_key, text).await,
+                Err(e) => Err(e),
+            };
+            match lexical {
                 Ok(hits) => {
                     let lexical_records: Vec<UnifiedRecord> = hits
                         .into_iter()
