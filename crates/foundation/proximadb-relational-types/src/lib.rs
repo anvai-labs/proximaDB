@@ -1269,6 +1269,34 @@ fn like_recursive(h: &[char], p: &[char]) -> bool {
 /// Explicit cast. Supports the common SQL conversions. Unsupported
 /// pairs return `UnsupportedCast` so the planner can reject them at
 /// type-check time.
+/// PostgreSQL's numeric text input, for `CAST(text AS integer)` and friends:
+/// the surrounding white space `int4in` skips, then a parse. A value outside
+/// 64 bits is an overflow; the caller narrows the width and maps a width
+/// overflow to [`ExprError::ArithmeticOverflow`] the same way.
+pub fn parse_pg_i64(text: &str) -> Result<i64, ExprError> {
+    match pg_trim_space(text).parse::<i64>() {
+        Ok(value) => Ok(value),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+            ) =>
+        {
+            Err(ExprError::ArithmeticOverflow)
+        }
+        Err(_) => Err(ExprError::UnsupportedCast {
+            from: ProximaType::String,
+            to: ProximaType::Int64,
+        }),
+    }
+}
+
+/// `text` without the surrounding white space PostgreSQL's input functions
+/// skip: C `isspace`, which `str::trim_matches` spells out here.
+pub fn pg_trim_space(text: &str) -> &str {
+    text.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C'))
+}
+
 pub fn cast_value(v: &ProximaValue, target: &ProximaType) -> Result<ProximaValue, ExprError> {
     use ProximaType as PT;
     use ProximaValue as PV;
@@ -1336,36 +1364,34 @@ pub fn cast_value(v: &ProximaValue, target: &ProximaType) -> Result<ProximaValue
             PV::Float32(real)
         }
         // String conversions
-        (PV::String(s), PT::Int64) => {
-            PV::Int64(s.parse::<i64>().map_err(|_| ExprError::UnsupportedCast {
-                from: PT::String,
-                to: PT::Int64,
-            })?)
-        }
+        (PV::String(s), PT::Int64) => PV::Int64(parse_pg_i64(s)?),
         // `::int`/`::smallint`/`::tinyint` (now reaching here, no longer string-stripped):
-        // parse to the narrower width. Postgres `int4`→Int32 is the common d06 path.
+        // read the text as PostgreSQL's `int4in` does — surrounding white space
+        // skipped — and report a value outside the width as an overflow, which
+        // write surfaces surface as 22003 (PostgreSQL: "integer out of range").
         (PV::String(s), PT::Int32) => {
-            PV::Int32(s.parse::<i32>().map_err(|_| ExprError::UnsupportedCast {
-                from: PT::String,
-                to: PT::Int32,
-            })?)
+            let value = parse_pg_i64(s)?;
+            PV::Int32(i32::try_from(value).map_err(|_| ExprError::ArithmeticOverflow)?)
         }
         (PV::String(s), PT::Int16) => {
-            PV::Int16(s.parse::<i16>().map_err(|_| ExprError::UnsupportedCast {
-                from: PT::String,
-                to: PT::Int16,
-            })?)
+            let value = parse_pg_i64(s)?;
+            PV::Int16(i16::try_from(value).map_err(|_| ExprError::ArithmeticOverflow)?)
         }
+        // The floating input functions skip the surrounding white space too.
         (PV::String(s), PT::Float32) => {
-            PV::Float32(s.parse::<f32>().map_err(|_| ExprError::UnsupportedCast {
-                from: PT::String,
-                to: PT::Float32,
+            PV::Float32(crate::pg_trim_space(s).parse::<f32>().map_err(|_| {
+                ExprError::UnsupportedCast {
+                    from: PT::String,
+                    to: PT::Float32,
+                }
             })?)
         }
         (PV::String(s), PT::Float64) => {
-            PV::Float64(s.parse::<f64>().map_err(|_| ExprError::UnsupportedCast {
-                from: PT::String,
-                to: PT::Float64,
+            PV::Float64(crate::pg_trim_space(s).parse::<f64>().map_err(|_| {
+                ExprError::UnsupportedCast {
+                    from: PT::String,
+                    to: PT::Float64,
+                }
             })?)
         }
         // PostgreSQL's boolean input: the accepted spellings (case-insensitive,
@@ -1470,6 +1496,46 @@ mod tests {
                 .map(ProximaValue::Boolean)
                 .unwrap_or(ProximaValue::Null),
         ]
+    }
+
+    /// `CAST(text AS integer)` reads the text as PostgreSQL's `int4in` does:
+    /// surrounding white space skipped, overflow an error (22003 upstream),
+    /// other text the caller's not-a-number.
+    #[test]
+    fn cast_text_to_int_trims_and_reports_overflow() {
+        assert_eq!(
+            cast_value(&ProximaValue::String(" 7 ".into()), &ProximaType::Int32),
+            Ok(ProximaValue::Int32(7))
+        );
+        assert_eq!(
+            cast_value(&ProximaValue::String("\t-7\n".into()), &ProximaType::Int64),
+            Ok(ProximaValue::Int64(-7))
+        );
+        assert!(
+            matches!(
+                cast_value(
+                    &ProximaValue::String("3000000000".into()),
+                    &ProximaType::Int32
+                ),
+                Err(ExprError::ArithmeticOverflow)
+            ),
+            "an int4 cast of a wider value is an overflow, not a not-a-number"
+        );
+        assert!(matches!(
+            cast_value(
+                &ProximaValue::String("99999999999999999999".into()),
+                &ProximaType::Int64
+            ),
+            Err(ExprError::ArithmeticOverflow)
+        ));
+        assert!(matches!(
+            cast_value(&ProximaValue::String("2.5".into()), &ProximaType::Int32),
+            Err(ExprError::UnsupportedCast { .. })
+        ));
+        assert_eq!(
+            cast_value(&ProximaValue::String(" 2.5 ".into()), &ProximaType::Float32),
+            Ok(ProximaValue::Float32(2.5))
+        );
     }
 
     /// A double that a REAL cannot hold is out of range (22003 upstream),

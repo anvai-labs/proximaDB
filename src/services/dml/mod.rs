@@ -428,7 +428,6 @@ enum RelationalPredicateTree {
     Leaf(RelationalSelectPredicate),
     And(Vec<RelationalPredicateTree>),
     Or(Vec<RelationalPredicateTree>),
-    Not(Box<RelationalPredicateTree>),
 }
 
 impl RelationalPredicateTree {
@@ -439,7 +438,6 @@ impl RelationalPredicateTree {
         match self {
             Self::Leaf(_) => 1,
             Self::And(children) | Self::Or(children) => children.iter().map(Self::leaf_count).sum(),
-            Self::Not(child) => child.leaf_count(),
         }
     }
 }
@@ -542,8 +540,6 @@ fn predicate_tree_to_filter_expression(
                 .collect();
             parts.map(Fx::Or)
         }
-        // Negation cannot be soundly pruned by a min/max zone map.
-        RelationalPredicateTree::Not(_) => None,
     }
 }
 
@@ -5511,6 +5507,11 @@ impl DmlService {
                 Self::compare_catalog_value(&value, literal, *operator, &predicate.column.data_type)
             }
             RelationalSelectPredicateCondition::In { literals, negated } => {
+                // `x IN (…, NULL)` is true only through its other values, and
+                // `x NOT IN (…, NULL)` is never true.
+                if value.is_empty() || (*negated && literals.iter().any(String::is_empty)) {
+                    return false;
+                }
                 let matches = literals.iter().any(|literal| {
                     Self::compare_catalog_value(
                         &value,
@@ -5522,6 +5523,12 @@ impl DmlService {
                 if *negated { !matches } else { matches }
             }
             RelationalSelectPredicateCondition::Like { pattern, negated } => {
+                // A NULL column value makes LIKE and NOT LIKE unknown, which
+                // no row satisfies (an empty value shares the NULL sentinel
+                // `IsNull` uses).
+                if value.is_empty() {
+                    return false;
+                }
                 let matches = Self::sql_like_matches(&value, pattern);
                 if *negated { !matches } else { matches }
             }
@@ -5548,9 +5555,6 @@ impl DmlService {
             RelationalPredicateTree::Or(children) => children
                 .iter()
                 .any(|child| Self::eval_predicate_tree(record, child, primary_key)),
-            RelationalPredicateTree::Not(child) => {
-                !Self::eval_predicate_tree(record, child, primary_key)
-            }
         }
     }
 
@@ -5604,6 +5608,13 @@ impl DmlService {
         data_type: &ProximaType,
     ) -> bool {
         use std::cmp::Ordering;
+
+        // Three-valued logic: a NULL on either side makes every comparison —
+        // including `<>` — unknown, which no row satisfies. An empty value is
+        // a NULL column (or a NULL bound parameter, which Bind renders so).
+        if value.is_empty() || literal.is_empty() {
+            return false;
+        }
 
         let ordering = match data_type {
             ProximaType::Boolean => Some(
@@ -5905,6 +5916,18 @@ impl DmlService {
 
         let table_schema = catalog.get_table(&table_id).await?;
         Self::ensure_writable_layout(&table_schema)?;
+        // PostgreSQL validates the SET expressions at plan time, before the
+        // WHERE is known to match anything: a value outside the column's type
+        // is 22003 even when no row would change. NULL keeps its own
+        // nullability check below (per row); a column reference is value-ized
+        // per row as well.
+        for (column, value) in &assignments {
+            if matches!(value, SqlValueLiteral::Null | SqlValueLiteral::Column(_)) {
+                continue;
+            }
+            let value = self.effective_insert_literal(column, value, &table_schema)?;
+            self.literal_to_proxima_value_for_column(column, &value, &table_schema)?;
+        }
         let dml_lock_guard = self
             .acquire_table_dml_lock(&table_id, tenant_context, LockIntent::Write)
             .await?;
@@ -7544,11 +7567,17 @@ impl DmlService {
                     // raises it ("integer out of range"), not a type mismatch.
                     if matches!(e, proximadb_relational_types::ExprError::ArithmeticOverflow) {
                         let message = match column.data_type {
-                            ProximaType::Int8 => "tinyint out of range",
-                            ProximaType::Int16 => "smallint out of range",
-                            ProximaType::Int32 => "integer out of range",
-                            ProximaType::Int64 => "bigint out of range",
-                            _ => "value out of range",
+                            ProximaType::Int8 => "tinyint out of range".to_string(),
+                            ProximaType::Int16 => "smallint out of range".to_string(),
+                            ProximaType::Int32 => "integer out of range".to_string(),
+                            ProximaType::Int64 => "bigint out of range".to_string(),
+                            // PostgreSQL quotes the value for REAL:
+                            // `"1e300" is out of range for type real`.
+                            ProximaType::Float32 => format!(
+                                "\"{}\" is out of range for type real",
+                                Self::display_proxima_value(&other)
+                            ),
+                            _ => "value out of range".to_string(),
                         };
                         return RelationalConstraintViolation::new(
                             RelationalConstraintKind::NumericValueOutOfRange,
@@ -10240,11 +10269,29 @@ impl DmlService {
                         literal: literal_text(column, high)?,
                     },
                 )?;
-                let between = RelationalPredicateTree::And(vec![ge, le]);
+                // NOT BETWEEN expands to its two sides directly (col < low OR
+                // col > high), NOT `Not(between)`: inverting the AND would
+                // make a NULL column value — false through both bounds —
+                // evaluate true, where `NOT BETWEEN` is NULL, never true.
                 Ok(if *negated {
-                    RelationalPredicateTree::Not(Box::new(between))
+                    RelationalPredicateTree::Or(vec![
+                        leaf(
+                            column,
+                            RelationalSelectPredicateCondition::Comparison {
+                                operator: RelationalSelectPredicateOperator::LessThan,
+                                literal: literal_text(column, low)?,
+                            },
+                        )?,
+                        leaf(
+                            column,
+                            RelationalSelectPredicateCondition::Comparison {
+                                operator: RelationalSelectPredicateOperator::GreaterThan,
+                                literal: literal_text(column, high)?,
+                            },
+                        )?,
+                    ])
                 } else {
-                    between
+                    RelationalPredicateTree::And(vec![ge, le])
                 })
             }
             Condition::Nested {
@@ -10337,8 +10384,9 @@ impl DmlService {
         if let Ok(value) = trimmed.parse::<i64>() {
             return Ok(SqlValueLiteral::Integer(value));
         }
-        if let Ok(value) = trimmed.parse::<f64>() {
-            return Ok(SqlValueLiteral::Float(value));
+        // A wider number keeps its exact text (see `convert_value_to_dml_literal`).
+        if is_number_like(trimmed) {
+            return Ok(SqlValueLiteral::NumericText(trimmed.to_string()));
         }
         if (trimmed.starts_with('{') || trimmed.starts_with('['))
             && let Ok(json) = serde_json::from_str(trimmed)
@@ -10650,6 +10698,78 @@ impl DmlService {
     /// fractional number rounds half away from zero (`2.5` → 3, as a NUMERIC
     /// literal does), and text is read as `int4in` reads it — surrounding
     /// whitespace ignored, anything else that is not an integer 22P02.
+    /// The exact parts of a NUMERIC literal token — `[sign] digits[.digits]
+    /// [e[sign]digits]` — with the fraction already rounded half away from
+    /// zero, as PostgreSQL's NUMERIC → integer assignment does. `None` when
+    /// the text is not that shape or the magnitude exceeds i128 (no integer
+    /// column this serves can hold it).
+    fn exact_decimal_parts(text: &str) -> Option<(i128, bool)> {
+        let (negative, rest) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.strip_prefix('+').unwrap_or(text)),
+        };
+        let (mantissa, exponent) = match rest
+            .find(['e', 'E'])
+            .map(|at| (&rest[..at], &rest[at + 1..]))
+        {
+            Some((mantissa, exponent)) => {
+                let (negative_exponent, digits) = match exponent.strip_prefix('-') {
+                    Some(digits) => (true, digits),
+                    None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
+                };
+                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                let value: i64 = digits.parse().ok()?;
+                (mantissa, if negative_exponent { -value } else { value })
+            }
+            None => (rest, 0),
+        };
+        let (integer_part, fraction_part) = match mantissa.split_once('.') {
+            Some((integer_part, fraction_part)) => (integer_part, fraction_part),
+            None => (mantissa, ""),
+        };
+        if (integer_part.is_empty() && fraction_part.is_empty())
+            || !integer_part.bytes().all(|byte| byte.is_ascii_digit())
+            || !fraction_part.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        // Shift the decimal point by the exponent: a positive exponent
+        // appends zeros, a negative one moves digits into the fraction.
+        let shift = i64::try_from(fraction_part.len()).ok()? - exponent;
+        let mut digits = format!("{integer_part}{fraction_part}");
+        let (integer_text, fraction_text) = if shift <= 0 {
+            if shift < -100 {
+                return None;
+            }
+            digits.push_str(&"0".repeat(usize::try_from(-shift).ok()?));
+            (digits.as_str(), "")
+        } else if let Some(at) = usize::try_from(shift).ok().and_then(|shift| {
+            if shift <= digits.len() {
+                Some(digits.len() - shift)
+            } else {
+                None
+            }
+        }) {
+            let (integer_text, fraction_text) = digits.split_at(at);
+            (integer_text, fraction_text)
+        } else {
+            // Every digit is fraction: the value rounds from below 1.
+            ("0", digits.as_str())
+        };
+        let integer_text = if integer_text.is_empty() {
+            "0"
+        } else {
+            integer_text
+        };
+        let mut magnitude: i128 = integer_text.parse().ok()?;
+        if !fraction_text.is_empty() && fraction_text.as_bytes()[0] >= b'5' {
+            magnitude = magnitude.checked_add(1)?;
+        }
+        Some((magnitude, negative))
+    }
+
     fn literal_to_column_integer(val: &SqlValueLiteral, ty: &ProximaType) -> Result<ProximaValue> {
         let (type_name, min, max) = match ty {
             ProximaType::Int8 => ("tinyint", i64::from(i8::MIN), i64::from(i8::MAX)),
@@ -10666,10 +10786,13 @@ impl DmlService {
             .into()
         };
         let type_out_of_range = || out_of_range(format!("{type_name} out of range"));
-        let from_number = |number: f64| -> Result<i64> {
-            // `f64::round` rounds half away from zero, as NUMERIC does; the
-            // bounds are exact powers of two, so the comparison is exact.
-            let rounded = number.round();
+        let from_float = |number: f64| -> Result<i64> {
+            // A float4/float8 value assigned to an integer column rounds
+            // half to EVEN (PostgreSQL's float→int assignment is `rint`):
+            // 2.5 → 2, 3.5 → 4, 0.5 → 0. A NUMERIC literal never reaches
+            // this arm — it is the exact text below, which rounds half away
+            // from zero as NUMERIC does.
+            let rounded = number.round_ties_even();
             if rounded.is_finite()
                 && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&rounded)
             {
@@ -10681,15 +10804,22 @@ impl DmlService {
         };
         let value = match val {
             SqlValueLiteral::Integer(value) => *value,
-            SqlValueLiteral::Float(value) => from_number(*value)?,
+            SqlValueLiteral::Float(value) => from_float(*value)?,
             SqlValueLiteral::NumericText(text) => {
-                let number = text.trim().parse::<f64>().map_err(|_| {
-                    RelationalConstraintViolation::new(
-                        RelationalConstraintKind::InvalidTextRepresentation,
-                        format!("invalid input syntax for type {type_name}: \"{text}\""),
-                    )
-                })?;
-                from_number(number)?
+                // The exact NUMERIC token (the parser keeps it as text
+                // precisely because an f64 parse wrapped -9223372036854775809
+                // into i64::MIN and lost the .5 of 4611686018427387904.5).
+                // PostgreSQL reads it as NUMERIC and rounds half away from
+                // zero; a magnitude beyond i128 cannot fit any integer type
+                // here and is refused.
+                let (magnitude, negative) =
+                    Self::exact_decimal_parts(text.trim()).ok_or_else(type_out_of_range)?;
+                let signed = if negative { -magnitude } else { magnitude };
+                let value = i64::try_from(signed).map_err(|_| type_out_of_range())?;
+                if value < min || value > max {
+                    return Err(type_out_of_range());
+                }
+                value
             }
             SqlValueLiteral::String(text) => {
                 let text_out_of_range = || {
@@ -10758,6 +10888,34 @@ impl DmlService {
                 .into()
             })
         };
+        // A REAL literal is parsed as f32 straight from the text: an f64
+        // first parse double-rounds values within 1 ulp of the f32 overflow
+        // threshold (`3.4028235677973366e38`, which PostgreSQL stores as
+        // FLT_MAX, became infinity here).
+        if matches!(ty, ProximaType::Float32)
+            && let SqlValueLiteral::NumericText(text) = val
+        {
+            let real = text.trim().parse::<f32>().map_err(|_| -> anyhow::Error {
+                RelationalConstraintViolation::new(
+                    RelationalConstraintKind::InvalidTextRepresentation,
+                    format!("invalid input syntax for type {type_name}: \"{text}\""),
+                )
+                .into()
+            })?;
+            if real.is_infinite()
+                || (real == 0.0 && text.bytes().any(|b| b.is_ascii_digit() && b != b'0'))
+            {
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::NumericValueOutOfRange,
+                    format!(
+                        "\"{}\" is out of range for type real",
+                        Self::literal_display(val)
+                    ),
+                )
+                .into());
+            }
+            return Ok(ProximaValue::Float32(real));
+        }
         let value = match val {
             SqlValueLiteral::Float(value) => *value,
             // PostgreSQL rounds int8 → float the same way.
@@ -10767,6 +10925,22 @@ impl DmlService {
             _ => return Err(anyhow!("Expected numeric literal")),
         };
         if matches!(ty, ProximaType::Float64) {
+            // A NUMERIC literal or an explicit float value outside the
+            // double range is 22003 (`1e309`), as PostgreSQL's NUMERIC →
+            // float8 assignment raises; the spellings `inf`/`nan` as TEXT
+            // are float8in's own and are stored.
+            let non_finite_text = matches!(val, SqlValueLiteral::String(_))
+                || (value.is_finite() && matches!(val, SqlValueLiteral::Integer(_)));
+            if !value.is_finite() && !non_finite_text {
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::NumericValueOutOfRange,
+                    format!(
+                        "\"{}\" is out of range for type {type_name}",
+                        Self::literal_display(val)
+                    ),
+                )
+                .into());
+            }
             return Ok(ProximaValue::Float64(value));
         }
         // Overflow and underflow are checked below.
@@ -10784,6 +10958,20 @@ impl DmlService {
         Ok(ProximaValue::Float32(real))
     }
 
+    /// The text of a `ProximaValue`, as an error message quotes it.
+    fn display_proxima_value(value: &ProximaValue) -> String {
+        match value {
+            ProximaValue::Int8(value) => value.to_string(),
+            ProximaValue::Int16(value) => value.to_string(),
+            ProximaValue::Int32(value) => value.to_string(),
+            ProximaValue::Int64(value) => value.to_string(),
+            ProximaValue::Float32(value) => value.to_string(),
+            ProximaValue::Float64(value) => value.to_string(),
+            ProximaValue::String(value) => value.clone(),
+            other => format!("{other:?}"),
+        }
+    }
+
     /// The text of a numeric literal, as an error message quotes it.
     fn literal_display(val: &SqlValueLiteral) -> String {
         match val {
@@ -10797,6 +10985,22 @@ impl DmlService {
     fn literal_to_i64(&self, val: &SqlValueLiteral) -> Result<i64> {
         match val {
             SqlValueLiteral::Integer(value) => Ok(*value),
+            SqlValueLiteral::NumericText(text) => {
+                let (magnitude, negative) = Self::exact_decimal_parts(text).ok_or_else(|| {
+                    RelationalConstraintViolation::new(
+                        RelationalConstraintKind::NumericValueOutOfRange,
+                        "bigint out of range".to_string(),
+                    )
+                })?;
+                let signed = if negative { -magnitude } else { magnitude };
+                i64::try_from(signed).map_err(|_| {
+                    RelationalConstraintViolation::new(
+                        RelationalConstraintKind::NumericValueOutOfRange,
+                        "bigint out of range".to_string(),
+                    )
+                    .into()
+                })
+            }
             SqlValueLiteral::String(value) => value
                 .parse()
                 .map_err(|e| anyhow!("Invalid integer literal '{}': {}", value, e)),
@@ -10846,6 +11050,15 @@ impl DmlService {
                 .map(serde_json::Value::Number)
                 .ok_or_else(|| anyhow!("Invalid float value")),
             SqlValueLiteral::String(s) => Ok(serde_json::Value::String(s.clone())),
+            // A NUMERIC token too wide for i64: parse exactly (an f64 parse
+            // would lose `4611686018427387904.5` to `…904`).
+            SqlValueLiteral::NumericText(text) => {
+                let number = text
+                    .trim()
+                    .parse::<serde_json::Number>()
+                    .map_err(|e| anyhow!("Invalid number '{text}' for JSON: {e}"))?;
+                Ok(serde_json::Value::Number(number))
+            }
             SqlValueLiteral::Json(j) => Ok(j.clone()),
             SqlValueLiteral::Array(arr) => {
                 let json_arr: Result<Vec<_>> =
@@ -10932,6 +11145,33 @@ pub(crate) fn kernel_distance_metric(
         Catalog::InnerProduct => Kernel::DotProduct,
         Catalog::L1 => Kernel::Manhattan,
     }
+}
+
+/// Whether `text` has the shape of a numeric literal (`12`, `-12.5`, `1e3`),
+/// for column DEFAULTs: a wider number keeps its exact text instead of going
+/// through an f64.
+fn is_number_like(text: &str) -> bool {
+    let rest = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let mantissa = match rest.find(['e', 'E']) {
+        Some(at) => {
+            let exponent = rest[at + 1..]
+                .strip_prefix(['+', '-'])
+                .unwrap_or(&rest[at + 1..]);
+            if exponent.is_empty() || !exponent.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+            &rest[..at]
+        }
+        None => rest,
+    };
+    let (integer_part, fraction_part) = match mantissa.split_once('.') {
+        Some((integer_part, fraction_part)) => (integer_part, fraction_part),
+        None => (mantissa, ""),
+    };
+    let any_digit = !integer_part.is_empty() || !fraction_part.is_empty();
+    any_digit
+        && integer_part.bytes().all(|byte| byte.is_ascii_digit())
+        && fraction_part.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// `text` without the surrounding white space PostgreSQL's numeric input
