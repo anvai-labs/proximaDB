@@ -2440,7 +2440,10 @@ mod tests {
         let mut rabitq_header = Vec::new();
         rabitq_header.extend_from_slice(&(rows as u32).to_le_bytes());
         rabitq_header.extend_from_slice(&dim.to_le_bytes());
-        rabitq_header.extend_from_slice(&42u64.to_le_bytes());
+        // The stored seed carries the current base, as every writer's does; a
+        // bare seed is rejected when the header is parsed.
+        let seed = proximadb_block_format::RABITQ_SEED_BASE ^ 42;
+        rabitq_header.extend_from_slice(&seed.to_le_bytes());
         for d in 0..dim {
             rabitq_header.extend_from_slice(&(d as f32 * 0.5).to_le_bytes());
         }
