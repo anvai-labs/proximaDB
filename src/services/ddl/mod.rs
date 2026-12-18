@@ -3979,10 +3979,10 @@ mod tests {
     impl crate::network::rest::canonical::rank::HybridSearchBackend for NoopHybridBackend {
         async fn scope_collection(
             &self,
-            _collection: &str,
+            collection: &str,
             _request_tenant: &str,
-        ) -> proximadb_rank_core::RankResult<()> {
-            Ok(())
+        ) -> proximadb_rank_core::RankResult<String> {
+            Ok(collection.to_string())
         }
         async fn bm25_search(
             &self,

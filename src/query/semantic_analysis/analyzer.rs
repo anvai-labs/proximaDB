@@ -101,10 +101,23 @@ impl Analyzer {
 
     async fn analyze_table_ref(&self, table_ref: &TableRef, scope: &mut Scope) -> Result<()> {
         if let Some(table_name) = &table_ref.name {
-            let collection = self
-                .collection_port
-                .get_collection_internal(table_name)
-                .await?;
+            // TD-COLLNAME-1 PR-2: the table is resolved within the request
+            // tenant, never system-wide — a name two tenants hold is each
+            // tenant's own table, not an ambiguity. `None` is explicit internal
+            // execution; no scope at all fails closed (not found).
+            let request_tenant = crate::query::request_scope::resolution_tenant(table_name)?;
+            let collection = match request_tenant.as_deref() {
+                Some(tenant) => {
+                    self.collection_port
+                        .get_collection(table_name, Some(tenant))
+                        .await?
+                }
+                None => {
+                    self.collection_port
+                        .get_collection_internal(table_name)
+                        .await?
+                }
+            };
             if let Some(collection) = collection {
                 let mut columns = HashMap::new();
 

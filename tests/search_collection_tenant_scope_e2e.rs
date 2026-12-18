@@ -31,6 +31,10 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::sleep;
 
+#[path = "common/tenant_scope.rs"]
+mod tenant_scope;
+use tenant_scope::{Observed, Rest, flight_client, mask, normalise};
+
 const DIM: usize = 4;
 const ACME: &str = "acme";
 const GLOBEX: &str = "globex";
@@ -166,87 +170,12 @@ impl Drop for Server {
 /// A response reduced to what a client can observe, comparable across
 /// requests: the status plus the body with the addressed identifier replaced
 /// by `<C>` and per-request ids and timings removed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Observed {
-    status: String,
-    body: String,
-}
-
-fn strip_request_ids(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            // Per-request ids and timings are not observable differences.
-            for volatile in [
-                "request_id",
-                "query_id",
-                "started_at_ms",
-                "finished_at_ms",
-                "wall_time_us",
-                "latency_ms",
-                "processing_time_us",
-                "execution_time_ms",
-            ] {
-                map.remove(volatile);
-            }
-            for child in map.values_mut() {
-                strip_request_ids(child);
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(strip_request_ids),
-        _ => {}
-    }
-}
-
-/// Replace whole-word occurrences of `identifier` (word = `[A-Za-z0-9_]` run)
-/// with `<C>`, so a numeric object id never rewrites digits elsewhere.
-fn mask(text: &str, identifier: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if word.as_str() == identifier {
-            out.push_str("<C>");
-        } else {
-            out.push_str(word);
-        }
-        word.clear();
-    };
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            word.push(ch);
-        } else {
-            flush(&mut word, &mut out);
-            out.push(ch);
-        }
-    }
-    flush(&mut word, &mut out);
-    out
-}
-
 fn with_tenant<T>(message: T, tenant: &str) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
     if let Ok(value) = tenant.parse() {
         request.metadata_mut().insert("x-tenant-id", value);
     }
     request
-}
-
-fn normalise(status: String, body: &str, identifier: &str) -> Observed {
-    let body = match serde_json::from_str::<Value>(body) {
-        Ok(mut json) => {
-            strip_request_ids(&mut json);
-            json.to_string()
-        }
-        Err(_) => body.to_string(),
-    };
-    // `(query_id: …)` suffixes in AQL error text.
-    let body = match body.find("(query_id:") {
-        Some(at) => body[..at].to_string(),
-        None => body,
-    };
-    Observed {
-        status,
-        body: mask(&body, identifier),
-    }
 }
 
 fn vector() -> Vec<f32> {
@@ -259,75 +188,6 @@ fn short_vector() -> Vec<f32> {
     vec![1.0f32; DIM - 1]
 }
 
-struct Rest {
-    http: reqwest::Client,
-    base: String,
-}
-
-impl Rest {
-    async fn call(
-        &self,
-        tenant: Option<&str>,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> (reqwest::StatusCode, String) {
-        let mut request = self.http.request(method, format!("{}{path}", self.base));
-        if let Some(tenant) = tenant {
-            request = request.header("X-Tenant-ID", tenant);
-        }
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let response = request.send().await.expect("request sent");
-        let status = response.status();
-        (status, response.text().await.unwrap_or_default())
-    }
-
-    /// Create a collection as `tenant`; returns its object id.
-    async fn create(&self, tenant: Option<&str>, name: &str) -> String {
-        let (status, body) = self
-            .call(
-                tenant,
-                reqwest::Method::POST,
-                "/api/v2/collections",
-                Some(json!({
-                    "name": name, "dimension": DIM, "engine": "sst",
-                    "distance_metric": "cosine", "enable_proxima_record": false,
-                })),
-            )
-            .await;
-        assert!(status.is_success(), "create {name}: {status} {body}");
-        let created: Value = serde_json::from_str(&body).expect("create json");
-        created["collection_id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| panic!("create {name} returned no object id: {body}"))
-            .to_string()
-    }
-
-    async fn insert(&self, tenant: Option<&str>, name: &str, prefix: &str) {
-        let records: Vec<Value> = (0..4)
-            .map(|i| {
-                let mut v = vec![0.0f32; DIM];
-                v[i % DIM] = 1.0;
-                let topic = if i % 2 == 0 { "alpha" } else { "beta" };
-                json!({ "id": format!("{prefix}-r{i}"), "vector": v, "props": { "topic": topic } })
-            })
-            .collect();
-        let (status, body) = self
-            .call(
-                tenant,
-                reqwest::Method::POST,
-                &format!("/api/v2/collections/{name}/records/batch"),
-                Some(json!({ "records": records })),
-            )
-            .await;
-        assert!(status.is_success(), "insert into {name}: {status} {body}");
-    }
-}
-
-/// One REST surface: how to address collection `c` with query vector `v`.
 struct RestSurface {
     label: &'static str,
     method: reqwest::Method,
@@ -401,21 +261,14 @@ fn rest_surfaces() -> Vec<RestSurface> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn search_resolution_is_scoped_to_the_request_tenant() {
     let server = Server::start().await.expect("server start");
-    let rest = Rest {
-        http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .no_proxy()
-            .build()
-            .expect("http client"),
-        base: format!("http://127.0.0.1:{}", server.rest_port),
-    };
+    let rest = Rest::new(server.rest_port);
 
-    let acme_id = rest.create(Some(ACME), ACME_DOCS).await;
-    let globex_id = rest.create(Some(GLOBEX), GLOBEX_DOCS).await;
-    let _default_id = rest.create(None, DEFAULT_DOCS).await;
-    rest.insert(Some(ACME), ACME_DOCS, ACME).await;
-    rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX).await;
-    rest.insert(None, DEFAULT_DOCS, "default").await;
+    let acme_id = rest.create(Some(ACME), ACME_DOCS, DIM).await;
+    let globex_id = rest.create(Some(GLOBEX), GLOBEX_DOCS, DIM).await;
+    let _default_id = rest.create(None, DEFAULT_DOCS, DIM).await;
+    rest.insert(Some(ACME), ACME_DOCS, ACME, DIM).await;
+    rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX, DIM).await;
+    rest.insert(None, DEFAULT_DOCS, "default", DIM).await;
     sleep(Duration::from_millis(300)).await;
 
     let mut failures: Vec<String> = Vec::new();
@@ -580,8 +433,8 @@ async fn search_resolution_is_scoped_to_the_request_tenant() {
         }
     };
     let (s_missing, b_missing) = aql(Some(ACME)).await;
-    rest.create(Some(GLOBEX), "vector").await;
-    rest.insert(Some(GLOBEX), "vector", "gvec").await;
+    rest.create(Some(GLOBEX), "vector", DIM).await;
+    rest.insert(Some(GLOBEX), "vector", "gvec", DIM).await;
     sleep(Duration::from_millis(200)).await;
     let (s_foreign, b_foreign) = aql(Some(ACME)).await;
     if normalise(s_foreign.to_string(), &b_foreign, "vector")
@@ -734,13 +587,7 @@ async fn search_resolution_is_scoped_to_the_request_tenant() {
     }
 
     // --- Arrow Flight DoGet `vector_search`.
-    let channel =
-        tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", server.flight_port))
-            .expect("flight endpoint")
-            .connect()
-            .await
-            .expect("flight channel");
-    let mut flight = FlightServiceClient::new(channel);
+    let mut flight = flight_client(server.flight_port).await;
     let mut flight_get = async |target: &str, tenant: &str| -> Observed {
         let ticket = Ticket {
             ticket: serde_json::to_vec(&json!({
@@ -838,7 +685,7 @@ async fn search_resolution_is_scoped_to_the_request_tenant() {
     if let Err(status) = grpc_created {
         failures.push(format!("gRPC CreateCollection as acme: {status:?}"));
     }
-    rest.create(Some(ACME), "acme_v1_docs").await;
+    rest.create(Some(ACME), "acme_v1_docs", DIM).await;
     for created in ["acme_grpc_docs", "acme_v1_docs"] {
         for viewer in [None, Some(GLOBEX)] {
             let (s1, b1) = rest
@@ -1014,18 +861,11 @@ fn beyond_search_probes() -> Vec<RestProbe> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_collection_surface_is_scoped_to_the_request_tenant() {
     let server = Server::start().await.expect("server start");
-    let rest = Rest {
-        http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .no_proxy()
-            .build()
-            .expect("http client"),
-        base: format!("http://127.0.0.1:{}", server.rest_port),
-    };
-    rest.create(Some(ACME), ACME_DOCS).await;
-    let globex_id = rest.create(Some(GLOBEX), GLOBEX_DOCS).await;
-    rest.insert(Some(ACME), ACME_DOCS, ACME).await;
-    rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX).await;
+    let rest = Rest::new(server.rest_port);
+    rest.create(Some(ACME), ACME_DOCS, DIM).await;
+    let globex_id = rest.create(Some(GLOBEX), GLOBEX_DOCS, DIM).await;
+    rest.insert(Some(ACME), ACME_DOCS, ACME, DIM).await;
+    rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX, DIM).await;
     sleep(Duration::from_millis(300)).await;
 
     let globex_snapshot = |rest: &Rest| {
@@ -1108,13 +948,7 @@ async fn every_collection_surface_is_scoped_to_the_request_tenant() {
     }
 
     // --- Arrow Flight actions.
-    let channel =
-        tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", server.flight_port))
-            .expect("flight endpoint")
-            .connect()
-            .await
-            .expect("flight channel");
-    let mut flight = FlightServiceClient::new(channel);
+    let mut flight = flight_client(server.flight_port).await;
     let mut act = async |tenant: &str, kind: &str, body: Value, identifier: &str| -> Observed {
         let action = arrow_flight::Action {
             r#type: kind.to_string(),
@@ -1277,14 +1111,7 @@ fn compare_probe(
 async fn tenant_owned_resources_are_reachable_only_by_their_owner() {
     const OWNER_VALUE: &str = "owner-value";
     let server = Server::start().await.expect("server start");
-    let rest = Rest {
-        http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .no_proxy()
-            .build()
-            .expect("http client"),
-        base: format!("http://127.0.0.1:{}", server.rest_port),
-    };
+    let rest = Rest::new(server.rest_port);
     let mut failures: Vec<String> = Vec::new();
     // --- Change feed. globex and acme each own a table named `orders`;
     // globex alone owns `gx_orders`.
@@ -1610,7 +1437,7 @@ async fn tenant_owned_resources_are_reachable_only_by_their_owner() {
     }
 
     // --- Pinning and cache affinity on globex's collection.
-    rest.create(Some(GLOBEX), GLOBEX_DOCS).await;
+    rest.create(Some(GLOBEX), GLOBEX_DOCS, DIM).await;
     let pin = |c: &str| format!("/api/v2/collections/{c}/pin");
     let (status, body) = rest
         .call(
@@ -1722,16 +1549,9 @@ async fn pg_outcome(client: &tokio_postgres::Client, sql: &str, name: &str) -> S
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_default_tenant_sees_other_tenants_collections_as_missing() {
     let server = Server::start().await.expect("server start");
-    let rest = Rest {
-        http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .no_proxy()
-            .build()
-            .expect("http client"),
-        base: format!("http://127.0.0.1:{}", server.rest_port),
-    };
-    rest.create(Some(GLOBEX), GLOBEX_DOCS).await;
-    rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX).await;
+    let rest = Rest::new(server.rest_port);
+    rest.create(Some(GLOBEX), GLOBEX_DOCS, DIM).await;
+    rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX, DIM).await;
     sleep(Duration::from_millis(300)).await;
     let mut failures: Vec<String> = Vec::new();
 
@@ -1945,8 +1765,8 @@ async fn catalog_entries_introspection_and_lifecycle_are_tenant_scoped() {
         base: format!("http://127.0.0.1:{}", server.rest_port),
     };
     let rest = rest_for(&server);
-    let globex_id = rest.create(Some(GLOBEX), GLOBEX_DOCS).await;
-    rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX).await;
+    let globex_id = rest.create(Some(GLOBEX), GLOBEX_DOCS, DIM).await;
+    rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX, DIM).await;
     let pg = |server: &Server, tenant: &'static str| {
         let conn = format!(
             "host=127.0.0.1 port={} user=postgres dbname={tenant} sslmode=disable",
@@ -2048,13 +1868,7 @@ async fn catalog_entries_introspection_and_lifecycle_are_tenant_scoped() {
     );
 
     // Flight schema lookup by a fully qualified name resolves within the caller.
-    let channel =
-        tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", server.flight_port))
-            .expect("flight endpoint")
-            .connect()
-            .await
-            .expect("flight channel");
-    let mut flight = FlightServiceClient::new(channel);
+    let mut flight = flight_client(server.flight_port).await;
     let mut schema_of = async |fqn: String| -> String {
         let descriptor =
             arrow_flight::FlightDescriptor::new_path(vec!["relational".to_string(), fqn]);
@@ -2072,7 +1886,7 @@ async fn catalog_entries_introspection_and_lifecycle_are_tenant_scoped() {
     }
 
     // A named tenant's delete takes effect: gone, then creatable again.
-    rest.create(Some(ACME), "acme_tmp").await;
+    rest.create(Some(ACME), "acme_tmp", DIM).await;
     let (status, body) = rest
         .call(
             Some(ACME),
@@ -2164,8 +1978,8 @@ async fn iceberg_catalog_alter_truncate_and_restart_are_tenant_scoped() {
         base: format!("http://127.0.0.1:{}", server.rest_port),
     };
     let rest = rest_for(&server);
-    rest.create(Some(GLOBEX), GLOBEX_DOCS).await;
-    rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX).await;
+    rest.create(Some(GLOBEX), GLOBEX_DOCS, DIM).await;
+    rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX, DIM).await;
     let pg = |server: &Server, database: &'static str| {
         let conn = format!(
             "host=127.0.0.1 port={} user=postgres dbname={database} sslmode=disable",
@@ -2368,8 +2182,8 @@ async fn iceberg_catalog_alter_truncate_and_restart_are_tenant_scoped() {
     }
 
     // --- A named tenant reaches its own collection over SQL; others cannot.
-    rest.create(Some(ACME), "acme_vec").await;
-    rest.insert(Some(ACME), "acme_vec", ACME).await;
+    rest.create(Some(ACME), "acme_vec", DIM).await;
+    rest.insert(Some(ACME), "acme_vec", ACME, DIM).await;
     sleep(Duration::from_millis(300)).await;
     if let Err(error) = acme_pg.simple_query("SELECT oid FROM acme_vec").await {
         failures.push(format!("acme SQL on its own collection: {error}"));
@@ -2423,16 +2237,9 @@ async fn iceberg_catalog_alter_truncate_and_restart_are_tenant_scoped() {
 async fn diagnostics_observability_and_prepared_statements_are_tenant_scoped() {
     const VALUE: &str = "owner-column-value";
     let server = Server::start().await.expect("server start");
-    let rest = Rest {
-        http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .no_proxy()
-            .build()
-            .expect("http client"),
-        base: format!("http://127.0.0.1:{}", server.rest_port),
-    };
-    let globex_id = rest.create(Some(GLOBEX), GLOBEX_DOCS).await;
-    rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX).await;
+    let rest = Rest::new(server.rest_port);
+    let globex_id = rest.create(Some(GLOBEX), GLOBEX_DOCS, DIM).await;
+    rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX, DIM).await;
     let conn = format!(
         "host=127.0.0.1 port={} user=postgres dbname={GLOBEX} sslmode=disable",
         server.pg_port
@@ -2634,7 +2441,7 @@ async fn diagnostics_observability_and_prepared_statements_are_tenant_scoped() {
     }
 
     // --- Iceberg namespace properties on a namespace shared with other tenants.
-    rest.create(Some(ACME), "acme_shared_ns").await;
+    rest.create(Some(ACME), "acme_shared_ns", DIM).await;
     let (status, body) = rest
         .call(
             None,
@@ -2688,29 +2495,17 @@ async fn diagnostics_observability_and_prepared_statements_are_tenant_scoped() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn flight_compact_collection_payload_carries_provenance() {
     let server = Server::start().await.expect("server start");
-    let rest = Rest {
-        http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .no_proxy()
-            .build()
-            .expect("http client"),
-        base: format!("http://127.0.0.1:{}", server.rest_port),
-    };
+    let rest = Rest::new(server.rest_port);
     let name = "acme_compact_provenance";
-    rest.create(Some(ACME), &name).await;
+    rest.create(Some(ACME), &name, DIM).await;
 
-    let channel =
-        tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", server.flight_port))
-            .expect("flight endpoint")
-            .connect()
-            .await
-            .expect("flight channel");
-    let mut flight = FlightServiceClient::new(channel);
+    let mut flight = flight_client(server.flight_port).await;
 
     // Four insert+flush rounds stay UNDER the L0 count threshold (5): the
     // fixture deterministically holds 4 segments when FULL runs.
     for round in 0..4 {
-        rest.insert(Some(ACME), &name, &format!("r{round}")).await;
+        rest.insert(Some(ACME), &name, &format!("r{round}"), DIM)
+            .await;
         let flush = arrow_flight::Action {
             r#type: "flush_collection".to_string(),
             body: serde_json::to_vec(&json!({ "collection_id": name }))
@@ -2799,8 +2594,8 @@ async fn scoped_discovery_and_flight() -> anyhow::Result<()> {
         base: format!("http://127.0.0.1:{}", server.rest_port),
     };
     let name = "shared_orders";
-    let id = rest.create(Some(ACME), name).await;
-    let sibling = rest.create(Some(GLOBEX), name).await;
+    let id = rest.create(Some(ACME), name, DIM).await;
+    let sibling = rest.create(Some(GLOBEX), name, DIM).await;
     assert_ne!(id, sibling);
 
     let jobs = format!("/api/v2/collections/{name}/discovery-jobs");

@@ -772,7 +772,11 @@ pub trait HybridSearchBackend: Send + Sync {
     /// `Err(RankError::CollectionNotFound)` when the tenant may not resolve it
     /// (answered exactly like a missing collection). Every backend decides;
     /// there is no unscoped default.
-    async fn scope_collection(&self, collection: &str, request_tenant: &str) -> RankResult<()>;
+    ///
+    /// Returns the key the BM25 leg reads the full-text index under: the
+    /// resolved collection's id (TD-COLLNAME-1 — the index map is keyed by
+    /// collection id, never by a name two tenants can hold).
+    async fn scope_collection(&self, collection: &str, request_tenant: &str) -> RankResult<String>;
 }
 
 /// `CandidateProvider` that delegates to a real
@@ -837,7 +841,6 @@ impl CandidateProvider for HybridCoordinatorAdapter {
         // captured state by move.
         let backend_bm25 = self.backend.clone();
         let backend_vec = self.backend.clone();
-        let collection_for_bm25 = request.collection.clone();
         let collection_for_vec = request.collection.clone();
 
         // R-7c.3.1: query_text now flows from the request. Empty
@@ -846,18 +849,19 @@ impl CandidateProvider for HybridCoordinatorAdapter {
         // fallback (e.g. broad recall).
         let query_text = request.query_text.clone().unwrap_or_default();
 
-        // Resolve the collection within the request tenant before either leg.
-        match &request.scope {
+        // Resolve the collection within the request tenant before either
+        // leg; the BM25 leg reads the full-text index under the resolved key.
+        let collection_for_bm25 = match &request.scope {
             RankScope::Tenant(tenant) if !tenant.is_empty() => {
                 self.backend
                     .scope_collection(&request.collection, tenant)
-                    .await?;
+                    .await?
             }
-            RankScope::Internal => {}
+            RankScope::Internal => request.collection.clone(),
             RankScope::Tenant(_) | RankScope::Unset => {
                 return Err(RankError::CollectionNotFound(request.collection.clone()));
             }
-        }
+        };
 
         let search = self.coordinator.execute_hybrid_search(
             move |q: String| async move {
@@ -2097,8 +2101,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HybridSearchBackend for MockHybridBackend {
-        async fn scope_collection(&self, _c: &str, _t: &str) -> RankResult<()> {
-            Ok(())
+        async fn scope_collection(&self, c: &str, _t: &str) -> RankResult<String> {
+            Ok(c.to_string())
         }
         async fn bm25_search(
             &self,
@@ -2212,8 +2216,8 @@ mod tests {
         struct BrokenBackend;
         #[async_trait::async_trait]
         impl HybridSearchBackend for BrokenBackend {
-            async fn scope_collection(&self, _c: &str, _t: &str) -> RankResult<()> {
-                Ok(())
+            async fn scope_collection(&self, c: &str, _t: &str) -> RankResult<String> {
+                Ok(c.to_string())
             }
             async fn bm25_search(&self, _c: &str, _q: &str) -> RankResult<Vec<BM25Result>> {
                 Err(RankError::ModelInference {
@@ -2247,8 +2251,8 @@ mod tests {
         struct WrongDimensionBackend;
         #[async_trait::async_trait]
         impl HybridSearchBackend for WrongDimensionBackend {
-            async fn scope_collection(&self, _c: &str, _t: &str) -> RankResult<()> {
-                Ok(())
+            async fn scope_collection(&self, c: &str, _t: &str) -> RankResult<String> {
+                Ok(c.to_string())
             }
             async fn bm25_search(&self, _c: &str, _q: &str) -> RankResult<Vec<BM25Result>> {
                 Ok(Vec::new())
@@ -2330,8 +2334,8 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl HybridSearchBackend for CapturingBackend {
-            async fn scope_collection(&self, _c: &str, _t: &str) -> RankResult<()> {
-                Ok(())
+            async fn scope_collection(&self, c: &str, _t: &str) -> RankResult<String> {
+                Ok(c.to_string())
             }
             async fn bm25_search(&self, _c: &str, query: &str) -> RankResult<Vec<BM25Result>> {
                 *self.last_bm25_query.lock().unwrap() = Some(query.to_string());
@@ -2374,8 +2378,8 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl HybridSearchBackend for CapturingBackend {
-            async fn scope_collection(&self, _c: &str, _t: &str) -> RankResult<()> {
-                Ok(())
+            async fn scope_collection(&self, c: &str, _t: &str) -> RankResult<String> {
+                Ok(c.to_string())
             }
             async fn bm25_search(&self, _c: &str, query: &str) -> RankResult<Vec<BM25Result>> {
                 *self.last_bm25_query.lock().unwrap() = Some(query.to_string());

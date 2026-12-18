@@ -165,10 +165,24 @@ impl BulkLoader {
         // return `used_engine_specific_path: false` and we fall back
         // to the per-record WAL+memtable path via UnifiedHandlers —
         // correctness-equivalent, just slower.
-        if let Ok(engine) = self
+        //
+        // TD-COLLNAME-1: the engine lookup below resolves a NAME through the
+        // internal lookup (the default tenant's collection of that name), so
+        // the collection is resolved in the caller's tenant first and the fast
+        // path acts on its id. A collection the tenant may not resolve skips
+        // the fast path; the per-record fallback below resolves in the tenant
+        // and reports it as missing.
+        let resolved_id = self
             .vector_operations_service
-            .get_engine_for_collection(&collection_id)
+            .collection_id_in_tenant(&collection_id, tenant_id)
             .await
+            .ok()
+            .flatten();
+        if let Some(resolved_id) = resolved_id.as_deref()
+            && let Ok(engine) = self
+                .vector_operations_service
+                .get_engine_for_collection(resolved_id)
+                .await
         {
             let base_path = self.default_storage_root.clone();
             // Cloning records here so we still have them for the
@@ -178,7 +192,7 @@ impl BulkLoader {
             // override losing the records.
             let engine_records = records.clone();
             match engine
-                .ingest_sorted_segment(&collection_id, &base_path, engine_records)
+                .ingest_sorted_segment(resolved_id, &base_path, engine_records)
                 .await
             {
                 Ok(seg) if seg.used_engine_specific_path => {

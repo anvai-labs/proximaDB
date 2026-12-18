@@ -472,7 +472,7 @@ async fn canonical_document_write_is_metered_to_its_tenant() {
 
     server
         .db()
-        .force_flush_collection(&collection)
+        .force_flush_tenant_collection(TENANT, &collection)
         .await
         .expect("flush the document's collection");
     let segment_bytes = pax_segment_bytes(server.data_dir());

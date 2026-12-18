@@ -32,6 +32,9 @@ struct MockVectorEngine {
     results: Vec<OptimizedSearchRecord>,
     query_vectors: Mutex<Vec<Vec<f32>>>,
     storage_urls: Mutex<Vec<String>>,
+    /// The collection each search ran against (the one the query's scope
+    /// resolved).
+    collection_ids: Mutex<Vec<String>>,
 }
 
 impl MockVectorEngine {
@@ -44,6 +47,7 @@ impl MockVectorEngine {
             results,
             query_vectors: Mutex::new(Vec::new()),
             storage_urls: Mutex::new(Vec::new()),
+            collection_ids: Mutex::new(Vec::new()),
         }
     }
 
@@ -59,6 +63,24 @@ impl MockVectorEngine {
             .lock()
             .expect("mock vector engine storage tracking lock should not be poisoned")
             .clone()
+    }
+
+    fn recorded_collection_ids(&self) -> Vec<String> {
+        self.collection_ids
+            .lock()
+            .expect("mock vector engine collection tracking lock should not be poisoned")
+            .clone()
+    }
+
+    fn clear_recorded(&self) {
+        self.storage_urls
+            .lock()
+            .expect("mock vector engine storage tracking lock should not be poisoned")
+            .clear();
+        self.collection_ids
+            .lock()
+            .expect("mock vector engine collection tracking lock should not be poisoned")
+            .clear();
     }
 }
 
@@ -119,6 +141,10 @@ impl UnifiedStorageFormat for MockVectorEngine {
                 .expect("mock vector engine storage tracking lock should not be poisoned")
                 .push(storage_url.to_string());
         }
+        self.collection_ids
+            .lock()
+            .expect("mock vector engine collection tracking lock should not be poisoned")
+            .push(ctx.collection.id.clone());
         Ok(self.results.clone())
     }
 }
@@ -723,6 +749,66 @@ async fn test_vector_search_uses_collection_service_storage_assignment() {
         vector_engine.recorded_storage_urls(),
         vec![expected_storage],
         "federated vector search should reuse the collection storage assignment",
+    );
+}
+
+/// TD-COLLNAME-1 PR-2: a federated vector search resolves its collection
+/// within the tenant the query runs as, never system-wide. Three tenants hold
+/// `x`: a query for each tenant runs against its own collection's storage
+/// assignment, none is refused as an ambiguous name, and an internal query
+/// runs against the default tenant's `x`.
+#[tokio::test]
+async fn two_tenants_hold_one_name_and_each_federated_search_runs_its_own() {
+    use crate::proto::proximadb_v1::{CollectionConfig, StorageEngine};
+    use crate::services::collection::same_name_fixture_tests as same_name_fixture;
+
+    // One x per tenant. What a search runs against is the collection its
+    // scope resolved: the mock engine records that collection.
+    let fixture = same_name_fixture::held_by_three_tenants("x", |_: &str| CollectionConfig {
+        dimension: 2,
+        storage_engine: Some(StorageEngine::Sst as i32),
+        ..Default::default()
+    })
+    .await
+    .expect("three tenants hold x");
+
+    let vector_engine = Arc::new(
+        MockVectorEngine::new(vec![OptimizedSearchRecord::new("doc-1".to_string(), 0.99)]).await,
+    );
+    let vector_store = Arc::new(VectorStore::with_engine(vector_engine.clone()));
+    let storage = Arc::new(MultiModelStorageFacade::new().with_vector_store(vector_store));
+    let ctx =
+        FederatedQueryContext::new(storage).with_collection_port(
+            fixture.service.clone() as Arc<dyn proximadb_runtime::CollectionPort>
+        );
+    let sql = "SELECT id, score FROM VECTOR_SEARCH('x', '[0.1, 0.2]', 1)";
+
+    let mut seen = Vec::new();
+    for tenant in ["acme", "globex"] {
+        let result =
+            crate::query::request_scope::with_request_tenant(tenant, ctx.execute_uncached(sql))
+                .await
+                .unwrap_or_else(|error| panic!("{tenant} searches x: {error}"));
+        assert_eq!(result.row_count(), 1, "{tenant}'s search returns its row");
+        seen.extend(vector_engine.recorded_collection_ids());
+        vector_engine.clear_recorded();
+    }
+    // An internal query runs against the default tenant's x.
+    let internal =
+        crate::query::request_scope::with_internal_scope("test", ctx.execute_uncached(sql))
+            .await
+            .unwrap_or_else(|error| panic!("an internal search of x: {error}"));
+    assert_eq!(internal.row_count(), 1);
+    seen.extend(vector_engine.recorded_collection_ids());
+
+    assert_eq!(
+        seen,
+        vec![
+            fixture.id("acme"),
+            fixture.id("globex"),
+            fixture.id("default")
+        ],
+        "each search runs against the collection its scope resolved"
     );
 }
 

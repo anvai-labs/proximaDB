@@ -1256,7 +1256,8 @@ impl AxisManager {
         }
         let mean_recall = recalls.iter().sum::<f32>() / recalls.len() as f32;
         let outcome = recall_outcome(mean_recall, recall_floor);
-        let scope = crate::catalog::ProbeScope::new(collection_id, collection_id);
+        // The one probe scope every reader of this gate uses.
+        let scope = crate::catalog::ProbeScope::for_collection(collection_id);
         let state = gate.observe(&scope, outcome).await;
         tracing::info!(
             target: "axis_diag",
@@ -1598,11 +1599,8 @@ impl AxisManager {
                 // tenant in AxisHybridQuery yet — tenant threading is follow-up).
                 let gate_open = match &self.recall_probe_gate {
                     Some(gate) => {
-                        gate.is_open(&crate::catalog::ProbeScope::new(
-                            collection_id,
-                            collection_id,
-                        ))
-                        .await
+                        gate.is_open(&crate::catalog::ProbeScope::for_collection(collection_id))
+                            .await
                     }
                     None => false,
                 };

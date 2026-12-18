@@ -39,10 +39,17 @@ pub trait CollectionPort: Send + Sync {
         tenant_id: Option<&str>,
     ) -> Result<Option<Collection>>;
 
-    /// Internal (system) lookup by name or ID, not scoped to any tenant: for
-    /// background flush, compaction, recovery, resolution after a scoped check,
-    /// and the embedded single-process library. Default: the unscoped
-    /// `get_collection(identifier, None)` of ports that do not scope.
+    /// Internal (system) lookup: for background flush, compaction, recovery
+    /// and the embedded single-process library — never a request path, which
+    /// resolves within its tenant (`get_collection(identifier, Some(tenant))`).
+    ///
+    /// TD-COLLNAME-1 PR-2: an ID resolves to its collection whoever owns it. A
+    /// NAME is resolved in the default tenant only, never system-wide: a named
+    /// tenant's collection is "not found" here (fail closed). A request path
+    /// cannot resolve a name without a tenant through this method; the
+    /// `check_collection_name_resolution` guard keeps every production call
+    /// listed. Default: the unscoped `get_collection(identifier, None)` of
+    /// ports that do not scope.
     async fn get_collection_internal(&self, identifier: &str) -> Result<Option<Collection>> {
         self.get_collection(identifier, None).await
     }

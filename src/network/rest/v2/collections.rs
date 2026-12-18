@@ -2721,8 +2721,10 @@ pub async fn get_collection_route_health_v2(
     let distance_metric_str = collection_distance_metric_label(config.distance_metric).to_string();
     let recall_probe_state = match &state.recall_probe_gate {
         Some(gate) => {
-            let scope =
-                crate::catalog::ProbeScope::new(tenant.tenant_id.clone(), collection_id.clone());
+            // The gate is the observer's, keyed by the collection's canonical
+            // id — never by the name or id the URL addressed it with
+            // (TD-COLLNAME-1 PR-2): the AXIS probe records under this key.
+            let scope = crate::catalog::ProbeScope::for_collection(&collection.id);
             RecallProbeLiveState::Wired {
                 gate_open: gate.is_open(&scope).await,
             }

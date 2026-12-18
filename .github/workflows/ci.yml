@@ -1007,6 +1007,15 @@ jobs:
       # invokes `make work-commit-check`, where it also lives. Stdlib-only, ~1s.
       - name: Check creation paths are classified
         run: python3 scripts/check_ownerless_create_guard.py
+      # TD-COLLNAME-1 PR-2: a collection name is resolved within a tenant, never
+      # system-wide. Every production call of a system-scope lookup is listed
+      # with an exact count in scripts/check_collection_name_resolution.py, and
+      # the guard's own detector is proven against known spellings first. Runs
+      # here for the same reason as the two guards above. Stdlib-only, ~1s.
+      - name: Check collection names resolve within a tenant
+        run: |
+          python3 scripts/check_collection_name_resolution.py --self-test
+          python3 scripts/check_collection_name_resolution.py
       # ADR-100 D1: no cloud object-store client is built outside the metered
       # factory (crates/storage/proximadb-object-store/src/provider_store.rs).
       - name: Check cloud stores are built by the metered factory
@@ -3196,6 +3205,14 @@ jobs:
         env:
           RUST_MIN_STACK: "8388608"
         run: cargo test -p proximadb-embedded --test embedded_tenant_context -- --test-threads=1
+      # The embedded binding's own unit tests (src/tests.rs, incl. the
+      # TD-COLLNAME-1 configured-tenant tests) ran in no lane: the unit lane
+      # runs the root package only. This lane's filter already covers
+      # crates/binding/proximadb-embedded/**.
+      - name: Verify embedded library unit tests
+        env:
+          RUST_MIN_STACK: "8388608"
+        run: cargo test -p proximadb-embedded --lib -- --test-threads=1
       - name: Verify external file tables on 2 MiB worker stacks
         env:
           RUST_MIN_STACK: "2097152"
@@ -3728,6 +3745,7 @@ jobs:
               --test axis_edge_cases_test \
               --test backup_restore_test \
               --test catalog_integration_test \
+              --test collection_name_tenant_isolation_e2e \
               --test corpus_version_restart_safety_test \
               --test counting_filesystem \
               --test cpg_fragment_pax_contract \

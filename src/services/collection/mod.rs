@@ -10,6 +10,8 @@ pub mod manager;
 pub mod owner_backfill;
 pub mod recall_target;
 pub mod reservation;
+#[cfg(test)]
+pub(crate) mod same_name_fixture_tests;
 pub mod security;
 pub mod storage_class;
 

@@ -262,7 +262,14 @@ async fn data_written_through_the_server_reaches_the_per_tenant_storage_figure()
 
     // --- One flush of each tenant's collection.
     rest.insert(ACME, ACME_DOCS, "acme-a", 40).await;
-    db.force_flush_collection(ACME_DOCS).await?;
+    db.force_flush_tenant_collection(ACME, ACME_DOCS).await?;
+    // The name resolves in the named tenant only: globex holds no acme_rest_bytes.
+    assert!(
+        db.force_flush_tenant_collection(GLOBEX, ACME_DOCS)
+            .await
+            .is_err(),
+        "another tenant's collection is not found by name"
+    );
     // Only acme's segments exist so far: they are acme's bytes on disk.
     let acme_first = pax_segments(tmp.path());
     assert_eq!(acme_first.len(), 1, "one flush writes one segment");
@@ -270,7 +277,8 @@ async fn data_written_through_the_server_reaches_the_per_tenant_storage_figure()
     assert!(acme_first_bytes > 0);
 
     rest.insert(GLOBEX, GLOBEX_DOCS, "globex-a", 300).await;
-    db.force_flush_collection(GLOBEX_DOCS).await?;
+    db.force_flush_tenant_collection(GLOBEX, GLOBEX_DOCS)
+        .await?;
     let after_both = pax_segments(tmp.path());
     assert_eq!(after_both.len(), 2, "each collection has its own segment");
     let globex_segments = new_segments(&after_both, &acme_first);
@@ -298,7 +306,7 @@ async fn data_written_through_the_server_reaches_the_per_tenant_storage_figure()
 
     // --- A second flush of acme's collection adds its own bytes.
     rest.insert(ACME, ACME_DOCS, "acme-b", 25).await;
-    db.force_flush_collection(ACME_DOCS).await?;
+    db.force_flush_tenant_collection(ACME, ACME_DOCS).await?;
     let after_second = pax_segments(tmp.path());
     assert_eq!(
         after_second.len(),

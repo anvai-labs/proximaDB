@@ -338,6 +338,20 @@ async fn setup_analyzer_with_mock() -> (Analyzer, tempfile::TempDir) {
     (Analyzer::new(collection_service), temp_dir)
 }
 
+/// Analyze as explicit internal execution. These tests exercise the analyzer
+/// itself, not a request: a request resolves its tables within its tenant
+/// (TD-COLLNAME-1 PR-2), and with no scope at all a table is not found.
+async fn analyze(
+    analyzer: &Analyzer,
+    query: &crate::query::ast::Query,
+) -> anyhow::Result<crate::query::semantic_analysis::scope::Scope> {
+    crate::query::request_scope::with_internal_scope(
+        "semantic analysis test",
+        analyzer.analyze(query),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn test_analyze_simple_select_success() {
     let (analyzer, _guard) = setup_analyzer_with_mock().await;
@@ -345,7 +359,7 @@ async fn test_analyze_simple_select_success() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(
         result.is_ok(),
         "Semantic analysis failed: {:?}",
@@ -371,7 +385,7 @@ async fn test_analyze_unknown_table() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("Table not found"));
 }
@@ -383,7 +397,7 @@ async fn test_analyze_unknown_column() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(result.is_err());
     assert!(
         result
@@ -400,7 +414,7 @@ async fn test_analyze_where_clause_type_mismatch() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("Type mismatch"));
 }
@@ -412,7 +426,7 @@ async fn test_analyze_vector_similarity_function() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(
         result.is_ok(),
         "Semantic analysis failed: {:?}",
@@ -427,7 +441,7 @@ async fn test_analyze_vector_similarity_function_invalid_args() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(result.is_err());
     assert!(
         result
@@ -444,7 +458,7 @@ async fn test_analyze_group_by() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(
         result.is_ok(),
         "Semantic analysis failed: {:?}",
@@ -459,7 +473,7 @@ async fn test_analyze_having() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(
         result.is_ok(),
         "Semantic analysis failed: {:?}",
@@ -474,7 +488,7 @@ async fn test_analyze_join() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(
         result.is_ok(),
         "Semantic analysis failed: {:?}",
@@ -506,7 +520,7 @@ async fn test_analyze_join_ambiguous_column() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     // Expect an error because 'id' is ambiguous without qualification
     assert!(result.is_err());
     assert!(
@@ -524,7 +538,7 @@ async fn test_analyze_sks_similar() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(
         result.is_ok(),
         "Semantic analysis failed for SKS_SIMILAR: {:?}",
@@ -539,7 +553,7 @@ async fn test_analyze_sks_similar_invalid_field() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(result.is_err());
     assert!(
         result
@@ -556,7 +570,7 @@ async fn test_analyze_sks_follow() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(
         result.is_ok(),
         "Semantic analysis failed for SKS_FOLLOW: {:?}",
@@ -571,7 +585,7 @@ async fn test_analyze_sks_follow_invalid_start_node() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(result.is_err());
     assert!(
         result
@@ -588,10 +602,68 @@ async fn test_analyze_sks_assemble() {
     let parser = SqlFrontendParser::new();
     let query = parser.parse(sql).unwrap();
 
-    let result = analyzer.analyze(&query).await;
+    let result = analyze(&analyzer, &query).await;
     assert!(
         result.is_ok(),
         "Semantic analysis failed for SKS_ASSEMBLE: {:?}",
         result.err()
     );
+}
+
+/// TD-COLLNAME-1 PR-2: a table name is resolved within the tenant the query
+/// runs as, never system-wide. Three tenants hold `x` with different vector
+/// widths: each tenant's analysis sees its own `x` (its width), neither is
+/// refused as an ambiguous name, internal execution resolves the default
+/// tenant's `x`, and with no scope at all the table is not found.
+#[tokio::test]
+async fn two_tenants_hold_one_name_and_each_analyzes_its_own() {
+    use crate::query::request_scope::{current_scope, with_request_tenant};
+    use crate::query::semantic_analysis::scope::Symbol;
+    use crate::services::collection::same_name_fixture_tests as same_name_fixture;
+
+    // Each tenant's x has its own vector width.
+    let fixture = same_name_fixture::held_by_three_tenants("x", |tenant: &str| {
+        crate::proto::proximadb_v1::CollectionConfig {
+            dimension: match tenant {
+                "acme" => 4,
+                "globex" => 8,
+                _ => 3,
+            },
+            ..Default::default()
+        }
+    })
+    .await
+    .unwrap();
+    let analyzer = Analyzer::new(fixture.service.clone());
+    let parser = SqlFrontendParser::new();
+    let query = parser.parse("SELECT id, embedding FROM x").unwrap();
+    let vector_width =
+        |scope: &crate::query::semantic_analysis::scope::Scope| match scope.lookup("x") {
+            Some(Symbol::Table { columns, .. }) => match columns.get("vector") {
+                Some(column) => match &column.data_type {
+                    DataType::Vector(width) => *width,
+                    other => panic!("vector column is {other:?}"),
+                },
+                None => panic!("x has no vector column"),
+            },
+            _ => panic!("x is not a table in the scope"),
+        };
+
+    // Each tenant's analysis sees its own `x`: its vector width, no ambiguity.
+    for (tenant, width) in [("acme", 4usize), ("globex", 8)] {
+        let scope = with_request_tenant(tenant, analyzer.analyze(&query))
+            .await
+            .unwrap_or_else(|error| panic!("{tenant} analyzes x: {error}"));
+        assert_eq!(vector_width(&scope), width, "{tenant}'s x");
+        assert_eq!(current_scope(), None, "the scope does not outlive the call");
+    }
+    // Internal execution resolves the default tenant's x.
+    let scope = analyze(&analyzer, &query).await.unwrap();
+    assert_eq!(vector_width(&scope), 3, "the default tenant's x");
+    // With no scope at all the table is not found (fail closed).
+    let error = analyzer
+        .analyze(&query)
+        .await
+        .expect_err("no scope must not resolve a table");
+    assert!(error.to_string().contains("not found"), "{error}");
 }

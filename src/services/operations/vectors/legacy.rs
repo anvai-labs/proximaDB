@@ -1414,6 +1414,30 @@ impl VectorOperationsService {
         Ok((page, next))
     }
 
+    /// Resolve `identifier` (a name or an id) within `tenant` — absent or
+    /// blank means the default tenant — to the collection's catalog object id.
+    /// `None` when the tenant may not resolve it (another tenant's collection
+    /// is answered exactly like a missing one).
+    ///
+    /// TD-COLLNAME-1: the methods below this service's boundary resolve a NAME
+    /// through the internal lookup, which means the default tenant's
+    /// collection of that name. A caller holding a request's raw identifier
+    /// resolves it here first and hands the id on.
+    pub async fn collection_id_in_tenant(
+        &self,
+        identifier: &str,
+        tenant: Option<&str>,
+    ) -> Result<Option<String>> {
+        let tenant = tenant
+            .filter(|t| !t.is_empty())
+            .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
+        Ok(self
+            .collection_port
+            .get_collection(identifier, Some(tenant))
+            .await?
+            .map(|collection| collection.id))
+    }
+
     /// Resolve a user-facing collection name/alias to the catalog's globally
     /// unique native object identity. Unknown aliases and malformed catalog
     /// metadata fail closed.
@@ -1899,13 +1923,69 @@ impl VectorOperationsService {
     }
 
     /// Public v1 boundary: insert/upsert batch of vectors and return v1 response
+    ///
+    /// TD-COLLNAME-1 PR-2: the identifier is resolved within the request tenant
+    /// once, here, and everything below acts on the resolved collection. The
+    /// write path resolves an unresolved name internally, which is the default
+    /// tenant's collection of that name, and the precision was read through the
+    /// same internal lookup. A collection the tenant may not resolve fails
+    /// exactly like a missing one.
     pub async fn vector_batch_v1(
         &self,
         req: crate::proto::proximadb_v1::VectorBatchRequest,
         tenant_id: Option<&str>,
     ) -> Result<crate::proto::proximadb_v1::VectorOperationResponse> {
         let start_time = std::time::Instant::now();
-        let collection_id = req.collection_id.clone();
+        // Fall back to the canonical `DEFAULT_TENANT` for insecure/dev deployments that
+        // run without tenant resolution — the same value REST middleware already assigns
+        // to unauthenticated requests (`network/middleware/tenant.rs`). "Anonymous" is an
+        // explicit tenant that matches only itself, never a wildcard.
+        let resolved_tenant = tenant_id
+            .filter(|t| !t.is_empty())
+            .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
+        let collection = match self
+            .collection_port
+            .get_collection(&req.collection_id, Some(resolved_tenant))
+            .await
+        {
+            Ok(Some(collection)) => collection,
+            Ok(None) => {
+                return Ok(Self::vector_batch_failure(format!(
+                    "Collection not found: {}",
+                    req.collection_id
+                )));
+            }
+            Err(error) => return Ok(Self::vector_batch_failure(error.to_string())),
+        };
+        self.vector_batch_resolved(collection, req.vectors, resolved_tenant, start_time)
+            .await
+    }
+
+    /// A failed v1 batch response (`VECTOR_INSERT_FAILED`).
+    fn vector_batch_failure(
+        message: String,
+    ) -> crate::proto::proximadb_v1::VectorOperationResponse {
+        crate::proto::proximadb_v1::VectorOperationResponse {
+            success: false,
+            operation: crate::proto::proximadb_v1::VectorServiceOperation::VsBatch as i32,
+            metrics: None,
+            results: None,
+            vector_ids: vec![],
+            error_message: Some(message),
+            error_code: Some("VECTOR_INSERT_FAILED".to_string()),
+        }
+    }
+
+    /// [`Self::vector_batch_v1`] for a collection the request tenant already
+    /// resolved: nothing below looks the raw identifier up again.
+    async fn vector_batch_resolved(
+        &self,
+        collection: crate::proto::proximadb_v1::Collection,
+        vectors: Vec<crate::proto::proximadb_v1::VectorRecord>,
+        resolved_tenant: &str,
+        start_time: std::time::Instant,
+    ) -> Result<crate::proto::proximadb_v1::VectorOperationResponse> {
+        let collection_id = collection.id.clone();
 
         // Convert v1 wire VectorRecord → ProximaRecord at the protocol boundary.
         //
@@ -1915,17 +1995,7 @@ impl VectorOperationsService {
         // treat it as matching every tenant, so an untenanted record would be readable
         // cross-tenant. Isolation must be structural, never a sentinel value that
         // happens to match (CLAUDE.md mandate #3).
-        //
-        // Fall back to the canonical `DEFAULT_TENANT` for insecure/dev deployments that
-        // run without tenant resolution — the same value REST middleware already assigns
-        // to unauthenticated requests (`network/middleware/tenant.rs`). "Anonymous" is an
-        // explicit tenant that matches only itself, never a wildcard.
-        let resolved_tenant = tenant_id
-            .filter(|t| !t.is_empty())
-            .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
-
-        let mut native_vectors: Vec<proximadb_records::ProximaRecord> = req
-            .vectors
+        let mut native_vectors: Vec<proximadb_records::ProximaRecord> = vectors
             .into_iter()
             .map(crate::proto::defaults::vector_record_to_proxima_record)
             .collect();
@@ -1941,12 +2011,8 @@ impl VectorOperationsService {
         // accumulation at WAL flush). The queue-drainer path gets this
         // via BulkLoadDrainerSink + CanonicalPrecisionResolver; this
         // is the equivalent for the direct insert path, using the
-        // collection metadata that this service already has access to.
-        if let Ok(Some(collection)) = self
-            .collection_port
-            .get_collection_internal(&collection_id)
-            .await
-            && let Some(cfg) = collection.config.as_ref()
+        // collection the request tenant resolved.
+        if let Some(cfg) = collection.config.as_ref()
             && let Some(precision_value) = cfg.canonical_embedding_precision
         {
             use crate::proto::proximadb_v1::EmbeddingPrecision;
@@ -2017,15 +2083,7 @@ impl VectorOperationsService {
                     error_code,
                 })
             }
-            Err(e) => Ok(crate::proto::proximadb_v1::VectorOperationResponse {
-                success: false,
-                operation: crate::proto::proximadb_v1::VectorServiceOperation::VsBatch as i32,
-                metrics: None,
-                results: None,
-                vector_ids: vec![],
-                error_message: Some(format!("{}", e)),
-                error_code: Some("VECTOR_INSERT_FAILED".to_string()),
-            }),
+            Err(e) => Ok(Self::vector_batch_failure(format!("{e}"))),
         }
     }
 
@@ -6156,6 +6214,130 @@ mod index_first_search_tests {
     use tokio::sync::RwLock;
     use tracing::info;
 
+    /// A three-dimensional collection named `name` held by each of `tenants`;
+    /// returns their ids in order.
+    async fn same_named_collections(
+        service: &VectorOperationsService,
+        name: &str,
+        tenants: &[&str],
+    ) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for tenant in tenants {
+            let config = crate::proto::proximadb_v1::CollectionConfig {
+                name: name.to_string(),
+                dimension: 3,
+                ..Default::default()
+            };
+            ids.push(
+                service
+                    .collection_port
+                    .create_collection(config, Some(tenant))
+                    .await?
+                    .id,
+            );
+        }
+        Ok(ids)
+    }
+
+    /// TD-COLLNAME-1 (PR #2728 round-3 review N1): agent-memory ingest
+    /// resolves its collection in the request tenant, the rule the AQL memory
+    /// read follows. acme and the default tenant both hold `mem`: acme's fact
+    /// lands in acme's `mem` and reads back from it; a collection only the
+    /// default tenant holds is not found for acme.
+    #[tokio::test]
+    async fn agent_memory_ingest_writes_the_request_tenants_collection() -> Result<()> {
+        use crate::services::agent_memory::{
+            ExtractedFact, MemoryEmbedder, MemoryStore, MemoryWriteScope, VectorMemoryStore,
+        };
+
+        struct OneHot;
+        #[async_trait::async_trait]
+        impl MemoryEmbedder for OneHot {
+            async fn embed(&self, _text: &str, _tenant_id: &str) -> Result<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+        }
+
+        let (service, _tmp) = create_test_service().await?;
+        let ids = same_named_collections(&service, "mem", &["acme", "default"]).await?;
+        same_named_collections(&service, "donly", &["default"]).await?;
+        let store = VectorMemoryStore::new(service.clone(), Arc::new(OneHot));
+        let scope = |collection: &str| MemoryWriteScope {
+            collection: collection.to_string(),
+            tenant_id: "acme".to_string(),
+            actor: "agent".to_string(),
+            session_id: "s1".to_string(),
+        };
+        let fact = ExtractedFact {
+            text: "acme prefers tea".to_string(),
+            memory_type: proximadb_data_model::MemoryType::Fact,
+        };
+
+        let oid = store.add(&scope("mem"), &fact).await?;
+        let acme_rows = service
+            .wal_manager
+            .get_collection_vectors_raw(&ids[0])
+            .await?;
+        let default_rows = service
+            .wal_manager
+            .get_collection_vectors_raw(&ids[1])
+            .await?;
+        assert_eq!(
+            (acme_rows.len(), default_rows.len()),
+            (1, 0),
+            "acme's fact lands in acme's mem, not the default tenant's"
+        );
+        let hits = store.retrieve_similar(&scope("mem"), &fact, 5).await?;
+        assert!(
+            hits.iter().any(|hit| hit.id == oid),
+            "acme reads its fact back: {hits:?}"
+        );
+        assert!(
+            store.add(&scope("donly"), &fact).await.is_err(),
+            "a collection only the default tenant holds is not acme's"
+        );
+        Ok(())
+    }
+
+    /// TD-COLLNAME-1 (PR #2728 round-3 review N3): the AQL memory source's
+    /// lexical leg reads the full-text index of the collection its scope
+    /// resolves (the map is keyed by collection id). The backend is built the
+    /// way the memory source's production backend is (no collection port).
+    #[tokio::test]
+    async fn the_memory_lexical_leg_reads_the_scopes_collection_index() -> Result<()> {
+        use crate::network::rest::canonical::rank_backend::ProductionHybridBackend;
+        use crate::query::aql::sources::memory::memory_lexical_hits;
+        use crate::storage::engines::core::formats::columnar::fulltext_index::{
+            FullTextIndex, TokenizerConfig,
+        };
+
+        let (service, _tmp) = create_test_service().await?;
+        let ids = same_named_collections(&service, "mem", &["acme", "default"]).await?;
+        let mut map = HashMap::new();
+        for (key, doc) in [(&ids[0], "acme-doc"), (&ids[1], "default-doc")] {
+            let mut index = FullTextIndex::new(TokenizerConfig::for_keyword_search());
+            index
+                .add_document(doc, "zebra quasar")
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            map.insert(key.clone(), index);
+        }
+        let backend =
+            ProductionHybridBackend::new(service.clone(), Arc::new(std::sync::RwLock::new(map)));
+        let hits = |tenant: Option<&'static str>| {
+            let (service, backend) = (service.clone(), &backend);
+            async move {
+                memory_lexical_hits(&service, backend, "mem", tenant, "zebra")
+                    .await
+                    .map(|hits| hits.into_iter().map(|h| h.doc_id).collect::<Vec<_>>())
+                    .map_err(|e| format!("{e:?}"))
+            }
+        };
+        assert_eq!(hits(Some("acme")).await, Ok(vec!["acme-doc".to_string()]));
+        assert_eq!(hits(None).await, Ok(vec!["default-doc".to_string()]));
+        assert!(hits(Some("globex")).await.is_err(), "globex holds no mem");
+        Ok(())
+    }
+
     #[allow(dead_code)]
     async fn create_test_service() -> Result<(Arc<VectorOperationsService>, TempDir)> {
         let temp_dir = TempDir::new()?;
@@ -6207,6 +6389,313 @@ mod index_first_search_tests {
         ));
 
         Ok((service, temp_dir))
+    }
+
+    /// TD-COLLNAME-1 PR-2: vector operations resolve a name within the request
+    /// tenant, and the internal resolver (`get_or_load_collection`) never picks
+    /// a named tenant's collection by name. Three tenants hold `x`: the tenant
+    /// access check resolves each tenant's own `x` (never an ambiguity error),
+    /// the internal check and the internal name resolver answer the default
+    /// tenant's `x`, and an id resolves whoever owns it.
+    #[tokio::test]
+    async fn two_tenants_hold_one_name_and_vector_operations_stay_in_the_tenant() -> Result<()> {
+        let (service, _tmp) = create_test_service().await?;
+        let config = |name: &str| crate::proto::proximadb_v1::CollectionConfig {
+            name: name.to_string(),
+            dimension: 3,
+            ..Default::default()
+        };
+        let mut ids = HashMap::new();
+        for tenant in ["acme", "globex", "default"] {
+            let created = service
+                .collection_port
+                .create_collection(config("x"), Some(tenant))
+                .await?;
+            ids.insert(tenant, created.id);
+        }
+        assert_ne!(ids["acme"], ids["globex"]);
+        assert_ne!(ids["acme"], ids["default"]);
+        let context = |tenant: &str| crate::storage::tenant::TenantContext::for_tenant_id(tenant);
+
+        // A request resolves its own x by name; the other tenant's id is not found.
+        for (tenant, other) in [("acme", "globex"), ("globex", "acme")] {
+            let resolved = service
+                .validate_tenant_collection_access("x", Some(&context(tenant)))
+                .await
+                .unwrap_or_else(|error| panic!("{tenant} resolves x: {error}"))
+                .to_string();
+            assert_eq!(resolved, ids[tenant], "{tenant}'s x");
+            assert!(
+                service
+                    .validate_tenant_collection_access(&ids[other], Some(&context(tenant)))
+                    .await
+                    .is_err(),
+                "{tenant} must not resolve {other}'s x by id"
+            );
+        }
+        // An internal name lookup is the default tenant's x, never a pick.
+        let internal = service
+            .validate_tenant_collection_access("x", None)
+            .await
+            .unwrap_or_else(|error| panic!("an internal lookup of x: {error}"))
+            .to_string();
+        assert_eq!(internal, ids["default"]);
+        assert_eq!(
+            service.get_or_load_collection("x").await?.id,
+            ids["default"]
+        );
+        assert_eq!(
+            service.resolve_collection_object_id("x").await?.to_string(),
+            ids["default"]
+        );
+        // An id resolves whoever owns it.
+        for tenant in ["acme", "globex", "default"] {
+            assert_eq!(
+                service.get_or_load_collection(&ids[tenant]).await?.id,
+                ids[tenant],
+                "{tenant}'s x by id"
+            );
+        }
+        Ok(())
+    }
+
+    /// TD-COLLNAME-1 PR-2: a v1 batch addressed by NAME is resolved in the
+    /// request tenant before anything acts on it. The default tenant holds a
+    /// same-named collection of another precision (bf16, which the direct WAL
+    /// writer cannot serialize): the batch is written under the request
+    /// tenant's collection id with that collection's precision (fp32 here),
+    /// never coerced to the default tenant's; the default tenant's id is
+    /// refused like a missing collection.
+    #[tokio::test]
+    async fn a_v1_batch_by_name_lands_in_the_request_tenants_collection() -> Result<()> {
+        use crate::proto::proximadb_v1::{EmbeddingPrecision, VectorBatchRequest, VectorRecord};
+        use proximadb_records::EmbeddingValues;
+
+        let (service, _tmp) = create_test_service().await?;
+        let config = |precision: EmbeddingPrecision| crate::proto::proximadb_v1::CollectionConfig {
+            name: "p".to_string(),
+            dimension: 3,
+            canonical_embedding_precision: Some(precision as i32),
+            ..Default::default()
+        };
+        let acme_p = service
+            .collection_port
+            .create_collection(config(EmbeddingPrecision::Fp32), Some("acme"))
+            .await?;
+        let default_p = service
+            .collection_port
+            .create_collection(config(EmbeddingPrecision::Bf16), Some("default"))
+            .await?;
+        assert_ne!(acme_p.id, default_p.id);
+        let batch = |collection_id: &str| VectorBatchRequest {
+            collection_id: collection_id.to_string(),
+            vectors: vec![VectorRecord {
+                id: "acme-p1".to_string(),
+                vector: vec![1.0, 0.0, 0.0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let response = service.vector_batch_v1(batch("p"), Some("acme")).await?;
+        assert!(response.success, "acme's batch by name: {response:?}");
+        let written = service
+            .wal_manager
+            .get_collection_vectors_raw(&acme_p.id)
+            .await?;
+        assert_eq!(written.len(), 1, "under acme's id: {written:?}");
+        assert!(
+            matches!(
+                written[0].embeddings.first().map(|cell| &cell.values),
+                Some(EmbeddingValues::Fp32(_))
+            ),
+            "written with acme's precision, not coerced to the default tenant's: {:?}",
+            written[0].embeddings
+        );
+        assert!(
+            service
+                .wal_manager
+                .get_collection_vectors_raw(&default_p.id)
+                .await?
+                .is_empty(),
+            "the default tenant's p received nothing"
+        );
+
+        // The default tenant's id is not acme's to write to.
+        let refused = service
+            .vector_batch_v1(batch(&default_p.id), Some("acme"))
+            .await?;
+        assert!(!refused.success, "{refused:?}");
+        assert!(
+            service
+                .wal_manager
+                .get_collection_vectors_raw(&default_p.id)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    /// TD-COLLNAME-1 PR-2: the hybrid search's filter leg resolves the
+    /// collection within the request tenant. `record_ids_matching_filter` is
+    /// reached from `hybrid_search` with the identifier the caller supplied
+    /// and the caller's tenant; it used to hand the raw name to the internal
+    /// lookup, which answers the default tenant's collection of that name —
+    /// so a named tenant's filtered hybrid search resolved another tenant's
+    /// collection, failed the tenant check there, and dropped every BM25
+    /// candidate. Acme's, globex's and the default tenant's `x` each hold one
+    /// matching record: each tenant's filter read, by name and by its own id,
+    /// answers its own record only; another tenant's id is not found.
+    #[tokio::test]
+    async fn a_hybrid_filter_by_name_reads_the_request_tenants_collection() -> Result<()> {
+        use crate::proto::proximadb_v1::{SqlValue, VectorBatchRequest, VectorRecord, sql_value};
+        use proximadb_runtime::VectorOpsPort;
+        use std::collections::HashSet;
+
+        let (service, _tmp) = create_test_service().await?;
+        let config = |name: &str| crate::proto::proximadb_v1::CollectionConfig {
+            name: name.to_string(),
+            dimension: 3,
+            ..Default::default()
+        };
+        let mut ids = HashMap::new();
+        for tenant in ["acme", "globex", "default"] {
+            let created = service
+                .collection_port
+                .create_collection(config("x"), Some(tenant))
+                .await?;
+            ids.insert(tenant, created.id);
+        }
+        let batch = |id: &str, category: &str| VectorBatchRequest {
+            collection_id: "x".to_string(),
+            vectors: vec![VectorRecord {
+                id: id.to_string(),
+                vector: vec![1.0, 0.0, 0.0],
+                metadata: HashMap::from([(
+                    "category".to_string(),
+                    SqlValue {
+                        value: Some(sql_value::Value::StringValue(category.to_string())),
+                    },
+                )]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (tenant, id, category) in [
+            ("acme", "acme-r1", "a"),
+            ("acme", "acme-r2", "b"),
+            ("globex", "globex-r1", "a"),
+        ] {
+            let response = service
+                .vector_batch_v1(batch(id, category), Some(tenant))
+                .await?;
+            assert!(response.success, "{tenant} inserts {id}: {response:?}");
+        }
+        let filters = HashMap::from([(
+            "category".to_string(),
+            SqlValue {
+                value: Some(sql_value::Value::StringValue("a".to_string())),
+            },
+        )]);
+        /// The ids of `tenant`'s `identifier` whose `category` is `a`.
+        async fn allowed(
+            service: &VectorOperationsService,
+            tenant: &str,
+            identifier: &str,
+            filters: &HashMap<String, SqlValue>,
+        ) -> Result<HashSet<String>> {
+            service
+                .record_ids_matching_filter(identifier, filters, Some(tenant))
+                .await
+        }
+        // Each tenant by name: its own matching record, never the other's.
+        assert_eq!(
+            allowed(&service, "acme", "x", &filters).await?,
+            HashSet::from(["acme-r1".to_string()])
+        );
+        assert_eq!(
+            allowed(&service, "globex", "x", &filters).await?,
+            HashSet::from(["globex-r1".to_string()])
+        );
+        // By its own id: the same.
+        assert_eq!(
+            allowed(&service, "acme", &ids["acme"], &filters).await?,
+            HashSet::from(["acme-r1".to_string()])
+        );
+        // Another tenant's id (the default tenant's included): not found.
+        for foreign in [&ids["globex"], &ids["default"]] {
+            assert!(
+                allowed(&service, "acme", foreign, &filters).await.is_err(),
+                "acme must not read the collection {foreign}"
+            );
+        }
+        Ok(())
+    }
+
+    /// TD-COLLNAME-1 PR-2: the vector query facade acts on the collection it
+    /// resolved in the request tenant. `VectorSearchStrategy::execute` resolved
+    /// the target in scope as a check and then handed the raw target on to the
+    /// search, whose own lookup answers the default tenant's collection of that
+    /// name — a tenant's query by name ran against another tenant's collection.
+    /// Acme's `x` has dimension 3 and the default tenant's `x` dimension 5: a
+    /// 3-dimensional query as acme, by name and by its own id, passes the
+    /// dimension gate of acme's `x` where the raw name was refused by the
+    /// default tenant's; a tenant that does not hold `x` is not found.
+    #[tokio::test]
+    async fn a_vector_query_by_name_searches_the_request_tenants_collection() -> Result<()> {
+        use crate::query::facade::strategies::vector::VectorSearchStrategy;
+        use crate::query::facade::{
+            FacadeQueryContext, QueryContent, QueryRequest, QueryStrategy, QueryType,
+        };
+        use crate::query::request_scope::with_request_tenant;
+
+        let (service, _tmp) = create_test_service().await?;
+        let config = |dimension: u32| crate::proto::proximadb_v1::CollectionConfig {
+            name: "x".to_string(),
+            dimension,
+            ..Default::default()
+        };
+        let acme_x = service
+            .collection_port
+            .create_collection(config(3), Some("acme"))
+            .await?
+            .id;
+        service
+            .collection_port
+            .create_collection(config(5), Some("default"))
+            .await?;
+        let strategy = VectorSearchStrategy::new(service.clone(), service.collection_port.clone());
+        let query = |target: &str, dimension: usize| QueryRequest {
+            query_type: QueryType::VectorSearch,
+            target: Some(target.to_string()),
+            content: QueryContent::Vector {
+                query_vector: vec![1.0; dimension],
+                top_k: 10,
+            },
+            params: Default::default(),
+        };
+        let ctx = FacadeQueryContext::new(10_000);
+        /// `strategy` runs `request` as the tenant in force.
+        async fn run(
+            strategy: &VectorSearchStrategy,
+            ctx: &FacadeQueryContext,
+            request: QueryRequest,
+        ) -> anyhow::Result<crate::query::facade::FacadeQueryResult> {
+            strategy.execute(request, ctx).await
+        }
+        with_request_tenant("acme", run(&strategy, &ctx, query("x", 3)))
+            .await
+            .context("acme's query by name runs against acme's 3-dimensional x")?;
+        with_request_tenant("acme", run(&strategy, &ctx, query(&acme_x, 3)))
+            .await
+            .context("acme's query by its own id runs against the same x")?;
+        assert!(
+            with_request_tenant("globex", run(&strategy, &ctx, query("x", 3)))
+                .await
+                .is_err(),
+            "globex does not hold x: not found"
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -7391,6 +7880,19 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
         let tenant_ctx = scope_tenant
             .as_deref()
             .map(crate::storage::tenant::context::TenantContext::for_tenant_id);
+        // TD-COLLNAME-1: a request resolves the collection within its tenant
+        // HERE, and the ABAC target and the search act on the id: the ABAC
+        // read context resolves its target through the internal lookup, where
+        // a name is the default tenant's collection of that name.
+        let collection = match scope_tenant.as_deref() {
+            Some(tenant) => self
+                .collection_id_in_tenant(&search.collection, Some(tenant))
+                .await?
+                .ok_or_else(|| {
+                    super::input_validation::CollectionNotFound::new(search.collection.as_str())
+                })?,
+            None => search.collection.clone(),
+        };
 
         #[cfg(feature = "abac-policy")]
         let read_context = self
@@ -7398,13 +7900,13 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
                 identity.subject,
                 identity.tenant_stable_id,
                 identity.auth_class,
-                &search.collection,
+                &collection,
             )
             .await
             .ok_or_else(|| anyhow::anyhow!("vector search denied by row policy"))?;
         let mut results = self
             .unified_search_native_with_tenant_context(
-                &search.collection,
+                &collection,
                 search.query_vector.clone(),
                 search.top_k as usize,
                 search.filter.clone(),
@@ -7417,18 +7919,21 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
                 #[cfg(feature = "abac-policy")]
                 &read_context,
             )
-            .await?;
+            .await
+            .map_err(|e| super::input_validation::label_client_collection(e, &search.collection))?;
         results.retain(|record| search.matches_similarity_threshold(record.score));
         Ok(results)
     }
 
     async fn batch_upsert(
         &self,
-        mut request: crate::proto::proximadb_v1::VectorBatchRequest,
+        request: crate::proto::proximadb_v1::VectorBatchRequest,
         tenant_id: Option<&str>,
     ) -> anyhow::Result<crate::proto::proximadb_v1::VectorOperationResponse> {
         // Resolved within the request tenant (absent ⇒ the default tenant): a
-        // collection the tenant may not resolve is answered as missing.
+        // collection the tenant may not resolve is answered as missing. The
+        // batch then acts on the resolved collection (TD-COLLNAME-1 PR-2); the
+        // raw identifier is not looked up again below this point.
         let request_tenant = tenant_id
             .filter(|t| !t.is_empty())
             .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
@@ -7439,11 +7944,16 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
             .ok_or_else(|| {
                 super::input_validation::CollectionNotFound::new(request.collection_id.as_str())
             })?;
-        request.collection_id = collection.id;
         // Was `_tenant_id` — the caller's tenant was plumbed the whole way down this
         // port and then discarded here, so every record inserted through it landed with
         // an empty `tenant_id`, which the read filters treat as matching every tenant.
-        self.vector_batch_v1(request, tenant_id).await
+        self.vector_batch_resolved(
+            collection,
+            request.vectors,
+            request_tenant,
+            std::time::Instant::now(),
+        )
+        .await
     }
 
     async fn get_vector(
@@ -7455,16 +7965,12 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
         tenant_id: Option<&str>,
     ) -> anyhow::Result<crate::proto::proximadb_v1::VectorOperationResponse> {
         // Resolved within the request tenant (absent ⇒ the default tenant).
-        let request_tenant = tenant_id
-            .filter(|t| !t.is_empty())
-            .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
-        let collection = self
-            .collection_port
-            .get_collection(collection_id, Some(request_tenant))
+        let collection_object_id = self
+            .collection_id_in_tenant(collection_id, tenant_id)
             .await?
             .ok_or_else(|| super::input_validation::CollectionNotFound::new(collection_id))?;
         let req = crate::proto::proximadb_v1::VectorGetRequest {
-            collection_id: collection.id,
+            collection_id: collection_object_id,
             vector_id: vector_id.to_string(),
             include_vector: Some(include_vector),
             include_metadata: Some(include_metadata),
@@ -7498,10 +8004,19 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
         let expr = crate::core::search::protocol_conversions::from_v1_simple_filters(filters)
             .map_err(|e| anyhow::anyhow!("invalid hybrid metadata filter: {}", e))?;
 
-        // Resolve name → canonical internal id (identity for v2 where id == name,
-        // and for already-canonical ids) before touching the record store.
+        // Resolve the identifier within the request tenant (absent ⇒ the
+        // default tenant) — the tenant the hybrid caller already resolved the
+        // collection in — then act on the collection's id. The internal lookup
+        // answers the default tenant's collection of that name
+        // (TD-COLLNAME-1 PR-2): a named tenant's filtered hybrid search by name
+        // resolved another tenant's collection there, failed the tenant check
+        // of the listing below, and the caller dropped every BM25 candidate.
+        let collection_object_id = self
+            .collection_id_in_tenant(collection_id, tenant_id)
+            .await?
+            .ok_or_else(|| super::input_validation::CollectionNotFound::new(collection_id))?;
         let resolved = self
-            .resolve_collection_object_id(collection_id)
+            .resolve_collection_object_id(&collection_object_id)
             .await?
             .to_string();
 

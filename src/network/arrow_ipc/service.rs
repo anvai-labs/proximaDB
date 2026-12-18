@@ -2423,7 +2423,12 @@ impl FlightService for ProximaFlightService {
                     "Arrow Flight: get_vectors"
                 );
 
-                self.collection_service
+                // Resolved within the request tenant; the reads act on the
+                // RESOLVED id. TD-COLLNAME-1: handing the caller's name on
+                // would resolve it through the internal lookup, i.e. the
+                // default tenant's collection of that name.
+                let resolved = self
+                    .collection_service
                     .get_collection_with_tenant_context(collection_id, Some(&tenant_context))
                     .await
                     .map_err(|e| TonicStatus::internal(format!("Failed to get collection: {}", e)))?
@@ -2436,7 +2441,7 @@ impl FlightService for ProximaFlightService {
                 for vector_id in &vector_ids {
                     if let Ok(Some(record)) = self
                         .vector_operations_service
-                        .vector(collection_id, vector_id, include_vectors, include_metadata)
+                        .vector(&resolved.id, vector_id, include_vectors, include_metadata)
                         .await
                     {
                         found_vectors.push(serde_json::json!({
