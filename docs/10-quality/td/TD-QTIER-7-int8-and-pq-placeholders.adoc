@@ -175,8 +175,9 @@ fused-versus-scalar SQ8 tests among them.
 * *The rerank stage's share of a query.* The ratchet harness reports no
   per-stage time, so none was claimed here. The quantization evidence matrix
   measured afterwards (the evidence PR, whose harness records the engine's
-  stage accumulators) puts the SQ8 rerank stage at no more than 6% of a
-  query's wall time on SIFT at 10k, 100k and 1M rows. The kernels are a
+  stage accumulators) puts Region B, the survivor ranges fetched and re-ranked
+  together, at no more than 6% of a query's wall time on SIFT at 10k, 100k and
+  1M rows, so the rerank's own share is lower still. The kernels are a
   correctness and completeness matter for the cosine and dot metrics, not a
   latency lever; no performance claim is made for them.
 
