@@ -60,16 +60,25 @@ runs in production, and retiring it needs product sign-off (a zero-consumer
 surface). Consolidating the two SIMD L2 copies is a follow-up for whoever
 touches `affine_u8.rs` next.
 
-One existing test failed with the reader change and was corrected, not
-relaxed. `ranged_rerank_scorer_matches_whole_rerank_rows` pins the S1b
-invariant — the ranged Stage-2 read must return byte-identical
-`(row, distance)` to the whole-block rerank — but it replicated the ranged
-path with a hand-rolled loop over the scalar `score_rerank_row`. That copy
-compared two kernels instead of two read paths as soon as SQ8 rows were
-scored by the fused kernels (rows and order identical, distances differing in
-the last bits under an exact-equality assert). The replication now calls the
-shared `score_rerank_rows_from_stripe`, which is what the ranged reader
-itself calls; the byte-identical assertion is unchanged.
+One existing test lost its meaning with the reader change and is an
+independent oracle again. `ranged_rerank_scorer_matches_whole_rerank_rows`
+pins the S1b invariant: the ranged Stage-2 read returns the same
+`(row, distance)` as the whole-block rerank. It replicates the ranged path by
+decoding the rerank stripe by hand (presence bitmap, payload, per-row stride)
+and scoring each candidate with the scalar `score_rerank_row`. With SQ8 rows
+scored by the fused kernels the two sides are no longer byte-identical,
+because the kernels sum in another order, so the test requires the same rows
+and every distance within the kernels' tolerance, `max(|score|, 1) * 1e-5`,
+both nearest first.
+
+A first cut of this change had the replication call the shared
+`score_rerank_rows_from_stripe` as well, which compared the scorer with
+itself. The adversarial review caught it; with a one-byte shift of the
+validity bitmap in the shared scorer that version stayed green, and the
+restored oracle fails (`row 42: scalar 0.00038083075 against fused 35.996986`
+for L2). The two read paths themselves are compared by
+`ranged_rabitq_cascade_matches_whole_block`; both tests cover inner product as
+well as L2 and cosine.
 
 == Part 1 — INT8 distance returned 0.0 for every pair (FIXED)
 
@@ -113,16 +122,22 @@ left untouched, marked as they were.
 === Verification
 
 Observed on `develop` at `e3c95eeb2` plus this change, on an arm64 host (the
-NEON kernels run; the AVX2 kernels are compile-checked for
-`x86_64-unknown-linux-gnu` but were not executed here).
+NEON kernels run). The AVX2 kernels were compile-checked here for
+`x86_64-unknown-linux-gnu` and executed by CI: the `Rust touched-crate fast
+check` job runs these crates' unit tests with nextest on an `ubuntu-24.04`
+runner with the `x86_64-unknown-linux-gnu` toolchain, where the hardware
+selector picks AVX2. The run on this change's head passed 586 tests, the
+fused-versus-scalar SQ8 tests among them.
 
 * *Red before the fix.* With `engine.rs` and `quantized.rs` restored to the
   placeholder, `cargo test -p proximadb-distance-kernel` reports 99 passed and
-  5 failed — exactly the five new INT8 tests, each on the placeholder itself
-  (`INT8 distance 0 vs dequantize-then-exact 26.07`,
-  `ranking collapsed: near=0 middle=0 far=0`). A first attempt at this
-  observation was invalid and was discarded: the fixture generator overflowed
-  an `i8` before the code under test ran.
+  5 failed: the five INT8 tests that existed at that point, each on the
+  placeholder itself (`INT8 distance 0 vs dequantize-then-exact 26.07`,
+  `ranking collapsed: near=0 middle=0 far=0`). The two engine-level
+  asymmetric-distance tests were added afterwards; the review repeated the
+  restoration with all seven present and both fail on the placeholder too. A
+  first attempt at this observation was invalid and was discarded: the fixture
+  generator overflowed an `i8` before the code under test ran.
 * *Green after the fix.* 102 block-format, 380 codec and 106 distance-kernel
   unit tests pass.
 * *Mutation.* Adding the zero point instead of subtracting it in the
@@ -157,9 +172,13 @@ NEON kernels run; the AVX2 kernels are compile-checked for
   has one decode routine that every fused SQ8 kernel calls, and the new
   kernels reuse the scalar function for their tail: 132,535 lines, under the
   cap.
-* *Not measured.* The rerank stage's share of query time: the ratchet harness
-  reports per-query GETs, bytes and compute time but no per-stage timer. No
-  performance claim is made for the SIMD kernels here.
+* *The rerank stage's share of a query.* The ratchet harness reports no
+  per-stage time, so none was claimed here. The quantization evidence matrix
+  measured afterwards (the evidence PR, whose harness records the engine's
+  stage accumulators) puts the SQ8 rerank stage at no more than 6% of a
+  query's wall time on SIFT at 10k, 100k and 1M rows. The kernels are a
+  correctness and completeness matter for the cosine and dot metrics, not a
+  latency lever; no performance claim is made for them.
 
 == Part 2 — PQ completion (OPEN)
 
@@ -187,6 +206,38 @@ Plan, in this order:
 A PAX-native PQ region is not part of this plan: it needs its own decision
 record, and only if PQ beats the training-free refinement plane on the same
 evidence.
+
+== Review (2026-12-18) and what it left open
+
+A zero-context adversarial review of this change returned NOT CLEAR on one
+finding, which is fixed above: the Stage-2 parity test compared the shared
+scorer with itself. Its other findings are recorded here as leads. None is a
+defect on a path that runs today.
+
+* The INT8 width check in `calculate_int8_distance_asymmetric` is redundant
+  with the backstop in `compute_distance_simd`, which returns the same
+  worst-possible score for a mismatch. Removing the check turns no test red;
+  the public behaviour is pinned by
+  `asymmetric_int8_distance_fails_closed_on_unusable_input`.
+* The block-format entry points `rerank_rows` and `rerank_candidate_rows`
+  turn the width error into `None`, and the test-only `rabitq_search` then
+  returns the coarse order with synthetic distances. That `.ok()` design
+  predates this change; `rerank_rows` now documents the new `None` cause.
+* `score_sq8_row_fused` (block-format) and the cascade's
+  `rerank_sq8_distance` (`src/storage/engines/sst/segment_format.rs`) are the
+  same metric-to-kernel dispatch with different cosine guards (`+1e-12`
+  against a zero guard). Consolidate by moving the cascade's function down.
+* `apply_length_renorm` multiplies a real distance by the renormalization for
+  cosine as well as for inner product, and a negative renormalization would
+  turn a fail-closed `INFINITY` into `NEG_INFINITY`, the best score. Dormant:
+  every `Int8VectorData` constructor passes `None`.
+* The symmetric `calculate_int8_distance` has no production caller. Its one
+  non-example caller, a bench-only engine, reinterprets `u8` codes from
+  `quantize_scalar` as `i8`, so it now receives a real number under the wrong
+  convention where it received 0.0.
+* `universal/quantized_calculator.rs` decodes `code * scale + zero_point`,
+  where every producer encodes `(code - zero_point) * scale`: a pre-existing
+  divergent twin.
 
 == Adjacent facts recorded for whoever touches this area next
 
