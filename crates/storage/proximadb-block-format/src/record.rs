@@ -562,10 +562,15 @@ impl FlatRow {
         // materialization. This is the compaction/rebuild authority boundary:
         // EMBED_BASE may be SQ8/RaBitQ and must not silently replace original
         // f32 merely because it is the primary scan stripe.
+        //
+        // The base stripe is decoded strictly: one that is present and cannot be
+        // decoded is an error here, because compaction writes the rows this
+        // returns. Read as absent, a RaBitQ column this build cannot reconstruct
+        // would come back as rows with no embeddings, with no error.
         let mut embedding_stripes: Vec<Vec<Option<Vec<f32>>>> = Vec::new();
         let mut e = 0;
         loop {
-            let base = reader.decode_f32_vec_stripe(col_id::EMBED_BASE + e);
+            let base = reader.decode_f32_vec_stripe_strict(col_id::EMBED_BASE + e)?;
             let exact_column = col_id::F32_TIER_BASE + e;
             let exact = reader
                 .vector_params()
