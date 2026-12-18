@@ -291,7 +291,11 @@ impl ReferenceBackend for EngineBackend {
             .map_err(|e| BackendError::invalid_params(e.to_string()))?;
         let k = k as usize;
 
-        let store = VectorMemoryStore::new(vector_ops.clone(), Arc::new(EmbeddingServiceEmbedder));
+        // The collection resolves in the session's configured tenant
+        // (TD-COLLNAME-1), never in the caller-supplied `tenant_id`, which
+        // only filters records.
+        let store = VectorMemoryStore::new(vector_ops.clone(), Arc::new(EmbeddingServiceEmbedder))
+            .with_collection_tenant(self.tenant().unwrap_or(proximadb_tenant::DEFAULT_TENANT));
         let scope = MemoryWriteScope {
             collection,
             tenant_id,

@@ -431,17 +431,27 @@ impl AqlSource for MemoryAqlSource {
 /// The lexical leg of a memory read: BM25 over the collection's full-text
 /// index. The index map is keyed by collection id (TD-COLLNAME-1), so the key
 /// is the collection the scope resolves — the tenant the semantic leg searched
-/// (`None`, internal execution, ⇒ the default tenant). A collection the scope
-/// cannot resolve has no lexical leg (an error the caller skips).
+/// (`None`, internal execution, ⇒ the default tenant) — through the vector-ops
+/// service the semantic leg uses (the memory source's backend carries no
+/// collection port). A collection the scope cannot resolve has no lexical leg
+/// (an error the caller skips).
 pub(crate) async fn memory_lexical_hits(
-    _vector_ops: &VectorOperationsService,
+    vector_ops: &VectorOperationsService,
     backend: &ProductionHybridBackend,
     collection: &str,
     tenant: Option<&str>,
     text: &str,
 ) -> proximadb_rank_core::RankResult<Vec<crate::core::search::hybrid::BM25Result>> {
-    let tenant = tenant.unwrap_or(proximadb_tenant::DEFAULT_TENANT);
-    let index_key = backend.scope_collection(collection, tenant).await?;
+    let index_key = vector_ops
+        .collection_id_in_tenant(collection, tenant)
+        .await
+        .map_err(|err| proximadb_rank_core::RankError::ModelInference {
+            model_id: "memory.lexical.collection".to_string(),
+            reason: format!("collection lookup failed for '{collection}': {err}"),
+        })?
+        .ok_or_else(|| {
+            proximadb_rank_core::RankError::CollectionNotFound(collection.to_string())
+        })?;
     backend.bm25_search(&index_key, text).await
 }
 

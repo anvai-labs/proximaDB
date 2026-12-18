@@ -1336,10 +1336,10 @@ mod tests {
             .expect("create collection");
         let collection = db
             .runtime
-            .block_on(
-                db.collection_port
-                    .get_collection("embedded_revision_col", None),
-            )
+            .block_on(db.collection_port.get_collection(
+                "embedded_revision_col",
+                Some(proximadb_tenant::DEFAULT_TENANT),
+            ))
             .expect("resolve collection")
             .expect("collection exists");
         let before = db.runtime.block_on(
@@ -1368,10 +1368,10 @@ mod tests {
             .expect("create collection");
         let collection = db
             .runtime
-            .block_on(
-                db.collection_port
-                    .get_collection("legacy_revision_col", None),
-            )
+            .block_on(db.collection_port.get_collection(
+                "legacy_revision_col",
+                Some(proximadb_tenant::DEFAULT_TENANT),
+            ))
             .expect("resolve collection")
             .expect("collection exists");
         let registry = proximadb::catalog::CorpusVersionRegistry::global();

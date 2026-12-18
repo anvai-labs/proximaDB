@@ -529,9 +529,16 @@ fn scope_filter(scope: &MemoryWriteScope) -> Option<FilterExpression> {
 
 /// `MemoryStore` backed by the canonical vector write/search path. Embedding is
 /// pluggable via `MemoryEmbedder` (no model wired in this slice).
+///
+/// The collection resolves in the tenant the memory belongs to
+/// (TD-COLLNAME-1): the scope's `tenant_id`, which the REST surface takes from
+/// the authenticated request, unless [`Self::with_collection_tenant`] names the
+/// surface's own tenant (MCP: the session's configured tenant, whatever
+/// `tenant_id` a caller supplies to filter records by).
 pub struct VectorMemoryStore {
     vector_ops: Arc<VectorOperationsService>,
     embedder: Arc<dyn MemoryEmbedder>,
+    collection_tenant: Option<String>,
 }
 
 impl VectorMemoryStore {
@@ -542,7 +549,29 @@ impl VectorMemoryStore {
         Self {
             vector_ops,
             embedder,
+            collection_tenant: None,
         }
+    }
+
+    /// Resolve the collection in `tenant` instead of the scope's tenant.
+    pub fn with_collection_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.collection_tenant = Some(tenant.into());
+        self
+    }
+
+    /// The tenant the scope's collection resolves in.
+    fn resolution_tenant<'a>(&'a self, scope: &'a MemoryWriteScope) -> &'a str {
+        self.collection_tenant
+            .as_deref()
+            .unwrap_or(scope.tenant_id.as_str())
+    }
+
+    /// The tenant context the store's writes and deletes act in.
+    fn tenant_context(
+        &self,
+        scope: &MemoryWriteScope,
+    ) -> crate::storage::tenant::context::TenantContext {
+        crate::storage::tenant::context::TenantContext::for_tenant_id(self.resolution_tenant(scope))
     }
 }
 
@@ -557,8 +586,9 @@ impl MemoryStore for VectorMemoryStore {
         let vector = self.embedder.embed(&fact.text, &scope.tenant_id).await?;
         let results = self
             .vector_ops
-            .unified_search_v1(
+            .unified_search_v1_for_tenant(
                 &scope.collection,
+                Some(self.resolution_tenant(scope)),
                 vector,
                 k,
                 scope_filter(scope),
@@ -609,7 +639,11 @@ impl MemoryStore for VectorMemoryStore {
 
     async fn delete(&self, scope: &MemoryWriteScope, id: &str) -> Result<()> {
         self.vector_ops
-            .delete_records_with_tenant_context(&scope.collection, vec![id.to_string()], None)
+            .delete_records_with_tenant_context(
+                &scope.collection,
+                vec![id.to_string()],
+                Some(&self.tenant_context(scope)),
+            )
             .await
             .map_err(|e| anyhow!("memory delete failed: {e}"))?;
         Ok(())
@@ -626,7 +660,11 @@ impl VectorMemoryStore {
         let embedding = self.embedder.embed(&fact.text, &scope.tenant_id).await?;
         let record = build_memory_record(scope, fact, embedding, oid);
         self.vector_ops
-            .insert_batch_with_tenant_context(&scope.collection, vec![record], None)
+            .insert_batch_with_tenant_context(
+                &scope.collection,
+                vec![record],
+                Some(&self.tenant_context(scope)),
+            )
             .await
             .map_err(|e| anyhow!("memory write failed: {e}"))?;
         Ok(())
