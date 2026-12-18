@@ -14,7 +14,10 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-proximadb = { path = "../../", default-features = false }
+# `io-trace`: the `io-cost` subcommand reports cache-tier and footer trace
+# classes the engine compiles out without it (the CI ratchet builds the same way).
+proximadb = { path = "../../", default-features = false, features = ["io-trace"] }
+tokio = { version = "1.37", features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true
