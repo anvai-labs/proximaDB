@@ -22,6 +22,7 @@
 //! cold tier, not the SQ8 codes.
 
 use anyhow::{Result, bail};
+use proximadb_hardware_caps::get_best_simd_backend;
 
 /// Per-column SQ8 quantization parameters.
 ///
@@ -145,20 +146,44 @@ pub fn l2_squared(codes: &[u8], query: &[f32], params: &Sq8Params) -> Option<f32
     if codes.len() != query.len() {
         return None;
     }
-    #[cfg(target_arch = "aarch64")]
-    {
+    match sq8_kernel() {
+        Sq8Kernel::Scalar => Some(l2_squared_scalar(codes, query, params)),
         // AArch64 guarantees Advanced SIMD. The target-feature boundary keeps
         // the unsafe intrinsics contained behind the length check above.
-        return Some(unsafe { l2_squared_neon(codes, query, params) });
+        #[cfg(target_arch = "aarch64")]
+        Sq8Kernel::Neon => Some(unsafe { l2_squared_neon(codes, query, params) }),
+        // The selector picks AVX2 only after the hardware detection confirmed it.
+        #[cfg(target_arch = "x86_64")]
+        Sq8Kernel::Avx2 => Some(unsafe { l2_squared_avx2(codes, query, params) }),
     }
+}
+
+/// Which fused SQ8 kernel this process runs. Chosen once through the
+/// workspace hardware-capability detection (`proximadb_hardware_caps`), the
+/// source the crate's other backend selectors use; the per-call
+/// `is_x86_feature_detected!` that used to live in [`l2_squared`] was the lone
+/// exception. Every fused SQ8 kernel dispatches through it, so they cannot
+/// disagree about the backend within one process.
+#[derive(Debug, Clone, Copy)]
+enum Sq8Kernel {
+    Scalar,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
     #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            return Some(unsafe { l2_squared_avx2(codes, query, params) });
-        }
-    }
-    #[allow(unreachable_code)]
-    Some(l2_squared_scalar(codes, query, params))
+    Avx2,
+}
+
+fn sq8_kernel() -> Sq8Kernel {
+    static KERNEL: std::sync::OnceLock<Sq8Kernel> = std::sync::OnceLock::new();
+    *KERNEL.get_or_init(|| match get_best_simd_backend() {
+        #[cfg(target_arch = "aarch64")]
+        proximadb_hardware_caps::HardwareBackend::NEON => Sq8Kernel::Neon,
+        // AVX-512 implies AVX2; there is no separate AVX-512 SQ8 kernel.
+        #[cfg(target_arch = "x86_64")]
+        proximadb_hardware_caps::HardwareBackend::AVX2
+        | proximadb_hardware_caps::HardwareBackend::AVX512 => Sq8Kernel::Avx2,
+        _ => Sq8Kernel::Scalar,
+    })
 }
 
 #[inline]
@@ -171,6 +196,43 @@ fn l2_squared_scalar(codes: &[u8], query: &[f32], params: &Sq8Params) -> f32 {
     sum
 }
 
+/// One iteration of the fused SQ8 NEON kernels: the eight code bytes at `index`
+/// reconstructed as `offset + code * scale`, beside the eight query lanes.
+/// Shared by every NEON kernel below so the decode exists once.
+///
+/// # Safety
+/// The caller proves eight code bytes and eight query floats remain at `index`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn load8_neon(
+    codes: &[u8],
+    query: &[f32],
+    index: usize,
+    params: &Sq8Params,
+) -> (
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+) {
+    use std::arch::aarch64::*;
+
+    let packed = unsafe { vld1_u8(codes.as_ptr().add(index)) };
+    let widened = vmovl_u8(packed);
+    let low = vcvtq_f32_u32(vmovl_u16(vget_low_u16(widened)));
+    let high = vcvtq_f32_u32(vmovl_u16(vget_high_u16(widened)));
+    let offset = vdupq_n_f32(params.offset);
+    let query_low = unsafe { vld1q_f32(query.as_ptr().add(index)) };
+    let query_high = unsafe { vld1q_f32(query.as_ptr().add(index + 4)) };
+    (
+        vmlaq_n_f32(offset, low, params.scale),
+        vmlaq_n_f32(offset, high, params.scale),
+        query_low,
+        query_high,
+    )
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn l2_squared_neon(codes: &[u8], query: &[f32], params: &Sq8Params) -> f32 {
@@ -178,18 +240,10 @@ unsafe fn l2_squared_neon(codes: &[u8], query: &[f32], params: &Sq8Params) -> f3
 
     let mut i = 0usize;
     let mut acc = vdupq_n_f32(0.0);
-    let offset = vdupq_n_f32(params.offset);
     while i + 8 <= codes.len() {
-        // SAFETY: the loop proves both 8 code bytes and 8 query floats remain.
-        let packed = unsafe { vld1_u8(codes.as_ptr().add(i)) };
-        let widened = vmovl_u8(packed);
-        let low = vcvtq_f32_u32(vmovl_u16(vget_low_u16(widened)));
-        let high = vcvtq_f32_u32(vmovl_u16(vget_high_u16(widened)));
-        let decoded_low = vmlaq_n_f32(offset, low, params.scale);
-        let decoded_high = vmlaq_n_f32(offset, high, params.scale);
-        // SAFETY: the loop bound above also proves these query loads.
-        let query_low = unsafe { vld1q_f32(query.as_ptr().add(i)) };
-        let query_high = unsafe { vld1q_f32(query.as_ptr().add(i + 4)) };
+        // SAFETY: the loop bound proves eight code bytes and query floats remain.
+        let (decoded_low, decoded_high, query_low, query_high) =
+            unsafe { load8_neon(codes, query, i, params) };
         let delta_low = vsubq_f32(decoded_low, query_low);
         let delta_high = vsubq_f32(decoded_high, query_high);
         acc = vmlaq_f32(acc, delta_low, delta_low);
@@ -204,6 +258,48 @@ unsafe fn l2_squared_neon(codes: &[u8], query: &[f32], params: &Sq8Params) -> f3
     sum
 }
 
+/// One iteration of the fused SQ8 AVX2 kernels: the eight code bytes at `index`
+/// reconstructed as `offset + code * scale`, beside the eight query lanes.
+/// Shared by every AVX2 kernel below so the decode exists once.
+///
+/// # Safety
+/// The caller proves eight code bytes and eight query floats remain at `index`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn load8_avx2(
+    codes: &[u8],
+    query: &[f32],
+    index: usize,
+    params: &Sq8Params,
+) -> (std::arch::x86_64::__m256, std::arch::x86_64::__m256) {
+    use std::arch::x86_64::*;
+
+    let packed = unsafe { _mm_loadl_epi64(codes.as_ptr().add(index).cast::<__m128i>()) };
+    let codes_f32 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(packed));
+    let query_values = unsafe { _mm256_loadu_ps(query.as_ptr().add(index)) };
+    (
+        _mm256_add_ps(
+            _mm256_set1_ps(params.offset),
+            _mm256_mul_ps(codes_f32, _mm256_set1_ps(params.scale)),
+        ),
+        query_values,
+    )
+}
+
+/// Sum the eight lanes of an AVX2 accumulator.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn sum_lanes_avx2(value: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+
+    let mut lanes = [0.0f32; 8];
+    // SAFETY: `lanes` has exactly eight writable f32 elements.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), value) };
+    lanes.into_iter().sum()
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn l2_squared_avx2(codes: &[u8], query: &[f32], params: &Sq8Params) -> f32 {
@@ -211,23 +307,14 @@ unsafe fn l2_squared_avx2(codes: &[u8], query: &[f32], params: &Sq8Params) -> f3
 
     let mut i = 0usize;
     let mut acc = _mm256_setzero_ps();
-    let offset = _mm256_set1_ps(params.offset);
-    let scale = _mm256_set1_ps(params.scale);
     while i + 8 <= codes.len() {
-        // SAFETY: the loop proves 8 code bytes and 8 query floats remain.
-        let packed = unsafe { _mm_loadl_epi64(codes.as_ptr().add(i).cast::<__m128i>()) };
-        let widened = _mm256_cvtepu8_epi32(packed);
-        let decoded = _mm256_add_ps(offset, _mm256_mul_ps(_mm256_cvtepi32_ps(widened), scale));
-        // SAFETY: the loop bound above proves this query load.
-        let query_values = unsafe { _mm256_loadu_ps(query.as_ptr().add(i)) };
+        // SAFETY: the loop bound proves eight code bytes and query floats remain.
+        let (decoded, query_values) = unsafe { load8_avx2(codes, query, i, params) };
         let delta = _mm256_sub_ps(decoded, query_values);
         acc = _mm256_add_ps(acc, _mm256_mul_ps(delta, delta));
         i += 8;
     }
-    let mut lanes = [0.0f32; 8];
-    // SAFETY: `lanes` has exactly eight writable f32 elements.
-    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
-    let mut sum = lanes.into_iter().sum::<f32>();
+    let mut sum = unsafe { sum_lanes_avx2(acc) };
     for (&code, &q) in codes[i..].iter().zip(&query[i..]) {
         let delta = dequantize_one(code, params) - q;
         sum += delta * delta;
@@ -235,27 +322,36 @@ unsafe fn l2_squared_avx2(codes: &[u8], query: &[f32], params: &Sq8Params) -> f3
     sum
 }
 
-/// Reconstructed SQ8 dot product without allocating a decoded row.
+/// Reconstructed SQ8 dot product without allocating a decoded row. Dispatched
+/// like [`l2_squared`]; `None` for a dimension mismatch.
 #[inline]
 pub fn dot_product(codes: &[u8], query: &[f32], params: &Sq8Params) -> Option<f32> {
-    if codes.len() != query.len() {
-        return None;
-    }
-    Some(
-        codes
-            .iter()
-            .zip(query)
-            .map(|(&code, &q)| dequantize_one(code, params) * q)
-            .sum(),
-    )
+    dot_and_norm_squared(codes, query, params).map(|(dot, _)| dot)
 }
 
-/// Reconstructed SQ8 `(dot(query, row), norm_squared(row))` in one pass.
+/// Reconstructed SQ8 `(dot(query, row), norm_squared(row))` in one pass without
+/// materializing a decoded row. The cosine rerank needs both, so one traversal
+/// yields the pair. Dispatched like [`l2_squared`]; `None` for a dimension
+/// mismatch.
 #[inline]
 pub fn dot_and_norm_squared(codes: &[u8], query: &[f32], params: &Sq8Params) -> Option<(f32, f32)> {
     if codes.len() != query.len() {
         return None;
     }
+    match sq8_kernel() {
+        Sq8Kernel::Scalar => Some(dot_and_norm_squared_scalar(codes, query, params)),
+        // AArch64 guarantees Advanced SIMD. The target-feature boundary keeps
+        // the unsafe intrinsics contained behind the length check above.
+        #[cfg(target_arch = "aarch64")]
+        Sq8Kernel::Neon => Some(unsafe { dot_and_norm_squared_neon(codes, query, params) }),
+        // The selector picks AVX2 only after the hardware detection confirmed it.
+        #[cfg(target_arch = "x86_64")]
+        Sq8Kernel::Avx2 => Some(unsafe { dot_and_norm_squared_avx2(codes, query, params) }),
+    }
+}
+
+#[inline]
+fn dot_and_norm_squared_scalar(codes: &[u8], query: &[f32], params: &Sq8Params) -> (f32, f32) {
     let mut dot = 0.0f32;
     let mut norm_squared = 0.0f32;
     for (&code, &q) in codes.iter().zip(query) {
@@ -263,7 +359,57 @@ pub fn dot_and_norm_squared(codes: &[u8], query: &[f32], params: &Sq8Params) -> 
         dot += value * q;
         norm_squared += value * value;
     }
-    Some((dot, norm_squared))
+    (dot, norm_squared)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_and_norm_squared_neon(codes: &[u8], query: &[f32], params: &Sq8Params) -> (f32, f32) {
+    use std::arch::aarch64::*;
+
+    let mut i = 0usize;
+    let mut dot_acc = vdupq_n_f32(0.0);
+    let mut norm_acc = vdupq_n_f32(0.0);
+    while i + 8 <= codes.len() {
+        // SAFETY: the loop bound proves eight code bytes and query floats remain.
+        let (decoded_low, decoded_high, query_low, query_high) =
+            unsafe { load8_neon(codes, query, i, params) };
+        dot_acc = vmlaq_f32(dot_acc, decoded_low, query_low);
+        dot_acc = vmlaq_f32(dot_acc, decoded_high, query_high);
+        norm_acc = vmlaq_f32(norm_acc, decoded_low, decoded_low);
+        norm_acc = vmlaq_f32(norm_acc, decoded_high, decoded_high);
+        i += 8;
+    }
+    let (tail_dot, tail_norm) = dot_and_norm_squared_scalar(&codes[i..], &query[i..], params);
+    (
+        vaddvq_f32(dot_acc) + tail_dot,
+        vaddvq_f32(norm_acc) + tail_norm,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_and_norm_squared_avx2(codes: &[u8], query: &[f32], params: &Sq8Params) -> (f32, f32) {
+    use std::arch::x86_64::*;
+
+    let mut i = 0usize;
+    let mut dot_acc = _mm256_setzero_ps();
+    let mut norm_acc = _mm256_setzero_ps();
+    while i + 8 <= codes.len() {
+        // SAFETY: the loop bound proves eight code bytes and query floats remain.
+        let (decoded, query_values) = unsafe { load8_avx2(codes, query, i, params) };
+        dot_acc = _mm256_add_ps(dot_acc, _mm256_mul_ps(decoded, query_values));
+        norm_acc = _mm256_add_ps(norm_acc, _mm256_mul_ps(decoded, decoded));
+        i += 8;
+    }
+    let (tail_dot, tail_norm) = dot_and_norm_squared_scalar(&codes[i..], &query[i..], params);
+    // SAFETY: both accumulators are fully initialized AVX2 values.
+    unsafe {
+        (
+            sum_lanes_avx2(dot_acc) + tail_dot,
+            sum_lanes_avx2(norm_acc) + tail_norm,
+        )
+    }
 }
 
 /// Encode then immediately decode, returning the lossy reconstruction — used by
@@ -384,6 +530,132 @@ mod tests {
         assert!(l2_squared(&[1, 2], &[1.0], &params).is_none());
         assert!(dot_product(&[1, 2], &[1.0], &params).is_none());
         assert!(dot_and_norm_squared(&[1, 2], &[1.0], &params).is_none());
+    }
+
+    #[test]
+    fn fused_dot_and_norm_matches_scalar_kernel_with_tails() {
+        let params = Sq8Params {
+            scale: 0.03125,
+            offset: -3.5,
+            vmin: -3.5,
+            vmax: 4.46875,
+        };
+        for dim in [1usize, 7, 8, 9, 15, 16, 31, 128, 385] {
+            let codes = (0..dim)
+                .map(|i| ((i * 73 + 19) % 256) as u8)
+                .collect::<Vec<_>>();
+            let query = (0..dim)
+                .map(|i| ((i * 29 + 7) as f32 * 0.017).sin() * 4.0)
+                .collect::<Vec<_>>();
+            let expected = dot_and_norm_squared_scalar(&codes, &query, &params);
+            let (dot, norm) =
+                dot_and_norm_squared(&codes, &query, &params).expect("matching dimensions");
+            // Same tolerance as the decode-then-score oracle above: the SIMD lanes
+            // accumulate in a different order, so only the low bits may differ.
+            let tolerance = |value: f32| value.abs().max(1.0) * 1e-5;
+            assert!(
+                (dot - expected.0).abs() <= tolerance(expected.0),
+                "dim {dim}: dot {dot} vs scalar {}",
+                expected.0
+            );
+            assert!(
+                (norm - expected.1).abs() <= tolerance(expected.1),
+                "dim {dim}: norm {norm} vs scalar {}",
+                expected.1
+            );
+            // `dot_product` is the same traversal, so it is bit-identical.
+            assert_eq!(dot_product(&codes, &query, &params), Some(dot));
+        }
+    }
+
+    #[test]
+    fn fused_sq8_ranking_matches_scalar_ranking_for_every_metric() {
+        const DIM: usize = 384;
+        const ROWS: usize = 600;
+        fn xorshift(state: &mut u32) -> u32 {
+            *state ^= *state << 13;
+            *state ^= *state >> 17;
+            *state ^= *state << 5;
+            *state & 0xff
+        }
+        let mut state = 0x9e37_79b9u32;
+        let codes: Vec<Vec<u8>> = (0..ROWS)
+            .map(|_| (0..DIM).map(|_| xorshift(&mut state) as u8).collect())
+            .collect();
+        let params = Sq8Params {
+            scale: 0.02,
+            offset: -2.5,
+            vmin: -2.5,
+            vmax: 2.58,
+        };
+        let query: Vec<f32> = (0..DIM)
+            .map(|_| xorshift(&mut state) as f32 / 255.0 - 0.5)
+            .collect();
+        let query_norm_squared = query.iter().map(|value| value * value).sum::<f32>();
+        let cosine_distance = |dot: f32, norm_squared: f32| {
+            1.0 - dot / ((query_norm_squared * norm_squared).sqrt() + 1e-12)
+        };
+        let tolerance = |value: f32| value.abs().max(1.0) * 1e-5;
+        // 0 = squared L2, 1 = negated dot, 2 = cosine distance.
+        for metric in 0..3 {
+            let mut scalar: Vec<(usize, f32)> = Vec::with_capacity(ROWS);
+            let mut fused: Vec<(usize, f32)> = Vec::with_capacity(ROWS);
+            for (row, row_codes) in codes.iter().enumerate() {
+                let expected = match metric {
+                    0 => l2_squared_scalar(row_codes, &query, &params),
+                    1 => -dot_and_norm_squared_scalar(row_codes, &query, &params).0,
+                    _ => {
+                        let (dot, norm_squared) =
+                            dot_and_norm_squared_scalar(row_codes, &query, &params);
+                        cosine_distance(dot, norm_squared)
+                    }
+                };
+                let actual = match metric {
+                    0 => l2_squared(row_codes, &query, &params),
+                    1 => dot_product(row_codes, &query, &params).map(|dot| -dot),
+                    _ => dot_and_norm_squared(row_codes, &query, &params)
+                        .map(|(dot, norm_squared)| cosine_distance(dot, norm_squared)),
+                }
+                .expect("matching dimensions");
+                assert!(
+                    (actual - expected).abs() <= tolerance(expected),
+                    "metric {metric} row {row}: fused {actual} vs scalar {expected}"
+                );
+                scalar.push((row, expected));
+                fused.push((row, actual));
+            }
+            // Row id -> scalar distance, taken before the sorts below.
+            let mut scalar_by_row = vec![0.0f32; ROWS];
+            for (row, expected) in &scalar {
+                scalar_by_row[*row] = *expected;
+            }
+            let by_distance = |a: &(usize, f32), b: &(usize, f32)| a.1.total_cmp(&b.1);
+            scalar.sort_by(by_distance);
+            fused.sort_by(by_distance);
+            // The top-10 set is what a rerank returns, so it must be identical.
+            let scalar_top: Vec<usize> = scalar.iter().take(10).map(|(row, _)| *row).collect();
+            let mut fused_top: Vec<usize> = fused.iter().take(10).map(|(row, _)| *row).collect();
+            fused_top.sort_unstable();
+            let mut sorted_top = scalar_top;
+            sorted_top.sort_unstable();
+            assert_eq!(
+                fused_top, sorted_top,
+                "metric {metric}: fused top-10 set differs from the scalar top-10 set"
+            );
+            // Below the cut, neighbours closer than the tolerance may swap (that is
+            // float noise, not a ranking change); anything further apart may not.
+            for pair in fused.windows(2) {
+                let (left, right) = (pair[0].0, pair[1].0);
+                // Positive only when the two kernels disagree about the order.
+                let inversion = scalar_by_row[left] - scalar_by_row[right];
+                let allowed = tolerance(scalar_by_row[right].max(scalar_by_row[left]));
+                assert!(
+                    inversion <= allowed,
+                    "metric {metric}: fused order puts {left} before {right} although the \
+                     scalar ranking disagrees by {inversion} (> tolerance {allowed})"
+                );
+            }
+        }
     }
 
     #[test]
