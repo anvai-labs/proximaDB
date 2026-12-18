@@ -6214,6 +6214,130 @@ mod index_first_search_tests {
     use tokio::sync::RwLock;
     use tracing::info;
 
+    /// A three-dimensional collection named `name` held by each of `tenants`;
+    /// returns their ids in order.
+    async fn same_named_collections(
+        service: &VectorOperationsService,
+        name: &str,
+        tenants: &[&str],
+    ) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for tenant in tenants {
+            let config = crate::proto::proximadb_v1::CollectionConfig {
+                name: name.to_string(),
+                dimension: 3,
+                ..Default::default()
+            };
+            ids.push(
+                service
+                    .collection_port
+                    .create_collection(config, Some(tenant))
+                    .await?
+                    .id,
+            );
+        }
+        Ok(ids)
+    }
+
+    /// TD-COLLNAME-1 (PR #2728 round-3 review N1): agent-memory ingest
+    /// resolves its collection in the request tenant, the rule the AQL memory
+    /// read follows. acme and the default tenant both hold `mem`: acme's fact
+    /// lands in acme's `mem` and reads back from it; a collection only the
+    /// default tenant holds is not found for acme.
+    #[tokio::test]
+    async fn agent_memory_ingest_writes_the_request_tenants_collection() -> Result<()> {
+        use crate::services::agent_memory::{
+            ExtractedFact, MemoryEmbedder, MemoryStore, MemoryWriteScope, VectorMemoryStore,
+        };
+
+        struct OneHot;
+        #[async_trait::async_trait]
+        impl MemoryEmbedder for OneHot {
+            async fn embed(&self, _text: &str, _tenant_id: &str) -> Result<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+        }
+
+        let (service, _tmp) = create_test_service().await?;
+        let ids = same_named_collections(&service, "mem", &["acme", "default"]).await?;
+        same_named_collections(&service, "donly", &["default"]).await?;
+        let store = VectorMemoryStore::new(service.clone(), Arc::new(OneHot));
+        let scope = |collection: &str| MemoryWriteScope {
+            collection: collection.to_string(),
+            tenant_id: "acme".to_string(),
+            actor: "agent".to_string(),
+            session_id: "s1".to_string(),
+        };
+        let fact = ExtractedFact {
+            text: "acme prefers tea".to_string(),
+            memory_type: proximadb_data_model::MemoryType::Fact,
+        };
+
+        let oid = store.add(&scope("mem"), &fact).await?;
+        let acme_rows = service
+            .wal_manager
+            .get_collection_vectors_raw(&ids[0])
+            .await?;
+        let default_rows = service
+            .wal_manager
+            .get_collection_vectors_raw(&ids[1])
+            .await?;
+        assert_eq!(
+            (acme_rows.len(), default_rows.len()),
+            (1, 0),
+            "acme's fact lands in acme's mem, not the default tenant's"
+        );
+        let hits = store.retrieve_similar(&scope("mem"), &fact, 5).await?;
+        assert!(
+            hits.iter().any(|hit| hit.id == oid),
+            "acme reads its fact back: {hits:?}"
+        );
+        assert!(
+            store.add(&scope("donly"), &fact).await.is_err(),
+            "a collection only the default tenant holds is not acme's"
+        );
+        Ok(())
+    }
+
+    /// TD-COLLNAME-1 (PR #2728 round-3 review N3): the AQL memory source's
+    /// lexical leg reads the full-text index of the collection its scope
+    /// resolves (the map is keyed by collection id). The backend is built the
+    /// way the memory source's production backend is (no collection port).
+    #[tokio::test]
+    async fn the_memory_lexical_leg_reads_the_scopes_collection_index() -> Result<()> {
+        use crate::network::rest::canonical::rank_backend::ProductionHybridBackend;
+        use crate::query::aql::sources::memory::memory_lexical_hits;
+        use crate::storage::engines::core::formats::columnar::fulltext_index::{
+            FullTextIndex, TokenizerConfig,
+        };
+
+        let (service, _tmp) = create_test_service().await?;
+        let ids = same_named_collections(&service, "mem", &["acme", "default"]).await?;
+        let mut map = HashMap::new();
+        for (key, doc) in [(&ids[0], "acme-doc"), (&ids[1], "default-doc")] {
+            let mut index = FullTextIndex::new(TokenizerConfig::for_keyword_search());
+            index
+                .add_document(doc, "zebra quasar")
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            map.insert(key.clone(), index);
+        }
+        let backend =
+            ProductionHybridBackend::new(service.clone(), Arc::new(std::sync::RwLock::new(map)));
+        let hits = |tenant: Option<&'static str>| {
+            let (service, backend) = (service.clone(), &backend);
+            async move {
+                memory_lexical_hits(&service, backend, "mem", tenant, "zebra")
+                    .await
+                    .map(|hits| hits.into_iter().map(|h| h.doc_id).collect::<Vec<_>>())
+                    .map_err(|e| format!("{e:?}"))
+            }
+        };
+        assert_eq!(hits(Some("acme")).await, Ok(vec!["acme-doc".to_string()]));
+        assert_eq!(hits(None).await, Ok(vec!["default-doc".to_string()]));
+        assert!(hits(Some("globex")).await.is_err(), "globex holds no mem");
+        Ok(())
+    }
+
     #[allow(dead_code)]
     async fn create_test_service() -> Result<(Arc<VectorOperationsService>, TempDir)> {
         let temp_dir = TempDir::new()?;

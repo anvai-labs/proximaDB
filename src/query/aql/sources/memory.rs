@@ -352,20 +352,14 @@ impl AqlSource for MemoryAqlSource {
 
         if let (Some(backend), Some(text)) = (&self.lexical, &scope.query_text) {
             let lex_start = Instant::now();
-            // The BM25 index map is keyed by collection id (TD-COLLNAME-1):
-            // resolve the key in the scope the semantic leg searched (internal
-            // execution ⇒ the default tenant). A collection the scope cannot
-            // resolve has no lexical leg.
-            let lexical_tenant = ctx
-                .resolution_tenant(&scope.collection)?
-                .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
-            let lexical = match backend
-                .scope_collection(&scope.collection, lexical_tenant)
-                .await
-            {
-                Ok(index_key) => backend.bm25_search(&index_key, text).await,
-                Err(e) => Err(e),
-            };
+            let lexical = memory_lexical_hits(
+                &self.vector_ops,
+                backend,
+                &scope.collection,
+                ctx.resolution_tenant(&scope.collection)?,
+                text,
+            )
+            .await;
             match lexical {
                 Ok(hits) => {
                     let lexical_records: Vec<UnifiedRecord> = hits
@@ -432,6 +426,23 @@ impl AqlSource for MemoryAqlSource {
 
         Ok(AqlResult { rows, frame_id })
     }
+}
+
+/// The lexical leg of a memory read: BM25 over the collection's full-text
+/// index. The index map is keyed by collection id (TD-COLLNAME-1), so the key
+/// is the collection the scope resolves — the tenant the semantic leg searched
+/// (`None`, internal execution, ⇒ the default tenant). A collection the scope
+/// cannot resolve has no lexical leg (an error the caller skips).
+pub(crate) async fn memory_lexical_hits(
+    _vector_ops: &VectorOperationsService,
+    backend: &ProductionHybridBackend,
+    collection: &str,
+    tenant: Option<&str>,
+    text: &str,
+) -> proximadb_rank_core::RankResult<Vec<crate::core::search::hybrid::BM25Result>> {
+    let tenant = tenant.unwrap_or(proximadb_tenant::DEFAULT_TENANT);
+    let index_key = backend.scope_collection(collection, tenant).await?;
+    backend.bm25_search(&index_key, text).await
 }
 
 #[cfg(test)]
