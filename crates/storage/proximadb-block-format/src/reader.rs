@@ -713,8 +713,10 @@ impl<'a> PaxBlockReader<'a> {
     /// returning `(row, l2_distance)` sorted nearest-first. SQ8 is decoded for
     /// ONLY the candidate rows (4× footprint, no GET to an external f32 tier), so
     /// the precise pass is cheap. Null and out-of-range rows are skipped. Returns
-    /// `None` if the rerank column is absent or not SQ8-encoded — the caller then
-    /// falls back to the RaBitQ-coarse order (or a full-f32 tier, when present).
+    /// `None` if the rerank column is absent or not SQ8/FP16-encoded, or if the
+    /// query is narrower than the stored width (a row is never scored from a
+    /// prefix) — the caller then falls back to the RaBitQ-coarse order (or a
+    /// full-f32 tier, when present).
     pub fn rerank_rows(
         &self,
         emb_idx: usize,
@@ -2771,51 +2773,85 @@ mod tests {
         recalls.iter().sum::<f32>() / recalls.len() as f32
     }
 
-    /// TD-RDSTRAT-3 S1b parity: the ranged Stage-2 scorer (the shared
-    /// `score_rerank_rows_from_stripe`, which the ranged reader reaches through
-    /// `BlockLayout::rerank_candidate_rows`) must produce BYTE-IDENTICAL
-    /// `(row, distance)` to the whole-block `rerank_rows` — so the selective
-    /// striped read returns the same top-k as the whole-segment read (the S1b
-    /// parity gate; the SIFT1M recall ratchet is the CI-time gate).
+    /// TD-RDSTRAT-3 S1b parity, as an independent oracle for the Stage-2
+    /// scorer. The rerank stripe is decoded here by hand (presence bitmap,
+    /// payload, per-row stride) and every candidate row is scored by the scalar
+    /// reference `score_rerank_row`. That must agree with `rerank_rows`, which
+    /// reads the same stripe and scores SQ8 rows with the fused SIMD kernels:
+    /// the same rows are kept, each distance agrees within the kernels'
+    /// tolerance (`max(|score|, 1) · 1e-5`), and both come out nearest first.
+    /// The two are not byte-identical, because the kernels sum in another
+    /// order. The two read paths themselves (whole block against ranged) are
+    /// compared by `ranged_rabitq_cascade_matches_whole_block`.
     #[test]
     fn ranged_rerank_scorer_matches_whole_rerank_rows() {
         const N: usize = 512;
         let (_corpus, block) = build_cold_recall_corpus_and_block(N);
         let reader = PaxBlockReader::open(&block).unwrap();
         let dim = reader.vector_params().get(col_id::EMBED_BASE).unwrap().dim as usize;
+        // Same tolerance as the codec's fused-versus-decode oracle.
+        let tolerance = |value: f32| f64::from(value.abs().max(1.0)) * 1e-5;
 
-        for metric in [RankMetric::L2, RankMetric::Cosine] {
+        for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
             let query = lcg_vec(42, dim);
             let cand = reader.rabitq_rank(&query, 64, metric).unwrap().unwrap();
             let whole = reader.rerank_rows(0, &query, &cand, metric).unwrap();
 
-            // Replicate Stage 2 as the ranged reader does: hand the rerank
-            // stripe to the shared primitive, which scores ONLY the candidate
-            // rows. (The former hand-rolled loop called the scalar per-row
-            // `score_rerank_row`; SQ8 rows are scored by the fused kernels now,
-            // so that copy compared two different kernels instead of the two
-            // read paths.)
             let rer = reader
                 .vector_params()
                 .get(crate::col_id::RERANK_BASE)
                 .unwrap();
             let raw = reader.read_stripe_raw(crate::col_id::RERANK_BASE).unwrap();
             let n = reader.row_count() as usize;
-            let ranged = score_rerank_rows_from_stripe(
-                rer,
-                reader.vector_params().transform(crate::col_id::RERANK_BASE),
-                raw,
-                n,
-                &query,
-                &cand,
-                metric,
-            )
-            .unwrap();
+            let bm_len = n.div_ceil(8);
+            let bitmap = &raw[..bm_len];
+            let payload = &raw[bm_len..];
+            let stride = if rer.quant_kind == QUANT_FP16 {
+                rer.dim as usize * 2
+            } else {
+                rer.dim as usize
+            };
+            let present = |i: usize| bitmap[i / 8] & (1u8 << (i % 8)) != 0;
+            let mut scratch: Vec<f32> = Vec::new();
+            let mut scalar: Vec<(usize, f32)> = Vec::new();
+            for &row in &cand {
+                if row >= n || !present(row) {
+                    continue;
+                }
+                let off = row * stride;
+                if off + stride > payload.len() {
+                    continue;
+                }
+                let d = score_rerank_row(
+                    rer.quant_kind,
+                    &rer.params,
+                    &payload[off..off + stride],
+                    &query,
+                    metric,
+                    &mut scratch,
+                );
+                scalar.push((row, d));
+            }
+            scalar.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
+            let mut rows: Vec<usize> = scalar.iter().map(|(row, _)| *row).collect();
+            rows.sort_unstable();
+            let mut whole_rows: Vec<usize> = whole.iter().map(|(row, _)| *row).collect();
+            whole_rows.sort_unstable();
             assert_eq!(
-                ranged, whole,
-                "ranged Stage-2 scorer diverged from whole rerank_rows ({metric:?})"
+                rows, whole_rows,
+                "the hand-decoded stripe kept other rows than rerank_rows ({metric:?})"
             );
+            assert!(
+                whole.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+                "rerank_rows is not nearest first ({metric:?})"
+            );
+            for ((row, by_hand), (_, fused)) in scalar.iter().zip(&whole) {
+                assert!(
+                    (f64::from(*by_hand) - f64::from(*fused)).abs() <= tolerance(*fused),
+                    "row {row}: scalar {by_hand} against fused {fused} ({metric:?})"
+                );
+            }
         }
     }
 
