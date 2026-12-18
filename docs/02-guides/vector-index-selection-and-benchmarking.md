@@ -180,7 +180,7 @@ so your own corpus works without precomputed neighbours.
 ### The `io-cost` subcommand: your own corpus
 
 `proximadb-ann-bench io-cost` flushes a corpus through the production path,
-runs the real search dispatch, and prints one machine-readable cell
+runs the real search dispatch, and prints two machine-readable cells (cold, warm)
 (`IO_COST_JSON {..}`) followed by a readable summary. It calls the same loader,
 exact oracle and I/O trace as the CI ratchet further down, so a number measured
 here and a number CI gates on cannot come from different code.
