@@ -207,3 +207,22 @@ a bed on it again.
 
 Refs: ADR-089 (decision + full file:line evidence), ADR-026/-055/-062/-065,
 TD-RDSTRAT-8, TD-CTXCORR-1, TD-073, TD-064, TD-FILT-1.
+
+== Premise check on the multiplier sweep (2026-12-18, re-opened for measurement)
+
+The MOOT record above rests on a sweep whose three arms could not have differed.
+The survivor pool is `M = max(k·mult, ceil(n·rate), min)` with defaults `mult = 100`,
+`rate = 0.01`, `min = 1000` (`pax_rabitq_pool_for_top_k` in
+`src/storage/engines/sst/segment_format.rs`). At top-10 the multipliers ×10, ×30 and ×100
+give `k·mult` = 100, 300 and 1,000, all at or below the 1,000 floor, so every arm computed
+the same pool. "Recall was identical at every multiplier" is what a constant pool produces.
+This is an arithmetic reading of the code, not a re-run: the sweep left no artifact and does
+not record `k`, or whether `rate` or `min` moved with the multiplier.
+
+The O1 conclusion is unaffected and stands: deferred rehydrate removed the per-segment k′
+excess from Region D. What re-opens is only the claim that the pool is oversized for
+quality. A sweep that pins `M` itself (`PROXIMADB_PAX_RABITQ_POOL`) is the first leg of the
+quantization evidence matrix,
+link:TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1]. Until that
+measurement exists, do not cite the section above as evidence about pool size, and do not
+shrink the default pool.
