@@ -1733,7 +1733,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=10000 
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+version = "feat/quant-evidence-matrix @ e4412c55d, stacked on feat/quant-hadamard-rotation @ 027064015 (develop base f0d47d60b); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_matrix_default_cascade_sift100000"
@@ -1750,7 +1750,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+version = "feat/quant-evidence-matrix @ e4412c55d, stacked on feat/quant-hadamard-rotation @ 027064015 (develop base f0d47d60b); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_matrix_default_cascade_sift1000000"
@@ -1767,7 +1767,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+version = "feat/quant-evidence-matrix @ e4412c55d, stacked on feat/quant-hadamard-rotation @ 027064015 (develop base f0d47d60b); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_matrix_shortlist_pinned_sweep"
@@ -1784,7 +1784,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+version = "feat/quant-evidence-matrix @ e4412c55d, stacked on feat/quant-hadamard-rotation @ 027064015 (develop base f0d47d60b); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_matrix_filter_region_g4"
@@ -1801,7 +1801,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+version = "feat/quant-evidence-matrix @ e4412c55d, stacked on feat/quant-hadamard-rotation @ 027064015 (develop base f0d47d60b); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_matrix_sift_top100"
@@ -1818,11 +1818,11 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+version = "feat/quant-evidence-matrix @ e4412c55d, stacked on feat/quant-hadamard-rotation @ 027064015 (develop base f0d47d60b); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_probe_rerank_precision_g1"
-claim = "In-memory probe (gate G1): a shortlist chosen by the one-plane RaBitQ code is re-ranked by distances computed from each stored precision; recall@10 of the true neighbours, SIFT, 100 queries, at the largest shortlist evaluated: N=10,000 (pool 1000): In shortlist 1.0000, SQ8 0.9890, FP16 1.0000, Top 1 byte 0.3150, Top 2 bytes (bFloat16) 1.0000, Exact f32 1.0000; N=100,000 (pool 1000): In shortlist 0.9970, SQ8 0.9880, FP16 0.9970, Top 1 byte 0.2240, Top 2 bytes (bFloat16) 0.9970, Exact f32 0.9970; N=1,000,000 (pool 10000): In shortlist 1.0000, SQ8 0.9880, FP16 0.9990, Top 1 byte 0.1340, Top 2 bytes (bFloat16) 0.9990, Exact f32 0.9990. On the 384-d MiniLM corpus (cosine): In shortlist 0.9980, SQ8 0.9830, FP16 0.9930, Top 1 byte 0.7750, Top 2 bytes (bFloat16) 0.9910, Exact f32 0.9980. SQ8 is the tier the cascade re-ranks from; the finer tiers are what it would gain from a finer re-rank. Recall only."
+claim = "In-memory probe (gate G1): a shortlist chosen by the one-plane RaBitQ code is re-ranked by distances computed from each stored precision; recall@10 of the true neighbours, SIFT, 100 queries, at the engine's default shortlist in all (largest evaluated): N=10,000 (pool 1000): In shortlist 1.0000, SQ8 0.9890, FP16 1.0000, Top 1 byte 0.3160, Top 2 bytes (bFloat16) 1.0000, Exact f32 1.0000; N=100,000 (pool 5000): In shortlist 1.0000, SQ8 0.9890, FP16 1.0000, Top 1 byte 0.2160, Top 2 bytes (bFloat16) 1.0000, Exact f32 1.0000; N=1,000,000 (pool 10008): In shortlist 1.0000, SQ8 0.9880, FP16 0.9990, Top 1 byte 0.1320, Top 2 bytes (bFloat16) 0.9990, Exact f32 0.9990. On the 384-d MiniLM corpus (cosine), at the engine's default shortlist in all (pool 9,000): In shortlist 1.0000, SQ8 0.9810, FP16 0.9900, Top 1 byte 0.7730, Top 2 bytes (bFloat16) 0.9890, Exact f32 0.9980. SQ8 is the tier the cascade re-ranks from; the finer tiers are what it would gain from a finer re-rank. Recall only."
 metric = "recall@10 after rerank from each stored precision (in memory)"
 status = "measured"
 asserted_in = [
@@ -1834,11 +1834,11 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+version = "feat/quant-evidence-matrix @ e4412c55d, stacked on feat/quant-hadamard-rotation @ 027064015 (develop base f0d47d60b); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_probe_two_plane"
-claim = "In-memory probe: the sign plane alone against the sign plane plus a magnitude-class plane (one more bit per dimension) at equal shortlist sizes; recall@10 of the true neighbours inside the shortlist, before any rerank, SIFT, 100 queries, at the smallest shortlist evaluated: 10,000 rows, pool 100: 0.9720 → 1.0000; 100,000 rows, pool 100: 0.8690 → 0.9910; 1,000,000 rows, pool 100: 0.7150 → 0.9770. Recall only."
+claim = "In-memory probe: the sign plane alone against the sign plane plus a magnitude-class plane (one more bit per dimension) at equal shortlist sizes; recall@10 of the true neighbours inside the shortlist, before any rerank, SIFT, 100 queries, at the smallest shortlist evaluated: 10,000 rows, pool 100: 0.9770 → 0.9990; 100,000 rows, pool 100: 0.8720 → 0.9960; 1,000,000 rows, pool 100: 0.7400 → 0.9730. Recall only."
 metric = "shortlist recall@10, one plane vs two, at equal pool"
 status = "measured"
 asserted_in = [
@@ -1850,11 +1850,11 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+version = "feat/quant-evidence-matrix @ e4412c55d, stacked on feat/quant-hadamard-rotation @ 027064015 (develop base f0d47d60b); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_probe_prefix_scan_g3"
-claim = "In-memory probe (gate G3): recall@10 of the true neighbours inside a shortlist chosen from only the first part of the rotated RaBitQ code, SIFT, 100 queries, at the largest shortlist evaluated: 10,000 rows, pool 1000: whole code 1.0000, half 0.9950, quarter 0.7900, eighth 0.4260; 100,000 rows, pool 1000: whole code 0.9970, half 0.8330, quarter 0.2430, eighth 0.0690; 1,000,000 rows, pool 10000: whole code 1.0000, half 0.9390, quarter 0.2940, eighth 0.0640. Recall only."
+claim = "In-memory probe (gate G3): recall@10 of the true neighbours inside a shortlist chosen from only the first part of the rotated RaBitQ code, SIFT, 100 queries, at the largest shortlist evaluated: 10,000 rows, pool 1000: whole code 1.0000, half 0.9950, quarter 0.8440, eighth 0.3900; 100,000 rows, pool 5000: whole code 1.0000, half 0.9950, quarter 0.7000, eighth 0.2250; 1,000,000 rows, pool 10008: whole code 1.0000, half 0.9630, quarter 0.3330, eighth 0.0610. Recall only."
 metric = "shortlist recall@10 by fraction of the code read"
 status = "measured"
 asserted_in = [
@@ -1866,7 +1866,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+version = "feat/quant-evidence-matrix @ e4412c55d, stacked on feat/quant-hadamard-rotation @ 027064015 (develop base f0d47d60b); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_rerank_tier_gate_negative_control"
@@ -1882,11 +1882,11 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+version = "feat/quant-evidence-matrix @ e4412c55d, stacked on feat/quant-hadamard-rotation @ 027064015 (develop base f0d47d60b); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_matrix_hn_minilm_384d_cosine"
-claim = "Default PAX cascade on the Hacker News MiniLM corpus (384-d, cosine), 299,900 rows as 9 uncompacted L0 segments, 100 held-out queries, top-10, the engine's caches as shipped, warm: recall@10 0.9810, 108.0 GETs/query, 97.03 MB/query, 1000 survivors per segment; first query after the flush 145 GETs, 83.18 MB. Local file store on a shared development machine: latency is not claimed."
+claim = "Default PAX cascade on the Hacker News MiniLM corpus (384-d, cosine), 299,900 rows as 9 uncompacted L0 segments, 100 held-out queries, top-10, the engine's caches as shipped, warm: recall@10 0.9810, 108.1 GETs/query, 97.03 MB/query, 1000 survivors per segment; first query after the flush 145 GETs, 83.18 MB. Local file store on a shared development machine: latency is not claimed."
 metric = "recall@10, GETs/query, bytes/query on a 384-d cosine corpus"
 status = "measured"
 asserted_in = [
@@ -1899,7 +1899,7 @@ bench_command = "PROXIMADB_QUANT_MATRIX_PARQUET=<hackernews_part_1_of_1.parquet>
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+version = "feat/quant-evidence-matrix @ e4412c55d, stacked on feat/quant-hadamard-rotation @ 027064015 (develop base f0d47d60b); cargo test --release --features io-trace"
 
 [[claims]]
 id = "ann_quality_eval_ci_scale"
@@ -1915,4 +1915,4 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=10000 
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "measured on feat/quant-evidence-matrix @ 97fda4e27, stacked on feat/quant-hadamard-rotation @ 5414935cc (develop base e3c95eeb2); cargo test --release --features io-trace; the commits after it on the branch change documentation and comments only"
+version = "feat/quant-evidence-matrix @ e4412c55d, stacked on feat/quant-hadamard-rotation @ 027064015 (develop base f0d47d60b); cargo test --release --features io-trace"
