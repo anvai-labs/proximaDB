@@ -34,7 +34,7 @@ if not proximadb_sdk.__file__.startswith(str(Path(__file__).resolve().parents[2]
         allow_module_level=True,
     )
 
-from proximadb_sdk.exceptions import ProximaDBError  # noqa: E402
+from proximadb_sdk.exceptions import ProximaDBError, ServerError  # noqa: E402
 from proximadb_sdk.protocols import _rest_codegen, rest_sync  # noqa: E402
 
 
@@ -214,5 +214,23 @@ def test_graph_query_server_error_is_mapped_through_the_seam(op, segment):
         )
 
     client = _http_mock_client(handler)
-    with pytest.raises(ProximaDBError):
+    # 500 maps through the shared status-to-exception table (map_http_error).
+    with pytest.raises(ServerError):
+        getattr(client, op)(graph_id="g")
+
+
+@pytest.mark.parametrize(
+    "op,segment", [("query_nodes", "nodes"), ("query_edges", "edges")]
+)
+def test_graph_query_success_false_body_raises_through_the_seam(op, segment):
+    # Before the seam, 200 + {"success": false} returned an empty result set (the
+    # swallow-disease class fixed centrally in #2490). Routing through
+    # _make_request converts it to an error; pin that the guard actually fires.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"success": False, "message": "graph backend unavailable"}
+        )
+
+    client = _http_mock_client(handler)
+    with pytest.raises(ProximaDBError, match="graph backend unavailable"):
         getattr(client, op)(graph_id="g")

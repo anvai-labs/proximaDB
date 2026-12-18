@@ -36,5 +36,14 @@ def test_client_v1_does_not_warn_twice_per_construction():
 
 
 def test_create_client_v1_helper_warns_too():
-    with pytest.warns(DeprecationWarning, match="ProximaDBClientV1 .* is deprecated"):
+    with pytest.warns(DeprecationWarning) as record:
         create_client_v1(url="http://testserver", protocol="rest")
+    ours = [w for w in record if w.category is DeprecationWarning]
+    assert len(ours) == 1, [str(w.message) for w in ours]
+    assert "deprecated" in str(ours[0].message)
+    assert "ProximaDBClient (the v2 client)" in str(
+        ours[0].message
+    ) or "v2 client" in str(ours[0].message)
+    # Attributed to the caller of the factory, not to the SDK-internal
+    # construction site inside create_client_v1 itself.
+    assert ours[0].filename == __file__

@@ -58,40 +58,16 @@ class FakeResp:
         return None
 
 
-class FakeHttpClient:
-    """Stand-in for the httpx client used by the graph methods."""
-
-    def __init__(self):
-        self.calls = []
-
-    def _record(self, verb, path, **kw):
-        self.calls.append((verb, path, kw))
-        return FakeResp()
-
-    def get(self, path, **kw):
-        return self._record("GET", path, **kw)
-
-    def post(self, path, **kw):
-        return self._record("POST", path, **kw)
-
-    def put(self, path, **kw):
-        return self._record("PUT", path, **kw)
-
-    def delete(self, path, **kw):
-        return self._record("DELETE", path, **kw)
-
-
 @pytest.fixture
 def client(monkeypatch):
     c = ProximaDBClient(url="http://testserver")
-    captured = {"req": [], "http": FakeHttpClient()}
+    captured = {"req": []}
 
     def fake_make_request(method, endpoint, **kwargs):
         captured["req"].append((method, endpoint, kwargs))
         return FakeResp(kwargs.get("_resp"))
 
     monkeypatch.setattr(c, "_make_request", fake_make_request)
-    monkeypatch.setattr(c, "_http_client", captured["http"])
     c._captured = captured  # type: ignore[attr-defined]
     return c
 

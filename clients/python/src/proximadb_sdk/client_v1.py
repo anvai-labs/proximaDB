@@ -1563,4 +1563,15 @@ class ProximaDBClientV1:
 # Convenience function for backwards compatibility
 def create_client_v1(**kwargs) -> ProximaDBClientV1:
     """Create a v1 protocol client"""
-    return ProximaDBClientV1(**kwargs)
+    # The constructor already warns; re-raising from here attributes the warning to
+    # the factory's caller instead of to this SDK-internal construction site.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        client = ProximaDBClientV1(**kwargs)
+    warnings.warn(
+        "create_client_v1() is deprecated — it builds the v1 protocol client; use "
+        "proximadb_sdk.ProximaDBClient (the v2 client) instead. See TD-SDK-3.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return client
