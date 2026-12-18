@@ -121,13 +121,27 @@ left untouched, marked as they were.
 
 === Verification
 
-Observed on `develop` at `e3c95eeb2` plus this change, on an arm64 host (the
-NEON kernels run). The AVX2 kernels were compile-checked here for
-`x86_64-unknown-linux-gnu` and executed by CI: the `Rust touched-crate fast
-check` job runs these crates' unit tests with nextest on an `ubuntu-24.04`
-runner with the `x86_64-unknown-linux-gnu` toolchain, where the hardware
-selector picks AVX2. The run on this change's head passed 586 tests, the
-fused-versus-scalar SQ8 tests among them.
+Observed on `develop` at `f0d47d60b` plus this change, on an arm64 host (the NEON
+kernels run). The AVX2 kernels cannot be executed on this machine at all: they were
+compile-checked for `x86_64-unknown-linux-gnu` (also with `RUSTFLAGS=-D warnings`), and
+CI's `Rust touched-crate fast check` job ran these crates' unit tests on an
+`ubuntu-24.04` runner; the run on the reviewed head passed 586 tests, the fused-versus-scalar SQ8 tests among them. That is
+weaker evidence than it looks: the lane is advisory (`continue-on-error`), the required
+`Rust Tests (unit)` lane runs the same workspace, and nothing in either log records which
+backend the runtime selector picked — so on its own a green run only shows the crate's
+tests passed, not that they judged the AVX2 code.
+
+To make that claim checkable, the crate now compares the AVX2 traversals against the
+scalar reference by calling them directly:
+`avx2_kernels_match_the_scalar_reference_when_the_selector_picks_them` in
+`crates/horizontal/proximadb-codec/src/baseline/functions/sq8.rs`. It asks the same
+selector which path is live and, only when it answers AVX2, calls the AVX2 functions and
+compares them with the scalar reference over dimension classes that include tails of one to
+seven lanes, then requires the public entry points to agree exactly with the direct call.
+Where AVX2 is absent it prints a skip and passes, so a passing run of that test is the
+intrinsics being judged rather than an inference about the runner. It is `#[cfg]`-gated to
+x86_64, so it does not appear in the arm64 counts below (380 codec tests here; 381 on an
+x86_64 runner).
 
 * *Red before the fix.* With `engine.rs` and `quantized.rs` restored to the
   placeholder, `cargo test -p proximadb-distance-kernel` reports 99 passed and
@@ -138,8 +152,8 @@ fused-versus-scalar SQ8 tests among them.
   restoration with all seven present and both fail on the placeholder too. A
   first attempt at this observation was invalid and was discarded: the fixture
   generator overflowed an `i8` before the code under test ran.
-* *Green after the fix.* 102 block-format, 380 codec and 106 distance-kernel
-  unit tests pass.
+* *Green after the fix.* 103 block-format, 380 codec and 106 distance-kernel unit tests
+  pass on arm64 (plus 4 and 1 doc tests respectively), re-run after the round-2 changes.
 * *Mutation.* Adding the zero point instead of subtracting it in the
   reconstruction turns the three oracle-based INT8 tests red; the restore is
   verified byte-identical.
@@ -172,6 +186,20 @@ fused-versus-scalar SQ8 tests among them.
   has one decode routine that every fused SQ8 kernel calls, and the new
   kernels reuse the scalar function for their tail: 132,535 lines, under the
   cap.
+* *A narrow query fails closed for both tiers (round 2).* SQ8 rows are scored by the
+  fused kernels, which report a width mismatch; FP16 rows are scored by the scalar
+  reference, which zips the row against the query and would silently score a prefix. The
+  check moved into `score_rerank_rows_from_stripe`, once, for either kind. Observed red
+  first: 16-wide FP16 rows scored a 15-wide query as
+  `[(0, 3.7499604), (3, 21.96223), (7, 299789.6)]`, three plausible distances for a
+  comparison that never happened; green after, with the SQ8 arm unchanged.
+* *The Stage-2 oracle keys rows by id (round 2).* Both sides are sorted by their own
+  distances, so comparing the distance at the same index cannot see a defect that moves
+  row labels between distances. Negative control: rotating the labels the shared scorer
+  returns leaves the index-wise distance sequence intact and the row multiset identical,
+  and the oracle fails (`row 380: scalar 29.158237 against fused 0.00038083078 (L2)`)
+  while `ranged_rabitq_cascade_matches_whole_block` stays green — which is the reason the
+  oracle exists. Restoring the code returns both to passing.
 * *The rerank stage's share of a query.* The ratchet harness reports no
   per-stage time, so none was claimed here. The quantization evidence matrix
   measured afterwards (the evidence PR, whose harness records the engine's
@@ -247,3 +275,22 @@ defect on a path that runs today.
   remain enum variants without a selectable PAX path; nothing was deleted.
 * The SQ8 flush encoder is still scalar. Reusing the SIMD u8 quantizer is
   gated on a post-rotation flush trace that shows encode as a material share.
+
+== Review, round 2 (2026-12-18)
+
+A second zero-context review, scoped to the commits after the first review, returned
+**CLEAR WITH NOTES**. In a copy of the tree it reproduced this change's own negative
+control (a one-byte shift of the rerank stripe's validity bitmap fails the restored oracle
+with `row 42: scalar 0.00038083075 against fused 35.996986 (L2)`, leaving the two-read-path
+test green), confirmed that the new `DotProduct` arms reach the fused dot kernel rather than
+an unused path, and confirmed two of the leads above (the INT8 width check is genuinely
+redundant with the kernel's backstop, and no non-test caller sets `length_renorm`).
+
+Two of its notes were real and are fixed, both described in Verification: the narrow-query
+rule did not hold for FP16, and the restored oracle compared distances by index rather than
+by row. Its third point — that the AVX2 claim rested on the runner class rather than on
+evidence — is addressed by the direct-call test, and the CI caveat is now stated where the
+claim is made.
+
+Nothing it found changed the INT8 or SIMD arithmetic; that part of its report was a
+confirmation of the first review's line-by-line reading.
