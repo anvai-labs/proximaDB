@@ -67,18 +67,19 @@ use proximadb::compute::distance_computation::DistanceMetric;
 use proximadb_codec::functions::rabitq::{
     RaBitQCode, RaBitQParams, encode, fit_params, rotate_query,
 };
-use proximadb_codec::functions::rotation::{RABITQ_SEED_BASE_V2, Rotation};
+use proximadb_codec::functions::rotation::Rotation;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
 const DEFAULT_SWEEP_N: usize = 100_000;
 const DEFAULT_PARQUET_ROWS: usize = 300_000;
-/// The production seed of the embedding column: the current seed base XOR the
-/// column id (`col_id::EMBED_BASE` = 20). The rotation is deterministic from
-/// `(dim, seed)`, so a probe uses the same seed for every vector and query; a
-/// bare seed would be rejected as a pre-structured-rotation one.
-const PROBE_SEED: u64 = RABITQ_SEED_BASE_V2 | 20;
+/// The seed the production writers give the embedding column: the seed base
+/// every RaBitQ writer XORs its column id with, XOR `col_id::EMBED_BASE`. The
+/// rotation is deterministic from `(dim, seed)`, so a probe that encodes with
+/// this seed ranks with the rotation the engine builds for the same column.
+const PROBE_SEED: u64 = proximadb_block_format::coalesced_rabitq::RABITQ_SEED_BASE
+    ^ proximadb_block_format::col_id::EMBED_BASE as u64;
 const EUCLIDEAN: DistanceMetric = DistanceMetric::Euclidean;
 
 // ---------------------------------------------------------------------------
