@@ -1069,18 +1069,17 @@ async fn sift_coalesced_rabitq_scan_rerank_eval() {
     // ADR-065 Q3: opt-in ranged survivor/OID cache. Set
     // PROXIMADB_SURVIVOR_CACHE_BUDGET_MB (default unset → uncached baseline) to
     // measure the GET/bytes win on the repeated-query working set.
-    let survivor_cache = match std::env::var("PROXIMADB_SURVIVOR_CACHE_BUDGET_MB")
+    let survivor_cache = std::env::var("PROXIMADB_SURVIVOR_CACHE_BUDGET_MB")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|b| *b > 0)
-    {
-        Some(mb) => Some(Arc::new(
-            proximadb::storage::engines::sst::survivor_range_cache::SurvivorRangeCache::new(
-                mb * 1024 * 1024,
-            ),
-        )),
-        None => None,
-    };
+        .map(|mb| {
+            Arc::new(
+                proximadb::storage::engines::sst::survivor_range_cache::SurvivorRangeCache::new(
+                    mb * 1024 * 1024,
+                ),
+            )
+        });
     let engine = engine.with_warm_tier_caches(
         Some(Arc::new(
             proximadb::storage::engines::sst::segment_format::SegmentInvariantsCache::new(
@@ -1689,7 +1688,7 @@ async fn sift_ivf2_coarse_probe_recall_ratchet() {
         std::env::set_var("PROXIMADB_PAX_WRITE_A0_TRAIN", "1");
         std::env::set_var(
             "PROXIMADB_IVF_K",
-            &std::env::var("PROXIMADB_SIFT_IVF_K").unwrap_or_else(|_| "64".to_string()),
+            std::env::var("PROXIMADB_SIFT_IVF_K").unwrap_or_else(|_| "64".to_string()),
         );
         std::env::set_var("PROXIMADB_TRACE_GETS", "1");
         // Pin the TD-COMPACT-5 training arm out of the way so only the COUNT arm
@@ -2099,7 +2098,7 @@ async fn sift_ivf2_coarse_probe_recall_ratchet() {
             );
         }
     } else {
-        let engagement_floor = (armed_reads + 1) / 2; // >= 50% of ARMED segment reads
+        let engagement_floor = armed_reads.div_ceil(2); // >= 50% of ARMED segment reads
         if engaged < engagement_floor {
             failures.push(format!(
                 "the coarse probe armed on {armed_reads} segment read(s) but probed on only \
@@ -2113,7 +2112,7 @@ async fn sift_ivf2_coarse_probe_recall_ratchet() {
         // mixes a trained v3 with an untrained L0, or segment discovery skips
         // the v3 for most queries: per-query engagement can be arbitrarily low
         // while the ratio still reads 100%.
-        let query_floor = (measured_probe + 1) / 2;
+        let query_floor = measured_probe.div_ceil(2);
         if queries_with_probe < query_floor {
             failures.push(format!(
                 "only {queries_with_probe} of {measured_probe} measured queries probed at \
