@@ -36,18 +36,23 @@ const FILTERED_RECALL_AT_10_FLOOR: f64 = 0.90;
 
 // RATCHET budgets: lower them as the read plan improves, never raise them.
 // Counts are deterministic for a corpus and a layout, so they are budgeted
-// per 10k rows and scaled by N.
-/// Warm GETs per query, unfiltered. Measured at 10k rows, 100 queries.
+// per 10k rows and scaled by N. The measured values are from 10k rows and
+// 100 queries in the release build with `io-trace`, the form CI runs
+// (2026-12-18); the record is
+// docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc.
+/// Warm GETs per query. Measured: 1.0 unfiltered, 2.0 filtered.
 const WARM_GETS_PER_10K: f64 = 3.0;
-/// Cold GETs for the first query after a flush.
+/// GETs for the first query after a flush. Measured: 3 unfiltered.
 const COLD_GETS_PER_10K: f64 = 4.0;
-/// Warm bytes per query, unfiltered, in bytes per 10k rows.
+/// Warm bytes per query, unfiltered, in bytes per 10k rows. Measured: 737,472.
 const WARM_BYTES_PER_10K: f64 = 1_600_000.0;
 /// Warm bytes per query under a filter: the filter pass reads the row blocks.
-/// The smoke at 10k rows read 2.07 MB; the budget leaves headroom until the
-/// release build with `io-trace` (CI's form) has been measured.
+/// Measured: 2,072,944 at 1% selectivity. The budget leaves about a quarter
+/// of headroom for a runner whose block sizes differ from the measuring
+/// machine's.
 const FILTERED_WARM_BYTES_PER_10K: f64 = 2_600_000.0;
-/// Cold bytes for the first query after a flush, unfiltered and filtered.
+/// Bytes for the first query after a flush. Measured: 1,961,536 unfiltered
+/// and 3,306,480 filtered; only the unfiltered leg is asserted.
 const COLD_BYTES_PER_10K: f64 = 3_400_000.0;
 /// A larger shortlist may lower recall by at most this much.
 const SHORTLIST_MONOTONITY_TOLERANCE: f64 = 0.01;
