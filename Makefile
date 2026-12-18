@@ -225,15 +225,18 @@ dup-report: ## Copy/paste duplication census (jscpd) — report lands in target/
 
 # Per-clone gate. Exact clones only: the AST-`similar` pairs jscpd emits are not stable
 # between runs (which pairs get reported depends on scheduling), so a fingerprint taken
-# over them would false-alarm on an unchanged tree.
+# over them would false-alarm on an unchanged tree. The JSON report is written even when
+# the gate fails; scripts/dup_ratchet.py reads it to name the offending clones.
+# --fail-on-empty: a scan that analyses nothing must not read as "no new clones".
 dup-exact-scan: ## Exact-clone census against the per-clone fingerprint baseline — fails on any clone absent from it
-	npx --yes jscpd@$(JSCPD_VERSION) $(JSCPD_CENSUS) --reporters silent \
-		--ignore "$(JSCPD_IGNORE)" --kind exact \
+	npx --yes jscpd@$(JSCPD_VERSION) $(JSCPD_CENSUS) --reporters silent,json \
+		--output target/jscpd-report --report-name new-clones \
+		--ignore "$(JSCPD_IGNORE)" --kind exact --fail-on-empty \
 		--baseline $(DUP_CLONE_BASELINE) --fail-on-new-clones 0
 
 dup-exact-baseline: ## Rewrite the per-clone fingerprint baseline (with justification, same PR)
 	npx --yes jscpd@$(JSCPD_VERSION) $(JSCPD_CENSUS) --reporters silent \
-		--ignore "$(JSCPD_IGNORE)" --kind exact \
+		--ignore "$(JSCPD_IGNORE)" --kind exact --fail-on-empty \
 		--baseline $(DUP_CLONE_BASELINE) --update-baseline
 
 dup-report-renamed: ## Advisory: Type-2 clones (renamed identifiers) that the ratchet census does not count

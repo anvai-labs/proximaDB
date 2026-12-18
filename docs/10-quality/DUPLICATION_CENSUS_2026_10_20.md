@@ -189,36 +189,53 @@ Measured on develop @ `f0d47d60b` with jscpd 5.4.3: 11,660 clones, 132,561 dupli
   at the measurement): growth dilutes the percentage but not the line count, so an ordinary feature
   PR can trip the cap while the percentage still has slack.
 - *Per-clone gate* — `make dup-new-clones-check`: every **exact** clone's fingerprint must be in
-  `DUP_CLONE_BASELINE.json` (8,444 fingerprints). A new copy-paste fails even while the line cap has
+  `DUP_CLONE_BASELINE.json` (8,486 fingerprints: 8,444 from the census and 42 seeded, see below). A new copy-paste fails even while the line cap has
   headroom. Refresh with `make dup-clone-baseline` only alongside a justification in the same PR;
   the refresh prints how many fingerprints were added and removed, and the added count is what the
   PR explains.
 
 Properties established by experiment (the pass/fail ones are pinned in `tests/scripts/test_dup_ratchet.py`):
 
-- Fingerprints depend on neither a file's name nor its line numbers: renames and line shifts do not
-  trip the gate.
-- The `similar` (AST) set is **not stable between runs**. Totals repeat exactly, but 46–124 of the
-  2,441 pairs change identity between identical scans — which pairs of a large equivalence class get
-  emitted depends on scheduling. The `exact` set is stable. That is why the gate and its baseline use
-  `--kind exact`; a baseline taken over `similar` reports dozens of "new" clones on an unchanged tree.
-- Deleting duplicated code can make jscpd report one remaining fragment as new (its partner is gone
-  and the leftover is re-merged). A PR that only removes duplication therefore sometimes needs a
-  refresh; that is the expected fix, not a defect.
+- Fingerprints depend on neither a file's name nor its line numbers: renames, `git mv`, and inserting
+  lines before, after or between clones do not trip the gate.
+- The `similar` (AST) set is **not stable between runs**. Totals repeat exactly, but 46–92 of the
+  2,441 pairs differ between two identical scans — which pairs of a large equivalence class get
+  emitted depends on scheduling. The `exact` set is stable (0 differing pairs). That is why the gate
+  and its baseline use `--kind exact`; a baseline taken over `similar` reports dozens of "new" clones
+  on an unchanged tree.
+- A new fingerprint has three causes, and the failing run prints the offending clones so the PR can
+  tell them apart: (1) a new copy-paste — the case the gate exists for; (2) an existing clone edited
+  in lock-step in all its copies (maintenance that duplicated code forces, an IDE rename applied to a
+  name present in several copies); (3) an existing clone split or re-merged by an edit inside its span
+  or by deleting one of its copies — the shape a PR that only removes duplication is in. (2) and (3)
+  are settled by refreshing the baseline in the same PR; the refresh prints how many fingerprints
+  were added and removed.
+- The floor is the census floor: 50 tokens, which is six lines of Rust. A shorter copy is not a clone
+  to either gate.
+- The baseline was **seeded with the PRs that were open when the gate was introduced** (#2723,
+  #2738, #2739, #2740, #2741): their merge results added 42 exact-clone fingerprints, recorded up
+  front so that work which predated the gate was not blocked by it. Entries for a PR that never
+  merges are inert and drop out at the next refresh.
+- Known blind spots, shared with the aggregate ratchet: jscpd honours `.gitignore` even for tracked
+  files (14 tracked sources are invisible to both gates), and it skips files larger than its default
+  `--max-size` of 1 MB (`clients/rust/src/genrest.rs`).
 
 **A channel the ratchet does not count.** `make dup-report-renamed` (advisory, not a gate) adds
 `--ignore-identifiers` and reports copies that differ only in identifier names — on the same tree
-14,013 renamed clones, about 153k lines beyond the census. It is the largest discovery channel for
+14,013 renamed clones, about 153k lines beyond the census. (The census's "exact" already tolerates a
+case-preserving rename of a type-like identifier; the renamed channel is about local names.) It is
+the largest discovery channel for
 renamed copies, and too noisy to gate: idiomatic `match` arms and `impl Default` bodies match.
 `--max-gap-lines` was measured and finds nothing new on this tree. jscpd's `--dead-code` covers
 Python, JavaScript and TypeScript only; for Rust it needs `cargo check --message-format=json` output.
 
 **Reading the families.** Attach each clone fragment to its enclosing function and join functions
 only through fragments of at least 12 lines; without that floor a five-line idiom chains hundreds of
-unrelated functions into one "family". About half of the duplicated lines sit in test, bench, example
-and demo code — jscpd's per-file labels cannot see inline `#[cfg(test)]` spans, so classify spans
-before calling a family production duplication. Licence headers and idiomatic `Default` / `Display`
-bodies are the largest "families" (about 4 % of the census) and are not duplication worth chasing.
+unrelated functions into one "family". By path alone, about a third of the exact duplicated lines sit
+in test, bench, example and demo code, and inline `#[cfg(test)]` spans add more — jscpd's per-file
+labels cannot see those spans, so classify them before calling a family production duplication.
+Licence headers and idiomatic `Default` / `Display` bodies are the largest "families" (about 4 % of the
+census) and are not duplication worth chasing.
 
 **Semantic and structural passes (Victor).** The Homebrew `victor` lacks the graph extras
 (`victor graph index` aborts with "Install … pip install victor-ai[graph]"); use an environment that

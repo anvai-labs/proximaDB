@@ -16,9 +16,12 @@ fingerprint baseline, so a new copy-paste fails even while the aggregate cap
 still has headroom (in practice the line cap binds long before the percentage
 moves). Exact clones only: the AST-`similar` pairs jscpd emits are not stable
 between runs. Fingerprints depend on neither a file's name nor its line
-numbers, so renames and line shifts are free. Deleting duplicated code can make
-jscpd report a re-merged fragment as new; that is the one case besides a
-deliberate new clone where refreshing the baseline in the same PR is expected.
+numbers, so renames and line shifts are free. A new fingerprint therefore means
+one of three things: a new copy-paste; an existing clone edited in lock-step in
+all its copies; or an existing clone split or re-merged by an edit inside its
+span or by deleting one of its copies. Only the first is a problem to fix; the
+other two, and a justified first, are settled by refreshing the baseline in the
+same PR. A failing run prints the offending clones.
 
 Modes:
     --mode check                  aggregate gate: compare against the baseline (CI gate)
@@ -45,13 +48,18 @@ TOLERANCE_DUP_LINES = 150
 REPORT = Path("target/jscpd-report/jscpd-report.json")
 BASELINE = Path("docs/10-quality/DUP_RATCHET_BASELINE.json")
 CLONE_BASELINE = Path("docs/10-quality/DUP_CLONE_BASELINE.json")
+NEW_CLONES_REPORT = Path("target/jscpd-report/new-clones.json")
+NEW_CLONE_VERDICT = "new clones not in the baseline"
+LISTED_CLONES = 40
 
 NEW_CLONE_REMEDY = (
-    "Refactor the introduced duplication to reuse the existing code, or (if the new clone "
-    "is deliberate and justified) refresh the fingerprint baseline with `make dup-clone-baseline` "
-    "in the same PR. A PR that only removes duplication can still trip this gate: jscpd may "
-    "report a remaining fragment as new once its partner is gone. Refreshing is the expected "
-    "fix for that case too; the refresh prints how many fingerprints were added and removed."
+    "Each line above is a clone whose fingerprint is not in the baseline. That happens when "
+    "(1) a new copy-paste was introduced — reuse the existing code instead; (2) an existing "
+    "clone was edited in lock-step in all its copies; or (3) an existing clone was split or "
+    "re-merged by an edit inside its span, or by deleting one of its copies. For (2) and (3), "
+    "and for a justified (1), refresh the fingerprint baseline with `make dup-clone-baseline` "
+    "in the same PR and say which case it was; the refresh prints how many fingerprints were "
+    "added and removed."
 )
 
 
@@ -72,45 +80,75 @@ def run_census() -> dict:
     return json.loads(REPORT.read_text())["statistics"]["total"]
 
 
-def committed_fingerprints() -> int:
-    """Number of fingerprints in the committed per-clone baseline; fails closed."""
+def committed_fingerprints() -> dict:
+    """The fingerprints in the committed per-clone baseline; fails closed on any defect."""
+    fix = f"run `make dup-clone-baseline`"
     if not CLONE_BASELINE.exists():
-        sys.exit(
-            f"missing per-clone baseline {CLONE_BASELINE}; run `make dup-clone-baseline` first"
-        )
+        sys.exit(f"missing per-clone baseline {CLONE_BASELINE}; {fix} first")
     try:
-        fingerprints = json.loads(CLONE_BASELINE.read_text())["fingerprints"]
-        count = len(fingerprints)
-    except (OSError, ValueError, KeyError, TypeError):
-        sys.exit(f"unreadable per-clone baseline {CLONE_BASELINE}; run `make dup-clone-baseline`")
-    if not count:
+        document = json.loads(CLONE_BASELINE.read_text())
+        fingerprints = document["fingerprints"] if isinstance(document, dict) else None
+    except (OSError, ValueError):
+        sys.exit(f"unreadable per-clone baseline {CLONE_BASELINE}; {fix}")
+    if not isinstance(fingerprints, dict):
+        sys.exit(f"per-clone baseline {CLONE_BASELINE} has no fingerprint map; {fix}")
+    if not fingerprints:
         sys.exit(
             f"per-clone baseline {CLONE_BASELINE} holds no fingerprints, so every clone would "
-            "count as new; run `make dup-clone-baseline`"
+            f"count as new; {fix}"
         )
-    return count
+    return fingerprints
+
+
+def report_new_clones() -> int:
+    """Print the clones the scan marked as new (the report is written even when it fails)."""
+    try:
+        duplicates = json.loads(NEW_CLONES_REPORT.read_text())["duplicates"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+    new = [dup for dup in duplicates if dup.get("isNew")]
+    new.sort(key=lambda dup: (dup["firstFile"]["name"], dup["firstFile"]["start"]))
+    for dup in new[:LISTED_CLONES]:
+        first, second = dup["firstFile"], dup["secondFile"]
+        print(
+            f"  {first['name']}:{first['start']}-{first['end']}"
+            f"  <->  {second['name']}:{second['start']}-{second['end']}  ({dup['lines']} lines)"
+        )
+    if len(new) > LISTED_CLONES:
+        print(f"  ... and {len(new) - LISTED_CLONES} more; the full list is in {NEW_CLONES_REPORT}")
+    return len(new)
 
 
 def run_clone_gate(update: bool) -> int:
     target = "dup-exact-baseline" if update else "dup-exact-scan"
-    if not update:
-        committed_fingerprints()
+    committed = None if update else committed_fingerprints()
     result = subprocess.run(["make", "-s", target], capture_output=True, text=True)
     show_tail(result)
     if result.returncode != 0:
         if update:
             sys.exit(f"make {target} failed with exit code {result.returncode}")
-        sys.exit("duplication new-clone ratchet failed: exact clones are absent from the "
-                 f"baseline {CLONE_BASELINE} (see the jscpd error above).\n" + NEW_CLONE_REMEDY)
+        if NEW_CLONE_VERDICT not in result.stdout + result.stderr:
+            # jscpd exits 1 for a scan that could not run as well; do not dress
+            # that up as a verdict about the code.
+            sys.exit(
+                f"the exact-clone scan itself failed (exit code {result.returncode}), which is "
+                "not a new-clone verdict — see the output above"
+            )
+        count = report_new_clones()
+        print(
+            f"duplication new-clone ratchet: {count} exact clone(s) are absent from the "
+            f"baseline {CLONE_BASELINE} ({len(committed)} committed fingerprints)."
+        )
+        sys.exit(NEW_CLONE_REMEDY)
     if update:
         # `show_tail` printed jscpd's own "N fingerprints added, M removed" line: the
         # ADDED count is what this PR must justify.
         print(
-            f"per-clone baseline updated: {committed_fingerprints()} exact-clone fingerprints "
-            f"({CLONE_BASELINE}); re-checking the gate against it..."
+            f"per-clone baseline updated: {len(committed_fingerprints())} exact-clone "
+            f"fingerprints ({CLONE_BASELINE}); re-checking the gate against it..."
         )
         return run_clone_gate(update=False)
-    print(f"OK (no exact clone outside the {committed_fingerprints()} committed fingerprints)")
+    print(f"OK (no exact clone outside the {len(committed)} committed fingerprints)")
     return 0
 
 

@@ -114,15 +114,27 @@ class CloneGateContract(unittest.TestCase):
         )
         self.assertIn("OK", result.stdout)
 
-    def test_gate_fails_when_no_fingerprint_is_committed(self):
-        # Against an empty baseline every clone is "new" — the state a PR is in
-        # after adding a copy-paste. This is also the control for the test above:
-        # it proves the gate can go red.
-        CLONE_BASELINE.write_text(json.dumps({"version": 1, "fingerprints": {}}) + "\n")
+    def test_gate_names_the_clones_when_one_is_not_in_the_baseline(self):
+        # A baseline holding one unrelated fingerprint exercises the gate itself, not
+        # the pre-check: every real clone is absent from it, so the scan must go red
+        # and name the offending clones. This is the control for the test above and
+        # the gate's teeth: with `--fail-on-new-clones` removed from the Makefile
+        # target, the scan exits 0 and this test fails.
+        CLONE_BASELINE.write_text(
+            json.dumps({"version": 1, "fingerprints": {"0000000000000000": 1}}, indent=2) + "\n"
+        )
         result = run_mode("new-clones")
         self.assertNotEqual(
-            result.returncode, 0, "gate must fail when clones are absent from the baseline"
+            result.returncode, 0, "gate must fail when a clone is absent from the baseline"
         )
+        self.assertIn("new clones not in the baseline", result.stdout + result.stderr)
+        self.assertIn("<->", result.stdout, "a failing gate must name the offending clones")
+
+    def test_gate_fails_closed_on_an_empty_baseline(self):
+        # Nothing committed means everything would count as new: refuse before scanning.
+        CLONE_BASELINE.write_text(json.dumps({"version": 1, "fingerprints": {}}) + "\n")
+        result = run_mode("new-clones")
+        self.assertNotEqual(result.returncode, 0)
         self.assertIn("dup-clone-baseline", result.stderr)
 
     def test_gate_fails_closed_on_a_missing_baseline(self):
