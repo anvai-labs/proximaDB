@@ -206,14 +206,41 @@ proto-check:
 # memory and fails if it drifts from the committed docs/openapi/proximadb-openapi.yaml.
 # Mirrors the proto-sync generated-artifact gate. Regenerate with:
 #   UPDATE_OPENAPI_SPEC=1 cargo test -p proximadb --test openapi_spec_gen
-.PHONY: dup-report dup-ratchet-report dup-ratchet-check dup-ratchet-baseline
+.PHONY: dup-report dup-exact-scan dup-exact-baseline dup-report-renamed dup-ratchet-report dup-ratchet-check dup-ratchet-baseline dup-new-clones-check dup-clone-baseline
+# One definition of the census configuration: every dup-* target below scans the same
+# tree the same way and differs only in the clone KIND it reports and what it is compared
+# against. Methodology: docs/10-quality/DUPLICATION_CENSUS_2026_10_20.md.
+JSCPD_VERSION := 5.4.3
+JSCPD_CENSUS := . --format rust,python,markdown,asciidoc --min-tokens 50 --similarity
 # Frozen planning snapshots deliberately preserve source prose; do not charge their overlap
 # with current contracts as new duplication. Current docs, evidence and code remain checked.
+JSCPD_IGNORE := **/target/**,**/node_modules/**,**/_generated/**,**/*_pb2*.py,third_party/**,crates/foundation/proximadb-proto/src/proto/**,data/**,bench-data/**,artifacts/**,metadata/**,log/**,**/.git/**,ui/**,roadmap/**,docs/history/planning/**
+DUP_CLONE_BASELINE := docs/10-quality/DUP_CLONE_BASELINE.json
+
 dup-report: ## Copy/paste duplication census (jscpd) — report lands in target/jscpd-report/
-	@echo " replaying the duplication census (flags inline — census config lives here; see docs/10-quality/DUPLICATION_CENSUS_2026_10_20.md)"
-	npx --yes jscpd@5.4.3 . --format rust,python,markdown,asciidoc --min-tokens 50 --similarity \
+	@echo " replaying the duplication census (census config: JSCPD_CENSUS / JSCPD_IGNORE here; see docs/10-quality/DUPLICATION_CENSUS_2026_10_20.md)"
+	npx --yes jscpd@$(JSCPD_VERSION) $(JSCPD_CENSUS) \
 		--reporters silent,json,markdown --output target/jscpd-report \
-		--ignore "**/target/**,**/node_modules/**,**/_generated/**,**/*_pb2*.py,third_party/**,crates/foundation/proximadb-proto/src/proto/**,data/**,bench-data/**,artifacts/**,metadata/**,log/**,**/.git/**,ui/**,roadmap/**,docs/history/planning/**"
+		--ignore "$(JSCPD_IGNORE)"
+
+# Per-clone gate. Exact clones only: the AST-`similar` pairs jscpd emits are not stable
+# between runs (which pairs get reported depends on scheduling), so a fingerprint taken
+# over them would false-alarm on an unchanged tree.
+dup-exact-scan: ## Exact-clone census against the per-clone fingerprint baseline — fails on any clone absent from it
+	npx --yes jscpd@$(JSCPD_VERSION) $(JSCPD_CENSUS) --reporters silent \
+		--ignore "$(JSCPD_IGNORE)" --kind exact \
+		--baseline $(DUP_CLONE_BASELINE) --fail-on-new-clones 0
+
+dup-exact-baseline: ## Rewrite the per-clone fingerprint baseline (with justification, same PR)
+	npx --yes jscpd@$(JSCPD_VERSION) $(JSCPD_CENSUS) --reporters silent \
+		--ignore "$(JSCPD_IGNORE)" --kind exact \
+		--baseline $(DUP_CLONE_BASELINE) --update-baseline
+
+dup-report-renamed: ## Advisory: Type-2 clones (renamed identifiers) that the ratchet census does not count
+	@echo "🔍 renamed-identifier clone report (advisory, not a gate)..."
+	npx --yes jscpd@$(JSCPD_VERSION) $(JSCPD_CENSUS) --reporters console,json \
+		--output target/jscpd-report --report-name renamed \
+		--ignore "$(JSCPD_IGNORE)" --ignore-identifiers
 
 docs-semantics-report: ## Near-duplicate docs sections (advisory; tier-2 semantic report)
 	@echo "📄 docs semantic near-duplicate report (deterministic TF-IDF; advisory only)..."
@@ -230,6 +257,14 @@ dup-ratchet-check: ## Fail if duplication rose above baseline + tolerance
 dup-ratchet-baseline: ## Refresh the duplication baseline (with justification, same PR)
 	@echo "🧹 refreshing duplication baseline..."
 	python3 scripts/dup_ratchet.py --mode update-baseline
+
+dup-new-clones-check: ## Fail if any exact clone is absent from the per-clone fingerprint baseline
+	@echo "🧹 duplication new-clone check..."
+	python3 scripts/dup_ratchet.py --mode new-clones
+
+dup-clone-baseline: ## Refresh the per-clone fingerprint baseline (with justification, same PR)
+	@echo "🧹 refreshing the per-clone fingerprint baseline..."
+	python3 scripts/dup_ratchet.py --mode update-clone-baseline
 
 verify-openapi-spec:
 	@echo "🧬 Validating OpenAPI spec ↔ handler drift (spec-from-code)..."
@@ -311,7 +346,7 @@ collection-name-resolution-check:
 	python3 scripts/check_collection_name_resolution.py --self-test
 	python3 scripts/check_collection_name_resolution.py
 
-work-commit-check: fmt-check qa-gate-summary-check deterministic-commit-contract-check branch-promotion-policy-check docs-claim-check design-status-check doc-references-check status-asof-check capability-matrix-check mvp-contract-check mvp-smoke-test context-benchmark-check workspace-boundaries-check tenant-path-check tenant-ingress-check ownerless-create-check collection-name-resolution-check provider-store-factory-check catalog-seal-check panic-policy-module-guard panic-policy-workspace-no-regression silent-failure-no-regression capability-facade-no-regression type-name-ratchet-no-regression hygiene-check env-gate-check ci-lane-coverage-check dup-ratchet-check release-build-features-check release-evidence-contract-check orphan-rust-files-check
+work-commit-check: fmt-check qa-gate-summary-check deterministic-commit-contract-check branch-promotion-policy-check docs-claim-check design-status-check doc-references-check status-asof-check capability-matrix-check mvp-contract-check mvp-smoke-test context-benchmark-check workspace-boundaries-check tenant-path-check tenant-ingress-check ownerless-create-check collection-name-resolution-check provider-store-factory-check catalog-seal-check panic-policy-module-guard panic-policy-workspace-no-regression silent-failure-no-regression capability-facade-no-regression type-name-ratchet-no-regression hygiene-check env-gate-check ci-lane-coverage-check dup-ratchet-check dup-new-clones-check release-build-features-check release-evidence-contract-check orphan-rust-files-check
 	@echo "✅ work-commit-check: deterministic architecture and commit guardrails passed"
 
 validated-commit-check: work-commit-check

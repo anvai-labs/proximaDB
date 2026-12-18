@@ -1,7 +1,9 @@
-"""Contract tests for the duplication ratchet guard (scripts/dup_ratchet.py).
+"""Contract tests for the duplication ratchet guards (scripts/dup_ratchet.py).
 
-The ratchet must fail when duplication exceeds baseline + tolerance, pass
-when comfortably under, and never silently pass on a missing baseline.
+The aggregate ratchet must fail when duplication exceeds baseline + tolerance,
+pass when comfortably under, and never silently pass on a missing baseline.
+The per-clone gate must pass on the committed fingerprint baseline and fail as
+soon as clones are absent from it (or the baseline is missing).
 These run the real census (a few seconds each) — keep the count small.
 """
 
@@ -14,15 +16,20 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "dup_ratchet.py"
 BASELINE = REPO / "docs" / "10-quality" / "DUP_RATCHET_BASELINE.json"
+CLONE_BASELINE = REPO / "docs" / "10-quality" / "DUP_CLONE_BASELINE.json"
 
 
-def run_check():
+def run_mode(mode):
     return subprocess.run(
-        [sys.executable, str(SCRIPT), "--mode", "check"],
+        [sys.executable, str(SCRIPT), "--mode", mode],
         capture_output=True,
         text=True,
         cwd=REPO,
     )
+
+
+def run_check():
+    return run_mode("check")
 
 
 class DupRatchetContract(unittest.TestCase):
@@ -89,6 +96,40 @@ class DupRatchetContract(unittest.TestCase):
         BASELINE.unlink()
         result = run_check()
         self.assertNotEqual(result.returncode, 0, "missing baseline must fail, not pass")
+
+
+class CloneGateContract(unittest.TestCase):
+    """Per-clone gate: every exact clone's fingerprint must be in the committed baseline."""
+
+    def setUp(self):
+        self.saved = CLONE_BASELINE.read_text()
+
+    def tearDown(self):
+        CLONE_BASELINE.write_text(self.saved)
+
+    def test_gate_passes_on_the_committed_baseline(self):
+        result = run_mode("new-clones")
+        self.assertEqual(
+            result.returncode, 0, f"gate must pass on an unchanged tree: {result.stderr}"
+        )
+        self.assertIn("OK", result.stdout)
+
+    def test_gate_fails_when_no_fingerprint_is_committed(self):
+        # Against an empty baseline every clone is "new" — the state a PR is in
+        # after adding a copy-paste. This is also the control for the test above:
+        # it proves the gate can go red.
+        CLONE_BASELINE.write_text(json.dumps({"version": 1, "fingerprints": {}}) + "\n")
+        result = run_mode("new-clones")
+        self.assertNotEqual(
+            result.returncode, 0, "gate must fail when clones are absent from the baseline"
+        )
+        self.assertIn("dup-clone-baseline", result.stderr)
+
+    def test_gate_fails_closed_on_a_missing_baseline(self):
+        CLONE_BASELINE.unlink()
+        result = run_mode("new-clones")
+        self.assertNotEqual(result.returncode, 0, "missing baseline must fail, not pass")
+        self.assertIn("dup-clone-baseline", result.stderr)
 
 
 if __name__ == "__main__":
