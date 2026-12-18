@@ -61,6 +61,30 @@ class RecordOpsMixin:
             error_message="; ".join(result.errors) if result.errors else None,
         )
 
+    # Vector compatibility aliases — one definition for REST, gRPC and embedded
+    # (the per-adapter copies were byte-identical, R5 discovery).
+    def insert_vectors(
+        self,
+        collection_id: str,
+        vectors: list[VectorRecord] | list[dict[str, Any]],
+        **kwargs,
+    ) -> VectorOperationResponse:
+        """Compatibility alias for record-native inserts."""
+        return self._batch_to_vector_response(
+            self.insert_records(collection_id, vectors, **kwargs), "INSERT"
+        )
+
+    def upsert_vectors(
+        self,
+        collection_id: str,
+        vectors: list[VectorRecord] | list[dict[str, Any]],
+        **kwargs,
+    ) -> VectorOperationResponse:
+        """Compatibility alias for record-native upserts."""
+        return self._batch_to_vector_response(
+            self.upsert_records(collection_id, vectors, **kwargs), "UPSERT"
+        )
+
 
 class BaseProtocolAdapter(ABC):
     """Abstract base class for SDK adapters.

@@ -86,8 +86,8 @@ def _make_client(monkeypatch, resp_body=None, http_resp=None):
     """Construct a client with both transports mocked.
 
     ``resp_body`` drives the fake ``_make_request`` JSON; ``http_resp`` (a
-    FakeResp) drives the fake ``_http_client`` used by the graph/query methods
-    that call ``self._http_client.<verb>`` directly.
+    FakeResp) drives the fake ``_http_client`` used by the methods that still
+    call ``self._http_client.<verb>`` directly (``execute_sql``).
     """
     c = ProximaDBClient(url="http://testserver")
     captured = {"req": []}
@@ -400,25 +400,26 @@ def test_traverse_graph_flat_response_defaults(monkeypatch):
 
 
 def test_query_nodes(monkeypatch):
+    # Graph queries are spec-driven: they go through ``_make_request`` (rule 15).
     c = _make_client(
         monkeypatch,
-        http_resp=FakeResp(
-            {"success": True, "data": [{"id": "n1"}, {"id": "n2"}], "next_token": "t"}
-        ),
+        resp_body={
+            "success": True,
+            "data": [{"id": "n1"}, {"id": "n2"}],
+            "next_token": "t",
+        },
     )
     out = c.query_nodes(labels=["L"], properties={"k": "v"}, limit=10, offset=2)
     assert out["total_count"] == 2
     assert out["next_token"] == "t"
-    _, _, kw = _last_http(c)
+    verb, path, kw = _last(c)
+    assert (verb, path) == ("POST", "/api/v2/graphs/default/query/nodes")
     assert kw["json"]["limit"] == 10
     assert kw["json"]["offset"] == 2
 
 
 def test_query_edges(monkeypatch):
-    c = _make_client(
-        monkeypatch,
-        http_resp=FakeResp({"data": [{"id": "e1"}]}),
-    )
+    c = _make_client(monkeypatch, resp_body={"data": [{"id": "e1"}]})
     out = c.query_edges(
         edge_type="knows",
         from_node_id="a",
@@ -428,8 +429,8 @@ def test_query_edges(monkeypatch):
         offset=1,
     )
     assert out["total_count"] == 1
-    _, path, kw = _last_http(c)
-    assert path == "/api/v2/graphs/default/query/edges"
+    verb, path, kw = _last(c)
+    assert (verb, path) == ("POST", "/api/v2/graphs/default/query/edges")
     assert kw["json"]["from_node_id"] == "a"
     assert kw["json"]["to_node_id"] == "b"
 
@@ -449,26 +450,26 @@ def test_get_node_no_data_wrapper(monkeypatch):
 
 
 def test_get_outgoing_edges(monkeypatch):
-    c = _make_client(monkeypatch, http_resp=FakeResp({"data": [{"id": "e1"}]}))
+    c = _make_client(monkeypatch, resp_body={"data": [{"id": "e1"}]})
     edges = c.get_outgoing_edges("n1", edge_types=["knows", "likes"])
     # two edge types -> two query calls -> two edges
     assert len(edges) == 2
-    assert len(c._fake_http.calls) == 2
+    assert len(c._captured["req"]) == 2
 
 
 def test_get_outgoing_edges_default_type(monkeypatch):
-    c = _make_client(monkeypatch, http_resp=FakeResp({"data": []}))
+    c = _make_client(monkeypatch, resp_body={"data": []})
     edges = c.get_outgoing_edges("n1")
     assert edges == []
     # default edge_types == [""] -> single call
-    assert len(c._fake_http.calls) == 1
+    assert len(c._captured["req"]) == 1
 
 
 def test_get_incoming_edges(monkeypatch):
-    c = _make_client(monkeypatch, http_resp=FakeResp({"data": [{"id": "e9"}]}))
+    c = _make_client(monkeypatch, resp_body={"data": [{"id": "e9"}]})
     edges = c.get_incoming_edges("n1", edge_types=["knows"])
     assert edges == [{"id": "e9"}]
-    _, path, kw = _last_http(c)
+    _, _, kw = _last(c)
     assert kw["json"]["to_node_id"] == "n1"
 
 

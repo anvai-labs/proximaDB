@@ -3267,10 +3267,11 @@ class ProximaDBClient:
         if offset is not None:
             payload["offset"] = offset
 
-        response = self._http_client.post(
-            f"/api/v2/graphs/{graph_id}/query/nodes", json=payload
-        )
-        response.raise_for_status()
+        # Spec-driven (rule 15): method + URL come from the generated operation
+        # and the call goes through the ``_make_request`` seam (retries,
+        # compression, error mapping, success=false guard) like every other op.
+        call = _gen.query_nodes(graph_id, payload)
+        response = self._make_request(call.method, call.endpoint, json=call.json)
         result = response.json()
 
         # Transform REST response to match gRPC format.
@@ -3310,10 +3311,9 @@ class ProximaDBClient:
         if offset is not None:
             payload["offset"] = offset
 
-        response = self._http_client.post(
-            f"/api/v2/graphs/{graph_id}/query/edges", json=payload
-        )
-        response.raise_for_status()
+        # Spec-driven (rule 15): see ``query_nodes``.
+        call = _gen.query_edges(graph_id, payload)
+        response = self._make_request(call.method, call.endpoint, json=call.json)
         result = response.json()
         # v2 wraps results in {"data": {"items": [...], "has_more": bool}}.
         edges, has_more = _unwrap_v2_list(result.get("data"))

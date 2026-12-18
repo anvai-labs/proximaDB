@@ -5,6 +5,7 @@ This client uses the v1 proto messages that align with the server's unified hand
 """
 
 import logging
+import warnings
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -51,6 +52,16 @@ class ProximaDBClientV1:
         timeout: float = 30.0,
         **kwargs,
     ):
+        # TD-SDK-3: the v1 protocol client is deprecated; the supported surface
+        # is the v2 client, ``proximadb_sdk.ProximaDBClient``. Mirrors the
+        # ``ProximaDBClientLegacy`` constructor warning.
+        warnings.warn(
+            "ProximaDBClientV1 (the v1 protocol client) is deprecated — use "
+            "ProximaDBClient (the v2 client) instead. See TD-SDK-3.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
         self.base_url = url
         self.timeout = timeout
         self.protocol = protocol

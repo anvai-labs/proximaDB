@@ -12,9 +12,6 @@ This test forces a server-side rejection (dimension exceeds the
 instead of pretending success.
 """
 
-import atexit
-import os
-import subprocess
 import time
 
 import pytest
@@ -27,70 +24,11 @@ from proximadb_sdk import (
     ProximaDBError,
 )
 
-_server_process: subprocess.Popen | None = None
-
-
-def _start_server() -> bool:
-    global _server_process
-
-    os.system("pkill -f proximadb-server")
-    time.sleep(1)
-
-    test_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.abspath(os.path.join(test_dir, "../../../.."))
-    server_binary = os.path.join(project_root, "target/release/proximadb-server")
-    config_file = os.path.join(project_root, "config/simple-config.toml")
-
-    if not os.path.exists(server_binary):
-        return False
-
-    _server_process = subprocess.Popen(
-        [server_binary, "--config", config_file],
-        cwd=project_root,
-        env={**os.environ, "RUST_LOG": "info"},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-
-    deadline = time.time() + 30
-    while time.time() < deadline:
-        try:
-            r = requests.get("http://localhost:5678/health", timeout=2)
-            if r.ok:
-                return True
-        except Exception:
-            pass
-        time.sleep(0.5)
-    return False
-
-
-def _stop_server() -> None:
-    global _server_process
-    if _server_process:
-        _server_process.terminate()
-        try:
-            _server_process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            _server_process.kill()
-        _server_process = None
-
-
-atexit.register(_stop_server)
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _server():
-    if not _start_server():
-        pytest.skip(
-            "Release proximadb-server binary not built. "
-            "Run: cargo build --release -p proximadb-server"
-        )
-    yield
-    _stop_server()
+# The release server is started by the ``release_server`` fixture in conftest.py.
 
 
 @pytest.mark.server_lifecycle
-def test_grpc_server_side_error_must_propagate_not_swallow() -> None:
+def test_grpc_server_side_error_must_propagate_not_swallow(release_server) -> None:
     """Server-side INVALID_ARGUMENT on dimension must raise, not return fake.
 
     The server's CollectionService rejects dimension > 1,000,000 with
