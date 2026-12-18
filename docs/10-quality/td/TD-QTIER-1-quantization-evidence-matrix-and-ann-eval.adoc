@@ -84,15 +84,27 @@ instead of starting a second harness.
   warm-tier caches once per process, so each leg runs in a process of its own, as it does under
   nextest. In one process the first collection flushed was served from the cache and the later
   ones were not.
+* No leg may return a hit that is not a row of the corpus: every engine leg asserts on
+  `hits_outside_corpus`, and the ANN quality eval checks it for its first query as well.
+* The pool is per segment under a filter too. The engine sizes a filtered scan's pool from the
+  rows the filter admits, not from the segment, so a selective filter keeps every admitted row
+  instead of the 1,000 floor. A cell reports what the engine computes for both cases
+  (`survivors_per_segment`), and the unit tests pin it against the engine's expression.
+* The in-memory probes rank one shortlist over the whole corpus, with one centroid and one SQ8
+  fit; the cascade keeps a shortlist from each segment with its own. A probe's shortlist is
+  therefore a number of rows over the corpus, and its largest one is the engine's default in
+  all (`engine_default_shortlist`): the row to compare with the engine's cells. The probes say
+  whether a precision or a plane ranks better; the engine legs say what the cascade reads.
 * Bytes per query describe the local-disk profile. Survivor ranges are planned for the backend's
   I/O size (`IopsBudget::for_path`), and every cell here is a `file://` store. On object storage
   the same query is planned for that backend's target block size. GET counts and recall do not
   depend on it; bytes per query do not transfer.
 * What `cold` does and does not price. The engine arms its warm-tier caches by default
-  (segment invariants 256 MB, survivors 1024 MB; TD-CACHE-4), and the whole RaBitQ code region
-  lives in the invariants cache. With one collection in a harness the code scan is therefore
-  resident before the first query, so the `cold` cell prices the survivor fetch, the filter pass
-  and rehydration, never the code scan. `tier_bytes_per_query` shows this directly: the code
+  (segment invariants 256 MB, survivors 1024 MB; TD-CACHE-4), and the writer seeds a flushed
+  segment's control metadata and RaBitQ code region into the invariants cache
+  (`CacheOnWritePolicy::Invariant`, the default). The code scan is therefore resident before
+  the first query, so the `cold` cell prices the survivor fetch, the filter pass and
+  rehydration, never the code scan. `tier_bytes_per_query` shows this directly: the code
   scan tier (`IdxA`) is absent from every cell. A multi-collection or cache-disabled run is
   needed to price the scan; that is an open item of this TD.
 * Every cell records `l0_segments`. With compaction off the engine's L0 admission stop (ten
@@ -110,7 +122,8 @@ instead of starting a second harness.
   `gets_per_query`, `bytes_per_query`, `bytes_per_get`, `compute_ms_per_query`, `p50_us`,
   `p95_us`, `tier1`, `rerank_tier`, `pool_m`, `route`, `filter_selectivity`,
   `filter_violations`, `flush_s`, `cache`, `filter_region`, `l0_segments`, `survivor_cache`,
-  `tier_bytes_per_query`, `stage_us_per_query`. Flush wall time is recorded per cell.
+  `hits_outside_corpus`, `tier_bytes_per_query`, `stage_us_per_query`. Flush wall time is
+  recorded per cell.
   `tier_bytes_per_query` is bytes per query by cascade tier and `stage_us_per_query` is wall
   microseconds per query by stage, from the engine's own stage timers. Compaction wall time is NOT
   yet measured: it needs a harness that drives a compaction, and it stays an open item of this
