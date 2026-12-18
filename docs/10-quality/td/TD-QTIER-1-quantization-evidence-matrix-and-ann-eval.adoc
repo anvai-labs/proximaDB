@@ -62,11 +62,35 @@ instead of starting a second harness.
   search, so a sweep sets it between arms in one process and each cell records the pool the
   engine reports for that arm. The explicit policy value (per-request, per-collection, then
   the legacy formula) is the shortlist-policy track's seam, not this one.
+* Every cell carries a `cache` label. Arms that are compared with each other are measured
+  `warm`, after an unmeasured warm-up pass; each leg also emits one `cold` cell (the first query
+  after the flush). In a sweep every arm is warmed immediately before it is measured: without it
+  the arm sharing the warm-up's shortlist reads less for a reason unrelated to its size.
+* What `cold` does and does not price. The engine arms its warm-tier caches by default
+  (segment invariants 256 MB, survivors 1024 MB; TD-CACHE-4), and the whole RaBitQ code region
+  lives in the invariants cache. With one collection in a harness the code scan is therefore
+  resident before the first query, so the `cold` cell prices the survivor fetch, the filter pass
+  and rehydration, never the code scan. `tier_bytes_per_query` shows this directly: the
+  `InvariantIndex` tier is absent from every cell. A multi-collection or cache-disabled run is
+  needed to price the scan; that is an open item of this TD.
+* Every cell records `l0_segments`. With compaction off the engine's L0 admission stop (ten
+  files) rejects the eleventh flush, so the harness sizes its batches for at most nine segments:
+  1M rows land in nine segments of about 111k rows, 100k rows in five of 20k. GETs per query
+  depend on the count; cells are compared only at equal counts.
+* Every cell says where the bytes went: `tier_bytes_per_query` is the engine's own per-tier GET
+  attribution (code scan, control, survivor payload, filter pass, rehydration), so a difference
+  between two arms can be read as a difference in a stage rather than guessed at.
+* The filter legs flush every partition count twice, identically except for the filter-column
+  region's write gate (`PROXIMADB_PAX_WRITE_FILTER_REGION`, off by default). That is the G4
+  measurement: the off arm answers the filter from full row blocks, the on arm from the
+  filter column alone.
 * JSON per cell: `corpus_n`, `dim`, `top_k`, `nprobe`, `budget_target_bytes`, `recall_at_k`,
-  `gets_per_query`, `bytes_per_query`, `bytes_per_get`, plus `tier1`, `rerank_tier`,
-  `pool_m`, `route`, `p50_us`, `p95_us`, `flush_s`, `compaction_s`. Flush wall time is
-  recorded per cell. Compaction wall time is NOT yet measured: it needs a harness that drives
-  a compaction, and it stays an open item of this TD.
+  `gets_per_query`, `bytes_per_query`, `bytes_per_get`, `compute_ms_per_query`, `p50_us`,
+  `p95_us`, `tier1`, `rerank_tier`, `pool_m`, `route`, `filter_selectivity`,
+  `filter_violations`, `flush_s`, `compaction_s`, `cache`, `filter_region`,
+  `tier_bytes_per_query`. Flush wall time is recorded per cell. Compaction wall time is NOT
+  yet measured: it needs a harness that drives a compaction, and it stays an open item of this
+  TD.
 
 === Matrix
 

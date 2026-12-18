@@ -18,7 +18,7 @@
 //! This is library code, not test code: it returns `Result` and never panics on
 //! bad input.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,12 +33,13 @@ use serde::Serialize;
 
 use crate::compute::distance_computation::DistanceMetric;
 use crate::core::search::{BlockPruneConfig, BlockPruneMode, SearchMode, SearchParams};
-use crate::observability::io_trace::{self, IoTraceSnapshot};
+use crate::observability::io_trace::{self, IoTraceSnapshot, PAX_TIER_COUNT};
 use crate::proto::proximadb_v1::{
     Collection, CollectionConfig, FilterableColumnSpec, SqlValue, StorageAssignment, StorageEngine,
     VectorRecord, sql_value,
 };
 use crate::storage::engines::sst::SstEngine;
+use crate::storage::engines::sst::segment_format::CacheTier;
 use crate::storage::traits::{
     FlushParameters, StorageQueryContext, StorageQueryMetadata, UnifiedStorageEngine,
 };
@@ -108,12 +109,17 @@ pub struct ParquetCorpus {
     pub vectors: Vec<Vec<f32>>,
     /// One entry per row; `None` when the row's filter column is null or absent.
     pub filter_values: Vec<Option<i64>>,
+    /// Rows skipped because their vector was null or empty, or had another
+    /// dimension than the first usable vector.
+    pub skipped_rows: usize,
 }
 
-/// Read the first `limit` rows of a Parquet file: an id column, a vector column
-/// (`FixedSizeList<Float32>` or `List<Float32>`) and an optional scalar column to
-/// filter on. Only the row groups that are needed are read, so a sparse local
-/// copy of a large remote file works.
+/// Read the first `limit` usable rows of a Parquet file: an id column, a vector
+/// column (`FixedSizeList<Float32>` or `List<Float32>`) and an optional scalar
+/// column to filter on. A row whose vector is null, empty, or of another
+/// dimension than the first usable one is skipped and does not count against
+/// `limit`. Row groups are read a few at a time until enough usable rows are
+/// held, so a prefix of a large remote file is enough.
 pub fn read_parquet_corpus(
     path: &Path,
     id_column: &str,
@@ -154,65 +160,64 @@ pub fn read_parquet_corpus(
     if let Some(name) = filter_column {
         columns.push(name.to_string());
     }
-    // Read only the row groups the row limit needs, so a prefix of a large file
-    // is enough.
-    let groups_needed = match limit {
-        Some(count) => {
-            let wanted = i64::try_from(count).unwrap_or(i64::MAX);
-            let mut rows = 0i64;
-            let mut groups = 0usize;
-            for group_rows in parquet_row_group_row_counts(path)? {
-                groups += 1;
-                rows += group_rows;
-                if rows >= wanted {
-                    break;
-                }
-            }
-            Some(groups)
-        }
-        None => None,
-    };
+    // A null list decodes as an empty vector; rows of another dimension would
+    // break the flush, so both are skipped rather than counted.
+    let total_groups = parquet_row_group_row_counts(path)?.len();
     let mut corpus = ParquetCorpus::default();
-    let batches = read_parquet_batches_strict(path, Some(&columns), groups_needed)?;
-    for batch in &batches {
-        let rows = batch.num_rows();
-        if rows == 0 {
-            continue;
-        }
-        let id_array = batch
-            .column_by_name(id_column)
-            .with_context(|| format!("id column '{id_column}' is absent"))?;
-        let vector_array = batch
-            .column_by_name(vector_column)
-            .with_context(|| format!("vector column '{vector_column}' is absent"))?;
-        let vectors = extract_vectors(vector_array, rows, vector_column)?;
-        let filter_array = filter_column
-            .map(|name| {
-                batch
-                    .column_by_name(name)
-                    .with_context(|| format!("filter column '{name}' is absent"))
-            })
-            .transpose()?;
-        for (row, vector) in vectors.into_iter().enumerate() {
-            let id = scalar_text(id_array, row)
-                .with_context(|| format!("id column '{id_column}' row {row} is not a scalar"))?;
-            corpus.ids.push(id);
-            corpus.vectors.push(vector);
-            corpus.filter_values.push(filter_array.and_then(|array| {
-                match arrow_cell_to_proxima_value(array, row)? {
-                    ProximaValue::Int8(v) => Some(i64::from(v)),
-                    ProximaValue::Int16(v) => Some(i64::from(v)),
-                    ProximaValue::Int32(v) => Some(i64::from(v)),
-                    ProximaValue::Int64(v) => Some(v),
-                    ProximaValue::UInt32(v) => Some(i64::from(v)),
-                    ProximaValue::UInt64(v) => i64::try_from(v).ok(),
-                    _ => None,
+    let mut dimension: Option<usize> = None;
+    let mut first_group = 0usize;
+    let mut groups = 1usize;
+    while first_group < total_groups {
+        let end = total_groups.min(first_group.saturating_add(groups));
+        let batches = read_parquet_batches_strict(path, Some(&columns), first_group..end)?;
+        for batch in &batches {
+            let rows = batch.num_rows();
+            if rows == 0 {
+                continue;
+            }
+            let id_array = batch
+                .column_by_name(id_column)
+                .with_context(|| format!("id column '{id_column}' is absent"))?;
+            let vector_array = batch
+                .column_by_name(vector_column)
+                .with_context(|| format!("vector column '{vector_column}' is absent"))?;
+            let vectors = extract_vectors(vector_array, rows, vector_column)?;
+            let filter_array = filter_column
+                .map(|name| {
+                    batch
+                        .column_by_name(name)
+                        .with_context(|| format!("filter column '{name}' is absent"))
+                })
+                .transpose()?;
+            for (row, vector) in vectors.into_iter().enumerate() {
+                if vector.is_empty() || dimension.is_some_and(|dim| vector.len() != dim) {
+                    corpus.skipped_rows += 1;
+                    continue;
                 }
-            }));
-            if matches!(limit, Some(count) if corpus.vectors.len() >= count) {
-                return Ok(corpus);
+                dimension.get_or_insert(vector.len());
+                let id = scalar_text(id_array, row).with_context(|| {
+                    format!("id column '{id_column}' row {row} is not a scalar")
+                })?;
+                corpus.ids.push(id);
+                corpus.vectors.push(vector);
+                corpus.filter_values.push(filter_array.and_then(|array| {
+                    match arrow_cell_to_proxima_value(array, row)? {
+                        ProximaValue::Int8(v) => Some(i64::from(v)),
+                        ProximaValue::Int16(v) => Some(i64::from(v)),
+                        ProximaValue::Int32(v) => Some(i64::from(v)),
+                        ProximaValue::Int64(v) => Some(v),
+                        ProximaValue::UInt32(v) => Some(i64::from(v)),
+                        ProximaValue::UInt64(v) => i64::try_from(v).ok(),
+                        _ => None,
+                    }
+                }));
+                if matches!(limit, Some(count) if corpus.vectors.len() >= count) {
+                    return Ok(corpus);
+                }
             }
         }
+        first_group = end;
+        groups = groups.saturating_mul(2);
     }
     Ok(corpus)
 }
@@ -443,6 +448,10 @@ pub struct QuerySpec {
     pub metric: DistanceMetric,
     pub mode: SearchMode,
     pub filter: Option<FilterExpression>,
+    /// The block-prune configuration to send. `None` means the pass-through
+    /// one the CI ratchets use ([`pass_through_block_prune`]); it is NOT the
+    /// engine's own default, which prunes.
+    pub block_prune: Option<BlockPruneConfig>,
 }
 
 impl QuerySpec {
@@ -453,6 +462,7 @@ impl QuerySpec {
             metric,
             mode,
             filter: None,
+            block_prune: None,
         }
     }
 
@@ -460,35 +470,51 @@ impl QuerySpec {
         self.filter = filter;
         self
     }
+
+    /// Send this block-prune configuration instead of the pass-through one.
+    pub fn with_block_prune(mut self, block_prune: BlockPruneConfig) -> Self {
+        self.block_prune = Some(block_prune);
+        self
+    }
+}
+
+/// The block-prune configuration the CI ratchets send: keep every block, so a
+/// ratchet measures the full scan. The engine's own default prunes
+/// (`Sqrt`, ratio 0.2); the two are not interchangeable.
+pub fn pass_through_block_prune() -> BlockPruneConfig {
+    BlockPruneConfig {
+        radius_k: 0.0,
+        force_exact: false,
+        mode: BlockPruneMode::Ratio,
+        ratio: 1.0,
+        min_keep: 1,
+        max_keep: 0,
+        min_blocks_override: Some(0),
+    }
 }
 
 /// The `StorageQueryContext` the CI ratchets build: one query vector, an
-/// explicit metric and mode, and the pass-through block-prune configuration.
+/// explicit metric and mode, a filter when the spec carries one, and the
+/// block-prune configuration the spec names.
 pub fn query_context(collection: &Collection, spec: QuerySpec) -> Result<StorageQueryContext> {
     let top_k = u16::try_from(spec.top_k).context("top_k exceeds the u16 request limit")?;
+    let params = SearchParams {
+        query_vectors: Some(vec![spec.query]),
+        top_k: Some(top_k),
+        distance_metric: Some(spec.metric),
+        search_mode: spec.mode,
+        filter_expression: spec.filter,
+        block_prune: spec.block_prune.unwrap_or_else(pass_through_block_prune),
+        ..Default::default()
+    };
+    let metadata = StorageQueryMetadata {
+        collection_id: collection.id.clone(),
+        ..Default::default()
+    };
     Ok(StorageQueryContext {
-        search_params: Arc::new(SearchParams {
-            query_vectors: Some(vec![spec.query]),
-            top_k: Some(top_k),
-            distance_metric: Some(spec.metric),
-            search_mode: spec.mode,
-            filter_expression: spec.filter,
-            block_prune: BlockPruneConfig {
-                radius_k: 0.0,
-                force_exact: false,
-                mode: BlockPruneMode::Ratio,
-                ratio: 1.0,
-                min_keep: 1,
-                max_keep: 0,
-                min_blocks_override: Some(0),
-            },
-            ..Default::default()
-        }),
+        search_params: Arc::new(params),
         collection: Arc::new(collection.clone()),
-        metadata: StorageQueryMetadata {
-            collection_id: collection.id.clone(),
-            ..Default::default()
-        },
+        metadata,
         user_context: None,
         tenant_context: None,
     })
@@ -610,7 +636,28 @@ pub struct IoCostCell {
     /// Whether the segments were written with the filter-column region
     /// (`PROXIMADB_PAX_WRITE_FILTER_REGION`, default off).
     pub filter_region: Option<bool>,
+    /// Bytes read per query by cascade tier, from the engine's own per-tier GET
+    /// attribution: where the bytes go. Tiers that read nothing are omitted.
+    pub tier_bytes_per_query: BTreeMap<String, f64>,
+    /// How many uncompacted L0 segments the corpus was flushed into. GETs per
+    /// query depend on it, so cells are compared only at equal counts.
+    pub l0_segments: Option<usize>,
 }
+
+/// The engine's cascade cache tiers in trace-index order, so a cell can name
+/// the tier each byte belongs to. The length is pinned to the trace's own
+/// constant: adding a tier on the engine side must fail here, not be folded
+/// into another tier.
+const PAX_TIER_LABELS: [CacheTier; PAX_TIER_COUNT] = [
+    CacheTier::InvariantIndex,
+    CacheTier::SearchControl,
+    CacheTier::InvariantMeta,
+    CacheTier::ProbeIndex,
+    CacheTier::SurvivorPayload,
+    CacheTier::ResultPayload,
+    CacheTier::FilterRowAllow,
+    CacheTier::Rehydrate,
+];
 
 impl IoCostCell {
     /// A single line a script can grep out of any log: `IO_COST_JSON {..}`.
@@ -640,11 +687,21 @@ pub struct CellAccumulator {
     gt_total: u64,
     filter_violations: u64,
     routes: HashMap<String, usize>,
+    tier_bytes: [u64; PAX_TIER_COUNT],
 }
 
 impl CellAccumulator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bytes read so far in one cascade tier, summed over the recorded queries.
+    pub fn tier_bytes(&self, tier: CacheTier) -> u64 {
+        PAX_TIER_LABELS
+            .iter()
+            .position(|label| *label == tier)
+            .and_then(|index| self.tier_bytes.get(index).copied())
+            .unwrap_or(0)
     }
 
     /// Record one query. `passes_filter` is `None` for an unfiltered leg; when
@@ -660,6 +717,13 @@ impl CellAccumulator {
         self.gets = self.gets.saturating_add(measured.snapshot.get_ops);
         self.range_gets = self.range_gets.saturating_add(measured.snapshot.range_gets);
         self.bytes = self.bytes.saturating_add(measured.snapshot.bytes_read);
+        for (slot, read) in self
+            .tier_bytes
+            .iter_mut()
+            .zip(measured.snapshot.tier_get_bytes.iter())
+        {
+            *slot = slot.saturating_add(*read);
+        }
         self.compute_ms = self
             .compute_ms
             .saturating_add(measured.snapshot.total_compute_ms());
@@ -690,6 +754,21 @@ impl CellAccumulator {
 
     pub fn filter_violations(&self) -> u64 {
         self.filter_violations
+    }
+
+    /// How many recorded queries took each route (`exact`/`ann`/`none`).
+    pub fn route_counts(&self) -> &HashMap<String, usize> {
+        &self.routes
+    }
+
+    /// Physical GETs per recorded query.
+    pub fn gets_per_query(&self) -> f64 {
+        self.per_query(self.gets)
+    }
+
+    /// Bytes read per recorded query.
+    pub fn bytes_per_query(&self) -> f64 {
+        self.per_query(self.bytes)
     }
 
     /// The route most queries took (`exact`/`ann`/`none`).
@@ -746,6 +825,18 @@ impl CellAccumulator {
             compaction_s: header.compaction_s,
             cache: header.cache,
             filter_region: header.filter_region,
+            l0_segments: header.l0_segments,
+            tier_bytes_per_query: PAX_TIER_LABELS
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| self.tier_bytes[*index] > 0)
+                .map(|(index, tier)| {
+                    (
+                        tier.label().to_string(),
+                        self.per_query(self.tier_bytes[index]),
+                    )
+                })
+                .collect(),
         }
     }
 }
@@ -773,6 +864,8 @@ pub struct CellHeader {
     pub cache: Option<String>,
     /// Whether the arm's segments were written with the filter-column region.
     pub filter_region: Option<bool>,
+    /// How many uncompacted L0 segments the corpus was flushed into.
+    pub l0_segments: Option<usize>,
 }
 
 /// The query the harness sends for row `query_index` of `corpus`: approximate
@@ -812,6 +905,36 @@ pub async fn warm_up(
         measured_search(&flushed.engine, &flushed.collection, spec).await?;
     }
     Ok(())
+}
+
+/// Set or clear an engine gate for the arm about to run.
+///
+/// The engine reads some gates at flush time and others on every search, so a
+/// harness changes them only between flushes or between query loops. Callers
+/// must make sure no engine thread is reading the environment at that moment:
+/// before the engine exists, or between legs in a single-process run.
+///
+/// # Safety
+///
+/// `std::env::set_var` and `remove_var` are not thread-safe against concurrent
+/// readers of the environment. The caller guarantees there are none.
+pub fn set_gate(name: &str, value: Option<&str>) {
+    unsafe {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+}
+
+/// A positive integer from the environment, or `default` when unset, unparsable
+/// or zero.
+pub fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
 }
 
 // ---------------------------------------------------------------------------
@@ -975,11 +1098,11 @@ impl Corpus {
                 )?
                 .0);
             }
-            return Ok(self
+            return self
                 .queries
                 .par_iter()
                 .map(|query| brute_force_topk(&self.base, query, top_k, metric, |_| true).map(ids))
-                .collect::<Result<Vec<_>>>()?);
+                .collect();
         }
         self.queries
             .par_iter()
@@ -998,6 +1121,11 @@ impl Corpus {
     /// `storage_base`, so every arm measures the same uncompacted L0 layout
     /// the CI ratchets measure. The caller owns the directory behind
     /// `storage_base` and must keep it alive while the corpus is searched.
+    ///
+    /// Batches are enlarged when needed so the corpus lands in at most
+    /// [`MAX_L0_SEGMENTS`] segments: with compaction off the engine's L0
+    /// admission stop (ten files, waiting for compaction) would otherwise reject
+    /// the flush, and the stop is a safety mechanism, not something to override.
     pub async fn flush(
         &self,
         metric: DistanceMetric,
@@ -1018,22 +1146,22 @@ impl Corpus {
         );
         // Declared filterable columns are shredded at flush, which is what
         // lets the optional filter-column region be written for them.
-        if !self.filterable.is_empty() {
-            if let Some(config) = collection.config.as_mut() {
-                config.enable_proxima_record = Some(true);
-                config.filterable_columns = self
-                    .filterable
-                    .iter()
-                    .map(|name| FilterableColumnSpec {
-                        name: name.clone(),
-                        ..Default::default()
-                    })
-                    .collect();
-            }
+        if !self.filterable.is_empty()
+            && let Some(config) = collection.config.as_mut()
+        {
+            config.enable_proxima_record = Some(true);
+            config.filterable_columns = self
+                .filterable
+                .iter()
+                .map(|name| FilterableColumnSpec {
+                    name: name.clone(),
+                    ..Default::default()
+                })
+                .collect();
         }
         let rows = self.base.len();
-        let (written, flush_s) =
-            flush_all(&engine, &collection, self.records(), batch_size).await?;
+        let batch = batch_size.max(1).max(rows.div_ceil(MAX_L0_SEGMENTS));
+        let (written, flush_s) = flush_all(&engine, &collection, self.records(), batch).await?;
         ensure!(
             written == rows,
             "flushed {written} of {rows} rows of '{}'",
@@ -1043,16 +1171,22 @@ impl Corpus {
             engine,
             collection,
             flush_s,
+            l0_segments: rows.div_ceil(batch),
         })
     }
 }
 
-/// A corpus after [`Corpus::flush`]: the engine and collection to search, and
-/// the measured flush time.
+/// The most uncompacted L0 segments a harness flush will create: one below the
+/// engine's L0 admission stop.
+pub const MAX_L0_SEGMENTS: usize = 9;
+
+/// A corpus after [`Corpus::flush`]: the engine and collection to search, the
+/// measured flush time, and how many L0 segments the corpus landed in.
 pub struct Flushed {
     pub engine: SstEngine,
     pub collection: Collection,
     pub flush_s: f64,
+    pub l0_segments: usize,
 }
 
 /// Run every query of `corpus` against `flushed` through the real dispatch in
@@ -1151,6 +1285,64 @@ async fn measure_queries(
     Ok(accumulator)
 }
 
+/// The two cells every leg reports: the first query as it finds the cache
+/// (`cold`), then, after an unmeasured [`warm_up`], every query (`warm`).
+pub async fn cold_and_warm(
+    flushed: &Flushed,
+    corpus: &Corpus,
+    ground_truth: &[HashSet<String>],
+    top_k: usize,
+    metric: DistanceMetric,
+) -> Result<(CellAccumulator, CellAccumulator)> {
+    let cold = measure_first_query(flushed, corpus, ground_truth, top_k, metric).await?;
+    warm_up(flushed, corpus, top_k, metric).await?;
+    let warm = measure_cell_against(flushed, corpus, ground_truth, top_k, metric).await?;
+    Ok((cold, warm))
+}
+
+/// The warm cell of one arm of a sweep: an unmeasured pass in the arm's own
+/// settings, a warm-up, then the measured pass, back to back. An arm measured
+/// long after its warm-up reads what other arms evicted in between, so every
+/// arm is warmed immediately before it is measured.
+pub async fn measure_warm(
+    flushed: &Flushed,
+    corpus: &Corpus,
+    ground_truth: &[HashSet<String>],
+    top_k: usize,
+    metric: DistanceMetric,
+) -> Result<CellAccumulator> {
+    measure_cell_against(flushed, corpus, ground_truth, top_k, metric).await?;
+    warm_up(flushed, corpus, top_k, metric).await?;
+    measure_cell_against(flushed, corpus, ground_truth, top_k, metric).await
+}
+
+/// The header of a cell measured on `corpus` after `flushed`: corpus, size,
+/// dimension, metric, the pool the engine will use, and the flush time.
+pub fn cell_header(
+    corpus: &Corpus,
+    flushed: &Flushed,
+    top_k: usize,
+    metric: DistanceMetric,
+    cache: &str,
+) -> CellHeader {
+    let pool = crate::storage::engines::sst::segment_format::pax_rabitq_pool_for_top_k(
+        top_k,
+        corpus.base.len(),
+    );
+    CellHeader {
+        corpus: corpus.name.clone(),
+        corpus_n: corpus.base.len(),
+        dim: corpus.dimension(),
+        metric: format!("{metric:?}").to_lowercase(),
+        top_k,
+        pool_m: Some(pool),
+        flush_s: Some(flushed.flush_s),
+        cache: Some(cache.into()),
+        l0_segments: Some(flushed.l0_segments),
+        ..Default::default()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests (no dataset needed)
 // ---------------------------------------------------------------------------
@@ -1204,7 +1396,31 @@ mod tests {
 
     #[test]
     fn accumulator_recall_counts_hits_in_the_top_k() -> Result<()> {
-        let cell = IoCostCell::default();
+        let hit = |id: &str| SearchHit {
+            id: id.to_string(),
+            metadata: HashMap::new(),
+        };
+        let measured = MeasuredSearch {
+            hits: vec![hit("v1"), hit("v9"), hit("v2")],
+            elapsed_us: 10,
+            snapshot: IoTraceSnapshot::default(),
+        };
+        let truth: HashSet<String> = ["v1", "v2", "v3"].map(String::from).into();
+        let mut accumulator = CellAccumulator::new();
+        // top-2 is `v1` (a true neighbour) and `v9` (not one): 1 of 2.
+        accumulator.record(&measured, &truth, 2, None);
+        assert_eq!(accumulator.recall_at_k(), 0.5);
+        assert_eq!(accumulator.queries(), 1);
+        assert_eq!(accumulator.filter_violations(), 0);
+        // A hit outside the filter is a violation even when it is a true neighbour.
+        let only_v9 = |hit: &SearchHit| hit.id != "v1";
+        accumulator.record(&measured, &truth, 2, Some(&only_v9));
+        assert_eq!(accumulator.filter_violations(), 1);
+        // A snapshot with no vector access reports the route `none`.
+        assert_eq!(accumulator.route_counts().get("none"), Some(&2));
+        let cell = accumulator.into_cell(CellHeader::default());
+        assert_eq!(cell.recall_at_k, 0.5);
+        assert!(cell.tier_bytes_per_query.is_empty());
         assert!(cell.to_json_line()?.starts_with("IO_COST_JSON {"));
         Ok(())
     }
