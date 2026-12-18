@@ -568,17 +568,50 @@ impl<'a> PaxBlockReader<'a> {
     /// v2 vector stripes are fixed-stride (`[validity bitmap][payload]`); the
     /// dimension, quant kind, and SQ8 params come from the block's
     /// [`VectorParamBlock`]. SQ8 stripes reconstruct lossily (within `scale/2`).
+    ///
+    /// `None` means the column is absent OR present and not decodable. A caller
+    /// that writes what it reads must use [`Self::decode_f32_vec_stripe_strict`],
+    /// which tells the two apart.
     pub fn decode_f32_vec_stripe(&self, column_id: i32) -> Option<Vec<Option<Vec<f32>>>> {
-        let raw = self.read_stripe_raw(column_id)?;
+        self.decode_f32_vec_stripe_strict(column_id).ok().flatten()
+    }
+
+    /// [`Self::decode_f32_vec_stripe`] with `None` meaning exactly "this column
+    /// is absent": a stripe that is present and cannot be decoded is an error.
+    ///
+    /// The record-rebuild path reads its rows through this, and compaction
+    /// writes what it rebuilds. Reading an undecodable stripe as absent there
+    /// would persist rows whose embeddings were never read. A RaBitQ stripe
+    /// written with a rotation this build cannot reproduce is such a stripe:
+    /// the error carries the re-ingest instruction.
+    pub fn decode_f32_vec_stripe_strict(
+        &self,
+        column_id: i32,
+    ) -> Result<Option<Vec<Option<Vec<f32>>>>> {
+        let Some(raw) = self.read_stripe_raw(column_id) else {
+            return Ok(None);
+        };
         let n = self.row_count() as usize;
-        let entry = self.vparams.get(column_id)?;
-        if entry.quant_kind == QUANT_RABITQ {
+        let Some(entry) = self.vparams.get(column_id) else {
+            return Ok(None);
+        };
+        let decoded = if entry.quant_kind == QUANT_RABITQ {
             // RaBitQ is a search representation; reconstruction is coarse (direction
             // preserved, magnitude approximate). Exact rerank uses a full-f32 tier.
-            let col = self.vparams.rabitq_column(column_id)?;
-            return decode_rabitq_reconstruct(raw, n, entry, col).ok();
-        }
-        decode_f32_vec_v2(raw, n, entry, self.vparams.transform(column_id)).ok()
+            let col = self.vparams.rabitq_column(column_id).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "vector column {column_id} is RaBitQ-encoded but declares no RaBitQ column"
+                )
+            })?;
+            decode_rabitq_reconstruct(raw, n, entry, col)
+        } else {
+            decode_f32_vec_v2(raw, n, entry, self.vparams.transform(column_id))
+        };
+        decoded.map(Some).map_err(|cause| {
+            // The whole chain, in the message an operator reads: the cause is
+            // the re-ingest instruction for a seed this build cannot reproduce.
+            anyhow::anyhow!("vector column {column_id} cannot be decoded: {cause:#}")
+        })
     }
 
     /// Return the per-row RaBitQ codes for a binary-quantized vector column,
@@ -2017,29 +2050,13 @@ mod tests {
         (corpus, writer.flush().unwrap())
     }
 
-    /// An in-block RaBitQ stripe written before the structured rotation carries
-    /// the legacy seed base in its `VectorParamBlock` trailer. It must be
-    /// rejected — with a re-ingest instruction — rather than ranked with a
-    /// rotation its codes were not written with.
-    #[test]
-    fn in_block_stripe_with_the_legacy_seed_base_is_rejected() {
+    /// A block written before the structured rotation: `block` with the stored
+    /// seed of its one RaBitQ column replaced by the legacy seed base, and the
+    /// block checksum refreshed. Well-formed apart from its seed.
+    fn block_with_legacy_seed(block: &[u8]) -> Vec<u8> {
         use proximadb_codec::functions::rotation::{RABITQ_SEED_BASE_V1, RABITQ_SEED_BASE_V2};
 
-        // A real RaBitQ block: one 64-d embedding column, codes in `EMBED_BASE`.
-        let (corpus, block) = build_cold_recall_corpus_and_block(16);
-        let query = &corpus[0];
-
-        // The writer stores the current (structured) seed base, and the block ranks.
         let current = RABITQ_SEED_BASE_V2 ^ col_id::EMBED_BASE as u64;
-        let reader = PaxBlockReader::open(&block).unwrap();
-        assert!(
-            reader
-                .rabitq_rank(query, 2, RankMetric::L2)
-                .unwrap()
-                .is_some()
-        );
-
-        // Same bytes with the legacy base in place of the stored seed.
         let needle = current.to_le_bytes();
         let occurrences = block.windows(needle.len()).filter(|w| *w == needle).count();
         assert_eq!(occurrences, 1, "the seed is stored once per RaBitQ column");
@@ -2048,7 +2065,7 @@ mod tests {
             .position(|w| w == needle)
             .expect("the seed is present");
         let legacy = RABITQ_SEED_BASE_V1 ^ col_id::EMBED_BASE as u64;
-        let mut stale = block.clone();
+        let mut stale = block.to_vec();
         stale[offset..offset + 8].copy_from_slice(&legacy.to_le_bytes());
         // The block body is CRC32-checked (checksum at header bytes 18..22), so
         // refresh it: the stale block must be well-formed apart from its seed.
@@ -2058,7 +2075,29 @@ mod tests {
         let mut hasher = Crc32::new();
         hasher.update(&stale[HEADER_SIZE..block_size]);
         stale[18..22].copy_from_slice(&hasher.finalize().to_le_bytes());
+        stale
+    }
 
+    /// An in-block RaBitQ stripe written before the structured rotation carries
+    /// the legacy seed base in its `VectorParamBlock` trailer. It must be
+    /// rejected — with a re-ingest instruction — rather than ranked with a
+    /// rotation its codes were not written with.
+    #[test]
+    fn in_block_stripe_with_the_legacy_seed_base_is_rejected() {
+        // A real RaBitQ block: one 64-d embedding column, codes in `EMBED_BASE`.
+        let (corpus, block) = build_cold_recall_corpus_and_block(16);
+        let query = &corpus[0];
+
+        // The writer stores the current (structured) seed base, and the block ranks.
+        let reader = PaxBlockReader::open(&block).unwrap();
+        assert!(
+            reader
+                .rabitq_rank(query, 2, RankMetric::L2)
+                .unwrap()
+                .is_some()
+        );
+
+        let stale = block_with_legacy_seed(&block);
         let reader = PaxBlockReader::open(&stale).unwrap();
         let ranked = reader
             .rabitq_rank(query, 2, RankMetric::L2)
@@ -2066,6 +2105,29 @@ mod tests {
         assert!(ranked.to_string().contains("re-ingest"), "{ranked}");
         // Reconstructing those codes is refused as well (no coarse stand-in).
         assert!(reader.decode_f32_vec_stripe(col_id::EMBED_BASE).is_none());
+    }
+
+    /// The record-rebuild path reads its input rows through the block reader,
+    /// and compaction writes what it rebuilds. A RaBitQ stripe this build
+    /// cannot reconstruct must stop the rebuild there: read as "column absent"
+    /// it would return rows with no embeddings, and compaction would persist
+    /// them without an error.
+    #[test]
+    fn record_rebuild_refuses_a_rabitq_stripe_it_cannot_reconstruct() {
+        use crate::record::FlatRow;
+        let (_corpus, block) = build_cold_recall_corpus_and_block(16);
+
+        let current = PaxBlockReader::open(&block).unwrap();
+        let rows = FlatRow::from_block_reader(&current).unwrap();
+        assert!(
+            rows.iter().all(|row| !row.embeddings.is_empty()),
+            "the control block must rebuild rows with their embeddings"
+        );
+
+        let stale = block_with_legacy_seed(&block);
+        let error = FlatRow::from_block_reader(&PaxBlockReader::open(&stale).unwrap())
+            .expect_err("a stripe with the legacy seed base must not be rebuilt into rows");
+        assert!(error.to_string().contains("re-ingest"), "{error}");
     }
 
     /// P3 Phase D f32 tier: with `with_f32_tier(true)` + RaBitQ, the block ALSO
