@@ -17,7 +17,6 @@
 //! - a vector-only record stays `source_count == 1` (no false consensus);
 //! - graph labels ride on fused hits (#485); vector-only hits have none.
 
-use std::net::TcpListener;
 use std::time::Duration;
 
 use proximadb::core::Config;
@@ -26,12 +25,10 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::sleep;
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let p = l.local_addr().expect("addr").port();
-    drop(l);
-    p
-}
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
 
 struct RestServer {
     rest_port: u16,

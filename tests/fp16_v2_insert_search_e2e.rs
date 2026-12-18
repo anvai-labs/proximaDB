@@ -12,7 +12,6 @@
 //! query vector that exactly matches a stored record. Bounded by fp16
 //! quantisation tolerance.
 
-use std::net::TcpListener;
 use std::time::Duration;
 
 use proximadb::core::Config;
@@ -21,12 +20,10 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
 
 struct V2InsertSearchServer {
     rest_port: u16,

@@ -22,7 +22,6 @@
 //! query cache — so both transports compute fresh on every query and the cache is
 //! not a confound (the handoff's "identical cache state" requirement).
 
-use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 use arrow_array::{Array, StringArray};
@@ -37,15 +36,12 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
+
 const DIM: usize = 64;
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
-
 struct FlightServer {
     flight_port: u16,
     rest_port: u16,

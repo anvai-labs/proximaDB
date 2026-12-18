@@ -13,7 +13,6 @@
 //!   cargo test --test vector_ann_recall_e2e -- --nocapture
 
 use std::collections::HashSet;
-use std::net::TcpListener;
 use std::time::Duration;
 
 use proximadb::core::Config;
@@ -21,6 +20,11 @@ use proximadb::database::ProximaDB;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::sleep;
+
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
 
 /// Mean recall@k floor (ratchet). Measured mean is 1.000 at this scale (small N
 /// is exact/brute-force-served); 0.90 leaves headroom for cross-platform float
@@ -31,14 +35,6 @@ const DIM: usize = 32;
 const N: usize = 300;
 const TOP_K: usize = 10;
 const N_QUERIES: usize = 20;
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let p = l.local_addr().expect("addr").port();
-    drop(l);
-    p
-}
-
 struct VecServer {
     rest_port: u16,
     db: Option<ProximaDB>,

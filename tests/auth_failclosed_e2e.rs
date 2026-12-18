@@ -16,7 +16,6 @@
 //! 4. Security disabled entirely → unauthenticated calls still work
 //!    (the dev default; unchanged by TD-AUTH-FC).
 
-use std::net::TcpListener;
 use std::time::Duration;
 
 use proximadb::core::Config;
@@ -28,12 +27,10 @@ use proximadb::security::security_coordinator::SecurityConfig;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
 
 struct AuthTestServer {
     rest_port: u16,
