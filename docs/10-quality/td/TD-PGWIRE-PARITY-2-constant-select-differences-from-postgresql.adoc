@@ -329,3 +329,18 @@ merged as `b12e780b6`:
   (`a_union_all_under_a_limit_answers_its_operands_left_to_right`).
 * `SELECT pg_catalog.version()::text` is the server's version again; it had become 42883
   (`version_in_a_from_less_select_is_the_servers`).
+
+== Reference PostgreSQL (2026-12-16)
+
+Owner decision: the reference PostgreSQL for pgwire parity is the *latest
+stable* release — 19.0 as of this note, run as the oracle on a local port by
+`pg_oracle.sh` (the pgwire notes). Measurements recorded in this TD against
+14.25 stand as records of that date; each is re-verified against the current
+reference as its area is touched. The first such re-verification is the
+parameter-inference work of 2026-12-16: every ParameterDescription OID,
+refusal SQLSTATE and Describe shape recorded from 14.25 was recorded again
+from 19.0 (325 cases, no difference); the two differ in one answer, the
+startup `ParameterStatus` set, where 19.0 sends `search_path` and
+`scram_iterations` as well. Driver fixtures regenerated from 19.0 carry a
+first line naming it; mentions of 14.25 elsewhere in this TD are records of
+that date.

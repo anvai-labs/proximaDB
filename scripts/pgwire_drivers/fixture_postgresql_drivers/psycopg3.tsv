@@ -1,0 +1,94 @@
+# oracle: PostgreSQL 19.0 (Homebrew) on 127.0.0.1:55434, recorded 2026-12-16 (first taken from 14.25, regenerated from 19.0 the same day by owner decision)
+psycopg3	select_param:integer	ok	[(7,)]
+psycopg3	select_cast:integer	ok	[(7,)]
+psycopg3	select_one_plus_param:integer	ok	[(8,)]
+psycopg3	select_one_plus_cast:integer	ok	[(8,)]
+psycopg3	select_param_plus_one:integer	ok	[(8,)]
+psycopg3	where_column_eq:integer	ok	[(7,)]
+psycopg3	where_column_eq_cast:integer	ok	[(7,)]
+psycopg3	where_id_eq:integer	ok	[(7,)]
+psycopg3	where_id_eq_cast:integer	ok	[(7,)]
+psycopg3	where_id_gt_order:integer	ok	[]
+psycopg3	where_id_gt_cast_order:integer	ok	[]
+psycopg3	select_param:bigint	ok	[(5000000000,)]
+psycopg3	select_cast:bigint	ok	[(5000000000,)]
+psycopg3	select_one_plus_param:bigint	ok	[(5000000001,)]
+psycopg3	select_one_plus_cast:bigint	ok	[(5000000001,)]
+psycopg3	select_param_plus_one:bigint	ok	[(5000000001,)]
+psycopg3	where_column_eq:bigint	ok	[]
+psycopg3	where_column_eq_cast:bigint	ok	[]
+psycopg3	where_id_eq:bigint	ok	[]
+psycopg3	where_id_eq_cast:bigint	ok	[]
+psycopg3	where_id_gt_order:bigint	ok	[]
+psycopg3	where_id_gt_cast_order:bigint	ok	[]
+psycopg3	select_param:float	ok	[(2.5,)]
+psycopg3	select_cast:float	ok	[(2.5,)]
+psycopg3	select_one_plus_param:float	ok	[(3.5,)]
+psycopg3	select_one_plus_cast:float	ok	[(3.5,)]
+psycopg3	select_param_plus_one:float	ok	[(3.5,)]
+psycopg3	where_column_eq:float	ok	[]
+psycopg3	where_column_eq_cast:float	ok	[]
+psycopg3	where_id_eq:float	ok	[]
+psycopg3	where_id_eq_cast:float	ok	[]
+psycopg3	where_id_gt_order:float	ok	[(7,)]
+psycopg3	where_id_gt_cast_order:float	ok	[(7,)]
+psycopg3	select_param:boolean	ok	[(True,)]
+psycopg3	select_cast:boolean	ok	[(True,)]
+psycopg3	select_one_plus_param:boolean	error:42883	UndefinedFunction: operator does not exist: integer + boolean LINE 1: SELECT 1 + $1                  ^ DETAIL:  No operator of that name accepts the given argum
+psycopg3	select_one_plus_cast:boolean	error:42883	UndefinedFunction: operator does not exist: integer + boolean LINE 1: SELECT 1 + $1::boolean                  ^ DETAIL:  No operator of that name accepts the gi
+psycopg3	select_param_plus_one:boolean	error:42883	UndefinedFunction: operator does not exist: boolean + integer LINE 1: SELECT $1 + 1                   ^ DETAIL:  No operator of that name accepts the given argu
+psycopg3	where_column_eq:boolean	ok	[(7,)]
+psycopg3	where_column_eq_cast:boolean	ok	[(7,)]
+psycopg3	where_id_eq:boolean	error:42883	UndefinedFunction: operator does not exist: integer = boolean LINE 1: SELECT id FROM probe_types WHERE id = $1                                             ^ DET
+psycopg3	where_id_eq_cast:boolean	error:42883	UndefinedFunction: operator does not exist: integer = boolean LINE 1: SELECT id FROM probe_types WHERE id = $1::boolean                                         
+psycopg3	where_id_gt_order:boolean	error:42883	UndefinedFunction: operator does not exist: integer > boolean LINE 1: SELECT id FROM probe_types WHERE id > $1 ORDER BY id                                      
+psycopg3	where_id_gt_cast_order:boolean	error:42883	UndefinedFunction: operator does not exist: integer > boolean LINE 1: SELECT id FROM probe_types WHERE id > $1::boolean ORDER BY i...                           
+psycopg3	select_param:text	ok	[('héllo wörld 日本語',)]
+psycopg3	select_cast:text	ok	[('héllo wörld 日本語',)]
+psycopg3	select_one_plus_param:text	error:22P02	InvalidTextRepresentation: invalid input syntax for type integer: "héllo wörld 日本語" CONTEXT:  unnamed portal parameter $1 = '...'
+psycopg3	select_one_plus_cast:text	error:42883	UndefinedFunction: operator does not exist: integer + text LINE 1: SELECT 1 + $1::text                  ^ DETAIL:  No operator of that name accepts the given ar
+psycopg3	select_param_plus_one:text	error:22P02	InvalidTextRepresentation: invalid input syntax for type integer: "héllo wörld 日本語" CONTEXT:  unnamed portal parameter $1 = '...'
+psycopg3	where_column_eq:text	ok	[]
+psycopg3	where_column_eq_cast:text	ok	[]
+psycopg3	where_id_eq:text	error:22P02	InvalidTextRepresentation: invalid input syntax for type integer: "héllo wörld 日本語" CONTEXT:  unnamed portal parameter $1 = '...'
+psycopg3	where_id_eq_cast:text	error:42883	UndefinedFunction: operator does not exist: integer = text LINE 1: SELECT id FROM probe_types WHERE id = $1::text                                             ^ 
+psycopg3	where_id_gt_order:text	error:22P02	InvalidTextRepresentation: invalid input syntax for type integer: "héllo wörld 日本語" CONTEXT:  unnamed portal parameter $1 = '...'
+psycopg3	where_id_gt_cast_order:text	error:42883	UndefinedFunction: operator does not exist: integer > text LINE 1: SELECT id FROM probe_types WHERE id > $1::text ORDER BY id                                   
+psycopg3	select_param:timestamp	ok	[(datetime.datetime(2024, 1, 2, 3, 4, 5),)]
+psycopg3	select_cast:timestamp	ok	[(datetime.datetime(2024, 1, 2, 3, 4, 5),)]
+psycopg3	select_one_plus_param:timestamp	error:42883	UndefinedFunction: operator does not exist: integer + timestamp without time zone LINE 1: SELECT 1 + $1                  ^ DETAIL:  No operator of that name acc
+psycopg3	select_one_plus_cast:timestamp	error:42883	UndefinedFunction: operator does not exist: integer + timestamp without time zone LINE 1: SELECT 1 + $1::timestamp                  ^ DETAIL:  No operator of th
+psycopg3	select_param_plus_one:timestamp	error:42883	UndefinedFunction: operator does not exist: timestamp without time zone + integer LINE 1: SELECT $1 + 1                   ^ DETAIL:  No operator of that name ac
+psycopg3	where_column_eq:timestamp	ok	[]
+psycopg3	where_column_eq_cast:timestamp	ok	[]
+psycopg3	where_id_eq:timestamp	error:42883	UndefinedFunction: operator does not exist: integer = timestamp without time zone LINE 1: SELECT id FROM probe_types WHERE id = $1                              
+psycopg3	where_id_eq_cast:timestamp	error:42883	UndefinedFunction: operator does not exist: integer = timestamp without time zone LINE 1: SELECT id FROM probe_types WHERE id = $1::timestamp                   
+psycopg3	where_id_gt_order:timestamp	error:42883	UndefinedFunction: operator does not exist: integer > timestamp without time zone LINE 1: SELECT id FROM probe_types WHERE id > $1 ORDER BY id                  
+psycopg3	where_id_gt_cast_order:timestamp	error:42883	UndefinedFunction: operator does not exist: integer > timestamp without time zone LINE 1: SELECT id FROM probe_types WHERE id > $1::timestamp ORDER BY...       
+psycopg3	select_param:uuid	ok	[(UUID('6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11'),)]
+psycopg3	select_cast:uuid	ok	[(UUID('6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11'),)]
+psycopg3	select_one_plus_param:uuid	error:42883	UndefinedFunction: operator does not exist: integer + uuid LINE 1: SELECT 1 + $1                  ^ DETAIL:  No operator of that name accepts the given argument
+psycopg3	select_one_plus_cast:uuid	error:42883	UndefinedFunction: operator does not exist: integer + uuid LINE 1: SELECT 1 + $1::uuid                  ^ DETAIL:  No operator of that name accepts the given ar
+psycopg3	select_param_plus_one:uuid	error:42883	UndefinedFunction: operator does not exist: uuid + integer LINE 1: SELECT $1 + 1                   ^ DETAIL:  No operator of that name accepts the given argumen
+psycopg3	where_column_eq:uuid	ok	[(7,)]
+psycopg3	where_column_eq_cast:uuid	ok	[(7,)]
+psycopg3	where_id_eq:uuid	error:42883	UndefinedFunction: operator does not exist: integer = uuid LINE 1: SELECT id FROM probe_types WHERE id = $1                                             ^ DETAIL
+psycopg3	where_id_eq_cast:uuid	error:42883	UndefinedFunction: operator does not exist: integer = uuid LINE 1: SELECT id FROM probe_types WHERE id = $1::uuid                                             ^ 
+psycopg3	where_id_gt_order:uuid	error:42883	UndefinedFunction: operator does not exist: integer > uuid LINE 1: SELECT id FROM probe_types WHERE id > $1 ORDER BY id                                         
+psycopg3	where_id_gt_cast_order:uuid	error:42883	UndefinedFunction: operator does not exist: integer > uuid LINE 1: SELECT id FROM probe_types WHERE id > $1::uuid ORDER BY id                                   
+psycopg3	select_param:bytes	ok	[(b'\x00\x01\xff NUL-free',)]
+psycopg3	select_cast:bytes	ok	[(b'\x00\x01\xff NUL-free',)]
+psycopg3	select_one_plus_param:bytes	error:42883	UndefinedFunction: operator does not exist: integer + bytea LINE 1: SELECT 1 + $1                  ^ DETAIL:  No operator of that name accepts the given argumen
+psycopg3	select_one_plus_cast:bytes	error:42883	UndefinedFunction: operator does not exist: integer + bytea LINE 1: SELECT 1 + $1::bytea                  ^ DETAIL:  No operator of that name accepts the given 
+psycopg3	select_param_plus_one:bytes	error:42883	UndefinedFunction: operator does not exist: bytea + integer LINE 1: SELECT $1 + 1                   ^ DETAIL:  No operator of that name accepts the given argume
+psycopg3	cast:quote	ok	[('O\'Reilly "x" \\ it\'s',)]
+psycopg3	untyped:quote	ok	[('O\'Reilly "x" \\ it\'s',)]
+psycopg3	cast:multibyte	ok	[('héllo wörld 日本語 🙂',)]
+psycopg3	untyped:multibyte	ok	[('héllo wörld 日本語 🙂',)]
+psycopg3	plus:two_params	ok	[(14,)]
+psycopg3	insert:all_columns	ok	INSERT 0 1
+psycopg3	insert:two_columns	ok	INSERT 0 1
+psycopg3	insert:returning	ok	[(424331, 'héllo wörld 日本語 🙂')]
+psycopg3	update:set_and_where	ok	UPDATE 1
+psycopg3	delete:where	ok	DELETE 0
+psycopg3	delete:after_minus	ok	DELETE 0

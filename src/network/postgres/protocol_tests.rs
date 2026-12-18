@@ -473,6 +473,252 @@ fn numeric_and_date_params_round_trip_postgres_binary_shapes() {
 }
 
 #[test]
+fn decode_binary_param_timestamp_uuid_bytea_and_jsonb() {
+    // Microseconds since 2000-01-01: 24 years with six leap days and one more day.
+    let days = 24 * 365 + 6 + 1;
+    let seconds = days * 86_400 + 3 * 3_600 + 4 * 60 + 5;
+    let text =
+        |micros: i64, ty: &PgType| decode_binary_param(&micros.to_be_bytes(), ty).expect("decodes");
+    assert_eq!(
+        text(seconds * 1_000_000, &PgType::Timestamp),
+        "2024-01-02 03:04:05"
+    );
+    assert_eq!(text(0, &PgType::Timestamp), "2000-01-01 00:00:00");
+    assert_eq!(
+        text(1_000_001, &PgType::Timestamp),
+        "2000-01-01 00:00:01.000001"
+    );
+    assert_eq!(text(-1_000_000, &PgType::Timestamp), "1999-12-31 23:59:59");
+    assert_eq!(text(0, &PgType::Timestamptz), "2000-01-01 00:00:00+00");
+    let uuid = [
+        0x6f, 0x90, 0x97, 0xc1, 0x4c, 0x5a, 0x4b, 0x9f, 0x8a, 0x6e, 0x2d, 0x3f, 0x1b, 0x0c, 0x9e,
+        0x11,
+    ];
+    assert_eq!(
+        decode_binary_param(&uuid, &PgType::Uuid).unwrap(),
+        "6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11"
+    );
+    assert_eq!(
+        decode_binary_param(&[0, 1, 255], &PgType::Bytea).unwrap(),
+        "\\x0001ff"
+    );
+    assert_eq!(
+        decode_binary_param(&[1, b'{', b'}'], &PgType::Jsonb).unwrap(),
+        "{}"
+    );
+    assert!(decode_binary_param(&[0; 15], &PgType::Uuid).is_err());
+    assert!(decode_binary_param(&[0; 7], &PgType::Timestamp).is_err());
+}
+
+#[test]
+fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
+    use super::{boolean_literal, is_number_literal, plain_literal, substitute_placeholders_with};
+    for text in ["true", "t", "TRUE", "yes", "1", " on "] {
+        assert_eq!(boolean_literal(text), Some("true"), "{text}");
+    }
+    for text in ["false", "f", "No", "off", "0"] {
+        assert_eq!(boolean_literal(text), Some("false"), "{text}");
+    }
+    assert_eq!(boolean_literal("tru"), None);
+    assert_eq!(boolean_literal("1; DROP TABLE t"), None);
+    for text in [
+        "12", "-12", "+12", "12.5", ".5", "12.", "12.5e-3", "1E5", "1e+5",
+    ] {
+        assert!(is_number_literal(text), "{text}");
+    }
+    for text in [
+        "",
+        "-",
+        "12-",
+        "1 2",
+        "12 -- x",
+        "1e",
+        "0x10",
+        "NaN",
+        "1;DROP TABLE t",
+        "12\n",
+    ] {
+        assert!(!is_number_literal(text), "{text}");
+    }
+    assert!(plain_literal(&PgType::Bool, "true"));
+    assert!(plain_literal(&PgType::Int4, "-7"));
+    assert!(plain_literal(&PgType::Float8, "2.5"));
+    assert!(!plain_literal(&PgType::Text, "true"));
+    assert!(!plain_literal(&PgType::Bool, "1; DROP"));
+    let rendered = vec![
+        Some("true".to_string()),
+        Some("-7".to_string()),
+        Some("O'Reilly".to_string()),
+        None,
+        Some("1 OR 1=1".to_string()),
+    ];
+    let plain = vec![true, true, false, false, false];
+    let out = substitute_placeholders_with(
+        "INSERT INTO t (a, b, c, d, e) VALUES ($1, $2, $3, $4, $5)",
+        &rendered,
+        &[],
+        &plain,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        "INSERT INTO t (a, b, c, d, e) VALUES (true, -7, 'O''Reilly', NULL, '1 OR 1=1')"
+    );
+    // A negative number after a minus must not become a `--` comment that
+    // swallows the rest of the statement: `n > 0-$1 AND id = $2` with -5
+    // would read `n > 0--5 AND id = 999`, i.e. `n > 0`, and a DELETE or
+    // UPDATE with it would touch every row.
+    let out = substitute_placeholders_with(
+        "DELETE FROM t WHERE n > 0-$1 AND id = $2",
+        &[Some("-5".to_string()), Some("999".to_string())],
+        &[],
+        &[true, true],
+    )
+    .unwrap();
+    assert!(!out.contains("--"), "{out}");
+    assert_eq!(out, "DELETE FROM t WHERE n > 0- -5 AND id = 999");
+    let out = substitute_placeholders_with(
+        "SELECT 1-$1, 1 -$1, ($1), f(-$1)",
+        &[Some("-5".to_string())],
+        &[],
+        &[true],
+    )
+    .unwrap();
+    assert!(!out.contains("--"), "{out}");
+    // With a cast the quoted form stays: the cast needs a string.
+    let out = substitute_placeholders_with("SELECT $1", &rendered[..1], &[Some("BOOLEAN")], &plain)
+        .unwrap();
+    assert_eq!(out, "SELECT CAST('true' AS BOOLEAN)");
+    // A number a client spells with a leading plus carries no sign to write:
+    // `+1` is `1`. Written as `+1`, the write path refused it (42601) where
+    // PostgreSQL inserts the row.
+    let out = substitute_placeholders_with(
+        "INSERT INTO t (a, b, c) VALUES ($1, $2, $3)",
+        &[
+            Some("+1".to_string()),
+            Some("+5".to_string()),
+            Some("false".to_string()),
+        ],
+        &[],
+        &[true, true, true],
+    )
+    .unwrap();
+    assert_eq!(out, "INSERT INTO t (a, b, c) VALUES (1, 5, false)");
+    let out = substitute_placeholders_with(
+        "SELECT 1+$1, 2 +$1, 1-$1",
+        &[Some("+5".to_string())],
+        &[],
+        &[true],
+    )
+    .unwrap();
+    assert_eq!(out, "SELECT 1+5, 2 +5, 1-5");
+    let out = substitute_placeholders_with(
+        "INSERT INTO t (a) VALUES ($1)",
+        &[Some("+1.5e1".to_string())],
+        &[],
+        &[true],
+    )
+    .unwrap();
+    assert_eq!(out, "INSERT INTO t (a) VALUES (1.5e1)");
+}
+
+/// A double precision parameter used only as a row count is rounded at Bind
+/// as PostgreSQL rounds it when it coerces the count to bigint (half to
+/// even: 2.5 → 2, 3.5 → 4), and written as the integer; a parameter of another
+/// type, or used anywhere else, is left as sent.
+#[test]
+fn a_double_precision_row_count_is_rounded_half_to_even_at_bind() {
+    let rounded = |sql: &str, ty: PgType, value: &str| {
+        let mut rendered = vec![Some(value.to_string())];
+        let which = row_counts_rounded(sql, &mut rendered, &[ty]).expect("a row count");
+        (rendered[0].clone().unwrap_or_default(), which)
+    };
+    let limit = "SELECT id FROM t ORDER BY id LIMIT +$1";
+    assert_eq!(rounded(limit, PgType::Float8, "2.5"), ("2".into(), vec![1]));
+    assert_eq!(rounded(limit, PgType::Float8, "3.5"), ("4".into(), vec![1]));
+    assert_eq!(rounded(limit, PgType::Float8, "0.5"), ("0".into(), vec![1]));
+    assert_eq!(rounded(limit, PgType::Float4, "1.5"), ("2".into(), vec![1]));
+    assert_eq!(rounded(limit, PgType::Float8, "2"), ("2".into(), vec![1]));
+    // Out of range or not a number: left for the engine to refuse.
+    assert_eq!(
+        rounded(limit, PgType::Float8, "1e30"),
+        ("1e30".into(), vec![])
+    );
+    assert_eq!(
+        rounded(limit, PgType::Float8, "NaN"),
+        ("NaN".into(), vec![])
+    );
+    // Another type, or the parameter used elsewhere too.
+    assert_eq!(
+        rounded(limit, PgType::Numeric, "2.5"),
+        ("2.5".into(), vec![])
+    );
+    assert_eq!(rounded(limit, PgType::Int8, "2"), ("2".into(), vec![]));
+    assert_eq!(
+        rounded(limit, PgType::Int8, " -3 "),
+        (" -3 ".into(), vec![])
+    );
+    // An integer row count whose text is not an integer is refused (22P02),
+    // never read as the fraction it spells.
+    for (ty, text, name) in [
+        (PgType::Int8, "2.5", "bigint"),
+        (PgType::Int4, "1e3", "integer"),
+        (PgType::Int2, "", "smallint"),
+    ] {
+        let mut rendered = vec![Some(text.to_string())];
+        let refused =
+            row_counts_rounded("SELECT 1 LIMIT $1", &mut rendered, &[ty]).expect_err("refused");
+        assert_eq!(
+            refused.to_string(),
+            format!("invalid input syntax for type {name}: \"{text}\"")
+        );
+    }
+    assert_eq!(
+        rounded("SELECT $1 LIMIT $1", PgType::Float8, "2.5"),
+        ("2.5".into(), vec![])
+    );
+}
+
+/// ParameterDescription reports the OID of the type Bind decodes a value by.
+/// The published plan path (`native-sql-tiles`) re-types an open parameter
+/// after Parse deduced it (`$1 + 1`: integer by PostgreSQL, bigint by that
+/// planner); the reported OID follows the re-typed one, and nothing else moves.
+#[test]
+fn a_reported_parameter_oid_follows_a_type_rewritten_after_parse() {
+    use super::reported_oids_follow_rewritten_types;
+    let types = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| match *name {
+                "int4" => PgType::Int4,
+                "int8" => PgType::Int8,
+                "text" => PgType::Text,
+                "unknown" => PgType::Unknown,
+                "bpchar" => PgType::from_oid(1042),
+                _ => panic!("no such type in this test: {name}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    // `$1 + 1` re-typed bigint, `$2` untouched, `$3::bpchar` kept as declared.
+    let mut oids = vec![23, 25, 1042];
+    reported_oids_follow_rewritten_types(
+        &mut oids,
+        &types(&["int4", "text", "bpchar"]),
+        &types(&["int8", "text", "bpchar"]),
+    );
+    assert_eq!(oids, vec![20, 25, 1042]);
+    // Nothing rewritten (every build without that path): the OIDs stand.
+    let mut oids = vec![23, 20, 1042, 1186];
+    let at_parse = types(&["int4", "int8", "bpchar", "unknown"]);
+    reported_oids_follow_rewritten_types(&mut oids, &at_parse, &at_parse);
+    assert_eq!(oids, vec![23, 20, 1042, 1186]);
+    // A rewrite to `Unknown` is no type to report: the OID stands.
+    let mut oids = vec![23];
+    reported_oids_follow_rewritten_types(&mut oids, &types(&["int4"]), &types(&["unknown"]));
+    assert_eq!(oids, vec![23]);
+}
+
+#[test]
 fn decode_binary_param_rejects_bad_width_and_unsupported() {
     // Wrong byte width is rejected rather than mis-decoded.
     assert!(decode_binary_param(&[0, 0, 0], &PgType::Int4).is_err());

@@ -10,6 +10,9 @@
 /// Pure pgvector helpers: WHERE metadata-filter extraction (TD-100) and
 /// extended-protocol parameter inference + result-column description (TD-102).
 pub mod describe;
+/// PostgreSQL's parameter-type inference for a Parse that leaves a `$N`
+/// parameter's type open (the ParameterDescription OIDs drivers encode by).
+mod param_inference;
 pub mod pgvector_params;
 /// PostgreSQL Protocol v3.0 message parsing and encoding
 pub mod protocol;

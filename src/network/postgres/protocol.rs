@@ -1656,6 +1656,14 @@ struct PreparedStatement {
     translated: String,
     /// Parameter types
     param_types: Vec<PgType>,
+    /// The ParameterDescription OIDs, as the client declared them or as the
+    /// statement deduced them: a declared OID the server has no `PgType` for
+    /// is still reported as declared.
+    param_oids: Vec<i32>,
+    /// The statement answers no rows (a setting, DDL, a transaction command,
+    /// a write without RETURNING, an empty statement): Describe answers NoData
+    /// for it, as PostgreSQL does, never an empty RowDescription.
+    no_result: bool,
     /// A parse-time binding rule. Never reuse it for authorization.
     published: bool,
     /// Result columns resolved at Parse time (TD-PGEXT-1): Describe is the
@@ -1698,6 +1706,8 @@ struct Portal {
     result_fields: Vec<FieldDescription>,
     /// The statement's describe error, echoed by Describe(portal).
     describe_error: Option<String>,
+    /// The statement answers no rows: Describe(portal) answers NoData.
+    no_result: bool,
     /// Why Execute must refuse this portal, set at Bind.
     execute_refusal: Option<String>,
     /// Its fields carry the names of the statement's text, not the names the
@@ -2728,15 +2738,43 @@ impl PostgresProtocol {
         // Send authentication OK (trust auth)
         self.send_auth_ok().await?;
 
-        // Send parameter status messages
+        // Send parameter status messages. PostgreSQL 19 sends fifteen at
+        // startup; drivers and ORMs read them to learn the session. Each
+        // value below is one the server applies: the startup packet's
+        // application_name, the session user, read-write transactions, no
+        // standby, postgres-style intervals, UTC times, strings whose
+        // backslashes are literal, the one namespace unqualified names
+        // resolve in (`SHOW search_path` answers the same), and the
+        // iterations SCRAM verifiers are hashed with. `is_superuser` reads a
+        // role attribute the server has none of, so it is not sent.
         self.send_parameter_status("server_version", "16.0").await?;
         self.send_parameter_status("server_encoding", "UTF8")
             .await?;
         self.send_parameter_status("client_encoding", "UTF8")
             .await?;
+        let application_name = params.get("application_name").cloned().unwrap_or_default();
+        self.send_parameter_status("application_name", &application_name)
+            .await?;
+        self.send_parameter_status("default_transaction_read_only", "off")
+            .await?;
+        self.send_parameter_status("in_hot_standby", "off").await?;
+        let session_user = self.session.read().await.user.clone();
+        self.send_parameter_status("session_authorization", &session_user)
+            .await?;
         self.send_parameter_status("DateStyle", "ISO, MDY").await?;
+        self.send_parameter_status("IntervalStyle", "postgres")
+            .await?;
+        self.send_parameter_status("TimeZone", "UTC").await?;
         self.send_parameter_status("integer_datetimes", "on")
             .await?;
+        self.send_parameter_status("standard_conforming_strings", "on")
+            .await?;
+        self.send_parameter_status("search_path", "public").await?;
+        self.send_parameter_status(
+            "scram_iterations",
+            &super::scram::DEFAULT_ITERATIONS.to_string(),
+        )
+        .await?;
 
         // Send backend key data
         self.send_backend_key_data().await?;
@@ -3967,6 +4005,12 @@ impl PostgresProtocol {
         {
             let mut session = self.session.write().await;
             session.set_parameter(&name, &value);
+        }
+        // PostgreSQL reports a changed application_name to the client; the
+        // server keeps it for the session and reports it the same way.
+        if normalized_name == "application_name" {
+            self.send_parameter_status("application_name", &value)
+                .await?;
         }
         self.send_command_complete("SET").await
     }
@@ -8956,6 +9000,58 @@ impl PostgresProtocol {
         DescribedShape::Unknown
     }
 
+    /// The ParameterDescription OIDs of a statement's parameters: the OID the
+    /// client declared, else the type PostgreSQL deduces from the statement
+    /// and the catalog types of its columns ([`super::param_inference`]). An
+    /// open parameter of a statement the parser does not accept is refused
+    /// (42P18), as one nothing types is.
+    async fn deduce_parameter_types(
+        &self,
+        query: &str,
+        declared: &[i32],
+    ) -> std::result::Result<Vec<i32>, super::param_inference::InferenceError> {
+        use super::param_inference::{ColumnTypes, plan, resolve, unreferenced_open_slot};
+        if crate::network::postgres::pgvector_params::highest_parameter_index(query).is_none() {
+            // No parameter to deduce: a slot the client declared open has
+            // nothing to type it, and PostgreSQL refuses it (42P18) rather
+            // than report OID 0.
+            if let Some(error) = unreferenced_open_slot(declared) {
+                return Err(error);
+            }
+            return Ok(declared.to_vec());
+        }
+        let Some(plan) = plan(query) else {
+            // Nothing deduces an open slot of a statement the parser does
+            // not read: it is refused (42P18) rather than guessed as text.
+            return super::param_inference::without_plan(query, declared);
+        };
+        let tenant = self.pgwire_resolve_read_tenant().await;
+        let tenant = (!tenant.is_empty()).then_some(tenant.as_str());
+        let mut columns = ColumnTypes::default();
+        if let Some(dml_service) = self.dml_service.clone() {
+            for table in &plan.tables {
+                let typed = dml_service
+                    .describe_select_columns(table, &[], tenant)
+                    .await
+                    .map(|list| {
+                        list.iter()
+                            .map(|column| {
+                                (
+                                    column.name.clone(),
+                                    super::relational_pipeline::pg_type_for(&column.data_type)
+                                        .oid(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                if let Ok(typed) = typed {
+                    columns.add_table(table, typed);
+                }
+            }
+        }
+        resolve(&plan, declared, &columns)
+    }
+
     /// Handle Parse message (extended query)
     async fn handle_parse(&mut self, body: &[u8]) -> Result<()> {
         let mut cursor = Cursor::new(body);
@@ -8983,11 +9079,11 @@ impl PostgresProtocol {
                     .await;
             }
         };
-        let mut param_types = Vec::with_capacity(param_count);
+        let mut declared = Vec::with_capacity(param_count);
 
         for _ in 0..param_count {
             let oid = cursor.get_i32();
-            param_types.push(PgType::from_oid(oid));
+            declared.push(oid);
         }
 
         // Lex and count statements: tokenizer errors (unterminated string,
@@ -9037,14 +9133,32 @@ impl PostgresProtocol {
             return self.send_relational_error(&message).await;
         }
 
-        // TD-102: when the client supplies no explicit parameter OIDs (or
-        // fewer OIDs than `$N` placeholders in the statement), fill the missing
-        // tail from inferred placeholder types while preserving every
-        // client-supplied OID.
-        let inferred = crate::network::postgres::pgvector_params::infer_param_types(&query);
-        if param_types.len() < inferred.len() {
-            param_types.extend(inferred.into_iter().skip(param_types.len()));
-        }
+        // A parameter the client left open (no OID, or OID 0) is typed as
+        // PostgreSQL types it: from a cast on it, the expression it is
+        // compared or combined with, the column an INSERT writes into
+        // (`param_inference`). The OID is what asyncpg and pgx encode by, and
+        // what Bind decodes a binary value by. What nothing types, PostgreSQL
+        // refuses at Parse, and so does the server.
+        let mut param_oids = match self.deduce_parameter_types(&query, &declared).await {
+            Ok(oids) => oids,
+            Err(error) => {
+                return self
+                    .send_error_fields(
+                        "ERROR",
+                        error.sqlstate(),
+                        &error.message(),
+                        error.detail().as_deref(),
+                        error.hint(),
+                    )
+                    .await;
+            }
+        };
+        let mut param_types: Vec<PgType> = param_oids
+            .iter()
+            .map(|oid| PgType::from_oid(*oid))
+            .collect();
+        let types_at_parse = param_types.clone();
+        let no_result = super::param_inference::returns_rows(&query) == Some(false);
         // TD-PGEXT-1: resolve the result shape once, here, for EVERY client —
         // Describe(statement/portal) echoes it and Execute encodes binary
         // cells with these types.
@@ -9081,6 +9195,9 @@ impl PostgresProtocol {
             DescribedShape::Unknown => (Vec::new(), Vec::new(), None, false),
             DescribedShape::Declined(error) => (Vec::new(), Vec::new(), Some(error), false),
         };
+        // A parameter the shape re-typed is decoded by that type at Bind, so
+        // it is the OID ParameterDescription reports.
+        reported_oids_follow_rewritten_types(&mut param_oids, &types_at_parse, &param_types);
 
         // Translate and store prepared statement
         match self.translator.translate(&query) {
@@ -9091,6 +9208,8 @@ impl PostgresProtocol {
                         query: query.clone(),
                         translated,
                         param_types,
+                        param_oids,
+                        no_result,
                         published,
                         fields: parsed_fields,
                         field_types: parsed_field_types,
@@ -9189,6 +9308,7 @@ impl PostgresProtocol {
                 s.query.clone(),
                 s.translated.clone(),
                 s.param_types.clone(),
+                s.no_result,
                 s.published,
                 (
                     s.fields.clone(),
@@ -9202,6 +9322,7 @@ impl PostgresProtocol {
             stmt_query,
             stmt_translated,
             stmt_param_types,
+            stmt_no_result,
             published,
             (stmt_fields, stmt_field_types, stmt_describe_error),
         ) = match stmt_data {
@@ -9348,9 +9469,12 @@ impl PostgresProtocol {
         let bound_query = match bound {
             Ok(q) => q,
             Err(e) => {
-                let code = e
-                    .downcast_ref::<SqlAdmissionError>()
-                    .map_or("22P03", SqlAdmissionError::sqlstate);
+                let code = if e.is::<InvalidIntegerText>() {
+                    "22P02"
+                } else {
+                    e.downcast_ref::<SqlAdmissionError>()
+                        .map_or("22P03", SqlAdmissionError::sqlstate)
+                };
                 return self.send_error("ERROR", code, &e.to_string()).await;
             }
         };
@@ -9429,6 +9553,7 @@ impl PostgresProtocol {
             result_types: stmt_field_types,
             result_fields,
             describe_error: stmt_describe_error,
+            no_result: stmt_no_result,
             execute_refusal,
             names_from_text,
             statement_name: statement_name.clone(),
@@ -9462,8 +9587,16 @@ impl PostgresProtocol {
         param_formats: &[i16],
         param_types: &[PgType],
     ) -> Result<String> {
-        let rendered = self.render_parameters(param_values, param_formats, param_types)?;
-        Ok(substitute_placeholders(query, &rendered, &[])?)
+        let mut rendered = self.render_parameters(param_values, param_formats, param_types)?;
+        row_counts_rounded(query, &mut rendered, param_types)?;
+        // A boolean or number whose text is its literal is written as that
+        // literal: the write path reads `'true'` as a string, not a boolean.
+        let plain: Vec<bool> = rendered
+            .iter()
+            .zip(param_types)
+            .map(|(value, ty)| matches!(value, Some(text) if plain_literal(ty, text)))
+            .collect();
+        Ok(substitute_placeholders_with(query, &rendered, &[], &plain)?)
     }
 
     /// [`Self::bind_parameters`] for a FROM-less SELECT: each parameter is a
@@ -9483,7 +9616,8 @@ impl PostgresProtocol {
         param_types: &[PgType],
         published: bool,
     ) -> Result<String> {
-        let rendered = self.render_parameters(param_values, param_formats, param_types)?;
+        let mut rendered = self.render_parameters(param_values, param_formats, param_types)?;
+        let rounded = row_counts_rounded(query, &mut rendered, param_types)?;
         let mut exact = Vec::with_capacity(rendered.len());
         for (ty, value) in param_types.iter().zip(&rendered) {
             exact.push(if *ty == PgType::Numeric {
@@ -9500,8 +9634,11 @@ impl PostgresProtocol {
         let casts = param_types
             .iter()
             .zip(&exact)
-            .map(|(ty, decimal)| {
-                if published && *ty == PgType::Varchar {
+            .enumerate()
+            .map(|(index, (ty, decimal))| {
+                if rounded.contains(&(index + 1)) {
+                    Some("BIGINT")
+                } else if published && *ty == PgType::Varchar {
                     Some("VARCHAR")
                 } else {
                     decimal.as_deref().or_else(|| Self::sql_type_of(ty))
@@ -9554,6 +9691,12 @@ impl PostgresProtocol {
                         })?
                     } else {
                         String::from_utf8_lossy(bytes).into_owned()
+                    };
+                    // A boolean arrives as `true`, `t`, `1`, … ; the bare
+                    // literal is `true` or `false`.
+                    let text = match param_types.get(i) {
+                        Some(PgType::Bool) => boolean_literal(&text).map_or(text, str::to_string),
+                        _ => text,
                     };
                     rendered.push(Some(text));
                 }
@@ -10038,23 +10181,28 @@ impl PostgresProtocol {
             'S' => {
                 // Describe statement - clone the query + param_types to avoid
                 // a borrow conflict with the &mut self sends below.
-                if let Some((param_types, fields, describe_error)) =
+                if let Some((param_oids, fields, no_result, describe_error)) =
                     self.prepared_statements.get(&name).map(|s| {
                         (
-                            s.param_types.clone(),
+                            s.param_oids.clone(),
                             s.fields.clone(),
+                            s.no_result,
                             s.describe_error.clone(),
                         )
                     })
                 {
-                    // ParameterDescription: the Parse-time arity and types
-                    // (TD-102).
-                    self.send_parameter_description(&param_types).await?;
-                    // RowDescription: the Parse-time shape (TD-PGEXT-1). Empty
-                    // means unknown — the pre-fix behavior. An unsupported
-                    // pgvector shape fails here, as before (TD-102).
+                    // ParameterDescription: the Parse-time arity and types, as
+                    // the client declared them or PostgreSQL's deduction
+                    // (`param_inference`); the OID drivers encode by.
+                    self.send_parameter_description(&param_oids).await?;
+                    // NoData for a statement without a result, as PostgreSQL
+                    // sends it: an empty RowDescription reads as a query with
+                    // no columns. Otherwise the Parse-time shape (TD-PGEXT-1);
+                    // empty means unknown — the pre-fix behavior. An
+                    // unsupported pgvector shape fails here, as before (TD-102).
                     match describe_error {
                         Some(error) => self.send_error("ERROR", "0A000", &error).await?,
+                        None if no_result => self.send_no_data().await?,
                         None => self.send_row_description(&fields).await?,
                     }
                 } else {
@@ -10067,13 +10215,17 @@ impl PostgresProtocol {
                 // result-format codes (TD-PGEXT-1). libpq (`PQsendQueryParams`,
                 // psql `\bind`, psycopg 3), pgjdbc unnamed statements and
                 // Npgsql describe the portal, not the statement.
-                let portal = self
-                    .portals
-                    .get(&name)
-                    .map(|p| (p.result_fields.clone(), p.describe_error.clone()));
+                let portal = self.portals.get(&name).map(|p| {
+                    (
+                        p.result_fields.clone(),
+                        p.no_result,
+                        p.describe_error.clone(),
+                    )
+                });
                 match portal {
-                    Some((_, Some(error))) => self.send_error("ERROR", "0A000", &error).await?,
-                    Some((fields, None)) => self.send_row_description(&fields).await?,
+                    Some((_, _, Some(error))) => self.send_error("ERROR", "0A000", &error).await?,
+                    Some((_, true, None)) => self.send_no_data().await?,
+                    Some((fields, false, None)) => self.send_row_description(&fields).await?,
                     None if name.is_empty() => self.send_row_description(&[]).await?,
                     None => {
                         self.send_error(
@@ -10171,6 +10323,20 @@ impl PostgresProtocol {
 
     /// Send error response
     async fn send_error(&mut self, severity: &str, code: &str, message: &str) -> Result<()> {
+        self.send_error_fields(severity, code, message, None, None)
+            .await
+    }
+
+    /// [`Self::send_error`] with PostgreSQL's DETAIL (`D`) and HINT (`H`)
+    /// fields when the refusal has them.
+    async fn send_error_fields(
+        &mut self,
+        severity: &str,
+        code: &str,
+        message: &str,
+        detail: Option<&str>,
+        hint: Option<&str>,
+    ) -> Result<()> {
         // ADR-018 P2.D (TD-076): ANY ERROR inside an active transaction —
         // other than the aborted-transaction marker itself — FAILS the
         // transaction (PostgreSQL semantics: subsequent commands are ignored
@@ -10187,7 +10353,20 @@ impl PostgresProtocol {
             }
         }
         self.errors_sent = self.errors_sent.wrapping_add(1);
-        let len = 4 + 1 + severity.len() + 1 + 1 + code.len() + 1 + 1 + message.len() + 1 + 1;
+        let optional = |field: Option<&str>| field.map_or(0, |text| 1 + text.len() + 1);
+        let len = 4
+            + 1
+            + severity.len()
+            + 1
+            + 1
+            + code.len()
+            + 1
+            + 1
+            + message.len()
+            + 1
+            + 1
+            + optional(detail)
+            + optional(hint);
         self.write_buffer.put_u8(b'E');
         self.write_buffer.put_i32(len as i32);
         self.write_buffer.put_u8(b'S'); // Severity
@@ -10199,6 +10378,13 @@ impl PostgresProtocol {
         self.write_buffer.put_u8(b'M'); // Message
         self.write_buffer.put_slice(message.as_bytes());
         self.write_buffer.put_u8(0);
+        for (field, text) in [(b'D', detail), (b'H', hint)] {
+            if let Some(text) = text {
+                self.write_buffer.put_u8(field);
+                self.write_buffer.put_slice(text.as_bytes());
+                self.write_buffer.put_u8(0);
+            }
+        }
         self.write_buffer.put_u8(0); // Terminator
         self.flush_write_buffer().await
     }
@@ -10332,14 +10518,21 @@ impl PostgresProtocol {
     }
 
     /// Send parameter description
-    async fn send_parameter_description(&mut self, types: &[PgType]) -> Result<()> {
-        let len = 4 + 2 + types.len() * 4;
+    async fn send_parameter_description(&mut self, oids: &[i32]) -> Result<()> {
+        let len = 4 + 2 + oids.len() * 4;
         self.write_buffer.put_u8(b't');
         self.write_buffer.put_i32(len as i32);
-        self.write_buffer.put_u16(types.len() as u16);
-        for t in types {
-            self.write_buffer.put_i32(t.oid());
+        self.write_buffer.put_u16(oids.len() as u16);
+        for oid in oids {
+            self.write_buffer.put_i32(*oid);
         }
+        self.flush_write_buffer().await
+    }
+
+    /// Send NoData: Describe's answer for a statement without a result.
+    async fn send_no_data(&mut self) -> Result<()> {
+        self.write_buffer.put_u8(b'n');
+        self.write_buffer.put_i32(4);
         self.flush_write_buffer().await
     }
 
@@ -10417,6 +10610,148 @@ fn substitute_placeholders(
     rendered: &[Option<String>],
     casts: &[Option<&str>],
 ) -> std::result::Result<String, SqlAdmissionError> {
+    substitute_placeholders_with(query, rendered, casts, &[])
+}
+
+/// A bound text value its parameter's integer type does not read
+/// (PostgreSQL's `int8in`: 22P02).
+#[derive(Debug, thiserror::Error)]
+#[error("invalid input syntax for type {type_name}: \"{text}\"")]
+struct InvalidIntegerText {
+    type_name: &'static str,
+    text: String,
+}
+
+/// A real or double precision parameter used only as a row count (`LIMIT
+/// +$1`) is rounded at Bind as PostgreSQL rounds it when it coerces the count
+/// to bigint (`rint`: half to even, 2.5 → 2), and written as that integer.
+/// Written as the fraction, it read as a numeric literal, which rounds half
+/// away from zero (`LIMIT 2.5` → 3). An integer row count whose text is not
+/// an integer (`'2.5'`) is refused as PostgreSQL refuses it (22P02) rather
+/// than read as that literal. Returns the parameters rounded.
+fn row_counts_rounded(
+    query: &str,
+    rendered: &mut [Option<String>],
+    param_types: &[PgType],
+) -> std::result::Result<Vec<usize>, InvalidIntegerText> {
+    let mut rounded = Vec::new();
+    for parameter in super::param_inference::row_count_parameters(query) {
+        let Some(index) = parameter.checked_sub(1) else {
+            continue;
+        };
+        let Some(Some(text)) = rendered.get(index) else {
+            continue;
+        };
+        let type_name = match param_types.get(index) {
+            Some(PgType::Float4 | PgType::Float8) => None,
+            Some(PgType::Int2) => Some("smallint"),
+            Some(PgType::Int4) => Some("integer"),
+            Some(PgType::Int8) => Some("bigint"),
+            _ => continue,
+        };
+        if let Some(type_name) = type_name {
+            let digits = text.trim();
+            let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(InvalidIntegerText {
+                    type_name,
+                    text: text.clone(),
+                });
+            }
+            continue;
+        }
+        let Ok(value) = text.trim().parse::<f64>() else {
+            continue;
+        };
+        let whole = value.round_ties_even();
+        // Out of bigint's range (or not a number): left for the engine to
+        // refuse, as PostgreSQL refuses it (`bigint out of range`).
+        if !whole.is_finite() || whole < i64::MIN as f64 || whole >= i64::MAX as f64 {
+            continue;
+        }
+        rendered[index] = Some(format!("{}", whole as i64));
+        rounded.push(parameter);
+    }
+    Ok(rounded)
+}
+
+/// A bound value the SQL layer reads as a literal of its own type, written
+/// without quotes: a boolean (`true`, `false`) or a number (a sign, digits,
+/// a fraction, an exponent; a leading `+` is dropped when written). Nothing
+/// else a client sends is ever written raw.
+fn plain_literal(ty: &PgType, text: &str) -> bool {
+    match ty {
+        PgType::Bool => matches!(text, "true" | "false"),
+        PgType::Int2
+        | PgType::Int4
+        | PgType::Int8
+        | PgType::Float4
+        | PgType::Float8
+        | PgType::Numeric => is_number_literal(text),
+        _ => false,
+    }
+}
+
+/// `12`, `-12`, `12.5`, `12.5e-3`, `1E5`: digits with an optional sign, a
+/// fraction and an exponent, and nothing else.
+fn is_number_literal(text: &str) -> bool {
+    fn digits(rest: &mut &str) -> bool {
+        let count = rest.bytes().take_while(u8::is_ascii_digit).count();
+        *rest = &rest[count..];
+        count > 0
+    }
+    let mut rest = text.strip_prefix(['+', '-']).unwrap_or(text);
+    // Digits before the point, after it, or both (`12`, `12.`, `.5`).
+    let mut any_digit = digits(&mut rest);
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        rest = after_dot;
+        any_digit |= digits(&mut rest);
+    }
+    if !any_digit {
+        return false;
+    }
+    if let Some(after_e) = rest.strip_prefix(['e', 'E']) {
+        rest = after_e.strip_prefix(['+', '-']).unwrap_or(after_e);
+        if !digits(&mut rest) {
+            return false;
+        }
+    }
+    rest.is_empty()
+}
+
+/// The PostgreSQL spellings of a boolean, as the bare literal the SQL layer
+/// reads; `None` for a text that is not one.
+fn boolean_literal(text: &str) -> Option<&'static str> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" | "t" | "yes" | "y" | "on" | "1" => Some("true"),
+        "false" | "f" | "no" | "n" | "off" | "0" => Some("false"),
+        _ => None,
+    }
+}
+
+/// ParameterDescription reports the OID of the type Bind decodes a value by.
+/// Parse deduces the OIDs first; the published plan path
+/// (`native-sql-tiles`) may then re-type an open parameter with its own
+/// planner (`$1 + 1`: integer by PostgreSQL, bigint by that planner). An
+/// entry whose `PgType` was rewritten to a concrete type after Parse reports
+/// that type; an OID the server has no `PgType` for (a declared `bpchar`, …)
+/// stays as it was.
+fn reported_oids_follow_rewritten_types(oids: &mut [i32], at_parse: &[PgType], after: &[PgType]) {
+    for (oid, (at_parse, after)) in oids.iter_mut().zip(at_parse.iter().zip(after)) {
+        if at_parse != after && *after != PgType::Unknown {
+            *oid = after.oid();
+        }
+    }
+}
+
+/// [`substitute_placeholders`] where a `plain[i]` value is written as its
+/// text instead of a quoted string literal (see [`plain_literal`]).
+fn substitute_placeholders_with(
+    query: &str,
+    rendered: &[Option<String>],
+    casts: &[Option<&str>],
+    plain: &[bool],
+) -> std::result::Result<String, SqlAdmissionError> {
     use sqlparser::tokenizer::Token;
 
     let tokens = tokenize_admitted(query)?;
@@ -10450,7 +10785,25 @@ fn substitute_placeholders(
         // Account for the copied prefix, doubled quotes, and CAST wrapper
         // before expanding a value. A parameter can occur many times.
         let cast = casts.get(num - 1).copied().flatten();
+        let plain = cast.is_none() && plain.get(num - 1).copied().unwrap_or(false);
+        // A signed bare number is set apart from the text before it: after a
+        // minus, `-5` would otherwise read as `--5`, a comment to the end of
+        // the line that drops the rest of the statement (its WHERE). A number
+        // a client spells with a leading plus is written without it (`+1` is
+        // `1`; written as `+1`, the write path refused it as an expression).
+        let separate = plain
+            && rendered[num - 1]
+                .as_deref()
+                .is_some_and(|value| value.starts_with('-'))
+            && query[last..start]
+                .chars()
+                .next_back()
+                .or_else(|| out.chars().next_back())
+                .is_some_and(|before| {
+                    !before.is_ascii_whitespace() && !matches!(before, '(' | ',')
+                });
         let value_bytes = match &rendered[num - 1] {
+            Some(value) if plain => value.len() + usize::from(separate),
             Some(value) => value.len() + value.bytes().filter(|&byte| byte == b'\'').count() + 2,
             None => "NULL".len(),
         };
@@ -10463,6 +10816,12 @@ fn substitute_placeholders(
             out.push_str("CAST(");
         }
         match &rendered[num - 1] {
+            Some(v) if plain => {
+                if separate {
+                    out.push(' ');
+                }
+                out.push_str(v.strip_prefix('+').unwrap_or(v));
+            }
             Some(v) => {
                 out.push('\'');
                 out.push_str(&v.replace('\'', "''"));
@@ -10534,11 +10893,73 @@ fn decode_binary_param(bytes: &[u8], ty: &PgType) -> std::result::Result<String,
             a.copy_from_slice(bytes);
             Ok(f64::from_be_bytes(a).to_string())
         }
-        PgType::Text | PgType::Varchar | PgType::Json | PgType::Jsonb | PgType::Uuid => {
+        PgType::Text | PgType::Varchar | PgType::Json => {
             Ok(String::from_utf8_lossy(bytes).into_owned())
+        }
+        // jsonb: a version byte (1) then the JSON text.
+        PgType::Jsonb => {
+            let text = if bytes.first() == Some(&1) {
+                &bytes[1..]
+            } else {
+                bytes
+            };
+            String::from_utf8(text.to_vec())
+                .map_err(|_| "jsonb parameter is not UTF-8 text".to_string())
+        }
+        // uuid: 16 bytes, written as the hyphenated hex the SQL layer reads.
+        PgType::Uuid => {
+            fixed(16)?;
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            Ok(format!(
+                "{}-{}-{}-{}-{}",
+                &hex[0..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..32]
+            ))
         }
         PgType::Vector => decode_binary_vector(bytes),
         PgType::Numeric => proximadb_pgwire_translator::numeric::decode(bytes),
+        // PostgreSQL's binary bytea is the raw bytes; its text form, which the
+        // SQL layer reads, is the hex-escaped `\x...`.
+        PgType::Bytea => Ok(format!(
+            "\\x{}",
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        )),
+        // Microseconds since 2000-01-01: the text form the engine reads, with
+        // the offset for timestamptz.
+        PgType::Timestamp | PgType::Timestamptz => {
+            use chrono::Timelike;
+
+            fixed(8)?;
+            let micros = i64::from_be_bytes(
+                bytes
+                    .try_into()
+                    .map_err(|_| "timestamp parameter expects 8 bytes".to_string())?,
+            );
+            let base = chrono::DateTime::from_timestamp(946_684_800, 0)
+                .map(|stamp| stamp.naive_utc())
+                .ok_or_else(|| "timestamp parameter is out of range".to_string())?;
+            let stamp = base
+                .checked_add_signed(chrono::TimeDelta::microseconds(micros))
+                .ok_or_else(|| "timestamp parameter is out of range".to_string())?;
+            let whole = stamp.format("%Y-%m-%d %H:%M:%S").to_string();
+            let fraction = stamp.nanosecond() / 1_000;
+            let mut text = whole;
+            if fraction != 0 {
+                let digits = format!("{fraction:06}");
+                text.push('.');
+                text.push_str(digits.trim_end_matches('0'));
+            }
+            if *ty == PgType::Timestamptz {
+                text.push_str("+00");
+            }
+            Ok(text)
+        }
         PgType::Date => {
             fixed(4)?;
             let days = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
