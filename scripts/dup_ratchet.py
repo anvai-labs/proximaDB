@@ -11,21 +11,25 @@ tolerance, so the numbers can only go down (or the baseline must be
 deliberately refreshed with a justifying PR). Modeled on the v1-proto-usage
 baseline guards.
 
-Per-clone gate — every EXACT clone's fingerprint must be present in a committed
-fingerprint baseline, so a new copy-paste fails even while the aggregate cap
+Per-clone gate — every EXACT clone must be covered by a committed baseline that
+maps each clone fingerprint to how many times it occurs: a clone is NEW when
+its fingerprint is absent from the baseline or occurs more often than the
+baseline records. A new copy-paste therefore fails even while the aggregate cap
 still has headroom (in practice the line cap binds long before the percentage
 moves). Exact clones only: the AST-`similar` pairs jscpd emits are not stable
 between runs. Fingerprints depend on neither a file's name nor its line
-numbers, so renames and line shifts are free. A new fingerprint therefore means
-one of three things: a new copy-paste; an existing clone edited in lock-step in
-all its copies; or an existing clone split or re-merged by an edit inside its
-span or by deleting one of its copies. Only the first is a problem to fix; the
-other two, and a justified first, are settled by refreshing the baseline in the
-same PR. A failing run prints the offending clones.
+numbers, so renames and line shifts are free. A new clone therefore means one
+of three things: a new copy-paste (including one more copy of code that is
+already duplicated); an existing clone edited in lock-step in all its copies;
+or an existing clone split or re-merged by an edit inside its span or by
+deleting one of its copies. Only the first is a problem to fix; the other two,
+and a justified first, are settled by refreshing the baseline in the same PR.
+A failing run prints the offending clones.
 
-A refresh is ADDITIVE: it adds the fingerprints of this tree and keeps every
-fingerprint already committed, including ones whose clones are not in this
-tree (work that lives on another branch, or clones this branch removed).
+A refresh is ADDITIVE: it records the fingerprints of this tree and keeps every
+fingerprint already committed, including ones whose clones are not in this tree
+(work that lives on another branch, or clones this branch removed). A count is
+never raised above what this tree has, so removing a copy keeps the gate tight.
 Several branches refresh in parallel here, and a wholesale rewrite on one of
 them would un-seed the others. `--prune` is the deliberate way to drop
 fingerprints whose clones are gone.
@@ -43,6 +47,7 @@ Modes:
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -62,8 +67,10 @@ NEW_CLONE_VERDICT = "new clones not in the baseline"
 LISTED_CLONES = 40
 
 NEW_CLONE_REMEDY = (
-    "Each line above is a clone whose fingerprint is not in the baseline. That happens when "
-    "(1) a new copy-paste was introduced — reuse the existing code instead; (2) an existing "
+    "Each line above is a clone that is new to the baseline: its fingerprint is not recorded "
+    "there, or it occurs more often than the baseline records. That happens when "
+    "(1) a new copy-paste was introduced, including one more copy of code that is already "
+    "duplicated — reuse the existing code instead; (2) an existing "
     "clone was edited in lock-step in all its copies; or (3) an existing clone was split or "
     "re-merged by an edit inside its span, or by deleting one of its copies. For (2) and (3), "
     "and for a justified (1), refresh the fingerprint baseline with `make dup-clone-baseline` "
@@ -126,12 +133,17 @@ def write_fingerprints(fingerprints: dict) -> None:
     )
 
 
-def report_new_clones() -> int:
-    """Print the clones the scan marked as new (the report is written even when it fails)."""
+def report_new_clones(claimed: int) -> int:
+    """Print the clones the scan marked as new (the report is written even when it fails).
+
+    `claimed` is the count in jscpd's own error line; it is what is reported when
+    the JSON report cannot be read, so the headline never contradicts jscpd.
+    """
     try:
         duplicates = json.loads(NEW_CLONES_REPORT.read_text())["duplicates"]
     except (OSError, ValueError, KeyError, TypeError):
-        return 0
+        print(f"  (locations unavailable: {NEW_CLONES_REPORT} was not written or is unreadable)")
+        return claimed
     new = [dup for dup in duplicates if dup.get("isNew")]
     new.sort(key=lambda dup: (dup["firstFile"]["name"], dup["firstFile"]["start"]))
     for dup in new[:LISTED_CLONES]:
@@ -147,13 +159,28 @@ def report_new_clones() -> int:
 
 def run_clone_gate(update: bool, prune: bool = False) -> int:
     target = "dup-exact-baseline" if update else "dup-exact-scan"
+    original = CLONE_BASELINE.read_bytes() if update and CLONE_BASELINE.exists() else None
     before = read_fingerprints() if update else None
     committed = None if update else committed_fingerprints()
     result = subprocess.run(["make", "-s", target], capture_output=True, text=True)
     show_tail(result)
+
+    def restore() -> None:
+        # jscpd applies --update-baseline BEFORE it evaluates --fail-on-empty, so
+        # a failed refresh may already have rewritten (or emptied) the file. Put
+        # the original bytes back, whatever they were.
+        if original is None:
+            CLONE_BASELINE.unlink(missing_ok=True)
+        else:
+            CLONE_BASELINE.write_bytes(original)
+
     if result.returncode != 0:
         if update:
-            sys.exit(f"make {target} failed with exit code {result.returncode}")
+            restore()
+            sys.exit(
+                f"make {target} failed with exit code {result.returncode}; the committed "
+                f"baseline {CLONE_BASELINE} was left unchanged"
+            )
         if NEW_CLONE_VERDICT not in result.stdout + result.stderr:
             # jscpd exits 1 for a scan that could not run as well; do not dress
             # that up as a verdict about the code.
@@ -161,10 +188,11 @@ def run_clone_gate(update: bool, prune: bool = False) -> int:
                 f"the exact-clone scan itself failed (exit code {result.returncode}), which is "
                 "not a new-clone verdict — see the output above"
             )
-        count = report_new_clones()
+        verdict = re.search(r"found (\d+) new clones", result.stdout + result.stderr)
+        count = report_new_clones(int(verdict.group(1)) if verdict else 0)
         print(
-            f"duplication new-clone ratchet: {count} exact clone(s) are absent from the "
-            f"baseline {CLONE_BASELINE} ({len(committed)} committed fingerprints)."
+            f"duplication new-clone ratchet: {count} exact clone(s) are new to the baseline "
+            f"{CLONE_BASELINE} ({len(committed)} committed fingerprints)."
         )
         sys.exit(NEW_CLONE_REMEDY)
     if update:
@@ -172,21 +200,23 @@ def run_clone_gate(update: bool, prune: bool = False) -> int:
         # were committed but are not in this tree unless the caller asked to prune.
         scanned = read_fingerprints()
         if not scanned:
-            write_fingerprints(before)
+            restore()
             sys.exit(
                 "the exact-clone scan produced no fingerprints, so the baseline was left as it "
                 "was; see the output above"
             )
         added = sorted(set(scanned) - set(before))
+        raised = sorted(k for k in scanned if k in before and scanned[k] > before[k])
         vanished = sorted(set(before) - set(scanned))
         if vanished and not prune:
             write_fingerprints({**before, **scanned})
         kept = "dropped" if prune else "kept (pass --prune to drop them)"
         print(
             f"per-clone baseline updated: {len(added)} fingerprint(s) added, "
-            f"{len(vanished)} no longer in this tree {kept}; {len(read_fingerprints())} "
-            f"committed ({CLONE_BASELINE}). Every ADDED fingerprint is a clone this PR must "
-            "justify. Re-checking the gate..."
+            f"{len(raised)} occurrence count(s) raised, {len(vanished)} no longer in this "
+            f"tree {kept}; {len(read_fingerprints())} fingerprints committed "
+            f"({CLONE_BASELINE}). Every added fingerprint and every raised count is a clone this "
+            "PR must justify. Re-checking the gate..."
         )
         return run_clone_gate(update=False)
     print(f"OK (no exact clone outside the {len(committed)} committed fingerprints)")
@@ -213,6 +243,8 @@ def main() -> None:
         "longer in this tree",
     )
     args = parser.parse_args()
+    if args.prune and args.mode != "update-clone-baseline":
+        parser.error("--prune applies only to --mode update-clone-baseline")
 
     if args.mode in ("new-clones", "update-clone-baseline"):
         sys.exit(

@@ -33,6 +33,15 @@ def run_check():
     return run_mode("check")
 
 
+def run_make(target, *variables):
+    return subprocess.run(
+        ["make", "-s", target, *variables],
+        capture_output=True,
+        text=True,
+        cwd=REPO,
+    )
+
+
 class DupRatchetContract(unittest.TestCase):
     def setUp(self):
         self.saved = BASELINE.read_text()
@@ -160,6 +169,36 @@ class CloneGateContract(unittest.TestCase):
         kept = json.loads(CLONE_BASELINE.read_text())["fingerprints"]
         self.assertIn("f" * 16, kept, "a refresh dropped a fingerprint that is not in this tree")
         self.assertIn("kept", result.stdout)
+
+    def test_gate_fails_closed_on_an_empty_scan(self):
+        # --fail-on-empty: a scan that analyses nothing must not read as "no new clones".
+        result = run_make("dup-exact-scan", "JSCPD_IGNORE=**/*")
+        self.assertNotEqual(result.returncode, 0, "an empty scan must fail, not pass")
+        self.assertEqual(CLONE_BASELINE.read_text(), self.saved)
+
+    def test_refresh_leaves_the_baseline_unchanged_when_the_scan_is_empty(self):
+        # jscpd applies --update-baseline BEFORE it evaluates --fail-on-empty: an
+        # empty scan rewrites the file to an empty map and then exits non-zero.
+        # The refresh must put the committed bytes back.
+        result = run_make("dup-clone-baseline", "JSCPD_IGNORE=**/*")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("left unchanged", result.stderr + result.stdout)
+        self.assertEqual(CLONE_BASELINE.read_text(), self.saved)
+
+    def test_gate_counts_occurrences_not_only_membership(self):
+        # The baseline maps each fingerprint to how many times it occurs. A clone
+        # whose fingerprint IS recorded is still new when it occurs more often
+        # than recorded: a further copy of already-duplicated code.
+        document = json.loads(self.saved)
+        counted = next(key for key, count in document["fingerprints"].items() if count >= 2)
+        document["fingerprints"][counted] = 1
+        CLONE_BASELINE.write_text(json.dumps(document, indent=2) + "\n")
+        self.assertIn(counted, json.loads(CLONE_BASELINE.read_text())["fingerprints"])
+        result = run_mode("new-clones")
+        self.assertNotEqual(
+            result.returncode, 0, "an under-recorded occurrence count must fail the gate"
+        )
+        self.assertIn("more often than the baseline records", result.stderr + result.stdout)
 
     def test_refresh_with_prune_drops_fingerprints_that_left_the_tree(self):
         self._plant_unrelated_fingerprint()
