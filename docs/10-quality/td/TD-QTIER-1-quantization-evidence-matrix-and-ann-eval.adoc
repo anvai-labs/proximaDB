@@ -49,19 +49,24 @@ instead of starting a second harness.
 === Harness
 
 * A small library module, `proximadb::bench::io_cost`, holding what the ratchet test and the
-  user-facing tool both need: the `.fvecs` / `.ivecs` parser, the brute-force oracle, the
-  `io_trace` snapshot and a JSON emitter. Both callers call this module; the counters CI
-  gates on and the counters a user runs cannot drift apart.
+  user-facing tool both need: the `.fvecs` / `.ivecs` parser, a Parquet corpus loader (the
+  existing external-collection reader, made crate-visible), the brute-force oracle, the
+  production flush and unified-search calls, and a JSON emitter. A `Corpus` loads, flushes and
+  measures: both callers are thin. The counters CI gates on and the counters a user runs
+  cannot drift apart.
 * A new `proximadb-ann-bench io-cost` subcommand on the existing benchmark binary. No third
   benchmark vehicle.
-* The shortlist size becomes a policy value (`mult`, `min`, `rate`, `fixed`) with a scoped
-  override, so a sweep can change it in one process. Default behaviour is unchanged. Later
-  tracks build the per-collection and per-request knobs on this seam.
-* The corpus, the dimension, `top_k` and the filter partitioning become parameters; today
-  they are constants in the ratchet test.
+* The corpus, the dimension, `top_k` and the filter partitioning are parameters of the legs;
+  in the CI ratchet they are constants.
+* A pinned shortlist needs no engine change. `PROXIMADB_PAX_RABITQ_POOL` is read on every
+  search, so a sweep sets it between arms in one process and each cell records the pool the
+  engine reports for that arm. The explicit policy value (per-request, per-collection, then
+  the legacy formula) is the shortlist-policy track's seam, not this one.
 * JSON per cell: `corpus_n`, `dim`, `top_k`, `nprobe`, `budget_target_bytes`, `recall_at_k`,
   `gets_per_query`, `bytes_per_query`, `bytes_per_get`, plus `tier1`, `rerank_tier`,
-  `pool_m`, `route`, `p50_us`, `p95_us`, `flush_s`, `compaction_s`.
+  `pool_m`, `route`, `p50_us`, `p95_us`, `flush_s`, `compaction_s`. Flush wall time is
+  recorded per cell. Compaction wall time is NOT yet measured: it needs a harness that drives
+  a compaction, and it stays an open item of this TD.
 
 === Matrix
 
@@ -115,7 +120,8 @@ declared as ratchet constants that are raised and never lowered.
   `ann-bench io-cost` compute recall and I/O.
 . The legs exist: pinned shortlist sweep; rerank tier SQ8, FP16 and exact; top-100; filter
   selectivity 1%, 12.5% and 50%; a non-empty memtable leg (TD-RECALL-1's open case); flush
-  and compaction wall time.
+  and compaction wall time. Status in the first PR: the first five exist and flush wall time
+  is recorded; the memtable leg and compaction wall time do not exist yet.
 . The three probes exist and their results are recorded in this TD.
 . `tests/ann_quality_eval.rs` runs in a CI lane.
 . Ledger rows are `measured` for the SIFT1M and HN-MiniLM cells. The 768-d row is either
@@ -134,7 +140,8 @@ Each row was checked in source before this TD was filed. Corrections are in the 
 | The shortlist sweep is moot | Its arms could not differ at top-10 (`pax_rabitq_pool_for_top_k`, `segment_format.rs`) | Dated note in TD-FPRUNE-1; re-measured here
 | INT8 distance works | It returns 0.0 for every pair (`calculate_int8_distance`, `crates/foundation/proximadb-distance-kernel/src/engine.rs`), reached from the `SelectedFormat::INT8` path | Fixed by the scalar-kernels track
 | Product quantization encodes with its codebook | Codes are assigned by hashing the subvector (`quantize_to_pq`); NOVA trains a codebook and then calls it | Completed by the product-quantization track
-| A SIMD rerank kernel is in use | The NEON/AVX2 kernels in `affine_u8.rs` have no caller | Wired by the scalar-kernels track
+| The cascade's SQ8 rerank is scalar (the program plan's premise) | It is not. The coalesced cascade reranks through the codec crate's fused SIMD kernel `sq8::l2_squared` (`rerank_sq8_distance` in `src/storage/engines/sst/segment_format.rs`). The scalar helper in `proximadb-block-format/src/reader.rs` serves the block-reader API, and `affine_u8.rs` in the distance kernel is an unwired second copy of the same L2 kernel | Plan corrected: the scalar-kernels track adds the missing dot and norm kernels beside `sq8::l2_squared` and fixes INT8; `affine_u8.rs` is a consolidation candidate, not a wiring target |
+| The rerank tier can be changed with `PROXIMADB_PAX_RERANK_QUANT` to measure gate G1 (the program plan's premise) | Not on the default layout. Region B, which the cascade reranks from, is always encoded as SQ8 (`finish_coalesced` in `crates/storage/proximadb-storage-common/src/pax_block.rs`); the gate reaches only an in-block stripe. Observed: three flushes with sq8, fp16 and f32 read the same bytes per query (1,919,955) and returned the same recall | Gate G1 is measured by the in-memory `quant_probe_truncated_rerank` probe; the engine leg `quant_matrix_rerank_tier_eval` reports whether the gate reaches the cascade. A finer rerank tier on the default path is writer and reader work for the rerank-precision track
 | `index_policy.nprobe` and `rehydrate` are settings | Both are validated by REST and read by nothing | Made live by the shortlist-policy track
 | Filtered recall is gated by selectivity band | `tests/filtered_ann_recall_bands.rs` is `#[ignore]`d | Selectivity legs added here
 | The benchmark page quantizes to INT8 and PQ at stated recall | No artifact exists for either row | Rows removed; table rebuilt from the ledger

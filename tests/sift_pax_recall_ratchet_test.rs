@@ -66,11 +66,9 @@ use proximadb::storage::traits::{
 };
 use proximadb_block_format::{RankMetric, VectorQuant};
 use proximadb_records::{EmbeddingCell, ProximaRecord};
-use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tempfile::TempDir;
 
@@ -107,58 +105,17 @@ fn directory_file_bytes(path: &Path) -> std::io::Result<u64> {
 // TEXMEX .fvecs / .ivecs loader (std-only, little-endian — no native dep).
 // ---------------------------------------------------------------------------
 
-/// Read up to `limit` records from an `.fvecs`/`.ivecs` file. Each record is
-/// `[count: i32 LE][count × T LE]` where T is f32 for fvecs. `None` = all.
+/// Read up to `limit` records from an `.fvecs` file. The parser lives in the
+/// shared harness (`proximadb::bench::io_cost`) so the CI ratchet and the
+/// user-facing `ann-bench io-cost` tool cannot drift apart (TD-VECEVAL-1).
 fn read_vec_records_f32(path: &Path, limit: Option<usize>) -> std::io::Result<Vec<Vec<f32>>> {
-    let bytes = std::fs::read(path)?;
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 4 <= bytes.len() {
-        let dim = i32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        let need = dim.checked_mul(4).expect("fvecs dim overflow");
-        if pos + need > bytes.len() {
-            break;
-        }
-        let mut v = Vec::with_capacity(dim);
-        for j in 0..dim {
-            let off = pos + j * 4;
-            v.push(f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()));
-        }
-        pos += need;
-        out.push(v);
-        if matches!(limit, Some(n) if out.len() >= n) {
-            break;
-        }
-    }
-    Ok(out)
+    proximadb::bench::io_cost::read_fvecs(path, limit).map_err(std::io::Error::other)
 }
 
 /// Read an `.ivecs` file of integer records → `Vec<Vec<u32>>` (SIFT ground-truth
-/// neighbour indices are non-negative).
+/// neighbour indices are non-negative). Shared harness parser; see above.
 fn read_vec_records_u32(path: &Path, limit: Option<usize>) -> std::io::Result<Vec<Vec<u32>>> {
-    let bytes = std::fs::read(path)?;
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 4 <= bytes.len() {
-        let dim = i32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        let need = dim.checked_mul(4).expect("ivecs dim overflow");
-        if pos + need > bytes.len() {
-            break;
-        }
-        let mut v = Vec::with_capacity(dim);
-        for j in 0..dim {
-            let off = pos + j * 4;
-            v.push(i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as u32);
-        }
-        pos += need;
-        out.push(v);
-        if matches!(limit, Some(n) if out.len() >= n) {
-            break;
-        }
-    }
-    Ok(out)
+    proximadb::bench::io_cost::read_ivecs(path, limit).map_err(std::io::Error::other)
 }
 
 fn dataset_path(filename: &str) -> Option<PathBuf> {
@@ -205,29 +162,21 @@ fn explicit_cache_budget_bytes(configured: Option<&str>, gate: &str) -> Option<u
     }
 }
 
-/// Squared L2 distance (order-preserving — fine for ranking).
-fn l2_sq(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
-}
-
 /// Brute-force exact top-`k` neighbour ids over `base` for `query` (subset GT).
+/// Thin wrapper over the shared harness oracle.
 fn brute_force_topk(base: &[Vec<f32>], query: &[f32], k: usize) -> Vec<String> {
-    let mut sims: Vec<(usize, f32)> = base
-        .iter()
-        .enumerate()
-        .map(|(i, v)| (i, l2_sq(query, v)))
-        .collect();
-    if sims.len() > k {
-        sims.select_nth_unstable_by(k, |a, b| a.1.total_cmp(&b.1));
-        sims.truncate(k);
-    }
-    sims.into_iter().map(|(i, _)| format!("v{i}")).collect()
+    proximadb::bench::io_cost::brute_force_topk(base, query, k, DistanceMetric::Euclidean, |_| true)
+        .expect("exact brute-force oracle")
+        .into_iter()
+        .map(|index: usize| format!("v{index}"))
+        .collect()
 }
 
 /// Build exact top-k sets for a prefix subset without doing a full sort per
 /// query. SIFT's provided top-100 row is still exact after filtering to ids in
 /// the subset whenever it contains at least `TOP_K` such ids. The remaining
-/// rows fall back to a parallel brute-force linear selection.
+/// rows fall back to a parallel brute-force linear selection. Thin wrapper over
+/// the shared harness oracle.
 fn exact_ground_truth(
     base: &[Vec<f32>],
     queries: &[Vec<f32>],
@@ -237,27 +186,15 @@ fn exact_ground_truth(
         .filter(|path| path.exists())
         .map(|path| read_vec_records_u32(path, Some(queries.len())).expect("read gt"))
         .unwrap_or_default();
-    let fallback_count = AtomicUsize::new(0);
-    let result = queries
-        .par_iter()
-        .enumerate()
-        .map(|(qi, query)| {
-            if let Some(row) = provided.get(qi) {
-                let filtered: Vec<u32> = row
-                    .iter()
-                    .copied()
-                    .filter(|id| (*id as usize) < base.len())
-                    .take(TOP_K)
-                    .collect();
-                if filtered.len() == TOP_K {
-                    return filtered.into_iter().map(vid).collect();
-                }
-            }
-            fallback_count.fetch_add(1, Ordering::Relaxed);
-            brute_force_topk(base, query, TOP_K).into_iter().collect()
-        })
-        .collect();
-    (result, fallback_count.load(Ordering::Relaxed))
+    proximadb::bench::io_cost::exact_ground_truth(
+        base,
+        queries,
+        Some(&provided),
+        TOP_K,
+        DistanceMetric::Euclidean,
+        "v",
+    )
+    .expect("exact ground truth")
 }
 
 fn vid(i: u32) -> String {
@@ -363,27 +300,12 @@ fn vector_record(i: u32, v: Vec<f32>) -> VectorRecord {
     }
 }
 
+/// One production flush. Thin wrapper over the shared harness, so the ratchet
+/// and the user-facing tool flush through the same call.
 async fn flush_batch(engine: &SstEngine, collection: &Collection, batch: Vec<VectorRecord>) {
-    let n = batch.len();
-    let params = FlushParameters {
-        collection_id: Some(collection.id.clone()),
-        vector_records: batch.into_iter().map(Into::into).collect(),
-        force: true,
-        synchronous: true,
-        hints: HashMap::new(),
-        timeout_ms: None,
-        trigger_compaction: false,
-        batch_ids: vec![],
-        collection_config: Some(collection.clone()),
-        estimated_size: 0,
-        collection_properties: None,
-    };
-    let result = engine.do_flush(&params).await.expect("flush succeeds");
-    assert!(result.success, "flush should succeed");
-    assert!(
-        result.entries_flushed.unwrap_or(0) > 0,
-        "flush should write vectors (batch of {n})"
-    );
+    proximadb::bench::io_cost::flush_batch(engine, collection, batch)
+        .await
+        .expect("flush succeeds and writes vectors");
 }
 
 async fn search_topk_with_mode(
@@ -392,38 +314,21 @@ async fn search_topk_with_mode(
     query: Vec<f32>,
     search_mode: SearchMode,
 ) -> Vec<String> {
-    let ctx = StorageQueryContext {
-        search_params: Arc::new(SearchParams {
-            query_vectors: Some(vec![query]),
-            top_k: Some(TOP_K as u16),
-            distance_metric: Some(DistanceMetric::Euclidean),
+    proximadb::bench::io_cost::search(
+        engine,
+        collection,
+        proximadb::bench::io_cost::QuerySpec::new(
+            query,
+            TOP_K,
+            DistanceMetric::Euclidean,
             search_mode,
-            block_prune: BlockPruneConfig {
-                radius_k: 0.0,
-                force_exact: false,
-                mode: BlockPruneMode::Ratio,
-                ratio: 1.0,
-                min_keep: 1,
-                max_keep: 0,
-                min_blocks_override: Some(0),
-            },
-            ..Default::default()
-        }),
-        collection: Arc::new(collection.clone()),
-        metadata: StorageQueryMetadata {
-            collection_id: collection.id.clone(),
-            ..Default::default()
-        },
-        user_context: None,
-        tenant_context: None,
-    };
-    engine
-        .search_vectors_unified(&ctx)
-        .await
-        .expect("search succeeds")
-        .into_iter()
-        .map(|r| r.id)
-        .collect()
+        ),
+    )
+    .await
+    .expect("search succeeds")
+    .into_iter()
+    .map(|hit| hit.id)
+    .collect()
 }
 
 async fn search_topk(engine: &SstEngine, collection: &Collection, query: Vec<f32>) -> Vec<String> {
@@ -525,18 +430,22 @@ async fn measured_search(
     query: Vec<f32>,
     search_mode: SearchMode,
 ) -> MeasuredSearch {
-    let started = Instant::now();
-    let (ids, snapshot) = proximadb::observability::io_trace::scope(async {
-        let ids = search_topk_with_mode(engine, collection, query, search_mode).await;
-        let snapshot = proximadb::observability::io_trace::snapshot()
-            .expect("io_trace scope active during measured vector search");
-        (ids, snapshot)
-    })
-    .await;
+    let measured = proximadb::bench::io_cost::measured_search(
+        engine,
+        collection,
+        proximadb::bench::io_cost::QuerySpec::new(
+            query,
+            TOP_K,
+            DistanceMetric::Euclidean,
+            search_mode,
+        ),
+    )
+    .await
+    .expect("measured search inside the io_trace scope");
     MeasuredSearch {
-        ids,
-        elapsed_us: started.elapsed().as_micros() as u64,
-        snapshot,
+        ids: measured.hits.into_iter().map(|hit| hit.id).collect(),
+        elapsed_us: measured.elapsed_us,
+        snapshot: measured.snapshot,
     }
 }
 
@@ -1371,10 +1280,7 @@ fn csv_usize_env(name: &str, defaults: &[usize]) -> Vec<usize> {
 }
 
 fn percentile_us(sorted: &[u64], percentile: usize) -> u64 {
-    if sorted.is_empty() {
-        return 0;
-    }
-    sorted[(sorted.len() - 1) * percentile.min(100) / 100]
+    proximadb::bench::io_cost::percentile_us(sorted, percentile)
 }
 
 fn write_ivf2_geometry(
