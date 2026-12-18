@@ -40,9 +40,10 @@ checklist of what ProximaDB does not yet do, each verified against the tree:
   process-wide environment setting, and the one recorded sweep appears to have varied a term
   that does not bind (link:../../10-quality/td/TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1],
   premise check of 2026-12-18: an arithmetic reading, since the sweep left no artifact).
-* **Rotation.** ClickHouse uses a random Hadamard transform. The RaBitQ encoder applies a
-  dense seeded-Gaussian matrix at O(D²) per vector; its own module comment names the fast
-  transform as "the production follow-up" (`crates/horizontal/proximadb-codec/src/baseline/functions/rabitq.rs`).
+* **Rotation.** ClickHouse uses a random Hadamard transform. When this program was planned
+  the RaBitQ encoder applied a dense seeded-Gaussian matrix at O(D²) per vector, cloned on
+  every call. D2 below replaced it with a structured Walsh–Hadamard rotation in the first
+  wave (link:../../10-quality/td/TD-QTIER-2-structured-hadamard-rotation.adoc[TD-QTIER-2]), and that is what the tree carries now.
 * **Final ordering.** ClickHouse's last stage is exact. The cascade takes top-k from SQ8
   scores, so a finer rerank tier cannot improve a result today.
 * **Codec menu.** Five codecs feed one plan there. Here TurboQuant is an in-memory
@@ -87,21 +88,24 @@ recall@k, GETs, bytes, p50/p95, and flush and compaction time.
 
 === D2. The rotation is structured, and its kind is carried by the seed
 
-The RaBitQ rotation becomes a block-diagonal Walsh–Hadamard transform with random sign
-diagonals and a random permutation between two layers. The block is the largest power-of-two
-divisor of the dimension. It costs O(D log b) per vector and keeps O(D) state, where the
-dense matrix costs O(D²) per vector and is cloned on every call. The dense rotation stays
-as the fallback when that block is under 64 (96-d, 100-d), where nothing changes. The
-transform is not padded to a power of two, because that adds a third to the code bytes at
-384, 768 and 1536-d.
+The RaBitQ rotation is a block-diagonal Walsh–Hadamard transform with random sign
+diagonals and a random permutation between two layers, selected by the dimension once the
+seed is accepted. The block is the largest power-of-two divisor of the dimension. It costs
+O(D log b) per vector and keeps O(D) state; the dense matrix it replaced cost O(D²) per
+vector and was cloned on every call. The dense rotation stays as the fallback when that
+block is under 64 (96-d, 100-d), where nothing changes. The transform is not padded to a
+power of two, because that adds a third to the code bytes at 384, 768 and 1536-d.
 
 The kind is carried by the persisted seed. A new seed base selects the structured
 rotation; any unknown base fails closed with a re-ingest error, so a segment written with
 the old rotation is rejected instead of being mis-ranked. This is an accepted pre-GA break:
 segments written before it must be re-ingested, and mixed-version deploys across it are
-unsupported. Track record: a TD filed under
+unsupported. Track record: link:../../10-quality/td/TD-QTIER-2-structured-hadamard-rotation.adoc[TD-QTIER-2], under
 link:../../10-quality/td/TD-FLUSH-5-flush-encode-single-threaded.adoc[TD-FLUSH-5], which
-already names the O(D²) rotation as the flush hotspot.
+already names the O(D²) rotation as the flush hotspot. Shipped 2026-12-18: the review of
+that change also closed the record-rebuild path, where compaction takes the rows it
+writes, so a rejected stripe fails the rebuild instead of returning rows without
+embeddings.
 
 === D3. Region A header v2 carries planes and stride
 
@@ -246,7 +250,7 @@ tracks never collide.
 |===
 | Track | Delivers | Depends on
 | Evidence and truth pass (link:../../10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1]) | Shared harness module, matrix legs, three in-memory recall probes, ANN quality eval, ledger rows, corrected docs | —
-| Structured rotation | D2 | —
+| Structured rotation (link:../../10-quality/td/TD-QTIER-2-structured-hadamard-rotation.adoc[TD-QTIER-2]) | D2 | —
 | Scalar kernels and INT8 | SIMD rerank wired, real INT8 distance | —
 | SQL surface | Fixes for link:../../10-quality/td/TD-PGVEC-1-projected-vector-distance-returns-wrong-result.adoc[TD-PGVEC-1] and link:../../10-quality/td/TD-FEDVEC-1-federated-vector-search-returns-stale-rows.adoc[TD-FEDVEC-1], the TD-XMODAL-4 design record, `vector_distance` | —
 | Shortlist policy | D4 | Evidence (gate G2)

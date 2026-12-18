@@ -217,16 +217,40 @@ fn load_corpus(args: &IoCostArgs) -> Result<(Corpus, DistanceMetric)> {
     Ok((corpus, DistanceMetric::Cosine))
 }
 
+/// A work directory that is removed when the run ends, on success or on error.
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    fn new() -> Result<Self> {
+        Ok(Self(work_dir()?))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Run one cell and print it.
 pub async fn run(args: IoCostArgs) -> Result<()> {
     // The engine reads these at flush time (codec, rerank tier) and on every
-    // search (pool), so they are set before any engine exists.
-    set_gate("PROXIMADB_PAX_VECTOR_QUANT", args.quant.as_deref());
-    set_gate("PROXIMADB_PAX_RERANK_QUANT", args.rerank.as_deref());
-    set_gate(
-        "PROXIMADB_PAX_RABITQ_POOL",
-        args.pool.map(|pool| pool.to_string()).as_deref(),
-    );
+    // search (pool), so they are set before any engine exists. An option that
+    // is not given leaves the environment as the caller exported it: this tool
+    // does not decide what "default" means.
+    if let Some(quant) = args.quant.as_deref() {
+        set_gate("PROXIMADB_PAX_VECTOR_QUANT", Some(quant));
+    }
+    if let Some(rerank) = args.rerank.as_deref() {
+        set_gate("PROXIMADB_PAX_RERANK_QUANT", Some(rerank));
+    }
+    if let Some(pool) = args.pool {
+        set_gate("PROXIMADB_PAX_RABITQ_POOL", Some(&pool.to_string()));
+    }
 
     let (corpus, metric) = load_corpus(&args)?;
     let top_k = args.top_k.unwrap_or(10);
@@ -237,20 +261,24 @@ pub async fn run(args: IoCostArgs) -> Result<()> {
         "the corpus has {n} rows, which cannot answer top-{top_k}"
     );
 
-    let work = work_dir()?;
+    let work = WorkDir::new()?;
     let flushed = corpus
         .flush(
             metric,
-            format!("file://{}", work.join("corpus").display()),
+            format!("file://{}", work.path().join("corpus").display()),
             FLUSH_BATCH,
         )
         .await?;
     let ground_truth = corpus.ground_truth(top_k, metric)?;
     let (cold, warm) =
         harness::cold_and_warm(&flushed, &corpus, &ground_truth, top_k, metric).await?;
+    // The cells are labelled with the gates the engine read, whichever way
+    // they were set.
+    let gate_or =
+        |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_string());
     let label = |cache: &str| CellHeader {
-        tier1: args.quant.clone().unwrap_or_else(|| "default".into()),
-        rerank_tier: args.rerank.clone().unwrap_or_else(|| "default".into()),
+        tier1: gate_or("PROXIMADB_PAX_VECTOR_QUANT", "rabitq"),
+        rerank_tier: gate_or("PROXIMADB_PAX_RERANK_QUANT", "sq8"),
         filter_selectivity: args.filter_partitions.map(|count| 1.0 / f64::from(count)),
         ..harness::cell_header(&corpus, &flushed, top_k, metric, cache)
     };
@@ -283,7 +311,11 @@ pub async fn run(args: IoCostArgs) -> Result<()> {
             "{} hit(s) crossed the filter boundary",
             cell.filter_violations
         );
+        ensure!(
+            cell.hits_outside_corpus == 0,
+            "{} hit(s) are not rows of the corpus",
+            cell.hits_outside_corpus
+        );
     }
-    let _ = std::fs::remove_dir_all(&work);
     Ok(())
 }

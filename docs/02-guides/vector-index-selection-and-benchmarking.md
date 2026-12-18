@@ -218,9 +218,14 @@ query is never its own neighbour. Each run needs a fresh command: the tier-1
 codec is chosen at flush, so changing it means flushing again.
 
 The cell reports `recall_at_k`, `gets_per_query`, `bytes_per_query`,
-`bytes_per_get`, `p50_us`, `p95_us`, the route the engine took, the pool it
-used, the flush time, `tier_bytes_per_query` (bytes per query by cascade tier)
-and `survivor_cache` (whether the engine's survivor range cache was armed). The
+`bytes_per_get`, `p50_us`, `p95_us`, the route the engine took, the pool it used
+from each segment, the flush time, `tier_bytes_per_query` (bytes per query by
+cascade tier), `stage_us_per_query` (the engine's stage accumulators per query;
+they are task time summed over the per-segment cascades) and `survivor_cache`
+(whether the engine's survivor range cache was armed). A run fails if a returned
+hit is not a row of the corpus. An option you do not pass leaves the engine's
+gate as your environment exported it, and the cell is labelled with the gate the
+engine read. The
 `warm` cell runs the same queries again. With that cache armed, a repeated query
 finds its survivor ranges cached, so a warm cell can read fewer survivor bytes
 than any query seen for the first time would; set
