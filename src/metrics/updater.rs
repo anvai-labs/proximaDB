@@ -135,45 +135,7 @@ pub struct DataCharacteristicsUpdate {
     pub avg_metadata_size_bytes: Option<i32>,
 }
 
-/// Generic metrics update message
-#[derive(Debug, Clone)]
-pub enum MetricsUpdate {
-    Operation {
-        collection_id: String,
-        update: OperationMetricsUpdate,
-    },
-    Search {
-        collection_id: String,
-        update: SearchMetricsUpdate,
-    },
-    Flush {
-        collection_id: String,
-        update: FlushMetricsUpdate,
-    },
-    Compaction {
-        collection_id: String,
-        update: CompactionMetricsUpdate,
-    },
-    Storage {
-        collection_id: String,
-        update: StorageMetricsUpdate,
-    },
-    DataCharacteristics {
-        collection_id: String,
-        update: DataCharacteristicsUpdate,
-    },
-    ColumnStats {
-        collection_id: String,
-        column_name: String,
-        // Boxed: FilterableColumnStats is the largest payload by far
-        // (~300 B vs ~100 B for the next-largest variant), which trips
-        // clippy::large_enum_variant's 3× ratio; the box keeps the enum
-        // at pointer size.
-        stats: Box<FilterableColumnStats>,
-    },
-}
-
-/// Metrics update service implementation for testing and simple use cases
+/// Metrics update service for synchronous callers
 pub struct MetricsUpdateService {
     store: Arc<MetricsPersistenceLayer>,
 }

@@ -143,3 +143,31 @@ impl FlushHandler for NoSharedFlushHandler {
         "unsupported"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::FlushHandlerFactory;
+    use crate::core::types::StorageEngineType;
+
+    #[tokio::test]
+    async fn engines_without_a_shared_handler_decline() {
+        // Every production caller passes SST (see `FlushHandlerFactory::create`). This
+        // pins what the other arms do should one ever become reachable: no file is
+        // reported compactable and a compaction request is an error — never a success
+        // that compacted nothing.
+        for engine in [
+            StorageEngineType::NOVA,
+            StorageEngineType::SWIFT,
+            StorageEngineType::HELIX,
+            StorageEngineType::RAPTOR,
+        ] {
+            let handler = FlushHandlerFactory::create(engine);
+            let files = ["a.pax".to_string()];
+            // `unwrap_or(true)` keeps the assertion fail-closed without unwrap or expect.
+            let compactable = handler.can_compact_files("c", &files).await.unwrap_or(true);
+            assert!(!compactable);
+            assert!(handler.compact_files("c", &files, "out").await.is_err());
+            assert_eq!(handler.engine_name(), "unsupported");
+        }
+    }
+}

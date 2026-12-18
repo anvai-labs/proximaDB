@@ -1,5 +1,5 @@
 {
-  "total": 975,
+  "total": 974,
   "by_file": {
     "apps/proximadb-migrate/src/main.rs": 2,
     "crates/binding/proximadb-embedded/src/lib.rs": 9,
@@ -221,7 +221,6 @@
     "src/llm/embedding.rs": 2,
     "src/metrics/cache.rs": 1,
     "src/metrics/collectors/graph.rs": 1,
-    "src/metrics/store.rs": 1,
     "src/monitoring/opentelemetry.rs": 2,
     "src/network/arrow_ipc/service.rs": 2,
     "src/network/auth/providers.rs": 4,
