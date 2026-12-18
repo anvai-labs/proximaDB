@@ -4,9 +4,9 @@ use std::{borrow::Cow, ops::ControlFlow};
 
 use anyhow::Result;
 use sqlparser::ast::{
-    Distinct, Expr, GroupByExpr, Ident, LimitClause, ObjectName, OrderByKind, OrderBySort, Query,
-    Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
-    TableFactor, UnaryOperator, Value, WildcardAdditionalOptions, visit_expressions,
+    BinaryOperator, Distinct, Expr, GroupByExpr, Ident, LimitClause, ObjectName, OrderByKind,
+    OrderBySort, Query, Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    Statement, TableFactor, UnaryOperator, Value, WildcardAdditionalOptions, visit_expressions,
     visit_relations,
 };
 use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
@@ -307,6 +307,21 @@ impl LegacySelect {
                     ControlFlow::Break("this CAST in WHERE")
                 }
                 Expr::Cast { .. } | Expr::TypedString(_) => {
+                    requires_where_ast = true;
+                    ControlFlow::Continue(())
+                }
+                // Arithmetic is the AST reader's to evaluate or refuse: the
+                // text reader took `0 - -5` for a string and matched no row.
+                Expr::BinaryOp {
+                    op:
+                        BinaryOperator::Plus
+                        | BinaryOperator::Minus
+                        | BinaryOperator::Multiply
+                        | BinaryOperator::Divide
+                        | BinaryOperator::Modulo
+                        | BinaryOperator::StringConcat,
+                    ..
+                } => {
                     requires_where_ast = true;
                     ControlFlow::Continue(())
                 }

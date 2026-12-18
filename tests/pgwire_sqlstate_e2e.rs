@@ -4147,3 +4147,183 @@ async fn constant_projection_rejects_an_extra_argument_list_before_evaluation() 
     let (_, rows) = simple_answer(&client, "SELECT abs(-2)").await;
     assert_eq!(rows, vec![vec![Some("2".to_string())]]);
 }
+
+/// A value written to an integer or REAL column is checked against the
+/// column's type as PostgreSQL checks it, over both protocols: out of range is
+/// 22003 and nothing is stored (`3000000000` into an INT used to be stored as
+/// `-1294967296`), a fraction rounds half away from zero, and integer text is
+/// read with its surrounding white space skipped (` 7` used to be XX000).
+/// A WHERE compared with a NULL parameter matches no row (it used to fail
+/// XX000 "Cannot convert NULL to string"), and `fl > 0 - $1` bound to `-5`, or
+/// written `0 - -5`, is evaluated (both used to match no row). Each answer is
+/// PostgreSQL 19's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn integer_ranges_null_parameters_and_constant_arithmetic_answer_as_postgresql() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let table = unique("bt");
+    let mut setup =
+        format!("CREATE TABLE {table} (id INT PRIMARY KEY, s SMALLINT, b BIGINT, r REAL, fl INT)");
+    for i in 1..=10 {
+        setup.push_str(&format!("; INSERT INTO {table} (id, fl) VALUES ({i}, {i})"));
+    }
+    client.batch_execute(&setup).await.expect("create and fill");
+
+    // Out of range, as literals, as text, and through UPDATE and ON CONFLICT.
+    for (sql, message) in [
+        (
+            format!("INSERT INTO {table} (id) VALUES (3000000000)"),
+            "integer out of range",
+        ),
+        (
+            format!("INSERT INTO {table} (id, s) VALUES (11, 40000)"),
+            "smallint out of range",
+        ),
+        (
+            format!("INSERT INTO {table} (id, b) VALUES (11, 9223372036854775808)"),
+            "bigint out of range",
+        ),
+        (
+            format!("INSERT INTO {table} (id) VALUES ('3000000000')"),
+            "value \"3000000000\" is out of range for type integer",
+        ),
+        (
+            format!("INSERT INTO {table} (id, fl) VALUES (11, 2147483647.5)"),
+            "integer out of range",
+        ),
+        (
+            format!("UPDATE {table} SET fl = 3000000000 WHERE id = 1"),
+            "integer out of range",
+        ),
+        (
+            format!(
+                "INSERT INTO {table} (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET fl = 3000000000"
+            ),
+            "integer out of range",
+        ),
+    ] {
+        let answer = simple(&client, &sql).await;
+        assert_eq!(
+            answer.error,
+            Some(("22003".to_string(), message.to_string())),
+            "{sql}: {}",
+            show(&answer)
+        );
+    }
+    for sql in [
+        format!("INSERT INTO {table} (id, r) VALUES (11, 1e300)"),
+        format!("INSERT INTO {table} (id, r) VALUES (11, 1e-50)"),
+    ] {
+        let answer = simple(&client, &sql).await;
+        assert_eq!(
+            answer.error.as_ref().map(|e| e.0.as_str()),
+            Some("22003"),
+            "{sql}: {}",
+            show(&answer)
+        );
+    }
+    // A bound parameter, untyped and typed int4: refused the same way.
+    for types in [&[][..], &[Type::INT4][..]] {
+        let sql = format!("INSERT INTO {table} (id) VALUES ($1)");
+        let answer = ask!(
+            conn,
+            parse(&sql, types),
+            bind(&[Some("3000000000")], &[]),
+            execute()
+        );
+        assert_eq!(
+            answer.error.as_ref().map(|e| e.0.as_str()),
+            Some("22003"),
+            "{types:?}: {}",
+            show(&answer)
+        );
+    }
+
+    // In range: rounding, and integer text with white space around it, over
+    // both protocols.
+    client
+        .batch_execute(&format!(
+            "INSERT INTO {table} (id, fl) VALUES (21, 2.5); \
+             INSERT INTO {table} (id, fl) VALUES (22, -2.5); \
+             INSERT INTO {table} (id) VALUES (' 23 ')"
+        ))
+        .await
+        .expect("rounding and white space");
+    for (types, value) in [(&[][..], " 24"), (&[Type::INT4][..], "25 ")] {
+        let sql = format!("INSERT INTO {table} (id) VALUES ($1)");
+        let answer = ask!(
+            conn,
+            parse(&sql, types),
+            bind(&[Some(value)], &[]),
+            execute()
+        );
+        assert_eq!(answer.error, None, "{value:?}: {}", show(&answer));
+    }
+    let (_, rows) = simple_answer(
+        &client,
+        &format!("SELECT id, s, b, r, fl FROM {table} WHERE id > 10 OR id < 0 ORDER BY id"),
+    )
+    .await;
+    let cell = |v: &str| Some(v.to_string());
+    assert_eq!(
+        rows,
+        vec![
+            vec![cell("21"), None, None, None, cell("3")],
+            vec![cell("22"), None, None, None, cell("-3")],
+            vec![cell("23"), None, None, None, None],
+            vec![cell("24"), None, None, None, None],
+            vec![cell("25"), None, None, None, None],
+        ],
+        "no refused write stored a row"
+    );
+    let (_, rows) = simple_answer(&client, &format!("SELECT fl FROM {table} WHERE id = 1")).await;
+    assert_eq!(
+        rows,
+        vec![vec![cell("1")]],
+        "a refused UPDATE changed nothing"
+    );
+
+    // `fl > 0 - -5`: rows 6..10, literal and bound, untyped and int4.
+    let six_to_ten: Vec<Vec<Option<String>>> =
+        (6..=10).map(|i| vec![Some(i.to_string())]).collect();
+    let sql = format!("SELECT id FROM {table} WHERE fl > 0 - -5 ORDER BY id");
+    assert_eq!(simple(&client, &sql).await.rows, six_to_ten, "{sql}");
+    let sql = format!("SELECT id FROM {table} WHERE fl > 0-$1 ORDER BY id");
+    for types in [&[][..], &[Type::INT4][..]] {
+        let answer = ask!(
+            conn,
+            parse(&sql, types),
+            bind(&[Some("-5")], &[]),
+            execute()
+        );
+        assert_eq!(answer.error, None, "{types:?}: {}", show(&answer));
+        assert_eq!(answer.rows, six_to_ten, "{types:?}");
+    }
+
+    // `id = $1` bound NULL, and `id = NULL`: no row, no error.
+    let answer = simple(&client, &format!("SELECT id FROM {table} WHERE id = NULL")).await;
+    assert_eq!((answer.error, answer.rows.len()), (None, 0));
+    let sql = format!("SELECT id FROM {table} WHERE id = $1");
+    for types in [&[][..], &[Type::INT4][..]] {
+        let answer = ask!(conn, parse(&sql, types), bind(&[None], &[]), execute());
+        assert_eq!(answer.error, None, "{types:?}: {}", show(&answer));
+        assert!(answer.rows.is_empty(), "{types:?}: {}", show(&answer));
+        // White space around an integer parameter is skipped.
+        let answer = ask!(
+            conn,
+            parse(&sql, types),
+            bind(&[Some(" 7")], &[]),
+            execute()
+        );
+        assert_eq!(answer.error, None, "{types:?}: {}", show(&answer));
+        assert_eq!(answer.rows, vec![vec![Some("7".to_string())]], "{types:?}");
+    }
+    let answer = simple(
+        &client,
+        &format!("UPDATE {table} SET fl = 0 WHERE id = NULL"),
+    )
+    .await;
+    assert_eq!(answer.error, None, "{}", show(&answer));
+    assert_eq!(answer.tags, vec!["UPDATE 0".to_string()]);
+}
