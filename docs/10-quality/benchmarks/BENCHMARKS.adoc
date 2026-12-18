@@ -135,33 +135,17 @@ Hybrid search combines vector similarity with BM25 text search for enhanced rele
 
 === ANN-Benchmark Results
 
-ProximaDB submitted to ANN-benchmark (SIFT 1M, 10 recall@10):
-
-[.table-striped]
-[cols="1,1,1"]
-|===
-|System|Recall@10|Latency (ms)
-
-|ProximaDB (SST)|97.8%|5.3
-|Milvus 2.3|97.5%|6.2
-|Weaviate 1.23|96.8%|7.1
-|Qdrant 1.7|98.1%|5.8
-|Pgvector (HNSW)|96.2%|8.5
-|===]
+The SIFT 1M table that stood here, ProximaDB against Milvus, Weaviate, Qdrant and pgvector,
+had no dated artifact and was removed on 2026-12-18. There is no ANN-benchmark submission.
+The measured ProximaDB numbers on SIFT are in "Quantization Impact" below and in
+`docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`. A head-to-head against another system is
+published only from a dated ledger entry, under the evidence gates in
+link:../../12-design/adr/ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104].
 
 === Performance per Dollar
 
-On equivalent cloud instances (c6i.4xlarge AWS):
-
-[.table-striped]
-[cols="1,1,1"]
-|===
-|Metric|ProximaDB|Milvus|Weaviate
-
-|Search QPS per $|45|38|32
-|Storage cost per GB|$0.12|$0.15|$0.18
-|Memory efficiency|1.2x|1.0x|0.8x
-|===]
+The QPS-per-dollar and cost-per-GB table that stood here had no artifact and was removed on
+the same date. Cloud-cost claims are made only from a dated ledger entry.
 
 == Scaling Characteristics
 
@@ -226,16 +210,25 @@ Search latency grows logarithmically with dataset size:
 
 === Quantization Impact
 
-[.table-striped]
-[cols="1,1,1"]
-|===
-|Format|Memory|Recall@10|Latency
+Every row below is a `measured` claim in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`;
+the last column names it. All are SIFT (128-d, Euclidean), top-10, on the local hardware the
+ledger records. None is a service-level figure.
 
-|FP32|1.0x|97.8%|5.3ms
-|FP16|0.5x|97.1%|4.9ms
-|INT8|0.25x|94.2%|4.7ms
-|Product Quantization|0.125x|91.5%|5.1ms
+[.table-striped]
+[cols="3,2,3,2"]
+|===
+|Path|Recall@10|Conditions|Evidence
+
+|RaBitQ scan → SQ8 rerank, the default cascade|0.9905 at N=100k; 0.9920 at N=1M|L0-only, uncompacted layout|`pax_rabitq_sq8_sift1m_recall_at_10`
+|RaBitQ scan → SQ8 rerank, IVF off (the production flush path)|0.985 at N=1M|40 GETs per query; flush 35 s, against about 47 min with IVF at flush|`coalesced_rabitq_noivf_decisive_sift1m`
+|Filter-first cascade under a metadata filter|0.996|N=10k, filter selectivity 12.5%, against filtered brute force|`PROXIMADB_PAX_FILTERED_CASCADE` row in `docs/12-design/ENV_GATE_REGISTRY.adoc`
 |===]
+
+Not measured, so not listed: the FP16 rerank tier, INT8, TurboQuant and product quantization.
+INT8 distance and the product-quantization encoder are placeholders today.
+The wider matrix (384-d and 768-d corpora, top-100, filter selectivity, shortlist size, rerank
+tier) is produced by the `proximadb-ann-bench io-cost` harness and added here as each cell is
+measured: link:../td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1].
 
 === SIMD Acceleration
 
