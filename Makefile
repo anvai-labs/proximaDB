@@ -228,7 +228,7 @@ dup-report: ## Copy/paste duplication census (jscpd) — report lands in target/
 # over them would false-alarm on an unchanged tree. The JSON report is written even when
 # the gate fails; scripts/dup_ratchet.py reads it to name the offending clones.
 # --fail-on-empty: a scan that analyses nothing must not read as "no new clones".
-dup-exact-scan: ## Exact-clone census against the per-clone fingerprint baseline — fails on any clone absent from it
+dup-exact-scan: ## Exact-clone census against the per-clone fingerprint baseline — fails on any clone it does not cover
 	npx --yes jscpd@$(JSCPD_VERSION) $(JSCPD_CENSUS) --reporters silent,json \
 		--output target/jscpd-report --report-name new-clones \
 		--ignore "$(JSCPD_IGNORE)" --kind exact --fail-on-empty \
@@ -261,7 +261,7 @@ dup-ratchet-baseline: ## Refresh the duplication baseline (with justification, s
 	@echo "🧹 refreshing duplication baseline..."
 	python3 scripts/dup_ratchet.py --mode update-baseline
 
-dup-new-clones-check: ## Fail if any exact clone is absent from the per-clone fingerprint baseline
+dup-new-clones-check: ## Fail if any exact clone is not covered by the per-clone fingerprint baseline
 	@echo "🧹 duplication new-clone check..."
 	python3 scripts/dup_ratchet.py --mode new-clones
 

@@ -3,8 +3,9 @@
 The aggregate ratchet must fail when duplication exceeds baseline + tolerance,
 pass when comfortably under, and never silently pass on a missing baseline.
 The per-clone gate must pass on the committed fingerprint baseline and fail as
-soon as clones are absent from it (or the baseline is missing), and a refresh of
-that baseline must be additive unless pruning is asked for.
+soon as a clone is not covered by it — absent, or more frequent than recorded
+(or the baseline is missing), and a refresh must be additive unless pruning
+is asked for.
 These run the real census (a few seconds each) — keep the count small.
 """
 
@@ -135,7 +136,7 @@ class CloneGateContract(unittest.TestCase):
         )
         result = run_mode("new-clones")
         self.assertNotEqual(
-            result.returncode, 0, "gate must fail when a clone is absent from the baseline"
+            result.returncode, 0, "gate must fail when a clone is not covered by the baseline"
         )
         self.assertIn("new clones not in the baseline", result.stdout + result.stderr)
         self.assertIn("<->", result.stdout, "a failing gate must name the offending clones")

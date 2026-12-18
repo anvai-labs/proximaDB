@@ -193,8 +193,9 @@ Measured on develop @ `f0d47d60b` with jscpd 5.4.3: 11,660 clones, 132,561 dupli
   (8,486 fingerprints: 8,444 from the census and 42 seeded, see below). A clone is new when its
   fingerprint is absent or occurs more often than recorded, so a new copy-paste fails even while
   the line cap has headroom. Refresh with `make dup-clone-baseline` only alongside a justification in the same PR.
-  The refresh is additive — it adds this tree's fingerprints and reports how many — and every
-  added fingerprint is what the PR explains.
+  The refresh is additive — it adds this tree's fingerprints and reports how many were added,
+  raised, lowered or are no longer in the tree; every added fingerprint and raised count is
+  what the PR explains.
 
 Properties established by experiment (the pass/fail ones are pinned in `tests/scripts/test_dup_ratchet.py`):
 

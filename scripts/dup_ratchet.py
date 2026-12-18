@@ -159,20 +159,32 @@ def report_new_clones(claimed: int) -> int:
 
 def run_clone_gate(update: bool, prune: bool = False) -> int:
     target = "dup-exact-baseline" if update else "dup-exact-scan"
-    original = CLONE_BASELINE.read_bytes() if update and CLONE_BASELINE.exists() else None
+    try:
+        original = CLONE_BASELINE.read_bytes() if update and CLONE_BASELINE.exists() else None
+    except OSError:
+        # A directory or otherwise unreadable baseline path: there are no bytes
+        # to restore, so a failed refresh removes it instead.
+        original = None
     before = read_fingerprints() if update else None
     committed = None if update else committed_fingerprints()
-    result = subprocess.run(["make", "-s", target], capture_output=True, text=True)
-    show_tail(result)
 
     def restore() -> None:
         # jscpd applies --update-baseline BEFORE it evaluates --fail-on-empty, so
-        # a failed refresh may already have rewritten (or emptied) the file. Put
-        # the original bytes back, whatever they were.
+        # a failed (or interrupted) refresh may already have rewritten (or
+        # emptied) the file. Put the original bytes back, whatever they were.
         if original is None:
             CLONE_BASELINE.unlink(missing_ok=True)
         else:
             CLONE_BASELINE.write_bytes(original)
+
+    try:
+        result = subprocess.run(["make", "-s", target], capture_output=True, text=True)
+    except BaseException:
+        # Ctrl-C after jscpd rewrote the file must not leave the rewrite behind.
+        if update:
+            restore()
+        raise
+    show_tail(result)
 
     if result.returncode != 0:
         if update:
@@ -207,19 +219,20 @@ def run_clone_gate(update: bool, prune: bool = False) -> int:
             )
         added = sorted(set(scanned) - set(before))
         raised = sorted(k for k in scanned if k in before and scanned[k] > before[k])
+        lowered = sorted(k for k in scanned if k in before and scanned[k] < before[k])
         vanished = sorted(set(before) - set(scanned))
         if vanished and not prune:
             write_fingerprints({**before, **scanned})
         kept = "dropped" if prune else "kept (pass --prune to drop them)"
         print(
             f"per-clone baseline updated: {len(added)} fingerprint(s) added, "
-            f"{len(raised)} occurrence count(s) raised, {len(vanished)} no longer in this "
-            f"tree {kept}; {len(read_fingerprints())} fingerprints committed "
-            f"({CLONE_BASELINE}). Every added fingerprint and every raised count is a clone this "
-            "PR must justify. Re-checking the gate..."
+            f"{len(raised)} occurrence count(s) raised, {len(lowered)} lowered, "
+            f"{len(vanished)} no longer in this tree {kept}; {len(read_fingerprints())} "
+            f"fingerprints committed ({CLONE_BASELINE}). Every added fingerprint and every "
+            "raised count is a clone this PR must justify. Re-checking the gate..."
         )
         return run_clone_gate(update=False)
-    print(f"OK (no exact clone outside the {len(committed)} committed fingerprints)")
+    print(f"OK (every exact clone is covered by the {len(committed)} committed fingerprints)")
     return 0
 
 
