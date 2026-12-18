@@ -17,8 +17,9 @@
 //! Corpus: SIFT (env `PROXIMADB_SIFT_DATASET_DIR`; unset, the eval skips), first
 //! `PROXIMADB_SIFT_N` rows (default 10,000) and `PROXIMADB_SIFT_QUERIES`
 //! queries (default 100). Byte budgets scale with N from their 10k measurement.
-//! The arms set engine gates before flushing; run one test per process
-//! (nextest) or serially.
+//! The arms set engine gates before flushing; every test takes the harness's
+//! process-wide leg lock first, so the file is safe under `cargo test` and
+//! under nextest.
 
 use anyhow::{Result, bail, ensure};
 use proximadb::bench::io_cost::{self as harness, Corpus};
@@ -107,7 +108,16 @@ async fn measure(
         )
         .await?;
     let ground_truth = corpus.ground_truth(top_k, METRIC)?;
-    harness::cold_and_warm(&flushed, corpus, &ground_truth, top_k, METRIC).await
+    let (cold, warm) =
+        harness::cold_and_warm(&flushed, corpus, &ground_truth, top_k, METRIC).await?;
+    // Output rubric, every leg: a returned hit is a row of the corpus.
+    ensure!(
+        cold.hits_outside_corpus() == 0 && warm.hits_outside_corpus() == 0,
+        "{name}, top-{top_k}: {} cold and {} warm hits are not rows of the corpus",
+        cold.hits_outside_corpus(),
+        warm.hits_outside_corpus()
+    );
+    Ok((cold, warm))
 }
 
 fn assert_routes(accumulator: &harness::CellAccumulator, what: &str) -> Result<()> {
@@ -121,9 +131,11 @@ fn assert_routes(accumulator: &harness::CellAccumulator, what: &str) -> Result<(
     Ok(())
 }
 
-/// Output rubric, unfiltered: recall@10 and recall@100 against the exact oracle.
+/// Output rubric, unfiltered: recall@10 and recall@100 against the exact oracle,
+/// and every hit a row of the corpus (checked in `measure`).
 #[tokio::test]
 async fn ann_quality_output_unfiltered_recall() -> Result<()> {
+    let _serial = harness::serial_leg();
     let Some(corpus) = corpus(None)? else {
         eprintln!("skip: PROXIMADB_SIFT_DATASET_DIR is unset");
         return Ok(());
@@ -140,10 +152,6 @@ async fn ann_quality_output_unfiltered_recall() -> Result<()> {
             recall >= floor,
             "unfiltered recall@{top_k} = {recall:.4} is below the floor {floor}"
         );
-        ensure!(
-            warm.filter_violations() == 0,
-            "an unfiltered leg cannot violate a filter"
-        );
     }
     Ok(())
 }
@@ -152,6 +160,7 @@ async fn ann_quality_output_unfiltered_recall() -> Result<()> {
 /// every hit inside the query's partition.
 #[tokio::test]
 async fn ann_quality_output_filtered_recall() -> Result<()> {
+    let _serial = harness::serial_leg();
     harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
     for partitions in [100u32, 8, 2] {
         let Some(corpus) = corpus(Some(partitions))? else {
@@ -180,6 +189,7 @@ async fn ann_quality_output_filtered_recall() -> Result<()> {
 /// bytes per query stay inside budget, cold and warm, unfiltered and filtered.
 #[tokio::test]
 async fn ann_quality_trajectory_route_and_io() -> Result<()> {
+    let _serial = harness::serial_leg();
     harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
     let Some(unfiltered) = corpus(None)? else {
         eprintln!("skip: PROXIMADB_SIFT_DATASET_DIR is unset");
@@ -256,6 +266,7 @@ async fn ann_quality_trajectory_route_and_io() -> Result<()> {
 /// measured, so the arms are equally warm.
 #[tokio::test]
 async fn ann_quality_trajectory_shortlist_is_monotone() -> Result<()> {
+    let _serial = harness::serial_leg();
     let Some(corpus) = corpus(None)? else {
         eprintln!("skip: PROXIMADB_SIFT_DATASET_DIR is unset");
         return Ok(());

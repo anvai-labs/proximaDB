@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
+use proximadb_codec::functions::rabitq::RaBitQCode;
 use proximadb_data_model::ProximaValue;
 use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
 use proximadb_search_types::results::OptimizedSearchRecord;
@@ -279,6 +280,11 @@ pub fn brute_force_topk(
 /// when it holds at least `k` ids inside the corpus; every other row falls back
 /// to an exact brute-force selection. Returns the sets and the number of
 /// brute-force rows.
+///
+/// A provided row is trusted to list a query's neighbours nearest-first, which
+/// is how the TEXMEX neighbour files are written. Taking its first `k` ids
+/// inside the corpus is the exact top-`k` only under that order; a file in
+/// another order would be scored as if it were right.
 pub fn exact_ground_truth(
     base: &[Vec<f32>],
     queries: &[Vec<f32>],
@@ -623,9 +629,10 @@ pub struct IoCostCell {
     pub p95_us: u64,
     pub tier1: String,
     pub rerank_tier: String,
-    /// Survivors the cascade keeps from each segment: the engine's pool
-    /// formula for a segment of the flushed size, or the value pinned with
-    /// `PROXIMADB_PAX_RABITQ_POOL`. The engine sizes the pool per segment.
+    /// Survivors the cascade keeps from each segment, as the engine computes it
+    /// ([`survivors_per_segment`]): its pool formula for a segment of the
+    /// flushed size, or the value pinned with `PROXIMADB_PAX_RABITQ_POOL`; under
+    /// a filter, for the rows of such a segment that the filter admits.
     pub pool_m: Option<usize>,
     pub route: String,
     pub filter_selectivity: Option<f64>,
@@ -633,8 +640,12 @@ pub struct IoCostCell {
     pub flush_s: Option<f64>,
     pub compaction_s: Option<f64>,
     /// Cache state the queries were measured in (`cold`, `warm`), as declared
-    /// by the caller: the first query after a flush pays for what later ones
-    /// find cached, so arms compared with each other must share a state.
+    /// by the caller, so arms compared with each other share one. `cold` is the
+    /// first query after a flush. It is not an empty cache: the engine arms its
+    /// warm-tier caches by default and the writer seeds a flushed segment's
+    /// control metadata and code region into them, so that query already finds
+    /// the code scan resident and pays for the survivor fetch, the filter pass
+    /// and rehydration.
     pub cache: Option<String>,
     /// Whether the segments were written with the filter-column region
     /// (`PROXIMADB_PAX_WRITE_FILTER_REGION`, default off).
@@ -648,21 +659,27 @@ pub struct IoCostCell {
     /// Whether the engine's survivor range cache was armed. See
     /// [`survivor_cache_armed`].
     pub survivor_cache: Option<bool>,
-    /// Wall microseconds per query, by stage: `search` is the whole query as
-    /// the harness timed it; the others are the engine's own stage timers
-    /// (TD-RDSTRAT-13): `cascade` is the whole cascade, and `probe_rank` (the
-    /// coarse-probe rank), `rerank` (the SQ8 rerank of the survivors),
-    /// `fetch_decode` (the top-k row fetch and decode) and `rehydrate` are its
-    /// attributed parts. A stage that took no time is omitted. They show which
-    /// stage a change moves; they are not a service-level figure.
+    /// Microseconds per query, by stage. `search` is the whole query as the
+    /// harness timed it. The others are the engine's stage accumulators
+    /// (TD-RDSTRAT-13), each summed over the per-segment cascades a query runs,
+    /// several of them at a time: that is task time, it can exceed the query's
+    /// wall time, and a stage's share of `search` is an upper bound. `cascade`
+    /// is the engine's whole-cascade timer, `probe_rank` the coarse-probe rank,
+    /// `region_b` Region B (the survivor ranges planned, fetched and re-ranked,
+    /// the fetch included), `fetch_decode` the top-k row fetch and decode, and
+    /// `rehydrate` rehydration. A stage that took no time is omitted. They show
+    /// which stage a change moves; they are not a service-level figure.
     pub stage_us_per_query: BTreeMap<String, f64>,
+    /// Returned hits among the top-k whose id is not a row of the corpus. A
+    /// search must never return one; every leg asserts on it.
+    pub hits_outside_corpus: u64,
 }
 
-/// The engine's cascade stage timers, in the order they are accumulated.
+/// The engine's cascade stage accumulators, in the order they are summed.
 const STAGE_LABELS: [&str; 5] = [
     "cascade",
     "probe_rank",
-    "rerank",
+    "region_b",
     "fetch_decode",
     "rehydrate",
 ];
@@ -728,6 +745,7 @@ pub struct CellAccumulator {
     hits: u64,
     gt_total: u64,
     filter_violations: u64,
+    hits_outside_corpus: u64,
     routes: HashMap<String, usize>,
     tier_bytes: [u64; PAX_TIER_COUNT],
     stage_us: [u64; STAGE_LABELS.len()],
@@ -808,6 +826,11 @@ impl CellAccumulator {
         self.filter_violations
     }
 
+    /// Returned hits among the top-k whose id is not a row of the corpus.
+    pub fn hits_outside_corpus(&self) -> u64 {
+        self.hits_outside_corpus
+    }
+
     /// How many recorded queries took each route (`exact`/`ann`/`none`).
     pub fn route_counts(&self) -> &HashMap<String, usize> {
         &self.routes
@@ -885,6 +908,7 @@ impl CellAccumulator {
                 .unwrap_or_else(|| self.dominant_route().to_string()),
             filter_selectivity: header.filter_selectivity,
             filter_violations: self.filter_violations,
+            hits_outside_corpus: self.hits_outside_corpus,
             flush_s: header.flush_s,
             compaction_s: header.compaction_s,
             cache: header.cache,
@@ -1230,7 +1254,7 @@ impl Corpus {
                 .collect();
         }
         let rows = self.base.len();
-        let batch = batch_size.max(1).max(rows.div_ceil(MAX_L0_SEGMENTS));
+        let batch = segment_batch_size(rows, batch_size);
         let (written, flush_s) = flush_all(&engine, &collection, self.records(), batch).await?;
         ensure!(
             written == rows,
@@ -1249,6 +1273,129 @@ impl Corpus {
 /// The most uncompacted L0 segments a harness flush will create: one below the
 /// engine's L0 admission stop.
 pub const MAX_L0_SEGMENTS: usize = 9;
+
+/// The rows [`Corpus::flush`] puts in one batch for a corpus of `rows`: the
+/// caller's `batch_size`, enlarged so the corpus lands in at most
+/// [`MAX_L0_SEGMENTS`] segments.
+pub fn segment_batch_size(rows: usize, batch_size: usize) -> usize {
+    batch_size.max(1).max(rows.div_ceil(MAX_L0_SEGMENTS))
+}
+
+/// The survivors the cascade keeps from one segment, as the engine computes it
+/// (`try_pax_cascade` in `src/storage/engines/sst/segment_format.rs`).
+///
+/// Unfiltered, it is the engine's pool formula for a segment of `segment_rows`
+/// rows, at least `top_k`. Filtered, the engine sizes the pool from the rows
+/// the filter admits, not the segment: the formula for `allowed_rows`, at least
+/// `top_k` and at most those rows, so a selective filter keeps every admitted
+/// row instead of a fixed floor. `PROXIMADB_PAX_RABITQ_POOL` overrides the
+/// formula in both cases.
+pub fn survivors_per_segment(
+    top_k: usize,
+    segment_rows: usize,
+    allowed_rows: Option<usize>,
+) -> usize {
+    let (rows, cap) = match allowed_rows {
+        Some(allowed) => (allowed.max(1), allowed.max(1)),
+        None => (segment_rows.max(1), usize::MAX),
+    };
+    crate::storage::engines::sst::segment_format::pax_rabitq_pool_for_top_k(top_k, rows)
+        .max(top_k)
+        .min(cap)
+}
+
+/// The survivors the default cascade keeps from a corpus of `rows` in all, for
+/// a top-`top_k` query with no filter: the per-segment pool times the number of
+/// segments a harness flush creates. The in-memory probes take this as their
+/// largest shortlist, so their "default" is the engine's default.
+pub fn engine_default_shortlist(rows: usize, top_k: usize) -> usize {
+    let batch = segment_batch_size(rows, 20_000);
+    survivors_per_segment(top_k, batch, None) * rows.div_ceil(batch.max(1))
+}
+
+/// `<x̄, q̃>` estimated from the first `dims` coordinates of a RaBitQ code: the
+/// codec's binary inner product restricted to a prefix. The `1/√D` stays that
+/// of the whole dimension, because each code coordinate is `±1/√D`.
+pub fn rabitq_prefix_ip(code: &RaBitQCode, q_rotated: &[f32], dims: usize) -> f32 {
+    let inv_sqrt_d = 1.0 / (q_rotated.len() as f32).sqrt();
+    let mut acc = 0.0f32;
+    for index in 0..dims.min(q_rotated.len()) {
+        let sign = if code.bits[index / 8] & (1u8 << (index % 8)) != 0 {
+            1.0
+        } else {
+            -1.0
+        };
+        acc += sign * q_rotated[index];
+    }
+    acc * inv_sqrt_d * code.inv_factor
+}
+
+/// The cascade's stage-1 ranking score for a code read on its first `dims`
+/// coordinates (lower is nearer): the codec's L2 estimator
+/// (`RaBitQCode::l2_rank_score`), or for cosine and inner product the
+/// inner-product estimator (`RaBitQCode::ip_rank_score`). Read to the end of
+/// the code the two are those functions; on a prefix the same two forms are
+/// evaluated on the coordinates read, which is what the prefix probe compares.
+pub fn rabitq_stage1_score(
+    code: &RaBitQCode,
+    q_rotated: &[f32],
+    dims: usize,
+    metric: DistanceMetric,
+) -> f32 {
+    let r = code.dist_to_centroid;
+    match metric {
+        DistanceMetric::Cosine | DistanceMetric::DotProduct => {
+            -r * rabitq_prefix_ip(code, q_rotated, dims)
+        }
+        _ => r * r - 2.0 * r * rabitq_prefix_ip(code, q_rotated, dims),
+    }
+}
+
+/// The shortlist sizes an in-memory probe evaluates, ascending and
+/// deduplicated: 10, 50 and 100 times `top_k`, the 1,000 floor and the
+/// engine's own default for a corpus of `rows` ([`engine_default_shortlist`]),
+/// each kept within `[top_k, rows]`. The engine's default is last so that a
+/// probe's "at the default shortlist" means what the cascade does.
+pub fn probe_shortlist_sizes(top_k: usize, rows: usize) -> Vec<usize> {
+    [10usize, 50, 100]
+        .into_iter()
+        .map(|mult| mult * top_k)
+        .chain([1000, engine_default_shortlist(rows, top_k)])
+        .filter(|size| *size >= top_k)
+        .map(|size| size.min(rows))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Set while a leg holds the process ([`serial_leg`]).
+static LEG_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Holds this process's legs one at a time; see [`serial_leg`].
+pub struct SerialLeg(());
+
+/// Take the process-wide leg lock and hold it for the guard's life.
+///
+/// The engine reads some gates from the environment on every search, so a leg
+/// may change them only while no other leg has a search in flight. nextest
+/// gives each test a process of its own; under `cargo test` the legs of one
+/// file share a process, and each takes this guard first. It is an owned
+/// value, not a mutex guard, so it can be held across `.await`s.
+pub fn serial_leg() -> SerialLeg {
+    while LEG_TAKEN
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        std::thread::yield_now();
+    }
+    SerialLeg(())
+}
+
+impl Drop for SerialLeg {
+    fn drop(&mut self) {
+        LEG_TAKEN.store(false, Ordering::Release);
+    }
+}
 
 /// A corpus after [`Corpus::flush`]: the engine and collection to search, the
 /// measured flush time, and how many L0 segments the corpus landed in.
@@ -1335,6 +1482,9 @@ async fn measure_queries(
             .map(|(index, id)| (id.as_str(), index))
             .collect(),
     );
+    // The filter closure below takes one handle of the row map; the check that
+    // every hit is a row of the corpus takes another.
+    let corpus_rows = Arc::clone(&row_of);
     let mut accumulator = CellAccumulator::new();
     for query_index in queries {
         let wanted = corpus.partition_of(query_index);
@@ -1351,6 +1501,15 @@ async fn measure_queries(
         });
         let check = passes.as_ref().map(|f| f as &dyn Fn(&MeasuredHit) -> bool);
         accumulator.record(&measured, &ground_truth[query_index], top_k, check);
+        accumulator.hits_outside_corpus += u64::try_from(
+            measured
+                .hits
+                .iter()
+                .take(top_k)
+                .filter(|hit| !corpus_rows.contains_key(hit.id.as_str()))
+                .count(),
+        )
+        .unwrap_or(u64::MAX);
     }
     Ok(accumulator)
 }
@@ -1390,10 +1549,11 @@ pub async fn measure_warm(
 /// dimension, metric, the pool the engine will use from each segment, and the
 /// flush time.
 ///
-/// The engine sizes its pool per segment, from that segment's row count
-/// (`pax_rabitq_pool_for_top_k(k, region.n_rows())`), and
-/// `PROXIMADB_PAX_RABITQ_POOL` pins that per-segment value. The harness flushes
-/// equal batches, so one segment's rows are the corpus over the segment count.
+/// The pool is [`survivors_per_segment`] for a segment of the flushed size. The
+/// harness flushes equal batches, so one segment's rows are the corpus over the
+/// segment count. A partitioned corpus restricts every query to one partition,
+/// and partitions are assigned round-robin over the rows, so its filter admits
+/// about one partition's share of a segment.
 pub fn cell_header(
     corpus: &Corpus,
     flushed: &Flushed,
@@ -1402,10 +1562,10 @@ pub fn cell_header(
     cache: &str,
 ) -> CellHeader {
     let segment_rows = corpus.base.len().div_ceil(flushed.l0_segments.max(1));
-    let pool = crate::storage::engines::sst::segment_format::pax_rabitq_pool_for_top_k(
-        top_k,
-        segment_rows,
-    );
+    let allowed = corpus
+        .partitions
+        .map(|count| segment_rows.div_ceil(count.max(1) as usize));
+    let pool = survivors_per_segment(top_k, segment_rows, allowed);
     CellHeader {
         corpus: corpus.name.clone(),
         corpus_n: corpus.base.len(),
@@ -1500,6 +1660,78 @@ mod tests {
         assert_eq!(cell.recall_at_k, 0.5);
         assert!(cell.tier_bytes_per_query.is_empty());
         assert!(cell.to_json_line()?.starts_with("IO_COST_JSON {"));
+        Ok(())
+    }
+
+    #[test]
+    fn stage1_score_on_the_whole_code_is_the_codec_estimator() -> Result<()> {
+        use proximadb_codec::functions::rabitq::{encode, fit_params, rotate_query};
+        use proximadb_codec::functions::rotation::Rotation;
+        let base = [vec![0.25, -1.0, 3.5, -0.125], vec![2.0, 2.0, -2.0, 1.0]];
+        let refs: Vec<&[f32]> = base.iter().map(Vec::as_slice).collect();
+        let seed = proximadb_block_format::coalesced_rabitq::RABITQ_SEED_BASE
+            ^ proximadb_block_format::col_id::EMBED_BASE as u64;
+        let params = fit_params(&refs, 4, seed);
+        let rotation = Rotation::build(4, seed)?;
+        let query = [1.0f32, 0.5, -0.25, 2.0];
+        let q = rotate_query(&query, &params, &rotation)?;
+        for vector in &base {
+            let code = encode(vector, &params, &rotation);
+            // The two estimators sum in a different order, so compare relatively.
+            let ours = rabitq_stage1_score(&code, &q, 4, DistanceMetric::Euclidean);
+            let codec = code.l2_rank_score(&q);
+            assert!((ours - codec).abs() <= 1e-4 * codec.abs().max(1.0));
+            let ours = rabitq_stage1_score(&code, &q, 4, DistanceMetric::Cosine);
+            let codec = code.ip_rank_score(&q);
+            assert!((ours - codec).abs() <= 1e-4 * codec.abs().max(1.0));
+            // A prefix reads a prefix and nothing else: the eighth of a 4-d code
+            // is its first coordinate alone.
+            let first = if code.bits[0] & 1 != 0 { 1.0 } else { -1.0 } * q[0];
+            let expected = first * 0.5 * code.inv_factor;
+            assert!((rabitq_prefix_ip(&code, &q, 1) - expected).abs() <= 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn survivors_per_segment_follows_the_engine() {
+        // Unfiltered: the formula for the segment's rows, at least top_k.
+        assert_eq!(survivors_per_segment(10, 20_000, None), 1000);
+        assert_eq!(survivors_per_segment(10, 111_112, None), 1112);
+        // ...and a top-k near the segment's rows keeps them all.
+        assert_eq!(survivors_per_segment(5_000, 20_000, None), 20_000);
+        // Filtered: sized from the admitted rows and capped by them, so a
+        // selective filter keeps every admitted row instead of the floor.
+        assert_eq!(survivors_per_segment(10, 10_000, Some(100)), 100);
+        assert_eq!(survivors_per_segment(10, 20_000, Some(200)), 200);
+        assert_eq!(survivors_per_segment(10, 111_112, Some(1_112)), 1000);
+        assert_eq!(survivors_per_segment(10, 20_000, Some(2_500)), 1000);
+    }
+
+    #[test]
+    fn probe_shortlist_sizes_end_at_the_engine_default() {
+        // 100k rows land in five segments of 1,000 survivors: 5,000 in all.
+        assert_eq!(
+            probe_shortlist_sizes(10, 100_000),
+            vec![100, 500, 1000, 5000]
+        );
+        // 1M rows land in nine segments of 1,112.
+        assert_eq!(
+            probe_shortlist_sizes(10, 1_000_000),
+            vec![100, 500, 1000, 10_008]
+        );
+        // Never below top_k, never above the corpus, deduplicated.
+        assert_eq!(probe_shortlist_sizes(600, 1_000), vec![1000]);
+    }
+
+    #[test]
+    fn an_unconfigured_or_missing_corpus_is_a_skip() -> Result<()> {
+        assert!(matches!(Corpus::sift(None, 10, 10, None), Ok(None)));
+        let missing = std::path::Path::new("/nonexistent/quant-matrix");
+        assert!(matches!(
+            Corpus::sift(Some(missing), 10, 10, None),
+            Ok(None)
+        ));
         Ok(())
     }
 }

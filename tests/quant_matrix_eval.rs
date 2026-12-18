@@ -57,11 +57,14 @@
 //!   PROXIMADB_QUANT_MATRIX_PARQUET_ROWS   rows of it to insert (default 300,000)
 //!
 //! The arms change existing engine gates between flushes or between query loops,
-//! when no search is in flight. nextest isolates each test in its own process.
+//! when no search is in flight. Every engine leg takes the harness's process-wide
+//! leg lock first (`serial_leg`), so the file is safe under `cargo test` as well
+//! as under nextest, which isolates each test in its own process. The checks that
+//! need no dataset are unit tests of the harness library, where CI runs them.
 
 use anyhow::{Context, Result, ensure};
 use proximadb::bench::io_cost::{
-    self as harness, CellAccumulator, CellHeader, Corpus, Flushed, IoCostCell,
+    self as harness, CellAccumulator, CellHeader, Corpus, Flushed, IoCostCell, rabitq_stage1_score,
 };
 use proximadb::compute::distance_computation::DistanceMetric;
 use proximadb_codec::functions::rabitq::{
@@ -142,6 +145,11 @@ async fn flushed(corpus: &Corpus, dir: &tempfile::TempDir, name: &str) -> Result
 /// Emit one cell as JSON and as a readable line.
 fn emit_cell(header: CellHeader, accumulator: CellAccumulator) -> Result<IoCostCell> {
     let cell = accumulator.into_cell(header);
+    ensure!(
+        cell.hits_outside_corpus == 0,
+        "{} of the returned hits are not rows of the corpus",
+        cell.hits_outside_corpus
+    );
     cell.emit()?;
     let tiers: Vec<(&String, f64)> = cell
         .tier_bytes_per_query
@@ -260,6 +268,7 @@ async fn emit_cold_and_warm(
 #[tokio::test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_pool_sweep_eval() -> Result<()> {
+    let _serial = harness::serial_leg();
     require_survivor_cache(false)?;
     let top_k = top_k();
     let Some(corpus) = load_sift(None)? else {
@@ -310,6 +319,7 @@ async fn quant_matrix_pool_sweep_eval() -> Result<()> {
 #[tokio::test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_top_k_eval() -> Result<()> {
+    let _serial = harness::serial_leg();
     require_survivor_cache(true)?;
     let top_k = top_k();
     let Some(corpus) = load_sift(None)? else {
@@ -337,6 +347,7 @@ async fn quant_matrix_top_k_eval() -> Result<()> {
 #[tokio::test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_rerank_tier_eval() -> Result<()> {
+    let _serial = harness::serial_leg();
     require_survivor_cache(false)?;
     let top_k = top_k();
     let Some(corpus) = load_sift(None)? else {
@@ -392,6 +403,7 @@ async fn quant_matrix_rerank_tier_eval() -> Result<()> {
 #[tokio::test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_selectivity_eval() -> Result<()> {
+    let _serial = harness::serial_leg();
     require_survivor_cache(false)?;
     let top_k = top_k();
     harness::set_gate("PROXIMADB_PAX_RERANK_QUANT", Some("sq8"));
@@ -450,6 +462,7 @@ async fn quant_matrix_selectivity_eval() -> Result<()> {
 #[tokio::test]
 #[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_parquet_corpus_eval() -> Result<()> {
+    let _serial = harness::serial_leg();
     require_survivor_cache(true)?;
     let Some(corpus) = load_parquet_corpus()? else {
         return Ok(());
@@ -540,7 +553,7 @@ impl Coded {
     fn scores(&self, q_rotated: &[f32], dims: usize) -> Vec<f32> {
         self.codes
             .iter()
-            .map(|code| self.rank_score(code, q_rotated, dims))
+            .map(|code| rabitq_stage1_score(code, q_rotated, dims, self.metric))
             .collect()
     }
 
@@ -571,17 +584,6 @@ impl Coded {
                 r * r - 2.0 * r * acc * factor
             })
             .collect()
-    }
-
-    /// The cascade's stage-1 ranking score for a code read on `dims`
-    /// coordinates: the L2 estimator, or for cosine the inner-product proxy
-    /// (`ip_rank_score`) negated so that lower is nearer.
-    fn rank_score(&self, code: &RaBitQCode, q_rotated: &[f32], dims: usize) -> f32 {
-        let r = code.dist_to_centroid;
-        match self.metric {
-            DistanceMetric::Cosine => -r * prefix_ip(code, q_rotated, dims),
-            _ => r * r - 2.0 * r * prefix_ip(code, q_rotated, dims),
-        }
     }
 }
 
@@ -631,23 +633,6 @@ fn second_plane_of(
     Ok((bits, factor))
 }
 
-/// `⟨x̄, q̃⟩` estimated from the first `dims` coordinates of the code: the
-/// production `binary_dot` restricted to a prefix. The `1/√D` stays that of the
-/// whole dimension because each code coordinate is `±1/√D`.
-fn prefix_ip(code: &RaBitQCode, q_rotated: &[f32], dims: usize) -> f32 {
-    let inv_sqrt_d = 1.0 / (q_rotated.len() as f32).sqrt();
-    let mut acc = 0.0f32;
-    for index in 0..dims.min(q_rotated.len()) {
-        let sign = if code.bits[index / 8] & (1u8 << (index % 8)) != 0 {
-            1.0
-        } else {
-            -1.0
-        };
-        acc += sign * q_rotated[index];
-    }
-    acc * inv_sqrt_d * code.inv_factor
-}
-
 /// The `pool` rows a stage-1 ranking keeps.
 fn shortlist(scores: &[f32], pool: usize) -> Vec<usize> {
     let mut order: Vec<usize> = (0..scores.len()).collect();
@@ -668,19 +653,6 @@ fn hits_in(scores: &[f32], pool: usize, truth: &HashSet<usize>) -> usize {
 
 fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len().max(1) as f64
-}
-
-/// Shortlist sizes a probe evaluates, deduplicated and clamped to `[top_k, n]`.
-fn probe_pools(top_k: usize, n: usize) -> Vec<usize> {
-    [10usize, 50]
-        .into_iter()
-        .map(|mult| mult * top_k)
-        .chain([1000, n.div_ceil(100)])
-        .filter(|pool| *pool >= top_k)
-        .map(|pool| pool.min(n))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
 }
 
 /// Score every query with each variant and return, per pool and variant, the
@@ -755,7 +727,7 @@ fn quant_probe_prefix_recall() -> Result<()> {
     let half = |coded: &Coded, q: &[f32]| coded.scores(q, dim / 2);
     let quarter = |coded: &Coded, q: &[f32]| coded.scores(q, dim / 4);
     let eighth = |coded: &Coded, q: &[f32]| coded.scores(q, (dim / 8).max(8));
-    let pools = probe_pools(top_k, corpus.base.len());
+    let pools = harness::probe_shortlist_sizes(top_k, corpus.base.len());
     let rows = sweep(
         &corpus,
         &coded,
@@ -785,7 +757,7 @@ fn quant_probe_two_plane() -> Result<()> {
     let dim = coded.params.dim;
     let one = |coded: &Coded, q: &[f32]| coded.scores(q, dim);
     let both = |coded: &Coded, q: &[f32]| coded.scores_two_plane(q);
-    let pools = probe_pools(top_k, corpus.base.len());
+    let pools = harness::probe_shortlist_sizes(top_k, corpus.base.len());
     let rows = sweep(&corpus, &coded, &pools, top_k, &[&one, &both])?;
     emit_probe_rows("two_plane", &corpus, top_k, &pools, &rows)?;
     emit_probe(
@@ -854,7 +826,7 @@ fn truncated_rerank_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()>
         ("top_2_bytes", Precision::Top2Bytes),
         ("exact", Precision::Exact),
     ];
-    let pools = probe_pools(top_k, corpus.base.len());
+    let pools = harness::probe_shortlist_sizes(top_k, corpus.base.len());
     // One recall sample per pool per column: the shortlist, then each variant.
     let mut samples = vec![vec![Vec::new(); variants.len() + 1]; pools.len()];
     for query in &corpus.queries {
@@ -915,34 +887,4 @@ fn quant_probe_truncated_rerank_parquet() -> Result<()> {
         return Ok(());
     };
     truncated_rerank_probe(&corpus, DistanceMetric::Cosine)
-}
-
-// ---------------------------------------------------------------------------
-// Helper checks without a dataset
-// ---------------------------------------------------------------------------
-
-#[test]
-fn quant_matrix_helpers_are_consistent() -> Result<()> {
-    // 10·k = 100, 50·k = 500, the 1,000 floor, and 1% of 100k = 1,000 (deduplicated).
-    assert_eq!(probe_pools(10, 100_000), vec![100, 500, 1000]);
-    // Never below top_k, never above the corpus.
-    assert_eq!(probe_pools(600, 1_000), vec![1000]);
-    // An unconfigured dataset is a skip, not an error.
-    assert!(matches!(Corpus::sift(None, 10, 10, None), Ok(None)));
-    let missing = std::path::Path::new("/nonexistent/quant-matrix");
-    assert!(matches!(
-        Corpus::sift(Some(missing), 10, 10, None),
-        Ok(None)
-    ));
-    // The prefix estimator on the whole code is the production estimator.
-    let base = vec![vec![0.25, -1.0, 3.5, -0.125], vec![2.0, 2.0, -2.0, 1.0]];
-    let coded = Coded::encode(&base, false, EUCLIDEAN)?;
-    let query = [1.0f32, 0.5, -0.25, 2.0];
-    let q = rotate_query(&query, &coded.params, &coded.rotation)?;
-    for (code, scored) in coded.codes.iter().zip(coded.scores(&q, 4)) {
-        // The two estimators sum in a different order, so compare relatively.
-        let production = code.l2_rank_score(&q);
-        assert!((scored - production).abs() <= 1e-4 * production.abs().max(1.0));
-    }
-    Ok(())
 }
