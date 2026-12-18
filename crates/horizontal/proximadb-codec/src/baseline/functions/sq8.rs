@@ -568,6 +568,72 @@ mod tests {
         }
     }
 
+    /// The AVX2 traversals called **directly**, so a passing run here is the
+    /// intrinsics executing rather than the selector's scalar fallback.
+    ///
+    /// `l2_squared` and `dot_and_norm_squared` dispatch on a runtime CPU check, so on
+    /// a machine without AVX2 the tests above pass while running scalar code. This
+    /// test asks the same selector which path is live and, only when it answers AVX2,
+    /// calls the AVX2 functions themselves and compares them against the scalar
+    /// reference over the same dimension classes, including the tails that are not a
+    /// multiple of the eight-lane step. On an x86_64 runner with AVX2 — CI's unit lane
+    /// — it is the AVX2 code that is judged.
+    #[cfg(all(test, target_arch = "x86_64"))]
+    #[test]
+    fn avx2_kernels_match_the_scalar_reference_when_the_selector_picks_them() {
+        if !matches!(sq8_kernel(), Sq8Kernel::Avx2) {
+            eprintln!("skip: this CPU did not select the AVX2 kernels");
+            return;
+        }
+        let params = Sq8Params {
+            scale: 0.03125,
+            offset: -3.5,
+            vmin: -3.5,
+            vmax: 4.46875,
+        };
+        let tolerance = |value: f32| value.abs().max(1.0) * 1e-5;
+        for dim in [1usize, 7, 8, 9, 15, 16, 31, 128, 384, 385] {
+            let codes = (0..dim)
+                .map(|i| ((i * 73 + 19) % 256) as u8)
+                .collect::<Vec<_>>();
+            let query = (0..dim)
+                .map(|i| ((i * 29 + 7) as f32 * 0.017).sin() * 4.0)
+                .collect::<Vec<_>>();
+            // SAFETY: the selector above proved AVX2 is available on this CPU.
+            let fused_l2 = unsafe { l2_squared_avx2(&codes, &query, &params) };
+            let expected_l2 = l2_squared_scalar(&codes, &query, &params);
+            assert!(
+                (fused_l2 - expected_l2).abs() <= tolerance(expected_l2),
+                "dim {dim}: AVX2 l2 {fused_l2} vs scalar {expected_l2}"
+            );
+            // SAFETY: as above.
+            let (dot, norm) = unsafe { dot_and_norm_squared_avx2(&codes, &query, &params) };
+            let expected = dot_and_norm_squared_scalar(&codes, &query, &params);
+            assert!(
+                (dot - expected.0).abs() <= tolerance(expected.0),
+                "dim {dim}: AVX2 dot {dot} vs scalar {}",
+                expected.0
+            );
+            assert!(
+                (norm - expected.1).abs() <= tolerance(expected.1),
+                "dim {dim}: AVX2 norm {norm} vs scalar {}",
+                expected.1
+            );
+            // The public entry points reach the same functions on this CPU, so they
+            // must agree with the direct call exactly.
+            assert_eq!(
+                l2_squared(&codes, &query, &params),
+                Some(fused_l2),
+                "dim {dim}: dispatched l2 differs from the direct AVX2 call"
+            );
+            assert_eq!(
+                dot_and_norm_squared(&codes, &query, &params),
+                Some((dot, norm)),
+                "dim {dim}: dispatched dot/norm differs from the direct AVX2 call"
+            );
+        }
+    }
+
     #[test]
     fn fused_sq8_ranking_matches_scalar_ranking_for_every_metric() {
         const DIM: usize = 384;
