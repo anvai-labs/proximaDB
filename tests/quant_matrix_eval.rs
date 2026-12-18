@@ -22,7 +22,9 @@
 //! answer a go/no-go question and are never a performance claim):
 //!   `quant_probe_prefix_recall`         G3  ranking on a prefix of the code
 //!   `quant_probe_two_plane`                 a sign plane plus a magnitude plane
-//!   `quant_probe_truncated_rerank`     G1  rerank from truncated f32 bit planes
+//!   `quant_probe_truncated_rerank`     G1  rerank from truncated f32 bit planes,
+//!                                           on SIFT (Euclidean) and, through
+//!                                           `..._parquet`, on the Parquet corpus (cosine)
 //!
 //! Cells carry a `cache` label. The first query after a flush pays for what
 //! later queries find cached, so arms that are compared with each other are
@@ -47,17 +49,20 @@ use proximadb::bench::io_cost::{
 };
 use proximadb::compute::distance_computation::DistanceMetric;
 use proximadb_codec::functions::rabitq::{
-    RaBitQCode, RaBitQParams, apply_rotation, build_rotation, encode, fit_params, rotate_query,
+    RaBitQCode, RaBitQParams, encode, fit_params, rotate_query,
 };
+use proximadb_codec::functions::rotation::{RABITQ_SEED_BASE_V2, Rotation};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
 const DEFAULT_SWEEP_N: usize = 100_000;
 const DEFAULT_PARQUET_ROWS: usize = 300_000;
-/// Any constant: the rotation is deterministic from `(dim, seed)`, so a probe
-/// only needs the same seed for every vector and query.
-const PROBE_SEED: u64 = 0x5EED_1234_ABCD_0000;
+/// The production seed of the embedding column: the current seed base XOR the
+/// column id (`col_id::EMBED_BASE` = 20). The rotation is deterministic from
+/// `(dim, seed)`, so a probe uses the same seed for every vector and query; a
+/// bare seed would be rejected as a pre-structured-rotation one.
+const PROBE_SEED: u64 = RABITQ_SEED_BASE_V2 | 20;
 const EUCLIDEAN: DistanceMetric = DistanceMetric::Euclidean;
 
 // ---------------------------------------------------------------------------
@@ -83,6 +88,27 @@ fn load_sift(partitions: Option<u32>) -> Result<Option<Corpus>> {
         query_cap(),
         partitions,
     )
+}
+
+/// The Parquet corpus (columns `id` and `vector`) named by
+/// `PROXIMADB_QUANT_MATRIX_PARQUET`, or `None` when it is not configured.
+fn load_parquet_corpus() -> Result<Option<Corpus>> {
+    let Some(path) = std::env::var("PROXIMADB_QUANT_MATRIX_PARQUET")
+        .ok()
+        .map(PathBuf::from)
+    else {
+        eprintln!("skip: PROXIMADB_QUANT_MATRIX_PARQUET is unset");
+        return Ok(None);
+    };
+    Corpus::parquet(
+        &path,
+        "id",
+        "vector",
+        harness::env_usize("PROXIMADB_QUANT_MATRIX_PARQUET_ROWS", DEFAULT_PARQUET_ROWS),
+        query_cap(),
+        None,
+    )
+    .map(Some)
 }
 
 /// Flush `corpus` under `dir` at the engine's current gates.
@@ -373,24 +399,12 @@ async fn quant_matrix_selectivity_eval() -> Result<()> {
 #[tokio::test]
 #[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_parquet_corpus_eval() -> Result<()> {
-    let Some(path) = std::env::var("PROXIMADB_QUANT_MATRIX_PARQUET")
-        .ok()
-        .map(PathBuf::from)
-    else {
-        eprintln!("skip: PROXIMADB_QUANT_MATRIX_PARQUET is unset");
+    let Some(corpus) = load_parquet_corpus()? else {
         return Ok(());
     };
     harness::set_gate("PROXIMADB_PAX_RERANK_QUANT", Some("sq8"));
     harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
     let metric = DistanceMetric::Cosine;
-    let corpus = Corpus::parquet(
-        &path,
-        "id",
-        "vector",
-        harness::env_usize("PROXIMADB_QUANT_MATRIX_PARQUET_ROWS", DEFAULT_PARQUET_ROWS),
-        query_cap(),
-        None,
-    )?;
     let dir = tempfile::TempDir::new()?;
     let flushed = corpus
         .flush(
@@ -419,19 +433,22 @@ type ScoringVariant<'a> = dyn Fn(&Coded, &[f32]) -> Vec<f32> + 'a;
 /// asked for, the second bit plane the two-plane probe scores with.
 struct Coded {
     params: RaBitQParams,
-    rotation: Vec<f32>,
+    rotation: Rotation,
     codes: Vec<RaBitQCode>,
     /// (magnitude-class bits, per-vector factor) for every vector; empty when
     /// not requested.
     second_plane: Vec<(Vec<u8>, f32)>,
+    /// The metric the probe ranks by. It selects the stage-1 estimator the
+    /// engine uses for that metric: L2 or the inner-product proxy (cosine).
+    metric: DistanceMetric,
 }
 
 impl Coded {
-    fn encode(base: &[Vec<f32>], with_second_plane: bool) -> Self {
+    fn encode(base: &[Vec<f32>], with_second_plane: bool, metric: DistanceMetric) -> Result<Self> {
         let dim = base.first().map_or(0, Vec::len);
         let refs: Vec<&[f32]> = base.iter().map(Vec::as_slice).collect();
         let params = fit_params(&refs, dim, PROBE_SEED);
-        let rotation = build_rotation(dim, PROBE_SEED);
+        let rotation = Rotation::build(dim, PROBE_SEED)?;
         let codes = base
             .par_iter()
             .map(|vector| encode(vector, &params, &rotation))
@@ -440,16 +457,17 @@ impl Coded {
             let scale = 1.0 / (dim as f32).sqrt();
             base.par_iter()
                 .map(|vector| second_plane_of(vector, &params, &rotation, scale))
-                .collect()
+                .collect::<Result<Vec<_>>>()?
         } else {
             Vec::new()
         };
-        Self {
+        Ok(Self {
             params,
             rotation,
             codes,
             second_plane,
-        }
+            metric,
+        })
     }
 
     /// The exact top-`k` of `query` and the query's rotated form.
@@ -459,10 +477,10 @@ impl Coded {
         query: &[f32],
         top_k: usize,
     ) -> Result<(HashSet<usize>, Vec<f32>)> {
-        let truth = harness::brute_force_topk(&corpus.base, query, top_k, EUCLIDEAN, |_| true)?
+        let truth = harness::brute_force_topk(&corpus.base, query, top_k, self.metric, |_| true)?
             .into_iter()
             .collect();
-        Ok((truth, rotate_query(query, &self.params, &self.rotation)))
+        Ok((truth, rotate_query(query, &self.params, &self.rotation)?))
     }
 
     /// Stage-1 scores (lower = nearer) of every code, read on the first `dims`
@@ -470,11 +488,12 @@ impl Coded {
     fn scores(&self, q_rotated: &[f32], dims: usize) -> Vec<f32> {
         self.codes
             .iter()
-            .map(|code| rank_score(code, q_rotated, dims))
+            .map(|code| self.rank_score(code, q_rotated, dims))
             .collect()
     }
 
-    /// Stage-1 scores of every code from both planes.
+    /// Stage-1 scores of every code from both planes (L2 estimator only: the
+    /// two-plane probe runs on SIFT).
     fn scores_two_plane(&self, q_rotated: &[f32]) -> Vec<f32> {
         let (inner, outer) = lloyd_max_levels(self.params.dim);
         self.codes
@@ -501,6 +520,17 @@ impl Coded {
             })
             .collect()
     }
+
+    /// The cascade's stage-1 ranking score for a code read on `dims`
+    /// coordinates: the L2 estimator, or for cosine the inner-product proxy
+    /// (`ip_rank_score`) negated so that lower is nearer.
+    fn rank_score(&self, code: &RaBitQCode, q_rotated: &[f32], dims: usize) -> f32 {
+        let r = code.dist_to_centroid;
+        match self.metric {
+            DistanceMetric::Cosine => -r * prefix_ip(code, q_rotated, dims),
+            _ => r * r - 2.0 * r * prefix_ip(code, q_rotated, dims),
+        }
+    }
 }
 
 /// Lloyd–Max levels for a standard normal, scaled to a unit vector's coordinates.
@@ -514,9 +544,9 @@ fn lloyd_max_levels(dim: usize) -> (f32, f32) {
 fn second_plane_of(
     vector: &[f32],
     params: &RaBitQParams,
-    rotation: &[f32],
+    rotation: &Rotation,
     scale: f32,
-) -> (Vec<u8>, f32) {
+) -> Result<(Vec<u8>, f32)> {
     let dim = params.dim;
     let residual: Vec<f32> = vector
         .iter()
@@ -531,7 +561,7 @@ fn second_plane_of(
     };
     let (inner, outer) = lloyd_max_levels(dim);
     let boundary = 0.9817 * scale;
-    let rotated = apply_rotation(rotation, &unit);
+    let rotated = rotation.apply(&unit)?;
     let mut bits = vec![0u8; dim.div_ceil(8)];
     let mut agreement = 0.0f32;
     for (index, value) in rotated.iter().enumerate() {
@@ -546,7 +576,7 @@ fn second_plane_of(
     } else {
         0.0
     };
-    (bits, factor)
+    Ok((bits, factor))
 }
 
 /// `⟨x̄, q̃⟩` estimated from the first `dims` coordinates of the code: the
@@ -564,13 +594,6 @@ fn prefix_ip(code: &RaBitQCode, q_rotated: &[f32], dims: usize) -> f32 {
         acc += sign * q_rotated[index];
     }
     acc * inv_sqrt_d * code.inv_factor
-}
-
-/// The L2 ranking score the cascade's stage 1 uses (lower = nearer), for a code
-/// scored on `dims` coordinates.
-fn rank_score(code: &RaBitQCode, q_rotated: &[f32], dims: usize) -> f32 {
-    let r = code.dist_to_centroid;
-    r * r - 2.0 * r * prefix_ip(code, q_rotated, dims)
 }
 
 /// The `pool` rows a stage-1 ranking keeps.
@@ -674,7 +697,7 @@ fn quant_probe_prefix_recall() -> Result<()> {
     let Some(corpus) = load_sift(None)? else {
         return Ok(());
     };
-    let coded = Coded::encode(&corpus.base, false);
+    let coded = Coded::encode(&corpus.base, false, EUCLIDEAN)?;
     let dim = coded.params.dim;
     let whole = |coded: &Coded, q: &[f32]| coded.scores(q, dim);
     let half = |coded: &Coded, q: &[f32]| coded.scores(q, dim / 2);
@@ -705,7 +728,7 @@ fn quant_probe_two_plane() -> Result<()> {
     let Some(corpus) = load_sift(None)? else {
         return Ok(());
     };
-    let coded = Coded::encode(&corpus.base, true);
+    let coded = Coded::encode(&corpus.base, true, EUCLIDEAN)?;
     ensure!(!coded.second_plane.is_empty(), "second plane was requested");
     let dim = coded.params.dim;
     let one = |coded: &Coded, q: &[f32]| coded.scores(q, dim);
@@ -730,18 +753,13 @@ enum Precision {
 
 /// G1. Does reranking from a finer stored precision than SQ8 buy recall? A
 /// shortlist is chosen by the one-plane code; inside it, rows are re-ranked by
-/// distances computed from each stored precision, with the query kept at f32.
-/// Columns, after the shortlist's own recall: "sq8" (the PAX rerank tier: one
-/// affine scale over the whole corpus), "fp16", "top_1_byte" (sign, top exponent
-/// bits, one mantissa bit), "top_2_bytes" (bfloat16), "exact".
-#[test]
-#[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
-fn quant_probe_truncated_rerank() -> Result<()> {
+/// metric distances computed from each stored precision, with the query kept at
+/// f32. Columns, after the shortlist's own recall: "sq8" (the PAX rerank tier:
+/// one affine scale over the whole corpus), "fp16", "top_1_byte" (sign, top
+/// exponent bits, one mantissa bit), "top_2_bytes" (bfloat16), "exact".
+fn truncated_rerank_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()> {
     let top_k = top_k();
-    let Some(corpus) = load_sift(None)? else {
-        return Ok(());
-    };
-    let coded = Coded::encode(&corpus.base, false);
+    let coded = Coded::encode(&corpus.base, false, metric)?;
     let dim = coded.params.dim;
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
@@ -759,6 +777,24 @@ fn quant_probe_truncated_rerank() -> Result<()> {
         Precision::Top2Bytes => f32::from_bits(value.to_bits() & 0xFFFF_0000),
         Precision::Exact => value,
     };
+    // Squared L2 and 1 − cosine between the f32 `query` and a row as stored at
+    // `precision`. The query's norm is constant for a query, so cosine ranking
+    // needs only the stored row's norm.
+    let distance = |query: &[f32], row: usize, precision: Precision| -> f32 {
+        let mut squared = 0.0f32;
+        let mut dot = 0.0f32;
+        let mut norm = 0.0f32;
+        for (&a, &b) in corpus.base[row].iter().zip(query.iter()) {
+            let stored = round(precision, a);
+            squared += (stored - b) * (stored - b);
+            dot += stored * b;
+            norm += stored * stored;
+        }
+        match metric {
+            DistanceMetric::Cosine => 1.0 - dot / norm.sqrt().max(1e-12),
+            _ => squared,
+        }
+    };
     let variants = [
         ("sq8", Precision::Sq8),
         ("fp16", Precision::Fp16),
@@ -770,7 +806,7 @@ fn quant_probe_truncated_rerank() -> Result<()> {
     // One recall sample per pool per column: the shortlist, then each variant.
     let mut samples = vec![vec![Vec::new(); variants.len() + 1]; pools.len()];
     for query in &corpus.queries {
-        let (truth, q_rotated) = coded.prepare(&corpus, query, top_k)?;
+        let (truth, q_rotated) = coded.prepare(corpus, query, top_k)?;
         let scores = coded.scores(&q_rotated, dim);
         for (pool_index, pool) in pools.iter().enumerate() {
             let candidates = shortlist(&scores, *pool);
@@ -780,17 +816,7 @@ fn quant_probe_truncated_rerank() -> Result<()> {
             for (variant, (_, precision)) in variants.iter().enumerate() {
                 let mut reranked: Vec<(usize, f32)> = candidates
                     .iter()
-                    .map(|row| {
-                        let distance: f32 = corpus.base[*row]
-                            .iter()
-                            .zip(query.iter())
-                            .map(|(&a, &b)| {
-                                let stored = round(*precision, a);
-                                (stored - b) * (stored - b)
-                            })
-                            .sum();
-                        (*row, distance)
-                    })
+                    .map(|row| (*row, distance(query, *row, *precision)))
                     .collect();
                 reranked.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
                 let found = reranked
@@ -807,14 +833,36 @@ fn quant_probe_truncated_rerank() -> Result<()> {
         .map(|per_pool| per_pool.iter().map(|values| mean(values)).collect())
         .collect();
     eprintln!(
-        "truncated-rerank probe columns: shortlist, {}",
+        "truncated-rerank probe ({metric:?}) columns: shortlist, {}",
         variants
             .iter()
             .map(|(name, _)| *name)
             .collect::<Vec<_>>()
             .join(", ")
     );
-    emit_probe_rows("truncated_rerank", &corpus, top_k, &pools, &rows)
+    emit_probe_rows("truncated_rerank", corpus, top_k, &pools, &rows)
+}
+
+/// G1 on SIFT (Euclidean).
+#[test]
+#[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
+fn quant_probe_truncated_rerank() -> Result<()> {
+    let Some(corpus) = load_sift(None)? else {
+        return Ok(());
+    };
+    truncated_rerank_probe(&corpus, EUCLIDEAN)
+}
+
+/// G1 on real embeddings: the same probe on the Parquet corpus (cosine). SQ8's
+/// error is relative to the corpus's value range, so SIFT's answer does not
+/// transfer to normalised embeddings.
+#[test]
+#[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
+fn quant_probe_truncated_rerank_parquet() -> Result<()> {
+    let Some(corpus) = load_parquet_corpus()? else {
+        return Ok(());
+    };
+    truncated_rerank_probe(&corpus, DistanceMetric::Cosine)
 }
 
 // ---------------------------------------------------------------------------
@@ -836,9 +884,9 @@ fn quant_matrix_helpers_are_consistent() -> Result<()> {
     ));
     // The prefix estimator on the whole code is the production estimator.
     let base = vec![vec![0.25, -1.0, 3.5, -0.125], vec![2.0, 2.0, -2.0, 1.0]];
-    let coded = Coded::encode(&base, false);
+    let coded = Coded::encode(&base, false, EUCLIDEAN)?;
     let query = [1.0f32, 0.5, -0.25, 2.0];
-    let q = rotate_query(&query, &coded.params, &coded.rotation);
+    let q = rotate_query(&query, &coded.params, &coded.rotation)?;
     for (code, scored) in coded.codes.iter().zip(coded.scores(&q, 4)) {
         // The two estimators sum in a different order, so compare relatively.
         let production = code.l2_rank_score(&q);
