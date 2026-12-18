@@ -207,7 +207,7 @@ PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 cargo run -p proximadb-ann-bench -- io-cost
 | Option | Effect |
 |---|---|
 | `--rows`, `--queries`, `--top-k` | Rows to insert, queries to run, results per query (defaults 100000, 100, 10) |
-| `--pool M` | Pins the survivor pool: how many rows the code scan keeps for reranking |
+| `--pool M` | Pins the survivor pool per segment: how many rows the code scan keeps from each segment for reranking (`PROXIMADB_PAX_RABITQ_POOL`) |
 | `--quant rabitq\|sq8\|rawf32` | The tier-1 codec written at flush (`PROXIMADB_PAX_VECTOR_QUANT`) |
 | `--rerank sq8\|fp16\|f32` | The value of `PROXIMADB_PAX_RERANK_QUANT`. On the default RaBitQ layout the cascade re-ranks from Region B, which is always stored as SQ8, so this option changes no cell there; it reaches an in-block stripe that the block-reader path uses |
 | `--filter-partitions P` | Tags every row with one of P partitions and restricts each query to its own |
