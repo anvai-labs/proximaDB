@@ -434,8 +434,12 @@ fn walsh_hadamard(buf: &mut [f32], order: Option<&[u32]>) {
 }
 
 /// In-place unnormalized Walsh–Hadamard transform. `a.len()` must be a power of
-/// two; callers that keep magnitudes multiply by `1/√n` afterwards.
+/// two, or zero (an empty slice is left alone); callers that keep magnitudes
+/// multiply by `1/√n` afterwards.
 pub fn walsh_hadamard_in_place(a: &mut [f32]) {
+    if a.is_empty() {
+        return;
+    }
     debug_assert!(a.len().is_power_of_two());
     walsh_hadamard(a, None);
 }
@@ -593,25 +597,42 @@ mod tests {
 
     #[test]
     fn structured_rotation_spreads_a_basis_vector_over_every_coordinate() {
-        // A single coordinate must reach all blocks (no padding, no dead
-        // coordinate) and stay far from concentrated.
+        // One input coordinate must reach every block of the result: no
+        // padding, and no block left untouched. The property is stated on the
+        // energy of each output block, which the block transform preserves: a
+        // block's energy is the energy the permutation delivered to it, so a
+        // single coordinate of the result can still cancel to zero by chance
+        // while an untouched block cannot. A one-layer transform leaves every
+        // block but the input's own at zero energy. The result must also stay
+        // far from concentrated.
         for &dim in &DIMS {
             let rotation = Rotation::build(dim, RABITQ_SEED_BASE_V2 ^ 20).expect("valid seed");
             if rotation.kind() != RotationKind::Structured {
                 continue;
             }
-            let mut e = vec![0.0f32; dim];
-            e[0] = 1.0;
-            let re = rotation.apply(&e).expect("matching dim");
-            assert_eq!(re.len(), dim, "dim {dim}: padded");
-            let largest = re.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-            // A random orthonormal rotation puts the largest coordinate of
-            // R·e₀ near sqrt(2·ln(dim)/dim) (0.18 at 384-d); allow slack.
-            let bound = 1.6 * (2.0 * (dim as f32).ln() / dim as f32).sqrt();
-            assert!(
-                largest < bound,
-                "dim {dim}: basis vector concentrated, largest |coordinate| {largest} (bound {bound})"
-            );
+            let block = hadamard_block(dim);
+            for coordinate in [0, dim / 3, dim - 1] {
+                let mut e = vec![0.0f32; dim];
+                e[coordinate] = 1.0;
+                let re = rotation.apply(&e).expect("matching dim");
+                assert_eq!(re.len(), dim, "dim {dim}: padded");
+                for (index, output) in re.chunks(block).enumerate() {
+                    let energy: f32 = output.iter().map(|x| x * x).sum();
+                    assert!(
+                        energy > 1e-12,
+                        "dim {dim}, input {coordinate}: output block {index} of {} is untouched",
+                        dim / block
+                    );
+                }
+                let largest = re.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                // A random orthonormal rotation puts the largest coordinate of
+                // R·e₀ near sqrt(2·ln(dim)/dim) (0.18 at 384-d); allow slack.
+                let bound = 1.6 * (2.0 * (dim as f32).ln() / dim as f32).sqrt();
+                assert!(
+                    largest < bound,
+                    "dim {dim}, input {coordinate}: basis vector concentrated, largest |coordinate| {largest} (bound {bound})"
+                );
+            }
         }
     }
 
@@ -687,5 +708,80 @@ mod tests {
         }
         walsh_hadamard_in_place(&mut expected);
         assert_eq!(rotate_residual_padded(&vector, &centroid, &signs), expected);
+    }
+
+    /// Cost of the rotation per vector, by dimension and kind. An eval, not a
+    /// gate:
+    /// `cargo test --release -p proximadb-codec --lib rotation_cost_eval -- --ignored --nocapture`.
+    ///
+    /// Prints one `ROTATION_COST_JSON {..}` line per dimension: the
+    /// microseconds of one `encode` (the production call: rotate, then
+    /// sign-quantize) and of one `apply` (the rotation alone), for the dense
+    /// matrix, which is the algorithm every dimension used before the
+    /// structured rotation and is still the choice below
+    /// [`MIN_STRUCTURED_BLOCK`], and for the structured transform. Best of
+    /// three passes over 1,000 vectors, one thread. The vectors come from the
+    /// test's generator, not from a corpus, and the number is a kernel cost:
+    /// it says what the rotation costs a flush per vector, and nothing about a
+    /// query or an end-to-end flush.
+    #[test]
+    #[ignore = "eval: prints the rotation's cost per vector; run with --ignored"]
+    fn rotation_cost_eval() {
+        use super::super::rabitq::{encode, fit_params};
+
+        const VECTORS: usize = 1_000;
+        let seed = RABITQ_SEED_BASE_V2 ^ 20;
+        for &dim in &[128usize, 384, 768, 1536] {
+            let mut rng = Lcg(dim as u64);
+            let vectors: Vec<Vec<f32>> = (0..VECTORS)
+                .map(|_| (0..dim).map(|_| rng.next_f32()).collect())
+                .collect();
+            let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+            let params = fit_params(&refs, dim, seed);
+            let dense = Rotation {
+                dim,
+                inner: RotationInner::Dense(DenseRotation::build(dim, seed)),
+            };
+            let structured = Rotation {
+                dim,
+                inner: RotationInner::Structured(StructuredRotation::build(dim, seed)),
+            };
+            let per_vector_us = |run: &dyn Fn(&[f32])| {
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let started = std::time::Instant::now();
+                    for vector in &vectors {
+                        run(vector);
+                    }
+                    best = best.min(started.elapsed().as_secs_f64() * 1e6 / VECTORS as f64);
+                }
+                best
+            };
+            let encode_cost = |rotation: &Rotation| {
+                per_vector_us(&|vector| {
+                    std::hint::black_box(encode(vector, &params, rotation));
+                })
+            };
+            let apply_cost = |rotation: &Rotation| {
+                per_vector_us(&|vector| {
+                    std::hint::black_box(
+                        rotation
+                            .apply(vector)
+                            .expect("rotation and vector share a dimension"),
+                    );
+                })
+            };
+            println!(
+                "ROTATION_COST_JSON {}",
+                serde_json::json!({
+                    "dim": dim,
+                    "vectors": VECTORS,
+                    "dense_encode_us": encode_cost(&dense),
+                    "structured_encode_us": encode_cost(&structured),
+                    "dense_apply_us": apply_cost(&dense),
+                    "structured_apply_us": apply_cost(&structured),
+                })
+            );
+        }
     }
 }
