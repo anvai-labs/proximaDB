@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 = ADR-062: Coalesced RaBitQ-header + self-describing footer PAX layout — scan-then-rerank over the logical-file unit (TD-RDSTRAT-6)
 
-:status: Accepted (2026-07-15; implementation reconciled through 2026-07-28)
+:status: Accepted (2026-07-15; implementation reconciled through 2026-07-28; ladder and evidence gates amended by ADR-104 on 2026-12-18)
 :date: 2026-07-15
 :deciders: architecture
 :relates-to: ADR-061 (profile/authority core; D3/D5/D7 superseded), ADR-052 (round-trips dominate the cost term), ADR-047/046/045 (schema authority / PAX durable-core / mixed-read), ADR-036 (per-object access tier / storage profile), ADR-020 (WAL is the durable authority; the segment/footer is advisory), ADR-026 (PAX canonical vector path), link:ADR-065-clustered-tier-regions-single-segment.adoc[ADR-065 (Region-B extension)], link:../../10-quality/td/TD-RDSTRAT-6-coalesced-binary-tier-rerank-driven-io.adoc[TD-RDSTRAT-6 (core implementation)], link:../../10-quality/td/TD-RDSTRAT-7-lossless-clustered-pax-bytes.adoc[TD-RDSTRAT-7 (lossless bytes)], link:../../10-quality/td/TD-RDSTRAT-8-two-level-ivf-coarse-probe.adoc[TD-RDSTRAT-8 (large-segment probing)], link:../../10-quality/td/TD-RDSTRAT-9-collection-read-cost-envelope.adoc[TD-RDSTRAT-9 (collection control)], link:../../10-quality/td/archive/TD-RDSTRAT-3-pax-cascade-striped-read-chooser-slices.adoc[TD-RDSTRAT-3] (rerank substrate), link:../../10-quality/td/archive/TD-RDSTRAT-4-centroid-block-clustering-and-segment-directory.adoc[TD-RDSTRAT-4]/link:../../10-quality/td/archive/TD-RDSTRAT-5-cache-first-voe-directory-activation-codesign.adoc[5] (historical block-prune), link:../../_internal/status/SIFT1M_COALESCED_RABITQ_RECALL_2026_07_15.adoc[the PR1 measured eval]
@@ -547,3 +547,22 @@ base-XOR, byte/bit-plane rearrangement, and entropy compression are strictly rev
 supersedes the earlier residual-SQ4 implementation proposal. The codec-library transforms and
 registry are layout-neutral; PAX is the first measured consumer and ProximaBlocks adoption is a
 follow-on through its separate physical envelope and access granularity.
+
+== Ladder and evidence gates amendment (2026-12-18)
+
+link:ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104] makes two changes to this ADR and keeps the rest.
+
+* The scale/bake-off amendment's sentence "no new lossy data encoding ships" is narrowed. A
+  new lossy encoding may ship when it is opt-in per collection, when its row in the
+  quantization evidence matrix shows a gain on bytes and recall together against the cheaper
+  alternative on the same corpus, when recall stays within tolerance of the f32 baseline, and
+  when its TD records the measurement. The bake-off itself stands: SQ6, TurboQuant4 and
+  RaBitQ4 were rejected as the *rerank* tier against flat SQ8, and no rerank tier changes
+  here.
+* The ordering the bake-off set is kept and becomes a gate: adaptive survivor M precedes any
+  new compact code.
+* Region A's header gains `flags` and `stride` fields, implied by a new RaBitQ seed kind and
+  defined once by the first track that needs them. The header-first and Parquet-style footer
+  decisions are unchanged.
+
+The measurements live in link:../../10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1].

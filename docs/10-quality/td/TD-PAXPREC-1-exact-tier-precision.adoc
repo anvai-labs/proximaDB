@@ -64,3 +64,16 @@ usually as "full copy on cheap storage + compressed search tier".
   the byte width.
 * An unknown precision value returns HTTP 400, and the docs match.
 * Mixed-read-safe: segments written before the change keep reading through the existing paths.
+
+== Reconciliation pending (2026-12-18)
+
+The Decision direction below (fp16 as the default exact tier, in a cold Region C that search
+never reads) predates two things. The shipped default has been an exact-f32 tier, on for
+RaBitQ collections since 2026-10-30 and not read by search, as the Status row records. And
+link:../../12-design/adr/ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104] D7 names
+three rerank-precision modes, one of which (an exact final polish) reads the tier hot.
+
+The rerank-precision track amends this direction once gate G1 of
+link:TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1] shows whether a
+finer rerank tier buys recall. Until then the direction below and the shipped default differ;
+take the Status row as the current state.

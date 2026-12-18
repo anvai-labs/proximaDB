@@ -606,6 +606,12 @@ This ADR-054 makes exactly one substantive change to ADR-052's decision set: it 
 
 The invariant-2 reversal is justified by evidence ADR-052 did not have at acceptance (ClickBench Phase A, 2026-07-06, and the TPC-H SF=0.01 join micro-ledger §1.3.4): for a class of compute-bound queries (heavy joins, the q07 kernel pathology, multimodal co-execution) the operator plane — not bytes-scanned — is the binding constraint, exactly the condition under which ADR-052's "do NOT reimplement operators" prohibition is reopened. The reversal authorizes *building behind contracts*, not shipping: every native operator stays default-off until the SF1/SF10 ledger gate clears (§5.3, §8).
 
+== 14. Amendment (2026-12-18): the ClickHouse bullet in §6.2
+
+Section 6.2 lists "ClickHouse ANN pre-filtering falls back to brute-force scan" among the incumbent gaps that motivate the fused operator. Read it with this correction. Since ClickHouse's "Vector search without a vector index: quantized codecs in ClickHouse" (2026-12-17), that fallback is a deliberate path the post recommends for ingestion-heavy workloads: filters first, scan quantized codes, shortlist, exact rerank, and no per-part graph rebuild. It is the same shape as ProximaDB's default PAX cascade (ADR-062, ADR-070, ADR-089).
+
+The operator-fusion point of §6.2 stands: the filter runs before the distance scan instead of being applied after an ANN index, which is where post-filtering loses recall. The wedge this ADR argues is unchanged — one operator plane over the PAX scan. link:ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104] records the quantization ladder and the evidence gates for changes to it.
+
 == Sources
 
 * Codebase (verified 2026-07-08): `src/query/execution/engine.rs:103` (`ExecutionEngine` trait); `crates/query/proximadb-relational-algebra/src/lib.rs:466` (`LogicalNode`); `src/datafusion/proxima_scan_exec.rs` (`SplitReader`, `ProximaScanExec`); `src/datafusion/engine_adapters/pax_adapter.rs` (`PaxSplitReader`); `crates/storage/proximadb-block-format/src/reader.rs` (`PaxBlockReader`); `crates/storage/proximadb-storage-common/src/pax_block.rs` (`PaxSegmentScanner`); `src/query/compute_scheduler.rs:323` (`route_select_inner`); `crates/query/proximadb-relational-executor/src/lib.rs:1` (Volcano, OLTP-only); `src/observability/io_trace.rs` (IoTrace).

@@ -14,6 +14,11 @@ Promotion to Accepted is acceptance criterion 9 of the P9 gate — see the per-p
 in link:../TURBOQUANT_LLD_2026_05_30.adoc[TURBOQUANT_LLD] (canonical; not repeated here). The
 `CandidateMaskSet` (P5) also serves ADR-002/ADR-011 and the ADR-023 cold path.
 
+Convergence into the PAX tier-1 refinement plane is decided by
+link:ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104] (2026-12-18): the encoder and
+its rotation move onto the PAX plane, and the in-memory `.tq` index path is retired only once
+the P9 gate is met. Nothing changes for the feature until that gate is met.
+
 == Context
 
 ProximaDB's existing quantization stack (`UnifiedQuantizationEngine`: Binary / INT8 / PQ4 / PQ8 / FP32 — see `src/compute/quantization/quantization_engine.rs:84-100` and `crates/modalities/proximadb-vector/src/quantization/internal_types.rs:14-23`) has three structural frictions that block locked-in work in `EMBEDDING_PRECISION_LLD_2026_05_22.adoc` and `COMPETITIVE_OLTP_OLAP_MPP_TRAJECTORY_2026_05_20.adoc`:

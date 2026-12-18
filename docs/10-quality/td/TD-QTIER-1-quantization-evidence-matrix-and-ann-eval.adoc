@@ -1,0 +1,142 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+:status: In Progress — the shared harness, the eval suite and the documentation corrections are in the first PR; matrix cells land as they are measured
+:dim: D3 (compute-per-modality), D5 (object storage)
+:pillar: PERF
+
+= TD-QTIER-1: quantization evidence matrix and ANN quality eval — one harness for every codec, gates for every default change
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **In Progress** (filed 2026-12-18). First PR: the shared harness module, the matrix legs, three in-memory recall probes, the ANN quality eval, the ledger rows it can measure, and the documentation corrections. Open until gate G0 below is met.
+| Priority | **HIGH.** Every later default change in the quantization program cites a cell of this matrix. Without the matrix those changes are assertions.
+| Component | `src/bench/io_cost.rs` (new); `tests/sift_pax_recall_ratchet_test.rs`; `apps/proximadb-ann-bench`; `tests/ann_quality_eval.rs` (new); the pool seam in `src/storage/engines/sst/segment_format.rs`; `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`; `docs/10-quality/benchmarks/BENCHMARKS.adoc`
+| Relates to | link:../../12-design/adr/ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104] (the decision record); link:TD-VECEVAL-1-io-cost-eval-harness-is-not-shipped.adoc[TD-VECEVAL-1] (this implements its design); link:TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1]; link:TD-RECALL-1-codesign-pax-scan-wrong-distances.adoc[TD-RECALL-1]; link:TD-PAXPREC-1-exact-tier-precision.adoc[TD-PAXPREC-1]; ADR-062; ADR-065; ADR-089
+|===
+
+== Problem
+
+ProximaDB's vector path is decided by measurements, but the measurements cover one corner of
+the space. The evidence ledger holds recall for SIFT at 128-d and top-10 (plus one 768-d
+entry). There is no number for a 384-d or 768-d corpus at top-100, for filter selectivity
+other than 12.5%, for any rerank tier other than SQ8, or for any shortlist size other than
+the default formula. Nothing times flush and compaction per codec. The shortlist override
+`PROXIMADB_PAX_RABITQ_POOL` is documented "for the recall sweep", and nothing sweeps it.
+
+The consequence is that several defaults rest on assumption rather than a cell: the
+shortlist formula `max(k·100, 1% of n, 1000)`, SQ8 as the rerank tier, and the claim that
+the pool is oversized for quality.
+
+ClickHouse's December 2026 post on quantized codecs shows the shape of the missing
+evidence: recall against shortlist multiplier, per codec, on 384-d and 768-d corpora,
+unfiltered and filtered, with insert and merge cost beside it.
+
+== Why the earlier sweep could not answer the pool question
+
+link:TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1] records the multiplier sweep as
+moot. Its arms were ×10, ×30 and ×100 of the multiplier term in
+`M = max(k·mult, ceil(n·rate), min)`. At top-10 those give 100, 300 and 1,000, all at or
+below the 1,000 floor, so every arm computed the same pool. The record left no artifact, so
+this is an arithmetic reading, not a re-run. The new sweep pins `M` itself and states each
+arm's effective pool.
+
+== Decision
+
+One shared module, one matrix, one eval. Every later quantization track adds its legs here
+instead of starting a second harness.
+
+=== Harness
+
+* A small library module, `proximadb::bench::io_cost`, holding what the ratchet test and the
+  user-facing tool both need: the `.fvecs` / `.ivecs` parser, the brute-force oracle, the
+  `io_trace` snapshot and a JSON emitter. Both callers call this module; the counters CI
+  gates on and the counters a user runs cannot drift apart.
+* A new `proximadb-ann-bench io-cost` subcommand on the existing benchmark binary. No third
+  benchmark vehicle.
+* The shortlist size becomes a policy value (`mult`, `min`, `rate`, `fixed`) with a scoped
+  override, so a sweep can change it in one process. Default behaviour is unchanged. Later
+  tracks build the per-collection and per-request knobs on this seam.
+* The corpus, the dimension, `top_k` and the filter partitioning become parameters; today
+  they are constants in the ratchet test.
+* JSON per cell: `corpus_n`, `dim`, `top_k`, `nprobe`, `budget_target_bytes`, `recall_at_k`,
+  `gets_per_query`, `bytes_per_query`, `bytes_per_get`, plus `tier1`, `rerank_tier`,
+  `pool_m`, `route`, `p50_us`, `p95_us`, `flush_s`, `compaction_s`.
+
+=== Matrix
+
+[cols="2,5",options="header"]
+|===
+| Axis | Values
+| Corpus | SIFT1M; SIFT100k; Hacker News MiniLM (300k × 384-d, public Parquet); the BGE 768-d bed
+| top_k | 10; 100
+| Filter | none; 1%; 12.5%; 50% selectivity
+| Tier-1 | RaBitQ sign plane (default); SQ8; raw f32 exact; later: refinement plane, product quantization
+| Rerank tier | SQ8 (default); FP16; exact
+| Shortlist | pinned M at k·5, k·20, k·100, 1000, 1% of n
+|===
+
+=== Gates
+
+[cols="1,3,3",options="header"]
+|===
+| Gate | Question | Decides
+| G0 | Is the baseline matrix complete? | Every later default claim
+| G1 | How much recall does a finer rerank tier buy over SQ8? | The exact final polish, the transposed-tier spike, the FP16 default (TD-PAXPREC-1)
+| G2 | Recall, GETs and bytes against a pinned shortlist | An adaptive pool policy; whether a refinement plane beats a larger pool
+| G3 | Recall of a prefix of the rotated code at 1/8, 1/4, 1/2 | The prefix-scan track
+| G4 | Is the filter-column region's bake criterion met? | The Region E write default (TD-FPRUNE-1)
+|===
+
+=== Probes that precede format work
+
+Three questions can be answered in memory, against a brute-force oracle, before any format
+changes. They measure recall only; no performance claim is taken from them.
+
+. How well does a prefix of the rotated code rank, relative to the whole code? (Gate G3.)
+. Does a sign plane plus a magnitude plane rank better than the sign plane alone at the same
+  shortlist? (Input to the refinement-plane track.)
+. Does reranking from truncated f32 bit planes match SQ8? (Input to the transposed-tier spike.)
+
+=== ANN quality eval
+
+A test-shaped eval, `tests/ann_quality_eval.rs`, following the existing eval files: named as
+an eval in its module doc, with an output rubric and a trajectory rubric, and thresholds
+declared as ratchet constants that are raised and never lowered.
+
+* Output rubric: recall@k at or above the floor for each leg; every returned row satisfies
+  the filter.
+* Trajectory rubric: the route is the expected one; GETs per query and rerank bytes are
+  within budget; a clustered layout never falls back to reading the whole rerank region.
+
+== Acceptance
+
+. `proximadb::bench::io_cost` exists and is the only path by which the ratchet test and
+  `ann-bench io-cost` compute recall and I/O.
+. The legs exist: pinned shortlist sweep; rerank tier SQ8, FP16 and exact; top-100; filter
+  selectivity 1%, 12.5% and 50%; a non-empty memtable leg (TD-RECALL-1's open case); flush
+  and compaction wall time.
+. The three probes exist and their results are recorded in this TD.
+. `tests/ann_quality_eval.rs` runs in a CI lane.
+. Ledger rows are `measured` for the SIFT1M and HN-MiniLM cells. The 768-d row is either
+  measured on the bed or stated here as open, with the reason.
+. The quantization table in `docs/10-quality/benchmarks/BENCHMARKS.adoc` is rebuilt from
+  those rows.
+
+== Premises verified against develop `e3c95eeb2` before acting
+
+Each row was checked in source before this TD was filed. Corrections are in the same PR.
+
+[cols="4,4,3",options="header"]
+|===
+| Claim found | What is true (how verified) | Correction
+| The support matrix said RaBitQ/SQ8 is flag-gated and default OFF | Flush defaults to RaBitQ: `resolve_pax_vector_quant` in `src/storage/engines/sst/flush/mod.rs`. The named flag no longer exists. | `docs/SUPPORTED_SURFACE.adoc` corrected
+| The shortlist sweep is moot | Its arms could not differ at top-10 (`pax_rabitq_pool_for_top_k`, `segment_format.rs`) | Dated note in TD-FPRUNE-1; re-measured here
+| INT8 distance works | It returns 0.0 for every pair (`calculate_int8_distance`, `crates/foundation/proximadb-distance-kernel/src/engine.rs`), reached from the `SelectedFormat::INT8` path | Fixed by the scalar-kernels track
+| Product quantization encodes with its codebook | Codes are assigned by hashing the subvector (`quantize_to_pq`); NOVA trains a codebook and then calls it | Completed by the product-quantization track
+| A SIMD rerank kernel is in use | The NEON/AVX2 kernels in `affine_u8.rs` have no caller | Wired by the scalar-kernels track
+| `index_policy.nprobe` and `rehydrate` are settings | Both are validated by REST and read by nothing | Made live by the shortlist-policy track
+| Filtered recall is gated by selectivity band | `tests/filtered_ann_recall_bands.rs` is `#[ignore]`d | Selectivity legs added here
+| The benchmark page quantizes to INT8 and PQ at stated recall | No artifact exists for either row | Rows removed; table rebuilt from the ledger
+| ClickHouse's filtered search is a weakness to cite | It is now its recommended path for ingestion-heavy workloads, the same shape as ADR-062/070 | Dated amendments in ADR-052 and ADR-054
+|===

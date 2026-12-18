@@ -233,6 +233,27 @@ A re-research pass (5 agents, primary-sourced) corrected three framing points. *
 * **Tracked set extended.** TD-OLAP-6 (sort-on-materialize — team), TD-OLAP-7 (selective GPU OLAP — the only analytics cohort the original plan didn't address; libcudf-via-FFI behind the `ExecutionEngine` seam + the fused ANN+filter+agg wedge), TD-OLAP-8 (incremental / materialized-view / streaming-OLAP — attacks bytes-RECOMPUTED, Quanton's wedge) — all Phase-2/strategic (P3), sequenced after the TD-OLAP-1..6 scan-avoidance foundation; none gates current execution.
 * **Invariant 2's operator prohibition reversed — 2026-07-09 (ratified).** The "native-operator-engine end state is retired, not deferred" stance above (Supersedes field + invariant 2 "do NOT reimplement HashAgg/HashJoin/Sort natively") is **reversed** by link:ADR-054-native-execution-engine-progressive-cutover.adoc[ADR-054] (Accepted 2026-07-09) on evidence this ADR did not have at acceptance (ClickBench Phase A 2026-07-06 + the TPC-H SF=0.01 join micro-ledger: the residual gap is compute-bound, not bytes-bound, for heavy joins / the q07 kernel pathology / multimodal co-execution). ADR-054 reverses **only** invariant 2's operator prohibition — an operator plane is added behind contracts, default-off, promoted only through the TD-OLAP-4 ledger gate; **invariant 2's scan role and invariants 3/4/5 stand** (the latter strengthened — every native operator is ledger-gated). Read invariant 2 below together with this reversal (a NOTE marks it inline).
 
+== Amendment (2026-12-18): the filtered-ANN picture for ClickHouse changed
+
+The "native work that is WORTH doing is the SCAN" paragraph above lists "ClickHouse ANN
+pre-filtering falls back to brute-force scan" among the incumbent gaps. That line no longer
+holds as written. ClickHouse's post "Vector search without a vector index: quantized codecs
+in ClickHouse" (2026-12-17) recommends that brute-force scan for ingestion-heavy workloads:
+apply the filters, scan compact quantized codes, keep a shortlist, read the full embeddings
+only for the shortlist, and build no index at insert or merge. The scan shape is the one
+ProximaDB runs by default (ADR-062 and ADR-070: codes written at flush, coalesced scan,
+survivor pool, SQ8 rerank; ADR-089: filter-first cascade), so it is parity on shape and not
+a weakness to cite.
+
+What stays distinctive is the cost term each system optimizes. The post measures one node
+with the data warm in memory, where the scan is bound by memory bandwidth. The ProximaDB
+cascade is co-designed for object storage, where GET round-trips and bytes per query are the
+cost term, answered with tiered segment regions, a filter-first allow-set and deferred
+rehydration — the terms this ADR's round-trip argument is about. link:ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104]
+records the quantization ladder and its evidence gates; the measured comparison is
+link:../../10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1].
+Invariants 1–5 are unchanged.
+
 == Sources
 
 * Codebase audit 2026-07-03: `crates/query/proximadb-relational-executor/src/lib.rs:1`
