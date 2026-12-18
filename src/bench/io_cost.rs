@@ -623,6 +623,9 @@ pub struct IoCostCell {
     pub p95_us: u64,
     pub tier1: String,
     pub rerank_tier: String,
+    /// Survivors the cascade keeps from each segment: the engine's pool
+    /// formula for a segment of the flushed size, or the value pinned with
+    /// `PROXIMADB_PAX_RABITQ_POOL`. The engine sizes the pool per segment.
     pub pool_m: Option<usize>,
     pub route: String,
     pub filter_selectivity: Option<f64>,
@@ -916,6 +919,7 @@ pub struct CellHeader {
     pub budget_target_bytes: Option<u64>,
     pub tier1: String,
     pub rerank_tier: String,
+    /// Survivors kept from each segment. See [`IoCostCell::pool_m`].
     pub pool_m: Option<usize>,
     /// Force the reported route; `None` reports the route most queries took.
     pub route: Option<String>,
@@ -1383,7 +1387,13 @@ pub async fn measure_warm(
 }
 
 /// The header of a cell measured on `corpus` after `flushed`: corpus, size,
-/// dimension, metric, the pool the engine will use, and the flush time.
+/// dimension, metric, the pool the engine will use from each segment, and the
+/// flush time.
+///
+/// The engine sizes its pool per segment, from that segment's row count
+/// (`pax_rabitq_pool_for_top_k(k, region.n_rows())`), and
+/// `PROXIMADB_PAX_RABITQ_POOL` pins that per-segment value. The harness flushes
+/// equal batches, so one segment's rows are the corpus over the segment count.
 pub fn cell_header(
     corpus: &Corpus,
     flushed: &Flushed,
@@ -1391,9 +1401,10 @@ pub fn cell_header(
     metric: DistanceMetric,
     cache: &str,
 ) -> CellHeader {
+    let segment_rows = corpus.base.len().div_ceil(flushed.l0_segments.max(1));
     let pool = crate::storage::engines::sst::segment_format::pax_rabitq_pool_for_top_k(
         top_k,
-        corpus.base.len(),
+        segment_rows,
     );
     CellHeader {
         corpus: corpus.name.clone(),
