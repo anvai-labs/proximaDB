@@ -5910,12 +5910,9 @@ impl DmlService {
         where_clause: Option<WhereClause>,
         tenant_context: Option<&TenantContext>,
     ) -> Result<DmlResult> {
-        let (catalog, table_id) = self
-            .resolve_existing_table(table_name, tenant_context)
+        let (catalog, table_id, table_schema) = self
+            .resolve_writable_table(table_name, tenant_context)
             .await?;
-
-        let table_schema = catalog.get_table(&table_id).await?;
-        Self::ensure_writable_layout(&table_schema)?;
         // PostgreSQL validates the SET expressions at plan time, before the
         // WHERE is known to match anything: a value outside the column's type
         // is 22003 even when no row would change. NULL keeps its own
@@ -6073,6 +6070,27 @@ impl DmlService {
         self.finish_dml_guards(dml_lock_guard.into_iter().chain(child_dml_locks))
             .await;
         Ok(result)
+    }
+
+    /// Resolve `table_name` in the caller's tenant scope, load its schema and
+    /// refuse a layout that cannot be written: the prologue UPDATE and DELETE
+    /// share.
+    async fn resolve_writable_table(
+        &self,
+        table_name: &str,
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<(
+        Arc<dyn proximadb_catalog::Catalog>,
+        TableIdentifier,
+        CatalogTableSchema,
+    )> {
+        let (catalog, table_id) = self
+            .resolve_existing_table(table_name, tenant_context)
+            .await?;
+
+        let table_schema = catalog.get_table(&table_id).await?;
+        Self::ensure_writable_layout(&table_schema)?;
+        Ok((catalog, table_id, table_schema))
     }
 
     /// Execute DELETE statement
@@ -6789,12 +6807,9 @@ impl DmlService {
         all_rows: bool,
         tenant_context: Option<&TenantContext>,
     ) -> Result<DmlResult> {
-        let (catalog, table_id) = self
-            .resolve_existing_table(table_name, tenant_context)
+        let (catalog, table_id, table_schema) = self
+            .resolve_writable_table(table_name, tenant_context)
             .await?;
-
-        let table_schema = catalog.get_table(&table_id).await?;
-        Self::ensure_writable_layout(&table_schema)?;
         let dml_lock_guard = self
             .acquire_table_dml_lock(&table_id, tenant_context, LockIntent::Write)
             .await?;
