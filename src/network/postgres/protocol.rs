@@ -6161,7 +6161,7 @@ impl PostgresProtocol {
                     .await?
             }
             Err(_) if legacy.requires_where_ast => {
-                return Err(LegacySelectUnsupported("this typed WHERE predicate").into());
+                return Err(LegacySelectUnsupported("this WHERE predicate").into());
             }
             Err(_) => {
                 if !legacy.quoted_predicate_columns.is_empty() {
@@ -9379,6 +9379,27 @@ impl PostgresProtocol {
                 continue;
             }
             let bad = match std::str::from_utf8(bytes) {
+                // An integer-typed parameter's text is read by the parameter's
+                // input function (`int2in`/`int4in`/`int8in`) as PostgreSQL
+                // does — at Bind, whatever statement carries it: a value
+                // outside the width is 22003, text that is not an integer
+                // ("2.5" into an int4 parameter) is 22P02, never a silent
+                // fraction.
+                Ok(text)
+                    if *format == 0
+                        && matches!(
+                            stmt_param_types.get(i),
+                            Some(ty) if bind_shape::integer_param_type(ty)
+                        ) =>
+                {
+                    if let Some((code, reason)) =
+                        bind_shape::integer_param_error(&stmt_param_types[i], text)
+                    {
+                        let reason: String = reason;
+                        return self.send_error("ERROR", &code, &reason).await;
+                    }
+                    None
+                }
                 Ok(text)
                     if *format == 0
                         && published

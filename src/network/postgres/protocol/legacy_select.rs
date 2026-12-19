@@ -4,9 +4,9 @@ use std::{borrow::Cow, ops::ControlFlow};
 
 use anyhow::Result;
 use sqlparser::ast::{
-    Distinct, Expr, GroupByExpr, Ident, LimitClause, ObjectName, OrderByKind, OrderBySort, Query,
-    Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
-    TableFactor, UnaryOperator, Value, WildcardAdditionalOptions, visit_expressions,
+    BinaryOperator, Distinct, Expr, GroupByExpr, Ident, LimitClause, ObjectName, OrderByKind,
+    OrderBySort, Query, Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    Statement, TableFactor, UnaryOperator, Value, WildcardAdditionalOptions, visit_expressions,
     visit_relations,
 };
 use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
@@ -310,6 +310,22 @@ impl LegacySelect {
                     requires_where_ast = true;
                     ControlFlow::Continue(())
                 }
+                // Arithmetic is the AST reader's to evaluate or refuse: the
+                // text reader took `0 - -5` for a string and matched no row.
+                Expr::BinaryOp {
+                    op:
+                        BinaryOperator::Plus
+                        | BinaryOperator::Minus
+                        | BinaryOperator::Multiply
+                        | BinaryOperator::Divide
+                        | BinaryOperator::Modulo
+                        | BinaryOperator::PGExp
+                        | BinaryOperator::StringConcat,
+                    ..
+                } => {
+                    requires_where_ast = true;
+                    ControlFlow::Continue(())
+                }
                 Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {
                     ControlFlow::Break("subqueries in WHERE")
                 }
@@ -456,6 +472,27 @@ impl LegacySelect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Arithmetic in a WHERE is the AST reader's to evaluate or refuse: the
+    /// text reader compared `0 - -5` as a string and matched no row.
+    #[test]
+    fn arithmetic_in_where_requires_the_ast_reader() -> Result<()> {
+        for sql in [
+            "SELECT id FROM t WHERE fl > 0 - -5",
+            "SELECT id FROM t WHERE fl > 1.5 * 2",
+            "SELECT id FROM t WHERE fl > 4 / 2 AND id = 1",
+            "SELECT id FROM t WHERE name = 'a' || 'b'",
+        ] {
+            assert!(LegacySelect::parse(sql)?.requires_where_ast, "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM t WHERE fl > -5",
+            "SELECT id FROM t WHERE id = 1 OR fl < 2",
+        ] {
+            assert!(!LegacySelect::parse(sql)?.requires_where_ast, "{sql}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn legacy_projection_keeps_catalog_columns_and_output_names() -> Result<()> {

@@ -9507,6 +9507,29 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
 async fn dml3_counter_fixture(
     temp_dir: &tempfile::TempDir,
 ) -> (DmlService, crate::query::sql_frontend::SqlFrontendParser) {
+    let (dml, parser) = native_table_fixture(
+        temp_dir,
+        "CREATE TABLE ctr (id BIGINT NOT NULL, email TEXT, counter BIGINT, note TEXT, \
+         PRIMARY KEY (id), UNIQUE (email), CHECK (counter >= 0));",
+    )
+    .await;
+    let seed = parser
+        .parse_dml(
+            "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'a', 10, 'n1'), (2, 'b', 20, 'n2');",
+        )
+        .expect("parse seed")
+        .expect("dml");
+    dml.execute(seed).await.expect("seed");
+    (dml, parser)
+}
+
+/// A DML service over a native catalog in `temp_dir`, a WAL-backed record
+/// store, and the one table `create_table` declares.
+#[cfg(test)]
+async fn native_table_fixture(
+    temp_dir: &tempfile::TempDir,
+    create_table: &str,
+) -> (DmlService, crate::query::sql_frontend::SqlFrontendParser) {
     use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
@@ -9525,10 +9548,7 @@ async fn dml3_counter_fixture(
     .expect("create namespace");
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
-        .parse_ddl(
-            "CREATE TABLE ctr (id BIGINT NOT NULL, email TEXT, counter BIGINT, note TEXT, \
-             PRIMARY KEY (id), UNIQUE (email), CHECK (counter >= 0));",
-        )
+        .parse_ddl(create_table)
         .expect("parse create")
         .expect("ddl");
     ddl.execute(ddl_stmt).await.expect("create table");
@@ -9546,13 +9566,6 @@ async fn dml3_counter_fixture(
         record_store,
         Arc::new(PlannedOnlyTableWriteExecutor::new()),
     );
-    let seed = parser
-        .parse_dml(
-            "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'a', 10, 'n1'), (2, 'b', 20, 'n2');",
-        )
-        .expect("parse seed")
-        .expect("dml");
-    dml.execute(seed).await.expect("seed");
     (dml, parser)
 }
 
@@ -11259,4 +11272,397 @@ fn materialize_retries_a_transient_catalog_read_failure_and_flips() {
 #[serial_test::serial]
 fn materialize_flips_and_collects_when_the_catalog_reads() {
     check_materialize_flip_under_catalog_fault(0, "flip_fault_control");
+}
+
+/// A literal assigned to an integer or REAL column follows PostgreSQL: a value
+/// outside the type is 22003 (it used to be wrapped, `3000000000` stored as
+/// `-1294967296`), a fraction rounds half away from zero, and integer text is
+/// read with its surrounding white space skipped.
+#[test]
+fn column_literals_are_range_checked_and_read_as_postgresql_reads_them() {
+    use SqlValueLiteral as L;
+    let int = |literal: L, ty: ProximaType| DmlService::literal_to_column_integer(&literal, &ty);
+    let real = |literal: L| DmlService::literal_to_column_float(&literal, &ProximaType::Float32);
+    let int_of_float =
+        |literal: L| DmlService::literal_to_column_float(&literal, &ProximaType::Float64);
+    let state = |result: Result<ProximaValue>| match result {
+        Ok(value) => format!("ok: {value:?}"),
+        Err(error) => format!("{}: {error}", dml3_sqlstate(&error)),
+    };
+
+    // Out of range: 22003 with PostgreSQL's message, never a wrapped value.
+    for (literal, ty, expected) in [
+        (
+            L::Integer(3_000_000_000),
+            ProximaType::Int32,
+            "22003: integer out of range",
+        ),
+        (
+            L::Integer(-2_147_483_649),
+            ProximaType::Int32,
+            "22003: integer out of range",
+        ),
+        (
+            L::Integer(40_000),
+            ProximaType::Int16,
+            "22003: smallint out of range",
+        ),
+        (
+            L::Integer(128),
+            ProximaType::Int8,
+            "22003: tinyint out of range",
+        ),
+        (
+            L::Float(9_223_372_036_854_775_808.0),
+            ProximaType::Int64,
+            "22003: bigint out of range",
+        ),
+        (
+            L::Float(2_147_483_647.5),
+            ProximaType::Int32,
+            "22003: integer out of range",
+        ),
+        (
+            L::Float(f64::NAN),
+            ProximaType::Int32,
+            "22003: integer out of range",
+        ),
+        (
+            L::String("3000000000".into()),
+            ProximaType::Int32,
+            "22003: value \"3000000000\" is out of range for type integer",
+        ),
+        (
+            L::String("99999999999999999999".into()),
+            ProximaType::Int64,
+            "22003: value \"99999999999999999999\" is out of range for type bigint",
+        ),
+        (
+            L::String("40000".into()),
+            ProximaType::Int16,
+            "22003: value \"40000\" is out of range for type smallint",
+        ),
+    ] {
+        assert_eq!(
+            state(int(literal.clone(), ty.clone())),
+            expected,
+            "{literal:?} as {ty:?}"
+        );
+    }
+    // In range: the boundaries, rounding half away from zero, and text with
+    // white space around it.
+    for (literal, ty, expected) in [
+        (
+            L::Integer(2_147_483_647),
+            ProximaType::Int32,
+            ProximaValue::Int32(i32::MAX),
+        ),
+        (
+            L::Integer(-2_147_483_648),
+            ProximaType::Int32,
+            ProximaValue::Int32(i32::MIN),
+        ),
+        (
+            L::Integer(-32_768),
+            ProximaType::Int16,
+            ProximaValue::Int16(i16::MIN),
+        ),
+        (
+            L::Integer(i64::MAX),
+            ProximaType::Int64,
+            ProximaValue::Int64(i64::MAX),
+        ),
+        // A float4/float8 value (an explicit float literal or a typed float
+        // parameter) rounds half to EVEN, as PostgreSQL's float→int
+        // assignment cast does: 2.5 → 2, 3.5 → 4. A NUMERIC literal with
+        // the same fraction is the exact text below and rounds half away.
+        (L::Float(2.5), ProximaType::Int32, ProximaValue::Int32(2)),
+        (L::Float(-2.5), ProximaType::Int32, ProximaValue::Int32(-2)),
+        (L::Float(0.5), ProximaType::Int64, ProximaValue::Int64(0)),
+        (L::Float(3.5), ProximaType::Int64, ProximaValue::Int64(4)),
+        (L::Float(3.4999), ProximaType::Int16, ProximaValue::Int16(3)),
+        (
+            L::String(" 7".into()),
+            ProximaType::Int32,
+            ProximaValue::Int32(7),
+        ),
+        (
+            L::String("\t-7 \n".into()),
+            ProximaType::Int64,
+            ProximaValue::Int64(-7),
+        ),
+        (
+            L::String("+7".into()),
+            ProximaType::Int16,
+            ProximaValue::Int16(7),
+        ),
+    ] {
+        assert_eq!(
+            state(int(literal.clone(), ty)),
+            state(Ok(expected)),
+            "{literal:?}"
+        );
+    }
+    // Text that is not an integer is 22P02.
+    for text in ["2.5", "seven", "", "7 7"] {
+        assert_eq!(
+            state(int(L::String(text.into()), ProximaType::Int32)),
+            format!("22P02: invalid input syntax for type integer: \"{text}\""),
+        );
+    }
+
+    // The exact NUMERIC token (what the parser keeps for a number wider
+    // than i64, or that an f64 cannot represent): -9223372036854775809 is
+    // out of range, never wrapped to i64::MIN; a .5 fraction above 2^53
+    // still rounds half away from zero, as NUMERIC does.
+    for (literal, expected) in [
+        (
+            L::NumericText("-9223372036854775809".into()),
+            "22003: bigint out of range",
+        ),
+        (
+            L::NumericText("-9223372036854775808.0".into()),
+            "ok: Int64(-9223372036854775808)",
+        ),
+        (
+            L::NumericText("-9223372036854775809.0".into()),
+            "22003: bigint out of range",
+        ),
+        (
+            L::NumericText("-9223372036854775808.5".into()),
+            "22003: bigint out of range",
+        ),
+        (
+            L::NumericText("4611686018427387904.5".into()),
+            "ok: Int64(4611686018427387905)",
+        ),
+        (
+            L::NumericText("-4611686018427387904.5".into()),
+            "ok: Int64(-4611686018427387905)",
+        ),
+        (
+            L::NumericText("9007199254740992.5".into()),
+            "ok: Int64(9007199254740993)",
+        ),
+        (L::NumericText("1e2".into()), "ok: Int64(100)"),
+        (L::NumericText("2.5e0".into()), "ok: Int64(3)"),
+        (L::NumericText(".5".into()), "ok: Int64(1)"),
+        (L::NumericText("-.5".into()), "ok: Int64(-1)"),
+        (L::NumericText("1e309".into()), "22003: bigint out of range"),
+        (
+            L::NumericText("2147483647.5".into()),
+            "ok: Int64(2147483648)",
+        ),
+    ] {
+        assert_eq!(
+            state(int(literal.clone(), ProximaType::Int64)),
+            expected,
+            "{literal:?}"
+        );
+    }
+
+    // DOUBLE PRECISION: a NUMERIC literal beyond the double range is 22003
+    // (`1e309`), as PostgreSQL raises; the `inf` spelling as TEXT is
+    // float8in's own and is stored.
+    assert!(
+        state(int_of_float(L::NumericText("1e309".into()))).starts_with("22003: "),
+        "1e309 into DOUBLE PRECISION"
+    );
+    assert!(
+        state(int_of_float(L::Float(f64::INFINITY))).starts_with("22003: "),
+        "an explicit infinity is refused too"
+    );
+    assert_eq!(
+        state(int_of_float(L::String("inf".into()))),
+        state(Ok(ProximaValue::Float64(f64::INFINITY)))
+    );
+
+    // REAL: a finite value it cannot hold — too large or too small to stay
+    // representable — is 22003, as PostgreSQL 19 answers for `1e300` and
+    // `1e-50` alike, never `inf` or `0`.
+    for literal in [
+        L::Float(1e300),
+        L::Float(-1e300),
+        L::Float(1e-50),
+        L::Float(1e-46),
+        L::Float(-1e-50),
+        L::Float(1e-300),
+        L::String("1e300".into()),
+    ] {
+        assert!(
+            state(real(literal.clone())).starts_with("22003: "),
+            "{literal:?}"
+        );
+    }
+    // A REAL literal is parsed f32-first: within 1 ulp of the f32 overflow
+    // threshold PostgreSQL stores FLT_MAX, and only past it refuses.
+    assert_eq!(
+        state(real(L::NumericText("3.4028235677973366e38".into()))),
+        state(Ok(ProximaValue::Float32(f32::MAX)))
+    );
+    assert_eq!(
+        state(real(L::NumericText("3.4028235677973365e38".into()))),
+        state(Ok(ProximaValue::Float32(f32::MAX)))
+    );
+    assert!(
+        state(real(L::NumericText("3.4028235677973367e38".into()))).starts_with("22003: "),
+        "past the f32 threshold"
+    );
+    assert!(state(real(L::NumericText("1e-50".into()))).starts_with("22003: "));
+    assert_eq!(
+        state(real(L::Float(1.5))),
+        state(Ok(ProximaValue::Float32(1.5)))
+    );
+    assert_eq!(
+        state(real(L::String(" 2.5 ".into()))),
+        state(Ok(ProximaValue::Float32(2.5)))
+    );
+    assert_eq!(
+        state(real(L::Float(0.0))),
+        state(Ok(ProximaValue::Float32(0.0)))
+    );
+    assert!(state(real(L::String("abc".into()))).starts_with("22P02: "));
+}
+
+/// End to end through the DML service: INSERT, UPDATE and ON CONFLICT DO
+/// UPDATE refuse a value outside the column's type with 22003 and leave the
+/// table as it was; a WHERE that compares with NULL matches no row (it used to
+/// fail "Cannot convert NULL to string"); constant integer arithmetic in a
+/// WHERE is evaluated.
+#[tokio::test]
+async fn writes_refuse_out_of_range_values_and_where_handles_null_and_arithmetic() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (dml, parser) = native_table_fixture(
+        &temp_dir,
+        "CREATE TABLE bt (id INT NOT NULL, s SMALLINT, r REAL, fl INT, PRIMARY KEY (id));",
+    )
+    .await;
+    let run = |sql: &str| {
+        let statement = parser
+            .parse_dml(sql)
+            .unwrap_or_else(|e| panic!("parse {sql}: {e}"))
+            .unwrap_or_else(|| panic!("{sql} is DML"));
+        let dml = &dml;
+        async move { dml.execute(statement).await }
+    };
+    for i in 1..=10 {
+        run(&format!("INSERT INTO bt (id, fl) VALUES ({i}, {i});"))
+            .await
+            .expect("seed");
+    }
+
+    for sql in [
+        "INSERT INTO bt (id) VALUES (3000000000);",
+        "INSERT INTO bt (id) VALUES ('3000000000');",
+        "INSERT INTO bt (id, s) VALUES (11, 40000);",
+        "INSERT INTO bt (id, r) VALUES (12, 1e300);",
+        "UPDATE bt SET fl = 3000000000 WHERE id = 1;",
+        "UPDATE bt SET s = '40000' WHERE id = 1;",
+        "INSERT INTO bt (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET fl = 3000000000;",
+        "INSERT INTO bt (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET s = '40000';",
+        "INSERT INTO bt (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET r = 1e300;",
+    ] {
+        let error = run(sql).await.expect_err(sql);
+        assert_eq!(dml3_sqlstate(&error), "22003", "{sql}: {error}");
+    }
+    run("INSERT INTO bt (id, fl) VALUES (' 13 ', 2.5);")
+        .await
+        .expect("white space around integer text, and a fraction to round");
+
+    async fn ids(
+        dml: &DmlService,
+        parser: &crate::query::sql_frontend::SqlFrontendParser,
+        sql: &str,
+    ) -> Vec<i64> {
+        let where_clause = parser
+            .parse_select_where_clause(sql)
+            .unwrap_or_else(|e| panic!("parse {sql}: {e}"));
+        let result = dml
+            .select_table_records_with_projection_where(
+                "bt",
+                &["id".to_string(), "fl".to_string()],
+                None,
+                where_clause.as_ref(),
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let mut ids: Vec<i64> = result
+            .rows
+            .iter()
+            .map(|row| match (&row[0], &row[1]) {
+                (ProximaValue::Int32(id), ProximaValue::Int32(fl)) => {
+                    // No row was wrapped by a refused write.
+                    assert!((1..=10).contains(fl) || *id == 13, "row {row:?}");
+                    i64::from(*id)
+                }
+                other => panic!("{sql}: row {other:?}"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+    let all: Vec<i64> = (1..=10).chain([13]).collect();
+    assert_eq!(
+        ids(&dml, &parser, "SELECT id, fl FROM bt WHERE id > 0").await,
+        all
+    );
+    assert_eq!(
+        ids(
+            &dml,
+            &parser,
+            "SELECT id, fl FROM bt WHERE id = 13 AND fl = 3"
+        )
+        .await,
+        vec![13]
+    );
+    for (sql, expected) in [
+        (
+            "SELECT id, fl FROM bt WHERE fl > 0 - -5",
+            vec![6, 7, 8, 9, 10],
+        ),
+        (
+            "SELECT id, fl FROM bt WHERE fl > 0 - '-5'",
+            vec![6, 7, 8, 9, 10],
+        ),
+        (
+            "SELECT id, fl FROM bt WHERE fl >= 2 * 4 - 1",
+            vec![7, 8, 9, 10],
+        ),
+        ("SELECT id, fl FROM bt WHERE id = NULL", vec![]),
+        ("SELECT id, fl FROM bt WHERE id <> NULL", vec![]),
+        ("SELECT id, fl FROM bt WHERE id = NULL OR id = 2", vec![2]),
+        ("SELECT id, fl FROM bt WHERE id IN (2, NULL)", vec![2]),
+        ("SELECT id, fl FROM bt WHERE id NOT IN (2, NULL)", vec![]),
+        ("SELECT id, fl FROM bt WHERE id BETWEEN NULL AND 5", vec![]),
+        (
+            "SELECT id, fl FROM bt WHERE id NOT BETWEEN NULL AND 5",
+            vec![6, 7, 8, 9, 10, 13],
+        ),
+        (
+            "SELECT id, fl FROM bt WHERE id NOT BETWEEN 5 AND NULL",
+            vec![1, 2, 3, 4],
+        ),
+    ] {
+        assert_eq!(ids(&dml, &parser, sql).await, expected, "{sql}");
+    }
+    // Arithmetic the reader cannot evaluate is refused, not compared as text.
+    assert!(
+        parser
+            .parse_select_where_clause("SELECT id FROM bt WHERE fl > 1.5 * 2")
+            .is_err()
+    );
+    // UPDATE and DELETE with a NULL comparison touch no row.
+    let update = run("UPDATE bt SET fl = 0 WHERE id = NULL;")
+        .await
+        .expect("update");
+    assert_eq!(update.rows_affected, 0);
+    let delete = run("DELETE FROM bt WHERE fl = NULL;")
+        .await
+        .expect("delete");
+    assert_eq!(delete.rows_affected, 0);
+    assert_eq!(
+        ids(&dml, &parser, "SELECT id, fl FROM bt WHERE id > 0").await,
+        all
+    );
 }
