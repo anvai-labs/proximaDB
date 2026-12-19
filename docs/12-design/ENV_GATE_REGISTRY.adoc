@@ -1,10 +1,10 @@
 = ENV GATE REGISTRY — the authoritative catalog of `PROXIMADB_*` environment gates
 :status: Authoritative (CI-enforced by `scripts/check_env_gates.py`)
-:updated: 2026-12-18
+:updated: 2026-12-19
 
 == Why this exists
 
-373 unique `PROXIMADB_*` tokens are registered in this catalog (346 live catalog rows, 16
+376 unique `PROXIMADB_*` tokens are registered in this catalog (349 live catalog rows, 16
 misregistered/dead prune-worklist rows, plus retired/pruned tokens). Unregistered
 proliferation is a cognitive-load tax and produces near-miss names — the
 canonical incident: `PROXIMADB_IVF2` (WRITE: train A0 at compaction) vs
@@ -36,7 +36,7 @@ feature, flip-precondition documented) · *kill-switch* (default-ON, env is
 the emergency off) · *config-mirror* (env overrides a config field) ·
 *test-only* (never read in production paths).
 
-== Catalog (346 live gates)
+== Catalog (349 live gates)
 
 [cols="3,4,2,2,3", options="header"]
 |===
