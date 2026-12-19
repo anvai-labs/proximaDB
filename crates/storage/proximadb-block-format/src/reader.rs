@@ -2026,15 +2026,10 @@ mod tests {
             .collect()
     }
 
-    /// Build a deterministic corpus of `n` DIM=64 vectors and a REAL two-column
-    /// PAX block: RaBitQ codes (`EMBED_BASE`) + co-located SQ8 rerank column
-    /// (`RERANK_BASE`). Shared by the N=1k and N=100k cold-recall harnesses so the
-    /// gate runs at small-N (brute-force-dominated) AND at production scale (where
-    /// the RaBitQ→SQ8 cascade is the actual serving path).
-    fn build_cold_recall_corpus_and_block(n: usize) -> (Vec<Vec<f32>>, Vec<u8>) {
-        const DIM: usize = 64;
-        let corpus: Vec<Vec<f32>> = (0..n).map(|i| lcg_vec(i as u64, DIM)).collect();
-
+    /// One PAX block holding `corpus` as the production default writes it: RaBitQ
+    /// codes in `EMBED_BASE` with the co-located SQ8 rerank column, one record per
+    /// vector (`r{i}`, tenant `t`).
+    fn rabitq_block_of(corpus: &[Vec<f32>]) -> Vec<u8> {
         let mut writer = PaxBlockWriter::new(BlockMode::Pax, BlockCompression::None, "col", 0, 1)
             .with_quant(crate::writer::VectorQuant::RaBitQ);
         for (i, v) in corpus.iter().enumerate() {
@@ -2047,7 +2042,20 @@ mod tests {
                 ))
                 .unwrap();
         }
-        (corpus, writer.flush().unwrap())
+        writer.flush().unwrap()
+    }
+
+    /// Build a deterministic corpus of `n` DIM=64 vectors and a REAL two-column
+    /// PAX block: RaBitQ codes (`EMBED_BASE`) + co-located SQ8 rerank column
+    /// (`RERANK_BASE`). Shared by the N=1k and N=100k cold-recall harnesses so the
+    /// gate runs at small-N (brute-force-dominated) AND at production scale (where
+    /// the RaBitQ→SQ8 cascade is the actual serving path).
+    fn build_cold_recall_corpus_and_block(n: usize) -> (Vec<Vec<f32>>, Vec<u8>) {
+        const DIM: usize = 64;
+        let corpus: Vec<Vec<f32>> = (0..n).map(|i| lcg_vec(i as u64, DIM)).collect();
+
+        let block = rabitq_block_of(&corpus);
+        (corpus, block)
     }
 
     /// A block written before the structured rotation: `block` with the stored
@@ -2422,19 +2430,8 @@ mod tests {
             }
         };
         let corpus: Vec<Vec<f32>> = (0..n).map(|i| normalize(lcg_vec(i as u64, DIM))).collect();
-        let mut writer = PaxBlockWriter::new(BlockMode::Pax, BlockCompression::None, "col", 0, 1)
-            .with_quant(crate::writer::VectorQuant::RaBitQ);
-        for (i, v) in corpus.iter().enumerate() {
-            writer
-                .add_record(&make_record_with_embedding(
-                    &format!("r{i}"),
-                    "t",
-                    1000 + i as i64,
-                    v.clone(),
-                ))
-                .unwrap();
-        }
-        (corpus, writer.flush().unwrap())
+        let block = rabitq_block_of(&corpus);
+        (corpus, block)
     }
 
     /// Phase E — cosine analog of `cold_cascade_recall_mean`: stage-1
