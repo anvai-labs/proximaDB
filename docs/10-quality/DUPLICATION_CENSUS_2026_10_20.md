@@ -12,17 +12,19 @@
 
 ## Scan configuration
 
-The census flags live inline in the Makefile `dup-report` target (the
-single source of truth; an earlier `.jscpd.json` approach was never
-committed — the blanket `*.json` gitignore dropped it — so b0b0b7696
-moved the flags inline). `make dup-report` runs:
+The census configuration is defined once in the Makefile, next to the `dup-report`
+target, and every `dup-*` target scans the same tree with it (the single source of
+truth; an earlier `.jscpd.json` approach was never committed — the blanket `*.json`
+gitignore dropped it — so b0b0b7696 moved the flags into the Makefile, and the
+per-clone gate below hoisted them into two variables so they are not repeated per
+target). `make dup-report` runs jscpd 5.4.3 with:
 
 ```
-npx --yes jscpd . --format rust,python --min-tokens 50 --similarity \
-  --reporters silent,json,markdown --output target/jscpd-report \
-  --ignore **/target/**,**/node_modules/**,**/_generated/**,**/*_pb2*.py,third_party/**,docs/**,
-            crates/foundation/proximadb-proto/src/proto/**,data/**,bench-data/**,
-            artifacts/**,metadata/**,log/**,**/.git/**,ui/**,roadmap/**
+JSCPD_CENSUS := . --format rust,python,markdown,asciidoc --min-tokens 50 --similarity
+JSCPD_IGNORE := **/target/**,**/node_modules/**,**/_generated/**,**/*_pb2*.py,third_party/**,
+                crates/foundation/proximadb-proto/src/proto/**,data/**,bench-data/**,
+                artifacts/**,metadata/**,log/**,**/.git/**,ui/**,roadmap/**,
+                docs/history/planning/**
 ```
 
 (The original pass-3 scan filtered the `*_pb2*.py` protobuf stubs at the
@@ -146,8 +148,8 @@ independently mergeable and touches disjoint file sets (no >2-PR overlap per SOL
 
 ## Repeatability
 
-`make dup-report` replays this census (flags inline in the Makefile target;
-reports land in `target/jscpd-report/`, gitignored). Re-run per release train and compare the
+`make dup-report` replays this census (configuration in the Makefile's `JSCPD_CENSUS` /
+`JSCPD_IGNORE`; reports land in `target/jscpd-report/`, gitignored). Re-run per release train and compare the
 `total.percentage` figure — the hygiene ratchet. Method note: jscpd kind labels are file-level;
 verify `#[cfg(test)]` span placement before counting a family as production duplication (half
 the "prod"-labeled volume in this census was inline test scaffolding).
@@ -174,3 +176,80 @@ code in history to bypass this guard; the current index and tracker own all open
 
 The first migration census failed the duplicated-line cap because of this intentional overlap;
 that is a scope change for frozen documentation, not a relaxed implementation threshold.
+
+## Round 5 (2026-12-18): per-clone gate and census notes
+
+Measured on develop @ `f0d47d60b` with jscpd 5.4.3: 11,660 clones, 132,561 duplicated lines, 6.043 %
+(exact 9,219, similar 2,441; rust 116,499 lines, python 15,458, asciidoc 583, markdown 21).
+
+**Two gates run in the `hygiene-check` CI job:**
+
+- *Aggregate ratchet* — `make dup-ratchet-check`, unchanged: percentage and duplicated lines
+  against `DUP_RATCHET_BASELINE.json`. In practice the line cap binds first (114 lines of headroom
+  at the measurement): growth dilutes the percentage but not the line count, so an ordinary feature
+  PR can trip the cap while the percentage still has slack.
+- *Per-clone gate* — `make dup-new-clones-check`: every **exact** clone must be covered by
+  `DUP_CLONE_BASELINE.json`, which maps each clone fingerprint to how many times it occurs
+  (8,486 fingerprints: 8,444 from the census and 42 seeded, see below). A clone is new when its
+  fingerprint is absent or occurs more often than recorded, so a new copy-paste fails even while
+  the line cap has headroom. Refresh with `make dup-clone-baseline` only alongside a justification in the same PR.
+  The refresh is additive — it adds this tree's fingerprints and reports how many were added,
+  raised, lowered or are no longer in the tree; every added fingerprint and raised count is
+  what the PR explains.
+
+Properties established by experiment (the pass/fail ones are pinned in `tests/scripts/test_dup_ratchet.py`):
+
+- Fingerprints depend on neither a file's name nor its line numbers: renames, `git mv`, and inserting
+  lines before, after or between clones do not trip the gate.
+- The `similar` (AST) set is **not stable between runs**. Totals repeat exactly, but 46–92 of the
+  2,441 pairs differ between two identical scans — which pairs of a large equivalence class get
+  emitted depends on scheduling. The `exact` set is stable (0 differing pairs). That is why the gate
+  and its baseline use `--kind exact`; a baseline taken over `similar` reports dozens of "new" clones
+  on an unchanged tree.
+- A new clone has three causes, and the failing run prints the offending clones so the PR can
+  tell them apart: (1) a new copy-paste, including one more copy of code that is already
+  duplicated — the case the gate exists for; (2) an existing clone edited
+  in lock-step in all its copies (maintenance that duplicated code forces, an IDE rename applied to a
+  name present in several copies); (3) an existing clone split or re-merged by an edit inside its span
+  or by deleting one of its copies — the shape a PR that only removes duplication is in. (2) and (3)
+  are settled by refreshing the baseline in the same PR.
+- A refresh that fails leaves the baseline byte-identical: jscpd applies `--update-baseline`
+  before it evaluates `--fail-on-empty`, so an empty scan would otherwise empty the file.
+- The floor is the census floor: 50 tokens, which is six lines of Rust. A shorter copy is not a clone
+  to either gate.
+- The baseline was **seeded with the PRs that were open when the gate was introduced** (#2723,
+  #2738, #2739, #2740, #2741): their merge results added 42 exact-clone fingerprints, recorded up
+  front, as their heads stood at the seeding, so that work which predated the gate was not
+  blocked by it; later pushes to those branches are subject to the gate like any other work.
+- A refresh is additive for the same reason: branches refresh in parallel here, and a wholesale
+  rewrite on one of them would drop the seeds of the others. Fingerprints whose clones are gone
+  stay in the baseline until someone prunes deliberately (`make dup-clone-baseline-prune`); an
+  entry for a PR that never merges is inert until then.
+- Known blind spots, shared with the aggregate ratchet: jscpd honours `.gitignore` even for tracked
+  files (14 tracked sources are invisible to both gates), and it skips files larger than its default
+  `--max-size` of 1 MB (`clients/rust/src/genrest.rs`).
+
+**A channel the ratchet does not count.** `make dup-report-renamed` (advisory, not a gate) adds
+`--ignore-identifiers` and reports copies that differ only in identifier names — on the same tree
+14,013 renamed clones, about 153k lines beyond the census. (The census's "exact" already tolerates a
+case-preserving rename of a type-like identifier; the renamed channel is about local names.) It is
+the largest discovery channel for
+renamed copies, and too noisy to gate: idiomatic `match` arms and `impl Default` bodies match.
+`--max-gap-lines` was measured and finds nothing new on this tree. jscpd's `--dead-code` covers
+Python, JavaScript and TypeScript only; for Rust it needs `cargo check --message-format=json` output.
+
+**Reading the families.** Attach each clone fragment to its enclosing function and join functions
+only through fragments of at least 12 lines; without that floor a five-line idiom chains hundreds of
+unrelated functions into one "family". By path alone, about a third of the exact duplicated lines sit
+in test, bench, example and demo code, and inline `#[cfg(test)]` spans add more — jscpd's per-file
+labels cannot see those spans, so classify them before calling a family production duplication.
+Licence headers and idiomatic `Default` / `Display` bodies are the largest "families" (about 4 % of the
+census) and are not duplication worth chasing.
+
+**Semantic and structural passes (Victor).** The Homebrew `victor` lacks the graph extras
+(`victor graph index` aborts with "Install … pip install victor-ai[graph]"); use an environment that
+has `victor_codegraph` and tree-sitter. `victor graph similar --mode semantic` embeds names,
+docstrings and signatures — not bodies — so its families mean "the same operation in N layers", never
+proof of equal bodies. `--mode structural` compares normalised bodies and finds small exact twins
+below the token floor. The CLI returns at most 200 families per call: partition with `--scope` and
+always take `--json` (the text report hard-wraps and elides members).

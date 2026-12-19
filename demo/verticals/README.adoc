@@ -69,7 +69,9 @@ catalog projected over the engine's existing affordances:
 * `stats` — the statistics envelope (selectivity, freshness, cardinality)
 * `event` / `memory` — ADR-022 agent state (audit trail, operator context)
 
-Same tools, different domain — which is exactly why one harness serves all five.
+Same tools, different domain — which is exactly why one harness serves all six
+(`demo/utils/copilot_harness.py`: the REST client, hash embedding, prop unwrap,
+dataset load and copilot printer; each vertical binds only its own constants).
 
 == Add a vertical
 
