@@ -34,7 +34,6 @@ use crate::{
     vparam::{QUANT_FP16, QUANT_RABITQ, QUANT_SQ8, VectorParamBlock},
     writer::{BLOCK_FOOTER_SIZE, BlockFooter},
 };
-use proximadb_codec::functions::rabitq;
 use proximadb_codec::{RaBitQCode, RaBitQParams, functions};
 
 /// Byte range of the trailing [`BlockFooter`] for an object of `object_size`.
@@ -289,7 +288,9 @@ impl BlockLayout {
 
     /// Stage-1 RaBitQ candidate ranking on the range-fetched `EMBED_BASE` codes
     /// stripe: decode codes, rotate the query once, return up to `pool` row indices
-    /// nearest-first. `None` if the column isn't RaBitQ-quantized. Byte-identical to
+    /// nearest-first. `Ok(None)` if the column isn't RaBitQ-quantized. Errors when
+    /// the stripe's seed names a rotation this build does not apply (such a block
+    /// must be re-ingested, not ranked). Byte-identical to
     /// [`crate::reader::PaxBlockReader::rabitq_rank`].
     pub fn rabitq_rank(
         &self,
@@ -297,16 +298,14 @@ impl BlockLayout {
         pool: usize,
         metric: RankMetric,
         codes_stripe: &[u8],
-    ) -> Option<Vec<usize>> {
-        let (params, codes) = self.decode_rabitq_codes(col_id::EMBED_BASE, codes_stripe)?;
-        let rotation = rabitq::build_rotation_cached(params.dim, params.seed);
-        let q_rotated = rabitq::rotate_query(query, &params, &rotation);
-        Some(match metric {
-            RankMetric::L2 => rabitq::rank_candidates(&q_rotated, &codes, pool),
-            RankMetric::Cosine => rabitq::rank_candidates_ip(&q_rotated, &codes, pool),
-            // DotProduct ranks by the same IP proxy as Cosine (max inner product).
-            RankMetric::DotProduct => rabitq::rank_candidates_ip(&q_rotated, &codes, pool),
-        })
+    ) -> Result<Option<Vec<usize>>> {
+        let Some((params, codes)) = self.decode_rabitq_codes(col_id::EMBED_BASE, codes_stripe)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::reader::rank_codes(
+            &params, &codes, query, pool, metric,
+        )?))
     }
 
     /// Stage-2 rerank of RaBitQ candidate `rows` against the range-fetched rerank
@@ -447,13 +446,16 @@ mod tests {
         let rr = layout.column_stripe_range(col_id::RERANK_BASE).unwrap();
         let rerank = block[rr.start as usize..rr.end as usize].to_vec();
 
-        for metric in [RankMetric::L2, RankMetric::Cosine] {
+        for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
             let query: Vec<f32> = (0..64).map(|d| (d as f32 * 0.03).sin()).collect();
             // whole-block reference
-            let cand_w = reader.rabitq_rank(&query, 64, metric).unwrap();
+            let cand_w = reader.rabitq_rank(&query, 64, metric).unwrap().unwrap();
             let rer_w = reader.rerank_rows(0, &query, &cand_w, metric).unwrap();
             // ranged
-            let cand_r = layout.rabitq_rank(&query, 64, metric, &codes).unwrap();
+            let cand_r = layout
+                .rabitq_rank(&query, 64, metric, &codes)
+                .unwrap()
+                .unwrap();
             let rer_r = layout
                 .rerank_candidate_rows(col_id::RERANK_BASE, &query, &cand_r, metric, &rerank)
                 .unwrap();

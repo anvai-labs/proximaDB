@@ -28,6 +28,11 @@
 //! it unchanged; only the centroid moves out of the per-block `VectorParamBlock`
 //! trailer into this region header. Decoding is position-independent given
 //! `{dim, seed, centroid}` — the block decoder is untouched.
+//!
+//! The `seed` is `RABITQ_SEED_BASE ^ column_id`, and its base names the rotation
+//! that wrote the codes: a region written before the structured rotation fails
+//! closed at [`CoalescedRaBitQHeader::parse`] with a re-ingest error rather than
+//! being ranked with a rotation its codes were not written with.
 
 #![forbid(unsafe_code)]
 
@@ -38,6 +43,7 @@ use proximadb_codec::functions::rabitq::{
     QueryLut, RaBitQEncodeScratch, build_rotation, build_rotation_cached, encode_into, fit_params,
     rank_candidates, rank_candidates_ip, rotate_query,
 };
+use proximadb_codec::functions::rotation::{Rotation, validate_seed};
 use proximadb_codec::{RaBitQCode, RaBitQParams};
 
 use crate::reader::{RankMetric, parse_rabitq_codes};
@@ -46,9 +52,15 @@ use crate::reader::{RankMetric, parse_rabitq_codes};
 /// the centroid. The centroid (`dim × f32`) follows immediately.
 pub const REGION_FIXED_HEADER_LEN: usize = 16;
 
-/// The RaBitQ column-id XOR seed base (mirrors the legacy per-block encoder so a
-/// re-encoded compaction keeps the same rotation as the original write).
-pub const RABITQ_SEED_BASE: u64 = 0x9E37_79B9_7F4A_7C15u64;
+/// Seed base of every RaBitQ code written before the structured rotation.
+/// Readers recognise it only to reject the segment.
+pub use proximadb_codec::functions::rotation::RABITQ_SEED_BASE_V1;
+/// Seed base of every RaBitQ code this build writes (the structured rotation).
+pub use proximadb_codec::functions::rotation::RABITQ_SEED_BASE_V2;
+/// The seed base every RaBitQ writer XORs its column id with, so a re-encoded
+/// compaction keeps the same rotation as the original write. A stored seed
+/// carrying any other base is rejected when its header is parsed.
+pub const RABITQ_SEED_BASE: u64 = RABITQ_SEED_BASE_V2;
 
 /// Header length including the centroid: `16 + 4·dim`.
 pub fn region_header_len(dim: u32) -> usize {
@@ -75,7 +87,8 @@ pub struct CoalescedRaBitQHeader {
 
 impl CoalescedRaBitQHeader {
     /// Parse just the header from a region buffer (does NOT decode codes).
-    /// Fail-closed on truncation — no panic, no mis-read.
+    /// Fail-closed on truncation — no panic, no mis-read — and on a seed base
+    /// this build does not apply: such a region must be re-ingested, not ranked.
     pub fn parse(region: &[u8]) -> Result<Self> {
         if region.len() < REGION_FIXED_HEADER_LEN {
             bail!("coalesced RaBitQ region too short for fixed header");
@@ -83,6 +96,7 @@ impl CoalescedRaBitQHeader {
         let n_rows = u32::from_le_bytes(region[0..4].try_into()?);
         let dim = u32::from_le_bytes(region[4..8].try_into()?);
         let seed = u64::from_le_bytes(region[8..16].try_into()?);
+        validate_seed(seed)?;
         let dim_us = dim as usize;
         let centroid_end = region_header_len(dim);
         if region.len() < centroid_end {
@@ -156,7 +170,7 @@ pub fn encode_region(
     }
     let present: Vec<&[f32]> = vectors.iter().filter_map(|o| *o).collect();
     let params = fit_params(&present, dim_us, seed);
-    let rotation = build_rotation(dim_us, seed);
+    let rotation = build_rotation(dim_us, seed)?;
     let bits_len = dim_us.div_ceil(8);
     let stride = 8 + bits_len;
     let n = vectors.len();
@@ -187,8 +201,10 @@ pub fn encode_region(
     // params/rotation fit in pass 1 (which stays sequential so the float
     // reductions are bit-stable). Ordered par_iter + in-order concat is
     // byte-identical to the sequential loop (pinned by the unit test). The
-    // rotation apply is O(dim²)/row — the measured 43.9 s / 884k-row flush
-    // hotspot. Small regions keep the sequential loop (no pool overhead).
+    // rotation apply is O(dim · log block)/row with the structured rotation
+    // (the dense matrix it replaced was O(dim²)/row — the measured 43.9 s /
+    // 884k-row flush hotspot). Small regions keep the sequential loop (no pool
+    // overhead).
     const PAR_ENCODE_MIN_ROWS: usize = 4096;
     if n >= PAR_ENCODE_MIN_ROWS && encode_pool_threads() > 1 {
         use rayon::prelude::*;
@@ -239,16 +255,31 @@ pub fn encode_region(
 pub struct RaBitQRegion {
     pub header: CoalescedRaBitQHeader,
     codes: Vec<Option<RaBitQCode>>,
+    /// Built once at parse — which is also where the seed base is accepted —
+    /// and shared by every rank call, the morsel workers included.
+    rotation: std::sync::Arc<Rotation>,
 }
 
 impl RaBitQRegion {
     /// Parse a region buffer into header + codes. Reuses the canonical
-    /// [`parse_rabitq_codes`] over the `[bitmap][codes]` tail.
+    /// [`parse_rabitq_codes`] over the `[bitmap][codes]` tail. Fails closed for
+    /// a region written by a rotation this build does not apply.
     pub fn from_bytes(region: &[u8]) -> Result<Self> {
         let header = CoalescedRaBitQHeader::parse(region)?;
         let payload = &region[region_header_len(header.dim)..];
         let codes = parse_rabitq_codes(payload, header.n_rows as usize, header.dim as usize)?;
-        Ok(Self { header, codes })
+        let rotation = build_rotation_cached(header.dim as usize, header.seed)?;
+        Ok(Self {
+            header,
+            codes,
+            rotation,
+        })
+    }
+
+    /// `R · (query − centroid)`, or `None` when the query is shorter than the
+    /// region's dimension (such a query cannot be ranked).
+    fn rotated_query(&self, query: &[f32]) -> Option<Vec<f32>> {
+        rotate_query(query, &self.header.to_params(), &self.rotation).ok()
     }
 
     /// Number of rows (code slots) in the region.
@@ -261,9 +292,9 @@ impl RaBitQRegion {
     /// row order. `pool` is the survivor budget: `pool == n_rows` scans every
     /// code (keep=100%). Reuses the codec's LUT-accelerated ranker.
     pub fn rank(&self, query: &[f32], metric: RankMetric, pool: usize) -> Vec<usize> {
-        let params = self.header.to_params();
-        let rotation = build_rotation_cached(params.dim, params.seed);
-        let q_rotated = rotate_query(query, &params, &rotation);
+        let Some(q_rotated) = self.rotated_query(query) else {
+            return Vec::new();
+        };
         match metric {
             RankMetric::L2 => rank_candidates(&q_rotated, &self.codes, pool),
             RankMetric::Cosine | RankMetric::DotProduct => {
@@ -293,9 +324,9 @@ impl RaBitQRegion {
         rows: std::ops::Range<usize>,
     ) -> Vec<(usize, f32)> {
         use proximadb_codec::baseline::functions::rabitq::QueryLut;
-        let params = self.header.to_params();
-        let rotation = build_rotation_cached(params.dim, params.seed);
-        let q_rotated = rotate_query(query, &params, &rotation);
+        let Some(q_rotated) = self.rotated_query(query) else {
+            return Vec::new();
+        };
         let lut = QueryLut::build(&q_rotated);
         let start = rows.start.min(self.codes.len());
         let end = rows.end.min(self.codes.len());
@@ -332,9 +363,9 @@ impl RaBitQRegion {
         if allow.is_empty() || pool == 0 {
             return Vec::new();
         }
-        let params = self.header.to_params();
-        let rotation = build_rotation_cached(params.dim, params.seed);
-        let q_rotated = rotate_query(query, &params, &rotation);
+        let Some(q_rotated) = self.rotated_query(query) else {
+            return Vec::new();
+        };
         let lut = QueryLut::build(&q_rotated);
         let mut scored: Vec<(usize, f32)> = self
             .codes
@@ -427,8 +458,8 @@ pub fn rank_probed_rows_allowed(
         return Ok(Vec::new());
     }
     let params = header.to_params();
-    let rotation = build_rotation_cached(params.dim, params.seed);
-    let q_rotated = rotate_query(query, &params, &rotation);
+    let rotation = build_rotation_cached(params.dim, params.seed)?;
+    let q_rotated = rotate_query(query, &params, &rotation)?;
     let lut = QueryLut::build(&q_rotated);
     let mut scored = Vec::with_capacity(total_rows);
     for &(row_start, bytes) in runs {
@@ -491,8 +522,8 @@ impl PreparedProbeRank {
         metric: RankMetric,
     ) -> Result<Self> {
         let params = header.to_params();
-        let rotation = build_rotation_cached(params.dim, params.seed);
-        let q_rotated = rotate_query(query, &params, &rotation);
+        let rotation = build_rotation_cached(params.dim, params.seed)?;
+        let q_rotated = rotate_query(query, &params, &rotation)?;
         let lut = QueryLut::build(&q_rotated);
         Ok(Self {
             lut: std::sync::Arc::new(lut),
@@ -668,6 +699,76 @@ mod tests {
         );
     }
 
+    /// A region written before the structured rotation carries the legacy seed
+    /// base. It must be rejected where its bytes are parsed — with a re-ingest
+    /// instruction — instead of being ranked with a rotation its codes were not
+    /// written with.
+    #[test]
+    fn legacy_and_unknown_seed_bases_fail_closed() {
+        const DIM: usize = 64;
+        const N: usize = 64;
+        let corpus: Vec<Vec<f32>> = (0..N).map(|i| synth_vec(i as u64, DIM)).collect();
+        let vectors: Vec<Option<&[f32]>> = corpus.iter().map(|v| Some(v.as_slice())).collect();
+        let (current, _) = encode_region(&vectors, DIM as u32, RABITQ_SEED_BASE ^ 7).unwrap();
+        assert!(RaBitQRegion::from_bytes(&current).is_ok());
+
+        for rejected in [RABITQ_SEED_BASE_V1 ^ 7, RABITQ_SEED_BASE_V1, 0, 7] {
+            // Same bytes, only the stored seed replaced (it sits at bytes 8..16).
+            let mut legacy = current.clone();
+            legacy[8..16].copy_from_slice(&rejected.to_le_bytes());
+            let header = CoalescedRaBitQHeader::parse(&legacy)
+                .expect_err("a legacy or unknown seed base is not readable");
+            assert!(header.to_string().contains("re-ingest"), "{header}");
+            let region =
+                RaBitQRegion::from_bytes(&legacy).expect_err("the region reader rejects it too");
+            assert!(region.to_string().contains("re-ingest"), "{region}");
+        }
+
+        // No writer can produce such a region any more.
+        assert!(
+            encode_region(&vectors, DIM as u32, RABITQ_SEED_BASE_V1 ^ 7).is_err(),
+            "the legacy seed base is not writable"
+        );
+        assert!(
+            encode_region(&vectors, DIM as u32, 7).is_err(),
+            "a bare seed is not writable"
+        );
+    }
+
+    /// Every writer derives its seed from the one current base.
+    #[test]
+    fn the_current_seed_base_is_the_structured_one() {
+        assert_eq!(RABITQ_SEED_BASE, RABITQ_SEED_BASE_V2);
+        assert_ne!(RABITQ_SEED_BASE, RABITQ_SEED_BASE_V1);
+    }
+
+    /// A query shorter than the region's dimension cannot be ranked.
+    #[test]
+    fn a_short_query_ranks_nothing() {
+        const DIM: usize = 64;
+        const N: usize = 16;
+        let corpus: Vec<Vec<f32>> = (0..N).map(|i| synth_vec(i as u64, DIM)).collect();
+        let vectors: Vec<Option<&[f32]>> = corpus.iter().map(|v| Some(v.as_slice())).collect();
+        let (region, _) = encode_region(&vectors, DIM as u32, RABITQ_SEED_BASE ^ 7).unwrap();
+        let parsed = RaBitQRegion::from_bytes(&region).unwrap();
+        let short = vec![0.0f32; DIM - 1];
+        assert!(parsed.rank(&short, RankMetric::L2, 8).is_empty());
+        assert!(
+            parsed
+                .rank_range_scored(&short, RankMetric::L2, 8, 0..N)
+                .is_empty()
+        );
+        let mut allow = crate::row_allow::RowAllow::new(N);
+        allow.insert(3);
+        assert!(
+            parsed
+                .rank_allowed(&short, RankMetric::L2, 8, &allow)
+                .is_empty()
+        );
+        // The same query at full dimension ranks normally.
+        assert_eq!(parsed.rank(&corpus[0], RankMetric::L2, 8).len(), 8);
+    }
+
     /// ADR-089 P1: rank_allowed returns only allowed rows, and with a full
     /// pool it equals the unrestricted scored rank filtered to the allow-set
     /// (identical scoring; restriction happens before pooling).
@@ -788,7 +889,7 @@ mod tests {
         // sequential reference
         let present: Vec<&[f32]> = vectors.iter().filter_map(|o| *o).collect();
         let params = fit_params(&present, DIM, seed);
-        let rotation = build_rotation(DIM, seed);
+        let rotation = build_rotation(DIM, seed).expect("a structured seed base builds");
         let stride = 8 + DIM.div_ceil(8);
         let mut expected = Vec::new();
         expected.extend_from_slice(&(N as u32).to_le_bytes());
