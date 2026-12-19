@@ -4355,7 +4355,8 @@ async fn integer_ranges_null_parameters_and_constant_arithmetic_answer_as_postgr
 /// only through its other values, and `NOT IN (…, NULL)` and `NOT BETWEEN`
 /// with a NULL bound are never true. `CAST(text AS integer)` in a DO UPDATE
 /// reads the text as `int4in` does (white space skipped). The answers are
-/// PostgreSQL 19's.
+/// PostgreSQL 19's. In a TEXT column the empty string is a value — never the
+/// NULL marker — in SELECT, UPDATE and DELETE alike, bound as a parameter too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn null_predicates_follow_three_valued_logic() {
     let server = PgwireTestServer::start().await.expect("server start");
@@ -4370,11 +4371,6 @@ async fn null_predicates_follow_three_valued_logic() {
         .await
         .expect("create and fill");
 
-    let ids = |rows: &[Vec<Option<String>>]| -> Vec<i64> {
-        rows.iter()
-            .map(|row| row[0].as_deref().unwrap().parse().unwrap())
-            .collect()
-    };
     for (sql, expected) in [
         // Unknown never matches — including the negations.
         (
@@ -4435,7 +4431,7 @@ async fn null_predicates_follow_three_valued_logic() {
     ] {
         let answer = simple(&client, &sql).await;
         assert_eq!(answer.error, None, "{}: {}", sql, show(&answer));
-        assert_eq!(ids(&answer.rows), expected, "{sql}");
+        assert_eq!(first_column_ids(&answer.rows), expected, "{sql}");
     }
     for (sql, params, expected) in [
         (
@@ -4472,7 +4468,7 @@ async fn null_predicates_follow_three_valued_logic() {
         let sql = sql.replace("{t}", &table);
         let answer = ask!(conn, parse(&sql, &[]), bind(&params, &[]), execute());
         assert_eq!(answer.error, None, "{}: {}", sql, show(&answer));
-        assert_eq!(ids(&answer.rows), expected, "{sql}");
+        assert_eq!(first_column_ids(&answer.rows), expected, "{sql}");
     }
 
     // UPDATE and DELETE with an unknown predicate touch no row; a NULL bind on
@@ -4505,6 +4501,264 @@ async fn null_predicates_follow_three_valued_logic() {
     simple_answer(&client, &sql).await;
     let (_, rows) = simple_answer(&client, &format!("SELECT v FROM {table} WHERE id = 9")).await;
     assert_eq!(rows, vec![vec![Some("7".to_string())]], "{sql}");
+
+    // A TEXT column holds 'a', '', NULL, 'b', '', 'ab', NULL (ids 1..=7): the
+    // empty string is a value, and only NULL is unknown. PostgreSQL 19's rows.
+    let texts = unique("nvt");
+    let seed = format!(
+        "INSERT INTO {texts} (id, txt, fl) VALUES \
+         (1, 'a', 1), (2, '', NULL), (3, NULL, NULL), (4, 'b', NULL), (5, '', NULL), \
+         (6, 'ab', NULL), (7, NULL, NULL)"
+    );
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {texts} (id INT PRIMARY KEY, txt TEXT, fl INT); {seed}"
+        ))
+        .await
+        .expect("text table");
+    let non_empty = vec![1, 4, 6];
+    for (predicate, expected) in [
+        ("txt <> 'a'", vec![2, 4, 5, 6]),
+        ("txt != 'a'", vec![2, 4, 5, 6]),
+        ("txt NOT IN ('a')", vec![2, 4, 5, 6]),
+        ("txt NOT IN ('z')", vec![1, 2, 4, 5, 6]),
+        ("txt LIKE '%'", vec![1, 2, 4, 5, 6]),
+        ("txt NOT LIKE 'z%'", vec![1, 2, 4, 5, 6]),
+        ("txt NOT BETWEEN 'x' AND 'z'", vec![1, 2, 4, 5, 6]),
+        ("txt = ''", vec![2, 5]),
+        ("txt IN ('')", vec![2, 5]),
+        ("txt NOT IN ('')", non_empty.clone()),
+        ("txt LIKE ''", vec![2, 5]),
+        ("txt BETWEEN '' AND 'b'", vec![1, 2, 4, 5, 6]),
+        ("fl = 1 OR txt = ''", vec![1, 2, 5]),
+        ("fl = 1 OR txt <> 'a'", vec![1, 2, 4, 5, 6]),
+        ("txt IS NULL", vec![3, 7]),
+        ("txt IS NOT NULL", vec![1, 2, 4, 5, 6]),
+        // A NULL pattern makes LIKE and NOT LIKE unknown.
+        ("txt LIKE NULL", vec![]),
+        ("txt NOT LIKE NULL", vec![]),
+    ] {
+        let answer = simple(
+            &client,
+            &format!("SELECT id FROM {texts} WHERE {predicate} ORDER BY id"),
+        )
+        .await;
+        assert_eq!(answer.error, None, "{predicate}: {}", show(&answer));
+        assert_eq!(first_column_ids(&answer.rows), expected, "{predicate}");
+    }
+    // The same predicates bound as parameters, untyped and typed text: `''`
+    // is a value, NULL is unknown.
+    for (types, bound, predicate, expected) in [
+        (&[][..], Some(""), "txt = $1", vec![2, 5]),
+        (&[][..], Some(""), "txt <> $1", non_empty.clone()),
+        (&[][..], Some(""), "txt IN ($1)", vec![2, 5]),
+        (&[][..], Some(""), "txt NOT IN ($1)", non_empty.clone()),
+        (&[][..], Some(""), "txt LIKE $1", vec![2, 5]),
+        (&[Type::TEXT][..], Some(""), "txt = $1", vec![2, 5]),
+        (&[Type::TEXT][..], Some(""), "txt <> $1", non_empty.clone()),
+        (&[Type::TEXT][..], None, "txt = $1", vec![]),
+        (&[Type::TEXT][..], None, "txt <> $1", vec![]),
+        (&[Type::TEXT][..], None, "txt LIKE $1", vec![]),
+        (&[Type::TEXT][..], None, "txt NOT LIKE $1", vec![]),
+    ] {
+        let sql = format!("SELECT id FROM {texts} WHERE {predicate} ORDER BY id");
+        let answer = ask!(conn, parse(&sql, types), bind(&[bound], &[]), execute());
+        assert_eq!(
+            answer.error,
+            None,
+            "{sql} ({types:?}, {bound:?}): {}",
+            show(&answer)
+        );
+        assert_eq!(
+            first_column_ids(&answer.rows),
+            expected,
+            "{sql} ({types:?}, {bound:?})"
+        );
+    }
+    // In an UPDATE's and a DELETE's WHERE: the rows each touches.
+    for (predicate, expected) in [
+        ("txt <> 'a'", vec![2, 4, 5, 6]),
+        ("txt = ''", vec![2, 5]),
+        ("txt NOT IN ('z')", vec![1, 2, 4, 5, 6]),
+        ("txt LIKE '%'", vec![1, 2, 4, 5, 6]),
+        ("txt IS NULL", vec![3, 7]),
+    ] {
+        for write in [
+            format!("UPDATE {texts} SET fl = 99 WHERE {predicate}"),
+            format!("DELETE FROM {texts} WHERE {predicate}"),
+        ] {
+            reseed(&client, &texts, &seed).await;
+            let answer = simple(&client, &write).await;
+            assert_eq!(answer.error, None, "{write}: {}", show(&answer));
+            let touched = rows_touched_by(&client, &texts, &write).await;
+            let count = touched.len().to_string();
+            assert_eq!(answer.tags, vec![count], "{write}");
+            assert_eq!(touched, expected, "{write}");
+        }
+    }
+    // Bound `''` in a write's WHERE touches exactly the two empty rows; a
+    // NULL LIKE pattern — literal or bound — makes LIKE and NOT LIKE unknown,
+    // so neither an UPDATE nor a DELETE with one touches a row.
+    for (predicate, bound, touched) in [
+        ("txt = $1", Some(""), vec![2, 5]),
+        ("txt LIKE $1", None, vec![]),
+        ("txt NOT LIKE $1", None, vec![]),
+        ("txt NOT LIKE NULL", None, vec![]),
+    ] {
+        for write in [
+            format!("UPDATE {texts} SET fl = 99 WHERE {predicate}"),
+            format!("DELETE FROM {texts} WHERE {predicate}"),
+        ] {
+            reseed(&client, &texts, &seed).await;
+            let params: Vec<Option<&str>> = if predicate.contains("$1") {
+                vec![bound]
+            } else {
+                Vec::new()
+            };
+            let answer = text_bound(&mut conn, &write, &[], &params).await;
+            assert_eq!(answer.error, None, "{write}: {}", show(&answer));
+            // The extended protocol's CommandComplete carries the verb.
+            let verb = write.split_whitespace().next().unwrap();
+            assert_eq!(
+                answer.tags,
+                vec![format!("{verb} {}", touched.len())],
+                "{write}"
+            );
+            assert_eq!(
+                rows_touched_by(&client, &texts, &write).await,
+                touched,
+                "{write}"
+            );
+        }
+    }
+}
+
+/// The ids of the first column of `rows`, as i64.
+fn first_column_ids(rows: &[Vec<Option<String>>]) -> Vec<i64> {
+    rows.iter()
+        .map(|row| row[0].as_deref().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// A write's outcome as a test compares it: `Ok(cell)` is the first cell of
+/// `SELECT {read}` once the write was accepted (`None` for SQL NULL), `Err`
+/// the SQLSTATE and message of its refusal.
+type Stored = Result<Option<String>, (String, String)>;
+
+fn stored(cell: Option<&str>) -> Stored {
+    Ok(cell.map(str::to_string))
+}
+
+fn refused(code: &str, message: &str) -> Stored {
+    Err((code.to_string(), message.to_string()))
+}
+
+/// Run the one write `sql` over the simple protocol and read `SELECT {read}`
+/// back; a refused write is its error, with nothing read.
+async fn write_then_read(client: &tokio_postgres::Client, sql: &str, read: &str) -> Stored {
+    bound_write_then_read(client, simple(client, sql).await, read).await
+}
+
+/// One extended-protocol round trip — Parse, Bind (text parameters),
+/// Execute — as an [`Answer`].
+async fn text_bound(
+    conn: &mut RawConn,
+    sql: &str,
+    types: &[Type],
+    params: &[Option<&str>],
+) -> Answer {
+    wire_answer(
+        &conn
+            .round_trip(&[parse(sql, types), bind(params, &[]), execute()])
+            .await,
+    )
+}
+
+/// [`text_bound`] with binary-format parameters.
+async fn binary_bound(conn: &mut RawConn, sql: &str, types: &[Type], params: &[&[u8]]) -> Answer {
+    wire_answer(
+        &conn
+            .round_trip(&[parse(sql, types), bind_bytes(params, 1), execute()])
+            .await,
+    )
+}
+
+/// `sql` bound three ways with the value 2.5 — float4 text, float8 text,
+/// float8 binary — as drivers bind a float parameter, each with its kind.
+async fn two_point_five_binds(
+    conn: &mut RawConn,
+    sql: &str,
+    f8: &Type,
+    f4: &Type,
+) -> Vec<(&'static str, Answer)> {
+    vec![
+        (
+            "float4 text",
+            text_bound(conn, sql, std::slice::from_ref(f4), &[Some("2.5")]).await,
+        ),
+        (
+            "float8 text",
+            text_bound(conn, sql, std::slice::from_ref(f8), &[Some("2.5")]).await,
+        ),
+        (
+            "float8 binary",
+            binary_bound(
+                conn,
+                sql,
+                std::slice::from_ref(f8),
+                &[&2.5f64.to_be_bytes()],
+            )
+            .await,
+        ),
+    ]
+}
+
+/// The outcome of a bound write followed by `SELECT {read}`: a refusal keeps
+/// the SQLSTATE and message PostgreSQL's prefix-free form, a stored value is
+/// the first cell read back.
+async fn bound_write_then_read(
+    client: &tokio_postgres::Client,
+    bound: Answer,
+    read: &str,
+) -> Stored {
+    match bound.error {
+        Some((code, message)) => refused(&code, message.trim_start_matches("Insert failed: ")),
+        None => {
+            let (_, rows) = simple_answer(client, &format!("SELECT {read}")).await;
+            Ok(rows.first().and_then(|row| row[0].clone()))
+        }
+    }
+}
+
+/// Empty the table the `seed` of [`rows_touched_by`] fills (ids 1..=7, `fl`
+/// NULL everywhere but row 1) and fill it again.
+async fn reseed(client: &tokio_postgres::Client, table: &str, seed: &str) {
+    client
+        .batch_execute(&format!("DELETE FROM {table} WHERE id <= 7; {seed}"))
+        .await
+        .expect("reseed");
+}
+
+/// After the one UPDATE (`… SET fl = 99 WHERE …`) or DELETE `write` ran
+/// against the seeded table: the ids it touched — an UPDATE's are the rows
+/// whose `fl` is now 99, a DELETE's the seeded ids that are gone.
+async fn rows_touched_by(client: &tokio_postgres::Client, table: &str, write: &str) -> Vec<i64> {
+    let (_, rows) = simple_answer(client, &format!("SELECT id, fl FROM {table} ORDER BY id")).await;
+    let (updated, remaining): (Vec<i64>, Vec<i64>) =
+        rows.iter()
+            .fold((Vec::new(), Vec::new()), |(mut u, mut r), row| {
+                let id: i64 = row[0].as_deref().unwrap().parse().unwrap();
+                if row[1].as_deref() == Some("99") {
+                    u.push(id);
+                }
+                r.push(id);
+                (u, r)
+            });
+    if write.starts_with("DELETE") {
+        (1..=7).filter(|id| !remaining.contains(id)).collect()
+    } else {
+        updated
+    }
 }
 
 /// Exact NUMERIC literals, float-typed parameters, and typed integer
@@ -4721,15 +4975,550 @@ async fn exact_numerics_float_rounding_and_typed_integer_parameters() {
         let sql = sql.replace("{t}", &t2);
         let answer = simple(&client, &sql).await;
         assert_eq!(answer.error, None, "{}: {}", sql, show(&answer));
-        let got: Vec<i64> = answer
-            .rows
-            .iter()
-            .map(|row| row[0].as_deref().unwrap().parse().unwrap())
-            .collect();
-        assert_eq!(got, expected, "{sql}");
+        assert_eq!(first_column_ids(&answer.rows), expected, "{sql}");
     }
 
     // `^` in a legacy WHERE is refused, never silently empty.
     let sql = format!("SELECT id FROM {t2} WHERE fl > 2 ^ 3");
     assert_eq!(simple_error(&client, &sql).await.0, "0A000", "{sql}");
+}
+
+/// `INSERT INTO {table} (id, {column}) VALUES (7, $1)` — one parameter of
+/// type `ty`, text format — after clearing row 7: the stored `column` value
+/// or the refusal.
+async fn insert_one_text(
+    conn: &mut RawConn,
+    client: &tokio_postgres::Client,
+    table: &str,
+    column: &str,
+    ty: &Type,
+    value: &str,
+) -> Stored {
+    let _ = simple(client, &format!("DELETE FROM {table} WHERE id = 7")).await;
+    let sql = format!("INSERT INTO {table} (id, {column}) VALUES (7, $1)");
+    let answer = text_bound(conn, &sql, std::slice::from_ref(ty), &[Some(value)]).await;
+    bound_write_then_read(
+        client,
+        answer,
+        &format!("{column} FROM {table} WHERE id = 7"),
+    )
+    .await
+}
+
+/// [`insert_one_text`] with a binary-format parameter.
+async fn insert_one_binary(
+    conn: &mut RawConn,
+    client: &tokio_postgres::Client,
+    table: &str,
+    column: &str,
+    ty: &Type,
+    value: &[u8],
+) -> Stored {
+    let _ = simple(client, &format!("DELETE FROM {table} WHERE id = 7")).await;
+    let sql = format!("INSERT INTO {table} (id, {column}) VALUES (7, $1)");
+    let answer = binary_bound(conn, &sql, std::slice::from_ref(ty), &[value]).await;
+    bound_write_then_read(
+        client,
+        answer,
+        &format!("{column} FROM {table} WHERE id = 7"),
+    )
+    .await
+}
+
+/// A float4/float8-typed parameter reaches the write path as a float, as a
+/// driver binds it — typed, with no cast in the SQL text, in the text and the
+/// binary format — through INSERT, UPDATE and ON CONFLICT: assigned to an
+/// integer column it rounds half to EVEN (PostgreSQL's float→int assignment),
+/// a value past the column's type is 22003, a double a REAL cannot hold is
+/// 22003, and into TEXT it is rendered by the float output function. A
+/// NUMERIC-typed parameter keeps rounding half AWAY from zero and keeps its
+/// digits in TEXT. PostgreSQL 19's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn float_typed_parameters_reach_the_write_path_as_floats() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let table = unique("tv");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, b BIGINT, fl INT, s SMALLINT, r REAL, txt TEXT); \
+             INSERT INTO {table} (id, b, fl) VALUES (6, 7, 7)"
+        ))
+        .await
+        .expect("create");
+    let (f8, f4, num) = (&Type::FLOAT8, &Type::FLOAT4, &Type::NUMERIC);
+    let overflow = refused("22003", "value out of range: overflow");
+
+    // INSERT: a float-typed parameter rounds half to even into every integer
+    // column; a NUMERIC-typed one rounds half away from zero.
+    for (column, ty, value, expected) in [
+        ("b", f8, "2.5", "2"),
+        ("b", f8, "0.5", "0"),
+        ("b", f8, "-2.5", "-2"),
+        ("b", f8, "3.5", "4"),
+        ("b", f4, "2.5", "2"),
+        ("b", f4, "0.5", "0"),
+        ("fl", f8, "2.5", "2"),
+        ("s", f4, "0.5", "0"),
+        ("b", num, "2.5", "3"),
+        ("b", num, "0.5", "1"),
+        ("b", num, "-2.5", "-3"),
+    ] {
+        assert_eq!(
+            insert_one_text(&mut conn, &client, &table, column, ty, value).await,
+            stored(Some(expected)),
+            "{column} {ty:?} {value}"
+        );
+    }
+    for (ty, bytes, expected) in [
+        (f8, 2.5f64.to_be_bytes().to_vec(), "2"),
+        (f8, (-2.5f64).to_be_bytes().to_vec(), "-2"),
+        (f4, 2.5f32.to_be_bytes().to_vec(), "2"),
+    ] {
+        assert_eq!(
+            insert_one_binary(&mut conn, &client, &table, "b", ty, &bytes).await,
+            stored(Some(expected)),
+            "{ty:?} binary {bytes:?}"
+        );
+    }
+
+    // UPDATE and ON CONFLICT DO UPDATE (the SET side and EXCLUDED) assign the
+    // same way; an out-of-range float is 22003 there, not 42804.
+    let sql = format!("UPDATE {table} SET b = $1 WHERE id = 6");
+    let read = format!("b FROM {table} WHERE id = 6");
+    for (kind, answer) in two_point_five_binds(&mut conn, &sql, f8, f4).await {
+        assert_eq!(
+            bound_write_then_read(&client, answer, &read).await,
+            stored(Some("2")),
+            "{sql} {kind}"
+        );
+    }
+    let sql =
+        format!("INSERT INTO {table} (id, b) VALUES (6, 5) ON CONFLICT (id) DO UPDATE SET b = $1");
+    for (params, bytes, expected) in [
+        (Some("3.5"), 3.5f64, "4"),
+        (Some("0.5"), 0.5f64, "0"),
+        (Some("-2.5"), -2.5f64, "-2"),
+        (
+            Some("9223372036854775807.4"),
+            9_223_372_036_854_775_808.0,
+            "22003",
+        ),
+    ] {
+        for (answer, kind) in [
+            (
+                text_bound(&mut conn, &sql, std::slice::from_ref(f8), &[params]).await,
+                "text",
+            ),
+            (
+                binary_bound(
+                    &mut conn,
+                    &sql,
+                    std::slice::from_ref(f8),
+                    &[&bytes.to_be_bytes()],
+                )
+                .await,
+                "binary",
+            ),
+        ] {
+            let expected_stored = if expected == "22003" {
+                refused("22003", "bigint out of range")
+            } else {
+                stored(Some(expected))
+            };
+            assert_eq!(
+                bound_write_then_read(&client, answer, &read).await,
+                expected_stored,
+                "{sql} {kind} {params:?}"
+            );
+        }
+    }
+    let sql = format!(
+        "INSERT INTO {table} (id, b) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET b = EXCLUDED.b"
+    );
+    let answer = text_bound(
+        &mut conn,
+        &sql,
+        &[Type::INT4, f8.clone()],
+        &[Some("6"), Some("2.5")],
+    )
+    .await;
+    assert_eq!(
+        bound_write_then_read(&client, answer, &read).await,
+        stored(Some("2")),
+        "{sql}"
+    );
+    let fl_read = format!("fl FROM {table} WHERE id = 6");
+    // A bare NUMERIC literal on the SET side is assigned as INSERT assigns it:
+    // half AWAY from zero (2.5 → 3), where the float forms round half to even.
+    for (assignment, expected) in [
+        ("3.5::float8", stored(Some("4"))),
+        ("3.5::float4", stored(Some("4"))),
+        ("2.5", stored(Some("3"))),
+        (
+            "3000000000::float8",
+            refused("22003", "integer out of range"),
+        ),
+        ("3000000000", refused("22003", "integer out of range")),
+    ] {
+        let sql = format!(
+            "INSERT INTO {table} (id, fl) VALUES (6, 5) ON CONFLICT (id) DO UPDATE SET fl = {assignment}"
+        );
+        assert_eq!(
+            write_then_read(&client, &sql, &fl_read).await,
+            expected,
+            "{sql}"
+        );
+    }
+    let sql = format!(
+        "INSERT INTO {table} (id, fl) VALUES (6, 5) ON CONFLICT (id) DO UPDATE SET fl = $1"
+    );
+    for (kind, answer) in two_point_five_binds(&mut conn, &sql, f8, f4).await {
+        assert_eq!(
+            bound_write_then_read(&client, answer, &fl_read).await,
+            stored(Some("2")),
+            "{sql} {kind}"
+        );
+    }
+
+    // A double past BIGINT is 22003 in the text format too (the binary format
+    // already is).
+    let over = refused("22003", "bigint out of range");
+    for (ty, bytes) in [
+        (f8, 9.223372036854776e18f64.to_be_bytes().to_vec()),
+        (f8, 1e19f64.to_be_bytes().to_vec()),
+    ] {
+        assert_eq!(
+            insert_one_binary(&mut conn, &client, &table, "b", ty, &bytes).await,
+            over.clone(),
+            "{ty:?} {bytes:?}"
+        );
+    }
+    for value in ["9223372036854775807.4", "9223372036854775806.5"] {
+        assert_eq!(
+            insert_one_text(&mut conn, &client, &table, "b", f8, value).await,
+            over.clone(),
+            "{value}"
+        );
+    }
+    // A double a REAL cannot hold is 22003 from a float8 parameter — text
+    // and binary alike — while a float4 parameter's text is float4in's.
+    for (ty, value, expected) in [
+        (f8, "3.4028235677973366e38", overflow.clone()),
+        (f8, "1e300", overflow.clone()),
+        (
+            f8,
+            "1e-50",
+            refused("22003", "value out of range: underflow"),
+        ),
+    ] {
+        assert_eq!(
+            insert_one_text(&mut conn, &client, &table, "r", ty, value).await,
+            expected,
+            "{ty:?} {value}"
+        );
+    }
+    for (bytes, expected) in [
+        (
+            3.4028235677973366e38f64.to_be_bytes().to_vec(),
+            overflow.clone(),
+        ),
+        (
+            1e-50f64.to_be_bytes().to_vec(),
+            refused("22003", "value out of range: underflow"),
+        ),
+        (1.5f64.to_be_bytes().to_vec(), stored(Some("1.5"))),
+    ] {
+        assert_eq!(
+            insert_one_binary(&mut conn, &client, &table, "r", f8, &bytes).await,
+            expected,
+            "{bytes:?}"
+        );
+    }
+    match insert_one_text(&mut conn, &client, &table, "r", f4, "3.4028235677973366e38").await {
+        Ok(Some(cell)) => assert_eq!(cell.parse::<f32>().ok(), Some(f32::MAX), "{cell}"),
+        other => panic!("float4 3.4028235677973366e38: {other:?}"),
+    }
+
+    // Into TEXT, a float parameter is rendered by the float output function;
+    // a NUMERIC parameter keeps its digits.
+    for (ty, value, expected) in [
+        (f8, "2.50", "2.5"),
+        (f8, "1e3", "1000"),
+        (f8, "1E2", "100"),
+        (f8, "0.10", "0.1"),
+        (f4, "2.50", "2.5"),
+        (f4, "1e3", "1000"),
+        (f4, "0.10", "0.1"),
+        (num, "2.50", "2.50"),
+    ] {
+        assert_eq!(
+            insert_one_text(&mut conn, &client, &table, "txt", ty, value).await,
+            stored(Some(expected)),
+            "{ty:?} {value}"
+        );
+    }
+}
+
+/// Bitwise operators in a legacy-reader WHERE are refused (0A000), never
+/// answered with zero rows, and constant integer arithmetic that overflows
+/// its operands' type is 22003 while a zero divisor is 22012 — PostgreSQL
+/// 19's answers — over the simple and the extended protocol, in a SELECT, an
+/// UPDATE and a DELETE; the fold keeps the operands' width (a cast to bigint
+/// or a literal past int4 makes the arithmetic int8) and still folds division.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bitwise_and_overflowing_arithmetic_in_a_where_answer_as_postgresql() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let table = unique("fw");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, fl INT); {}",
+            (1..=10)
+                .map(|i| format!("INSERT INTO {table} (id, fl) VALUES ({i}, {i}); "))
+                .collect::<String>()
+        ))
+        .await
+        .expect("create and fill");
+
+    // Bitwise: refused, never silently empty, and a write with it touches
+    // nothing. (A write's WHERE is parsed with the GenericDialect, which has
+    // no PostgreSQL `#`: that one is its syntax error, 42601.)
+    for predicate in [
+        "id = 1 << 2",
+        "id = 5 & 1",
+        "id = 5 | 2",
+        "id = 6 # 3",
+        "id = 1 >> 2",
+    ] {
+        let sql = format!("SELECT id FROM {table} WHERE {predicate}");
+        assert_eq!(simple_error(&client, &sql).await.0, "0A000", "{sql}");
+        for sql in [
+            format!("UPDATE {table} SET fl = 99 WHERE {predicate}"),
+            format!("DELETE FROM {table} WHERE {predicate}"),
+        ] {
+            let expected = if predicate.contains('#') {
+                "42601"
+            } else {
+                "0A000"
+            };
+            assert_eq!(simple_error(&client, &sql).await.0, expected, "{sql}");
+        }
+    }
+    assert_eq!(
+        simple(
+            &client,
+            &format!("SELECT count(*) FROM {table} WHERE fl = 99")
+        )
+        .await
+        .rows,
+        vec![vec![Some("0".to_string())]]
+    );
+
+    // An int4 fold past int4 is 22003; a zero divisor is 22012.
+    for (predicate, code, message) in [
+        ("id = 2147483647 + 1", "22003", "integer out of range"),
+        ("id = 2147483647 * 2", "22003", "integer out of range"),
+        ("id = 0 - -2147483648", "22003", "integer out of range"),
+        ("id = -2147483648 / -1", "22003", "integer out of range"),
+        (
+            "id = 9223372036854775807 + 1",
+            "22003",
+            "bigint out of range",
+        ),
+        (
+            "id = 32767::smallint + 1::smallint",
+            "22003",
+            "smallint out of range",
+        ),
+        ("id = 1 / 0", "22012", "division by zero"),
+        ("id = 1 % 0", "22012", "division by zero"),
+    ] {
+        for sql in [
+            format!("SELECT id FROM {table} WHERE {predicate}"),
+            format!("UPDATE {table} SET fl = 99 WHERE {predicate}"),
+            format!("DELETE FROM {table} WHERE {predicate}"),
+        ] {
+            let (got, text) = simple_error(&client, &sql).await;
+            assert_eq!(got, code, "{sql}: {text}");
+            assert!(text.ends_with(message), "{sql}: {text}");
+            let answer = text_bound(&mut conn, &sql, &[], &[]).await;
+            assert_eq!(
+                answer.error.as_ref().map(|(c, _)| c.as_str()),
+                Some(code),
+                "{sql}: {}",
+                show(&answer)
+            );
+        }
+    }
+    // With int4- and int8-typed parameters, as a driver binds them: the same
+    // codes past the width, the same rows within it.
+    for (types, predicate, value, expected) in [
+        (&[Type::INT4][..], "id = $1 + 1", "2147483647", Err("22003")),
+        (&[Type::INT4][..], "id = $1 * 2", "2147483647", Err("22003")),
+        (
+            &[Type::INT4][..],
+            "id = 0 - $1",
+            "-2147483648",
+            Err("22003"),
+        ),
+        (&[Type::INT4][..], "id = 1 / $1", "0", Err("22012")),
+        (&[Type::INT4][..], "id = $1 + 1", "3", Ok(vec![4])),
+        (
+            &[Type::INT4][..],
+            "id = $1::bigint + 1",
+            "2147483647",
+            Ok(vec![]),
+        ),
+        (&[Type::INT8][..], "id = $1 + 1", "2147483647", Ok(vec![])),
+    ] {
+        let sql = format!("SELECT id FROM {table} WHERE {predicate}");
+        let answer = text_bound(&mut conn, &sql, types, &[Some(value)]).await;
+        match expected {
+            Err(code) => assert_eq!(
+                answer.error.as_ref().map(|(c, _)| c.as_str()),
+                Some(code),
+                "{sql} {value}: {}",
+                show(&answer)
+            ),
+            Ok(expected) => {
+                assert_eq!(answer.error, None, "{sql} {value}: {}", show(&answer));
+                assert_eq!(first_column_ids(&answer.rows), expected, "{sql} {value}");
+            }
+        }
+    }
+    assert_eq!(
+        simple(&client, &format!("SELECT count(*) FROM {table}"))
+            .await
+            .rows,
+        vec![vec![Some("10".to_string())]],
+        "no refused write touched a row"
+    );
+
+    // Within width the fold answers: int8 operands, and integer division.
+    for (predicate, expected) in [
+        ("id = 4 / 2", vec![2]),
+        ("id = 7 / 2", vec![3]),
+        ("id = 7 % 4", vec![3]),
+        ("id = 1 + 1", vec![2]),
+        ("id = 2147483646 + 1", vec![]),
+        ("id = 2147483647::bigint + 1", vec![]),
+        ("id = 32767::smallint + 1", vec![]),
+        ("id = 9223372036854775806 + 1", vec![]),
+    ] {
+        let sql = format!("SELECT id FROM {table} WHERE {predicate}");
+        let answer = simple(&client, &sql).await;
+        assert_eq!(answer.error, None, "{sql}: {}", show(&answer));
+        assert_eq!(first_column_ids(&answer.rows), expected, "{sql}");
+    }
+}
+
+/// Zero with an exponent is zero — `0e1`, `0e10`, `0e200` store 0 into REAL
+/// and BIGINT as PostgreSQL does, as a literal and as a parameter — and a
+/// DOUBLE PRECISION value that underflows to zero is 22003 (`1e-400`,
+/// `2.47e-324`), where `5e-324` is the smallest subnormal and is stored.
+/// PostgreSQL 19's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_with_an_exponent_is_zero_and_double_underflow_is_out_of_range() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let table = unique("ze");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, b BIGINT, r REAL, d DOUBLE PRECISION)"
+        ))
+        .await
+        .expect("create");
+    for (column, literal) in [
+        ("r", "0e1"),
+        ("r", "0e10"),
+        ("r", "0e50"),
+        ("r", "0e-50"),
+        ("r", "0.0e10"),
+        ("b", "0e101"),
+        ("b", "0e200"),
+        ("b", "-0e200"),
+        ("b", "0.0e150"),
+        ("b", "0e+200"),
+    ] {
+        let sql = format!("INSERT INTO {table} (id, {column}) VALUES (1, {literal})");
+        let read = format!("{column} FROM {table} WHERE id = 1");
+        assert_eq!(
+            write_then_read(&client, &sql, &read).await,
+            stored(Some("0")),
+            "{sql}"
+        );
+        let _ = simple(&client, &format!("DELETE FROM {table} WHERE id = 1")).await;
+    }
+    for (column, ty, value) in [
+        ("r", &Type::FLOAT8, "0e10"),
+        ("r", &Type::FLOAT4, "0e10"),
+        ("b", &Type::NUMERIC, "0e200"),
+        ("r", &Type::FLOAT8, "0e-400"),
+    ] {
+        assert_eq!(
+            insert_one_text(&mut conn, &client, &table, column, ty, value).await,
+            stored(Some("0")),
+            "{column} {ty:?} {value}"
+        );
+    }
+    for (column, value) in [("r", "0e10"), ("d", "0e-400")] {
+        let _ = simple(&client, &format!("DELETE FROM {table} WHERE id = 7")).await;
+        let sql = format!("INSERT INTO {table} (id, {column}) VALUES (7, $1)");
+        let answer = text_bound(&mut conn, &sql, &[], &[Some(value)]).await;
+        let read = format!("{column} FROM {table} WHERE id = 7");
+        assert_eq!(
+            bound_write_then_read(&client, answer, &read).await,
+            stored(Some("0")),
+            "{sql} untyped {value}"
+        );
+    }
+    assert_eq!(
+        insert_one_binary(
+            &mut conn,
+            &client,
+            &table,
+            "r",
+            &Type::FLOAT8,
+            &0.0f64.to_be_bytes()
+        )
+        .await,
+        stored(Some("0"))
+    );
+
+    // float8in's own message, for the text a parameter or a literal carries.
+    let unrepresentable = |value: &str| {
+        refused(
+            "22003",
+            &format!("\"{value}\" is out of range for type double precision"),
+        )
+    };
+    for (ty, value, expected) in [
+        (&Type::NUMERIC, "1e-400", unrepresentable("1e-400")),
+        (&Type::NUMERIC, "2.47e-324", unrepresentable("2.47e-324")),
+        (&Type::FLOAT8, "1e-400", unrepresentable("1e-400")),
+        (&Type::NUMERIC, "5e-324", stored(Some("5e-324"))),
+        (&Type::NUMERIC, "1e-320", stored(Some("1e-320"))),
+    ] {
+        let got = insert_one_text(&mut conn, &client, &table, "d", ty, value).await;
+        match (got, expected) {
+            (Ok(Some(cell)), Ok(Some(want))) => {
+                assert_eq!(
+                    cell.parse::<f64>(),
+                    want.parse::<f64>(),
+                    "{ty:?} {value}: {cell}"
+                )
+            }
+            (got, expected) => assert_eq!(got, expected, "{ty:?} {value}"),
+        }
+    }
+    // The text form, as float8in reads it.
+    let sql = format!("INSERT INTO {table} (id, d) VALUES (1, '1e-400')");
+    assert_eq!(
+        write_then_read(&client, &sql, &format!("d FROM {table} WHERE id = 1")).await,
+        unrepresentable("1e-400"),
+        "{sql}"
+    );
 }

@@ -1297,6 +1297,28 @@ pub fn pg_trim_space(text: &str) -> &str {
     text.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C'))
 }
 
+/// A float assigned to an integer type, as PostgreSQL's float→int assignment
+/// does: rounded half to EVEN (`rint`: 2.5 → 2, 3.5 → 4), and a value past the
+/// type — NaN and the infinities too — is an overflow (22003 upstream), never
+/// an unsupported cast.
+fn float_to_int(value: f64, target: &ProximaType) -> Result<ProximaValue, ExprError> {
+    use ProximaType as PT;
+    use ProximaValue as PV;
+    let rounded = value.round_ties_even();
+    // NaN and the infinities fail this range test too (no comparison holds).
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&rounded) {
+        return Err(ExprError::ArithmeticOverflow);
+    }
+    // In range, checked above: the cast is exact.
+    let whole = rounded as i64;
+    Ok(match target {
+        PT::Int8 => PV::Int8(i8::try_from(whole).map_err(|_| ExprError::ArithmeticOverflow)?),
+        PT::Int16 => PV::Int16(i16::try_from(whole).map_err(|_| ExprError::ArithmeticOverflow)?),
+        PT::Int32 => PV::Int32(i32::try_from(whole).map_err(|_| ExprError::ArithmeticOverflow)?),
+        _ => PV::Int64(whole),
+    })
+}
+
 pub fn cast_value(v: &ProximaValue, target: &ProximaType) -> Result<ProximaValue, ExprError> {
     use ProximaType as PT;
     use ProximaValue as PV;
@@ -1352,6 +1374,11 @@ pub fn cast_value(v: &ProximaValue, target: &ProximaType) -> Result<ProximaValue
         (PV::Int64(n), PT::Float64) => PV::Float64(*n as f64),
         (PV::Int32(n), PT::Float32) => PV::Float32(*n as f32),
         (PV::Int64(n), PT::Float32) => PV::Float32(*n as f32),
+        // Float → Int is PostgreSQL's float→int assignment (see `float_to_int`).
+        (PV::Float64(f), PT::Int8 | PT::Int16 | PT::Int32 | PT::Int64) => float_to_int(*f, target)?,
+        (PV::Float32(f), PT::Int8 | PT::Int16 | PT::Int32 | PT::Int64) => {
+            float_to_int(f64::from(*f), target)?
+        }
         // Float widening
         (PV::Float32(f), PT::Float64) => PV::Float64(*f as f64),
         // A finite value a REAL cannot hold (it would become infinity, or,
@@ -1556,6 +1583,77 @@ mod tests {
             assert!(
                 matches!(cast, Ok(ProximaValue::Float32(_))),
                 "{value}: {cast:?}"
+            );
+        }
+    }
+
+    /// A float assigned to an integer column through `cast_value` — the ON
+    /// CONFLICT DO UPDATE path — rounds half to EVEN as PostgreSQL's float→int
+    /// assignment does (2.5 → 2, 3.5 → 4), and a value past the type, NaN or
+    /// an infinity is an overflow (22003 upstream), never an unsupported cast.
+    #[test]
+    fn cast_float_to_int_rounds_half_even_and_reports_overflow() {
+        for (value, target, expected) in [
+            (
+                ProximaValue::Float64(2.5),
+                ProximaType::Int64,
+                ProximaValue::Int64(2),
+            ),
+            (
+                ProximaValue::Float64(3.5),
+                ProximaType::Int32,
+                ProximaValue::Int32(4),
+            ),
+            (
+                ProximaValue::Float64(-2.5),
+                ProximaType::Int16,
+                ProximaValue::Int16(-2),
+            ),
+            (
+                ProximaValue::Float64(0.5),
+                ProximaType::Int8,
+                ProximaValue::Int8(0),
+            ),
+            (
+                ProximaValue::Float32(0.1),
+                ProximaType::Int32,
+                ProximaValue::Int32(0),
+            ),
+            (
+                ProximaValue::Float32(-3.5),
+                ProximaType::Int64,
+                ProximaValue::Int64(-4),
+            ),
+            (
+                ProximaValue::Float64(-0.5),
+                ProximaType::Int32,
+                ProximaValue::Int32(0),
+            ),
+        ] {
+            assert_eq!(
+                cast_value(&value, &target),
+                Ok(expected),
+                "{value:?} as {target:?}"
+            );
+        }
+        for (value, target) in [
+            (
+                ProximaValue::Float64(9_223_372_036_854_775_808.0),
+                ProximaType::Int64,
+            ),
+            (ProximaValue::Float64(3_000_000_000.0), ProximaType::Int32),
+            (ProximaValue::Float64(40_000.0), ProximaType::Int16),
+            (ProximaValue::Float64(f64::NAN), ProximaType::Int32),
+            (ProximaValue::Float64(f64::INFINITY), ProximaType::Int64),
+            (ProximaValue::Float32(128.0), ProximaType::Int8),
+            (ProximaValue::Float32(f32::NAN), ProximaType::Int16),
+        ] {
+            assert!(
+                matches!(
+                    cast_value(&value, &target),
+                    Err(ExprError::ArithmeticOverflow)
+                ),
+                "{value:?} as {target:?}"
             );
         }
     }

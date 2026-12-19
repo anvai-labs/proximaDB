@@ -310,8 +310,9 @@ impl LegacySelect {
                     requires_where_ast = true;
                     ControlFlow::Continue(())
                 }
-                // Arithmetic is the AST reader's to evaluate or refuse: the
-                // text reader took `0 - -5` for a string and matched no row.
+                // Arithmetic — bitwise included — is the AST reader's to
+                // evaluate or refuse: the text reader took `0 - -5` for a
+                // string and answered `id = 1 << 2` with no row.
                 Expr::BinaryOp {
                     op:
                         BinaryOperator::Plus
@@ -320,7 +321,13 @@ impl LegacySelect {
                         | BinaryOperator::Divide
                         | BinaryOperator::Modulo
                         | BinaryOperator::PGExp
-                        | BinaryOperator::StringConcat,
+                        | BinaryOperator::StringConcat
+                        | BinaryOperator::BitwiseAnd
+                        | BinaryOperator::BitwiseOr
+                        | BinaryOperator::BitwiseXor
+                        | BinaryOperator::PGBitwiseXor
+                        | BinaryOperator::PGBitwiseShiftLeft
+                        | BinaryOperator::PGBitwiseShiftRight,
                     ..
                 } => {
                     requires_where_ast = true;
@@ -473,8 +480,9 @@ impl LegacySelect {
 mod tests {
     use super::*;
 
-    /// Arithmetic in a WHERE is the AST reader's to evaluate or refuse: the
-    /// text reader compared `0 - -5` as a string and matched no row.
+    /// Arithmetic — and the bitwise operators, which the text reader answered
+    /// with zero rows — in a WHERE is the AST reader's to evaluate or refuse:
+    /// the text reader compared `0 - -5` as a string and matched no row.
     #[test]
     fn arithmetic_in_where_requires_the_ast_reader() -> Result<()> {
         for sql in [
@@ -482,8 +490,23 @@ mod tests {
             "SELECT id FROM t WHERE fl > 1.5 * 2",
             "SELECT id FROM t WHERE fl > 4 / 2 AND id = 1",
             "SELECT id FROM t WHERE name = 'a' || 'b'",
+            "SELECT id FROM t WHERE id = 1 << 2",
+            "SELECT id FROM t WHERE id = 5 & 1",
+            "SELECT id FROM t WHERE id = 5 | 2",
+            "SELECT id FROM t WHERE id = 6 # 3",
+            "SELECT id FROM t WHERE id = 1 >> 2",
         ] {
             assert!(LegacySelect::parse(sql)?.requires_where_ast, "{sql}");
+        }
+        // A float cast — how Bind writes a float-typed parameter — is admitted
+        // and is the AST reader's.
+        for sql in [
+            "SELECT id FROM t WHERE fl > CAST('2.5' AS DOUBLE PRECISION)",
+            "SELECT id FROM t WHERE fl > 2.5::float8",
+            "SELECT id FROM t WHERE fl > CAST('2.5' AS REAL)",
+        ] {
+            let legacy = LegacySelect::parse(sql)?;
+            assert!(legacy.requires_where_ast, "{sql}");
         }
         for sql in [
             "SELECT id FROM t WHERE fl > -5",

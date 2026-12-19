@@ -517,6 +517,13 @@ fn execution_error_sqlstate(error: &anyhow::Error) -> &'static str {
     if error.is::<LegacySelectUnsupported>() {
         return "0A000";
     }
+    // A typed violation (a WHERE whose constant arithmetic overflows: 22003;
+    // a zero divisor: 22012) carries its PostgreSQL class.
+    if let Some(violation) =
+        proximadb_catalog::relational::find_relational_constraint_violation(error)
+    {
+        return violation.sqlstate();
+    }
     if let Some(admission) = error.downcast_ref::<SqlAdmissionError>() {
         return admission.sqlstate();
     }
@@ -6160,7 +6167,14 @@ impl PostgresProtocol {
                     )
                     .await?
             }
-            Err(_) if legacy.requires_where_ast => {
+            Err(error) if legacy.requires_where_ast => {
+                // Constant arithmetic that overflows or divides by zero is
+                // PostgreSQL's 22003 / 22012, not an unsupported predicate.
+                if proximadb_catalog::relational::find_relational_constraint_violation(&error)
+                    .is_some()
+                {
+                    return Err(error);
+                }
                 return Err(LegacySelectUnsupported("this WHERE predicate").into());
             }
             Err(_) => {
@@ -7668,8 +7682,16 @@ impl PostgresProtocol {
             }
             Err(e) => {
                 warn!("Failed to parse {}: {}", verb.as_str(), e);
-                self.send_error("ERROR", "42601", &format!("Parse error: {}", e))
-                    .await
+                // A WHERE whose constant arithmetic overflows or divides by
+                // zero is a typed violation (22003 / 22012), as PostgreSQL
+                // answers it; anything else here is a syntax error.
+                let code = dml_error_sqlstate(&e, "42601");
+                let message = if code == "42601" {
+                    format!("Parse error: {e}")
+                } else {
+                    e.to_string()
+                };
+                self.send_error("ERROR", code, &message).await
             }
         }
     }
@@ -9221,8 +9243,16 @@ impl PostgresProtocol {
                 self.send_parse_complete().await?;
             }
             Err(e) => {
-                self.send_error("ERROR", "42601", &format!("Parse error: {}", e))
-                    .await?;
+                // A typed violation (a WHERE whose constant arithmetic
+                // overflows or divides by zero: 22003 / 22012) keeps its
+                // PostgreSQL class; anything else here is a syntax error.
+                let code = dml_error_sqlstate(&e, "42601");
+                let message = if code == "42601" {
+                    format!("Parse error: {e}")
+                } else {
+                    e.to_string()
+                };
+                self.send_error("ERROR", code, &message).await?;
             }
         }
 
@@ -9609,7 +9639,7 @@ impl PostgresProtocol {
         param_types: &[PgType],
     ) -> Result<String> {
         let mut rendered = self.render_parameters(param_values, param_formats, param_types)?;
-        row_counts_rounded(query, &mut rendered, param_types)?;
+        let row_counts = row_counts_rounded(query, &mut rendered, param_types)?;
         // A boolean or number whose text is its literal is written as that
         // literal: the write path reads `'true'` as a string, not a boolean.
         let plain: Vec<bool> = rendered
@@ -9617,7 +9647,25 @@ impl PostgresProtocol {
             .zip(param_types)
             .map(|(value, ty)| matches!(value, Some(text) if plain_literal(ty, text)))
             .collect();
-        Ok(substitute_placeholders_with(query, &rendered, &[], &plain)?)
+        // A number parameter of a type the bare token cannot say — REAL,
+        // DOUBLE PRECISION, BIGINT — is written as a literal of that type
+        // (`CAST('2.5' AS DOUBLE PRECISION)`), so the statement keeps what a
+        // driver declared: a float rounds half to even into an integer column
+        // and is rendered by its float output function into TEXT (a bare
+        // `2.5` is NUMERIC, half away, digits kept), and an int8 makes
+        // constant arithmetic int8. A row count was already rounded to an
+        // integer and stays bare.
+        let casts: Vec<Option<&'static str>> = (0..rendered.len())
+            .map(|index| {
+                if row_counts.contains(&(index + 1)) || !plain[index] {
+                    return None;
+                }
+                typed_literal_cast(&param_types[index])
+            })
+            .collect();
+        Ok(substitute_placeholders_with(
+            query, &rendered, &casts, &plain,
+        )?)
     }
 
     /// [`Self::bind_parameters`] for a FROM-less SELECT: each parameter is a
@@ -10698,8 +10746,9 @@ fn row_counts_rounded(
 
 /// A bound value the SQL layer reads as a literal of its own type, written
 /// without quotes: a boolean (`true`, `false`) or a number (a sign, digits,
-/// a fraction, an exponent; a leading `+` is dropped when written). Nothing
-/// else a client sends is ever written raw.
+/// a fraction, an exponent; a leading `+` is dropped when written) — a
+/// number of a type [`typed_literal_cast`] names is then written inside its
+/// `CAST`. Nothing else a client sends is ever written raw.
 fn plain_literal(ty: &PgType, text: &str) -> bool {
     match ty {
         PgType::Bool => matches!(text, "true" | "false"),
@@ -10710,6 +10759,19 @@ fn plain_literal(ty: &PgType, text: &str) -> bool {
         | PgType::Float8
         | PgType::Numeric => is_number_literal(text),
         _ => false,
+    }
+}
+
+/// The SQL type a number parameter of type `ty` is written as a `CAST` to, so
+/// the statement keeps its declared type; `None` for a type whose bare token
+/// already reads as itself (int4, NUMERIC, boolean).
+fn typed_literal_cast(ty: &PgType) -> Option<&'static str> {
+    match ty {
+        PgType::Int2 => Some("SMALLINT"),
+        PgType::Int8 => Some("BIGINT"),
+        PgType::Float4 => Some("REAL"),
+        PgType::Float8 => Some("DOUBLE PRECISION"),
+        _ => None,
     }
 }
 

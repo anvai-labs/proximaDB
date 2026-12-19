@@ -10581,6 +10581,44 @@ fn column_literals_are_range_checked_and_read_as_postgresql_reads_them() {
         state(Ok(ProximaValue::Float32(0.0)))
     );
     assert!(state(real(L::String("abc".into()))).starts_with("22P02: "));
+
+    // Zero with an exponent is zero, whatever the exponent: into REAL and
+    // BIGINT alike (the exponent's digits used to be read as an underflow,
+    // and the shift as a magnitude past i128).
+    for literal in ["0e1", "0e10", "0e50", "0e-50", "0.0e10", "0e-400"] {
+        assert_eq!(
+            state(real(L::NumericText(literal.into()))),
+            state(Ok(ProximaValue::Float32(0.0))),
+            "{literal} into REAL"
+        );
+    }
+    for literal in ["0e101", "0e200", "0e+200", "0.0e150", "-0e200"] {
+        assert_eq!(
+            state(int(L::NumericText(literal.into()), ProximaType::Int64)),
+            "ok: Int64(0)",
+            "{literal} into BIGINT"
+        );
+    }
+    // DOUBLE PRECISION: a value that underflows to zero is 22003 — as a
+    // NUMERIC literal and as text — while the smallest subnormal is stored.
+    for literal in [
+        L::NumericText("1e-400".into()),
+        L::NumericText("2.47e-324".into()),
+        L::String("1e-400".into()),
+    ] {
+        assert!(
+            state(int_of_float(literal.clone())).starts_with("22003: "),
+            "{literal:?} into DOUBLE PRECISION"
+        );
+    }
+    assert_eq!(
+        state(int_of_float(L::NumericText("5e-324".into()))),
+        state(Ok(ProximaValue::Float64(5e-324)))
+    );
+    assert_eq!(
+        state(int_of_float(L::NumericText("1e-320".into()))),
+        state(Ok(ProximaValue::Float64(1e-320)))
+    );
 }
 
 /// End to end through the DML service: INSERT, UPDATE and ON CONFLICT DO
@@ -10596,18 +10634,14 @@ async fn writes_refuse_out_of_range_values_and_where_handles_null_and_arithmetic
         "CREATE TABLE bt (id INT NOT NULL, s SMALLINT, r REAL, fl INT, PRIMARY KEY (id));",
     )
     .await;
-    let run = |sql: &str| {
-        let statement = parser
-            .parse_dml(sql)
-            .unwrap_or_else(|e| panic!("parse {sql}: {e}"))
-            .unwrap_or_else(|| panic!("{sql} is DML"));
-        let dml = &dml;
-        async move { dml.execute(statement).await }
-    };
     for i in 1..=10 {
-        run(&format!("INSERT INTO bt (id, fl) VALUES ({i}, {i});"))
-            .await
-            .expect("seed");
+        run_dml(
+            &dml,
+            &parser,
+            &format!("INSERT INTO bt (id, fl) VALUES ({i}, {i});"),
+        )
+        .await
+        .expect("seed");
     }
 
     for sql in [
@@ -10621,33 +10655,24 @@ async fn writes_refuse_out_of_range_values_and_where_handles_null_and_arithmetic
         "INSERT INTO bt (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET s = '40000';",
         "INSERT INTO bt (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET r = 1e300;",
     ] {
-        let error = run(sql).await.expect_err(sql);
+        let error = run_dml(&dml, &parser, sql).await.expect_err(sql);
         assert_eq!(dml3_sqlstate(&error), "22003", "{sql}: {error}");
     }
-    run("INSERT INTO bt (id, fl) VALUES (' 13 ', 2.5);")
-        .await
-        .expect("white space around integer text, and a fraction to round");
+    run_dml(
+        &dml,
+        &parser,
+        "INSERT INTO bt (id, fl) VALUES (' 13 ', 2.5);",
+    )
+    .await
+    .expect("white space around integer text, and a fraction to round");
 
     async fn ids(
         dml: &DmlService,
         parser: &crate::query::sql_frontend::SqlFrontendParser,
         sql: &str,
     ) -> Vec<i64> {
-        let where_clause = parser
-            .parse_select_where_clause(sql)
-            .unwrap_or_else(|e| panic!("parse {sql}: {e}"));
-        let result = dml
-            .select_table_records_with_projection_where(
-                "bt",
-                &["id".to_string(), "fl".to_string()],
-                None,
-                where_clause.as_ref(),
-                None,
-            )
+        let mut ids: Vec<i64> = rows_matching(dml, parser, "bt", &["id", "fl"], sql)
             .await
-            .unwrap_or_else(|e| panic!("{sql}: {e}"));
-        let mut ids: Vec<i64> = result
-            .rows
             .iter()
             .map(|row| match (&row[0], &row[1]) {
                 (ProximaValue::Int32(id), ProximaValue::Int32(fl)) => {
@@ -10712,11 +10737,11 @@ async fn writes_refuse_out_of_range_values_and_where_handles_null_and_arithmetic
             .is_err()
     );
     // UPDATE and DELETE with a NULL comparison touch no row.
-    let update = run("UPDATE bt SET fl = 0 WHERE id = NULL;")
+    let update = run_dml(&dml, &parser, "UPDATE bt SET fl = 0 WHERE id = NULL;")
         .await
         .expect("update");
     assert_eq!(update.rows_affected, 0);
-    let delete = run("DELETE FROM bt WHERE fl = NULL;")
+    let delete = run_dml(&dml, &parser, "DELETE FROM bt WHERE fl = NULL;")
         .await
         .expect("delete");
     assert_eq!(delete.rows_affected, 0);
@@ -10724,4 +10749,159 @@ async fn writes_refuse_out_of_range_values_and_where_handles_null_and_arithmetic
         ids(&dml, &parser, "SELECT id, fl FROM bt WHERE id > 0").await,
         all
     );
+}
+
+/// The rows of `table`, projected to `columns`, whose WHERE — parsed from
+/// `sql` — the record reader matches.
+async fn rows_matching(
+    dml: &DmlService,
+    parser: &crate::query::sql_frontend::SqlFrontendParser,
+    table: &str,
+    columns: &[&str],
+    sql: &str,
+) -> Vec<Vec<ProximaValue>> {
+    let where_clause = parser
+        .parse_select_where_clause(sql)
+        .unwrap_or_else(|e| panic!("parse {sql}: {e}"));
+    dml.select_table_records_with_projection_where(
+        table,
+        &columns.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+        None,
+        where_clause.as_ref(),
+        None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    .rows
+}
+
+/// The ids of the rows whose WHERE the record reader matches, in id order.
+async fn ids_matching(
+    dml: &DmlService,
+    parser: &crate::query::sql_frontend::SqlFrontendParser,
+    table: &str,
+    sql: &str,
+) -> Vec<i64> {
+    let mut ids: Vec<i64> = rows_matching(dml, parser, table, &["id"], sql)
+        .await
+        .iter()
+        .map(|row| match &row[0] {
+            ProximaValue::Int32(id) => i64::from(*id),
+            other => panic!("{sql}: {other:?}"),
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Parse `sql` as one DML statement and run it against the fixture's service.
+async fn run_dml(
+    dml: &DmlService,
+    parser: &crate::query::sql_frontend::SqlFrontendParser,
+    sql: &str,
+) -> Result<DmlResult> {
+    let statement = parser
+        .parse_dml(sql)
+        .unwrap_or_else(|e| panic!("parse {sql}: {e}"))
+        .unwrap_or_else(|| panic!("{sql} is DML"));
+    dml.execute(statement).await
+}
+
+/// In a TEXT column the empty string is a value and only NULL is unknown:
+/// `txt <> 'a'` and `NOT IN ('z')` answer the empty rows, `txt = ''` answers
+/// exactly them, `IS NULL` never does, and a NULL LIKE pattern answers
+/// nothing. (The empty string used to reach every guard as the NULL marker.)
+#[tokio::test]
+async fn empty_text_is_a_value_and_only_null_is_unknown_in_predicates() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (dml, parser) = native_table_fixture(
+        &temp_dir,
+        "CREATE TABLE tt (id INT NOT NULL, txt TEXT, PRIMARY KEY (id));",
+    )
+    .await;
+    for (id, txt) in [
+        (1, "'a'"),
+        (2, "''"),
+        (3, "NULL"),
+        (4, "'b'"),
+        (5, "''"),
+        (6, "'ab'"),
+        (7, "NULL"),
+    ] {
+        run_dml(
+            &dml,
+            &parser,
+            &format!("INSERT INTO tt (id, txt) VALUES ({id}, {txt});"),
+        )
+        .await
+        .expect("seed");
+    }
+    const NON_EMPTY: &[i64] = &[1, 4, 6];
+    const WITH_EMPTY: &[i64] = &[1, 2, 4, 5, 6];
+    const EMPTY: &[i64] = &[2, 5];
+    for (predicate, expected) in [
+        ("txt <> 'a'", &[2, 4, 5, 6][..]),
+        ("txt != 'a'", &[2, 4, 5, 6][..]),
+        ("txt NOT IN ('a')", &[2, 4, 5, 6][..]),
+        ("txt NOT IN ('z')", WITH_EMPTY),
+        ("txt NOT IN ('')", NON_EMPTY),
+        ("txt LIKE '%'", WITH_EMPTY),
+        ("txt NOT LIKE 'z%'", WITH_EMPTY),
+        ("txt LIKE ''", EMPTY),
+        ("txt NOT LIKE ''", NON_EMPTY),
+        ("txt NOT BETWEEN 'x' AND 'z'", WITH_EMPTY),
+        ("txt BETWEEN '' AND 'b'", WITH_EMPTY),
+        ("txt = ''", EMPTY),
+        ("txt IN ('')", EMPTY),
+        ("txt LIKE NULL", &[][..]),
+        ("txt NOT LIKE NULL", &[][..]),
+        ("txt IS NULL", &[3, 7][..]),
+        ("txt IS NOT NULL", WITH_EMPTY),
+    ] {
+        assert_eq!(
+            ids_matching(
+                &dml,
+                &parser,
+                "tt",
+                &format!("SELECT id FROM tt WHERE {predicate}")
+            )
+            .await,
+            expected,
+            "{predicate}"
+        );
+    }
+    // The same predicates in an UPDATE's and a DELETE's WHERE.
+    let update = run_dml(&dml, &parser, "UPDATE tt SET txt = 'u' WHERE txt = '';")
+        .await
+        .expect("update");
+    assert_eq!(update.rows_affected, 2);
+    assert_eq!(
+        ids_matching(&dml, &parser, "tt", "SELECT id FROM tt WHERE txt = 'u'").await,
+        vec![2, 5]
+    );
+    let delete = run_dml(
+        &dml,
+        &parser,
+        "DELETE FROM tt WHERE txt <> 'u' AND txt IS NOT NULL;",
+    )
+    .await
+    .expect("delete");
+    assert_eq!(delete.rows_affected, 3);
+    assert_eq!(
+        ids_matching(
+            &dml,
+            &parser,
+            "tt",
+            "SELECT id FROM tt WHERE txt IS NOT NULL"
+        )
+        .await,
+        vec![2, 5]
+    );
+    for sql in [
+        "DELETE FROM tt WHERE txt NOT LIKE NULL;",
+        "DELETE FROM tt WHERE txt LIKE NULL;",
+    ] {
+        let delete = run_dml(&dml, &parser, sql).await.expect(sql);
+        assert_eq!(delete.rows_affected, 0, "{sql}");
+    }
 }
