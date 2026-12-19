@@ -395,18 +395,15 @@ pub async fn flush_batch(
     batch: Vec<VectorRecord>,
 ) -> Result<usize> {
     let submitted = batch.len();
+    // Everything not named is the type's default: no timeout, no batch ids, an
+    // empty hint map, and compaction NOT triggered.
     let params = FlushParameters {
         collection_id: Some(collection.id.clone()),
         vector_records: batch.into_iter().map(Into::into).collect(),
         force: true,
         synchronous: true,
-        hints: HashMap::new(),
-        timeout_ms: None,
-        trigger_compaction: false,
-        batch_ids: vec![],
         collection_config: Some(collection.clone()),
-        estimated_size: 0,
-        collection_properties: None,
+        ..Default::default()
     };
     let result = engine
         .do_flush(&params)

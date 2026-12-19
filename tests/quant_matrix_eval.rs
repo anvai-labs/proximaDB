@@ -225,6 +225,32 @@ fn require_survivor_cache(armed: bool) -> Result<()> {
     Ok(())
 }
 
+/// The opening every SIFT engine leg shares: the process-wide leg lock (taken
+/// before anything reads the environment), the survivor range cache in the state
+/// the leg requires, and the corpus with no partitions. `None` when no dataset is
+/// configured, which is a skip.
+fn begin_sift_leg(
+    survivor_cache_armed: bool,
+) -> Result<Option<(harness::SerialLeg, usize, Corpus)>> {
+    let serial = harness::serial_leg();
+    require_survivor_cache(survivor_cache_armed)?;
+    let Some(corpus) = load_sift(None)? else {
+        return Ok(None);
+    };
+    Ok(Some((serial, top_k(), corpus)))
+}
+
+/// What an in-memory probe starts from: the leg lock (a probe reads the pool
+/// gate through the engine's own pool function) and the corpus. `None` when no
+/// dataset is configured, which is a skip.
+fn probe_corpus() -> Result<Option<(harness::SerialLeg, Corpus)>> {
+    let serial = harness::serial_leg();
+    let Some(corpus) = load_sift(None)? else {
+        return Ok(None);
+    };
+    Ok(Some((serial, corpus)))
+}
+
 /// Measure one flushed arm and emit its cold cell, then (after a warm-up) its
 /// warm cell. Returns the warm cell. `decorate` labels what the arm varies.
 async fn emit_cold_and_warm(
@@ -270,10 +296,7 @@ async fn emit_cold_and_warm(
 #[tokio::test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_pool_sweep_eval() -> Result<()> {
-    let _serial = harness::serial_leg();
-    require_survivor_cache(false)?;
-    let top_k = top_k();
-    let Some(corpus) = load_sift(None)? else {
+    let Some((_serial, top_k, corpus)) = begin_sift_leg(false)? else {
         return Ok(());
     };
     let n = corpus.base.len();
@@ -321,10 +344,7 @@ async fn quant_matrix_pool_sweep_eval() -> Result<()> {
 #[tokio::test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_top_k_eval() -> Result<()> {
-    let _serial = harness::serial_leg();
-    require_survivor_cache(true)?;
-    let top_k = top_k();
-    let Some(corpus) = load_sift(None)? else {
+    let Some((_serial, top_k, corpus)) = begin_sift_leg(true)? else {
         return Ok(());
     };
     harness::set_gate("PROXIMADB_PAX_RERANK_QUANT", Some("sq8"));
@@ -349,10 +369,7 @@ async fn quant_matrix_top_k_eval() -> Result<()> {
 #[tokio::test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_rerank_tier_eval() -> Result<()> {
-    let _serial = harness::serial_leg();
-    require_survivor_cache(false)?;
-    let top_k = top_k();
-    let Some(corpus) = load_sift(None)? else {
+    let Some((_serial, top_k, corpus)) = begin_sift_leg(false)? else {
         return Ok(());
     };
     harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
@@ -719,11 +736,10 @@ fn emit_probe_rows(
 #[test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 fn quant_probe_prefix_recall() -> Result<()> {
-    let _serial = harness::serial_leg();
-    let top_k = top_k();
-    let Some(corpus) = load_sift(None)? else {
+    let Some((_serial, corpus)) = probe_corpus()? else {
         return Ok(());
     };
+    let top_k = top_k();
     let coded = Coded::encode(&corpus.base, false, EUCLIDEAN)?;
     let dim = coded.params.dim;
     let whole = |coded: &Coded, q: &[f32]| coded.scores(q, dim);
@@ -751,11 +767,10 @@ fn quant_probe_prefix_recall() -> Result<()> {
 #[test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 fn quant_probe_two_plane() -> Result<()> {
-    let _serial = harness::serial_leg();
-    let top_k = top_k();
-    let Some(corpus) = load_sift(None)? else {
+    let Some((_serial, corpus)) = probe_corpus()? else {
         return Ok(());
     };
+    let top_k = top_k();
     let coded = Coded::encode(&corpus.base, true, EUCLIDEAN)?;
     ensure!(!coded.second_plane.is_empty(), "second plane was requested");
     let dim = coded.params.dim;
@@ -875,8 +890,7 @@ fn truncated_rerank_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()>
 #[test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 fn quant_probe_truncated_rerank() -> Result<()> {
-    let _serial = harness::serial_leg();
-    let Some(corpus) = load_sift(None)? else {
+    let Some((_serial, corpus)) = probe_corpus()? else {
         return Ok(());
     };
     truncated_rerank_probe(&corpus, EUCLIDEAN)
