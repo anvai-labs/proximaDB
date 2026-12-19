@@ -101,3 +101,30 @@ require `Branch Route Policy` from the GitHub Actions app in branch protection f
 draft PR. Off-route PRs to unprotected branches still receive a visible failed check, but
 only protected branches can make that check a merge gate. An administrator bypass remains
 a deliberate override and requires the same explicit authorization as any admin merge.
+
+NOTE: The guard runs only while a repository Actions policy allows its trigger.
+GitHub blocks `pull_request_target` by default in public repositories (its default
+Actions event policy), and this repository is public. Without a policy scoped to this
+one file every run is refused: it is recorded as `startup_failure` with zero jobs, and no
+other check fails. That is how the route policy went unenforced from 2026-12-02 to
+2026-12-19 (604 refused runs). The repository keeps exactly one policy for it —
+enforcement `active`, workflow path `.github/workflows/branch-route-guard.yml`, rule
+`restrict_action_events` with `allowed_events: [pull_request_target]` — listed with
+`gh api repos/anvai-labs/proximaDB/actions/policies` and recreated with:
+
+[source,bash]
+----
+gh api -X POST -H "X-GitHub-Api-Version: 2026-03-10" repos/anvai-labs/proximaDB/actions/policies \
+  -f name='Allow pull_request_target for the metadata-only branch route guard' \
+  -f enforcement=active \
+  -F 'conditions[workflow_path][include][]=.github/workflows/branch-route-guard.yml' \
+  -f 'rules[0][type]=restrict_action_events' \
+  -f 'rules[0][parameters][allowed_events][]=pull_request_target'
+----
+
+The policy is keyed to the file path, so renaming the workflow retires the guard without
+a commit to review. The `changes` job of `ci.yml` therefore fails `CI Success` when every
+recent run of the guard is a `startup_failure` (`scripts/check_guard_workflow_health.py`).
+`tests/scripts/test_branch_promotion_policy.py` executes the route policy itself as a
+negative control, and `tests/scripts/test_guard_workflow_health.py` does the same for the
+tripwire.

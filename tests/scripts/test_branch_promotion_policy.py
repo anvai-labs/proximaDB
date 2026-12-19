@@ -136,6 +136,26 @@ class BranchPromotionPolicyTest(unittest.TestCase):
         self.assertNotIn("wget ", workflow)
         self.assertNotIn("gh pr checkout", workflow)
 
+    def test_workflow_names_the_policy_it_depends_on(self) -> None:
+        # GitHub refuses `pull_request_target` by default in public repositories
+        # (since 2026-12-02). Without the prerequisite in the header the next
+        # reader sees a valid file and a `startup_failure` with nothing to go on.
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        header = workflow[: workflow.index("\non:\n")]
+        self.assertIn("PREREQUISITE", header)
+        self.assertIn("pull_request_target", header)
+        self.assertIn("PROMOTION_PROCEDURE.adoc", header)
+        procedure = (
+            ROOT / "docs/04-operations/release/PROMOTION_PROCEDURE.adoc"
+        ).read_text(encoding="utf-8")
+        self.assertIn(WORKFLOW.relative_to(ROOT).as_posix(), procedure)
+        self.assertIn("restrict_action_events", procedure)
+        self.assertIn("scripts/check_guard_workflow_health.py", procedure)
+        self.assertTrue(
+            (ROOT / "scripts/check_guard_workflow_health.py").is_file(),
+            "the procedure names a tripwire script that does not exist",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
