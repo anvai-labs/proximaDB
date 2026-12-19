@@ -280,9 +280,11 @@ defect on a path that runs today.
   non-example caller, a bench-only engine, reinterprets `u8` codes from
   `quantize_scalar` as `i8`, so it now receives a real number under the wrong
   convention where it received 0.0.
-* `universal/quantized_calculator.rs` decodes `code * scale + zero_point`,
-  where every producer encodes `(code - zero_point) * scale`: a pre-existing
-  divergent twin.
+* `src/storage/engines/universal/quantized_calculator.rs` decoded
+  `code * scale + zero_point`, where every producer encodes
+  `(code - zero_point) * scale`: a pre-existing divergent twin. Moot since
+  2026-12-18: `develop` retired that file as production-dead (`b55236087`,
+  round 5 of the duplication program).
 
 == Adjacent facts recorded for whoever touches this area next
 
@@ -310,3 +312,24 @@ claim is made.
 
 Nothing it found changed the INT8 or SIMD arithmetic; that part of its report was a
 confirmation of the first review's line-by-line reading.
+
+== Stacked onto the rotation change (2026-12-19)
+
+The recall and parity tests here rank with `PaxBlockReader::rabitq_rank`, and that method
+changed underneath them while this TD was in review: TD-QTIER-2 (the structured rotation)
+made it return `Result<Option<Vec<usize>>>`, so a stripe written with the legacy seed base is
+an error that names the remedy instead of an empty ranking. This branch is therefore rebased
+onto that change and lands after it. What moved in the rebased series is confined to tests:
+
+* the one recall harness, `cascade_recall_mean`, unwraps both layers, as every other caller
+  of `rabitq_rank` already does;
+* the deduplication commit now also removes the cosine twin that TD-QTIER-2 had added beside
+  the pre-existing one (61 lines): its callers go through the thin wrapper over
+  `cascade_recall_mean`;
+* the shared fixture commit dropped out of the series, because TD-QTIER-2 already carries
+  `rabitq_block_of`, byte for byte.
+
+The block-format test set is the union of the two changes: 105 test functions, which is
+`develop`'s 96 plus TD-QTIER-2's 5 plus the 4 added here, with none dropped. At runtime
+108 pass and 0 fail. The two branches do not merge without this reconciliation; taken
+separately, each merges cleanly into `develop`.
