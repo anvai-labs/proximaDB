@@ -164,3 +164,7 @@ pub use rabitq::{
     encode_column as rabitq_encode_column, fit_params as rabitq_fit_params,
     reconstruct as rabitq_reconstruct, rotate_query as rabitq_rotate_query,
 };
+pub mod rotation;
+pub use rotation::{
+    RABITQ_SEED_BASE_V1, RABITQ_SEED_BASE_V2, Rotation, RotationKind, validate_seed,
+};

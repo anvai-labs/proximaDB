@@ -562,16 +562,25 @@ impl FlatRow {
         // materialization. This is the compaction/rebuild authority boundary:
         // EMBED_BASE may be SQ8/RaBitQ and must not silently replace original
         // f32 merely because it is the primary scan stripe.
+        //
+        // The base stripe is decoded strictly: one that is present and cannot be
+        // decoded is an error here, because compaction writes the rows this
+        // returns. Read as absent, a RaBitQ column this build cannot reconstruct
+        // would come back as rows with no embeddings, with no error.
         let mut embedding_stripes: Vec<Vec<Option<Vec<f32>>>> = Vec::new();
         let mut e = 0;
         loop {
-            let base = reader.decode_f32_vec_stripe(col_id::EMBED_BASE + e);
+            let base = reader.decode_f32_vec_stripe_strict(col_id::EMBED_BASE + e)?;
             let exact_column = col_id::F32_TIER_BASE + e;
-            let exact = reader
-                .vector_params()
-                .get(exact_column)
-                .filter(|entry| entry.quant_kind == crate::vparam::QUANT_RAW_F32)
-                .and_then(|_| reader.decode_f32_vec_stripe(exact_column));
+            // The exact tier is read strictly for the same reason: it is the
+            // authority this rebuild writes back, and a tier that is present and
+            // cannot be decoded must not fall through to the lossy base value.
+            let exact = match reader.vector_params().get(exact_column) {
+                Some(entry) if entry.quant_kind == crate::vparam::QUANT_RAW_F32 => {
+                    reader.decode_f32_vec_stripe_strict(exact_column)?
+                }
+                _ => None,
+            };
             let materialized = match (base, exact) {
                 (None, None) => break,
                 (None, Some(exact)) => exact,

@@ -1140,7 +1140,7 @@ impl PaxBlockWriter {
             }
         };
         let (data, scheme, quant_kind, rabitq_col, transformed) = if use_rabitq {
-            let (bytes, col) = encode_f32_vec_rabitq(vals, dim, id);
+            let (bytes, col) = encode_f32_vec_rabitq(vals, dim, id)?;
             (bytes, ProximaScheme::RaBitQ, QUANT_RABITQ, Some(col), false)
         } else if use_sq8 {
             let (bytes, transformed) = self.encode_sq8(vals, dim, &params)?;
@@ -2370,13 +2370,15 @@ pub(crate) fn encode_f32_vec_rabitq(
     vals: &[Option<&[f32]>],
     dim: u32,
     column_id: i32,
-) -> (Vec<u8>, RaBitQColumn) {
+) -> Result<(Vec<u8>, RaBitQColumn)> {
     let dim_us = dim as usize;
     let refs: Vec<&[f32]> = vals.iter().filter_map(|o| *o).collect();
-    // Deterministic per-column seed so decode reproduces the same rotation.
-    let seed = 0x9E37_79B9_7F4A_7C15u64 ^ (column_id as u64);
+    // Deterministic per-column seed so decode reproduces the same rotation. The
+    // base is the one every RaBitQ writer uses (the coalesced region encoder
+    // included), so a re-encoded compaction keeps the rotation of the flush.
+    let seed = crate::coalesced_rabitq::RABITQ_SEED_BASE ^ (column_id as u64);
     let params = functions::rabitq::fit_params(&refs, dim_us, seed);
-    let rotation = functions::rabitq::build_rotation(dim_us, seed);
+    let rotation = functions::rabitq::build_rotation(dim_us, seed)?;
     let bits_len = dim_us.div_ceil(8);
     let stride = 8 + bits_len; // dist(4) + inv_factor(4) + bits
 
@@ -2393,14 +2395,14 @@ pub(crate) fn encode_f32_vec_rabitq(
             None => buf.extend(std::iter::repeat_n(0u8, stride)),
         }
     }
-    (
+    Ok((
         buf,
         RaBitQColumn {
             column_id,
             seed,
             centroid: params.centroid,
         },
-    )
+    ))
 }
 
 /// Fixed dimensionality of a vector column = the length of its first non-null
