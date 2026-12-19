@@ -35,16 +35,12 @@ async fn setup_test_database(base_path: &Path) -> anyhow::Result<()> {
 
 /// A backup manager over a freshly prepared test database, built exactly as
 /// every test here builds it; `retention_count` is the only setting the tests
-/// vary. Also returns the storage handle (the restore manager needs it) and
-/// the backup directory.
+/// vary. Also returns the backup directory. (Tests that restore build their
+/// own storage over the restore directory.)
 async fn setup_backup_manager(
     base_path: &Path,
     retention_count: usize,
-) -> anyhow::Result<(
-    BackupManager,
-    std::sync::Arc<UnifiedCachingFilesystem>,
-    PathBuf,
-)> {
+) -> anyhow::Result<(BackupManager, PathBuf)> {
     setup_test_database(base_path).await?;
 
     let backup_base = base_path.join("backups");
@@ -76,7 +72,7 @@ async fn setup_backup_manager(
 
     let backup_manager = BackupManager::new(base_path, wal_writer, storage.clone(), backup_config)?;
 
-    Ok((backup_manager, storage, backup_base))
+    Ok((backup_manager, backup_base))
 }
 
 /// Test full backup and restore cycle
@@ -85,7 +81,7 @@ async fn test_full_backup_restore_cycle() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    let (backup_manager, _storage, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
+    let (backup_manager, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create backup
     let manifest = backup_manager.create_incremental_backup().await.unwrap();
@@ -151,8 +147,7 @@ async fn test_incremental_backup() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    let (backup_manager, _storage, _backup_base) =
-        setup_backup_manager(base_path, 5).await.unwrap();
+    let (backup_manager, _backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create first backup (full)
     let manifest1 = backup_manager.create_incremental_backup().await.unwrap();
@@ -191,8 +186,7 @@ async fn test_backup_retention() {
     let base_path = temp_dir.path();
 
     // Keep only 3 backups
-    let (backup_manager, _storage, _backup_base) =
-        setup_backup_manager(base_path, 3).await.unwrap();
+    let (backup_manager, _backup_base) = setup_backup_manager(base_path, 3).await.unwrap();
 
     // Create 5 backups
     for _ in 0..5 {
@@ -212,7 +206,7 @@ async fn test_checksum_verification() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    let (backup_manager, _storage, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
+    let (backup_manager, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create backup
     let manifest = backup_manager.create_incremental_backup().await.unwrap();
@@ -260,7 +254,7 @@ async fn test_backup_validation() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    let (backup_manager, _storage, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
+    let (backup_manager, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create backup
     let manifest = backup_manager.create_incremental_backup().await.unwrap();
@@ -302,7 +296,7 @@ async fn test_restore_statistics() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    let (backup_manager, _storage, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
+    let (backup_manager, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create backup
     let manifest = backup_manager.create_incremental_backup().await.unwrap();
@@ -360,7 +354,7 @@ async fn test_dry_run_restore() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    let (backup_manager, _storage, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
+    let (backup_manager, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create backup
     let manifest = backup_manager.create_incremental_backup().await.unwrap();
@@ -412,8 +406,7 @@ async fn test_backup_list_ordering() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    let (backup_manager, _storage, _backup_base) =
-        setup_backup_manager(base_path, 10).await.unwrap();
+    let (backup_manager, _backup_base) = setup_backup_manager(base_path, 10).await.unwrap();
 
     // Create 3 backups with small delay between them
     let mut timestamps = Vec::new();
@@ -440,7 +433,7 @@ async fn test_continue_on_error() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    let (backup_manager, _storage, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
+    let (backup_manager, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create backup
     let manifest = backup_manager.create_incremental_backup().await.unwrap();
