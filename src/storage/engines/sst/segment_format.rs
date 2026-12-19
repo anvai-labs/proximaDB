@@ -44,6 +44,7 @@ use proximadb_storage_common::segment_layout::{
 
 use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
 use crate::storage::engines::sst::centroid_directory_reader::DirectoryChoice;
+use crate::storage::engines::sst::shortlist_policy::ShortlistPolicy;
 use crate::storage::engines::sst::survivor_range_cache::SurvivorRangeCache;
 
 // `SegmentFormat` (detection + `is_pax_segment`) now lives in the format layer —
@@ -2950,43 +2951,78 @@ fn canonical_score_from_rank_score(metric: RankMetric, rank_score: f32) -> f32 {
 /// → measured recall 0.968; 1% of 100k → 0.991). Env-overridable:
 /// `PROXIMADB_PAX_RABITQ_POOL_MULT` (default 100), `..._MIN` (1000),
 /// `PROXIMADB_PAX_RABITQ_POOL_RATE` (default 0.01).
+///
+/// This is what a query falls back to when neither its request nor its collection
+/// names a shortlist multiplier (ADR-104 D4, [`super::shortlist_policy::ShortlistPolicy`]).
 pub fn pax_rabitq_pool_for_top_k(k: usize, n: usize) -> usize {
-    // Direct override for the survivor-pool sweep (eval knob): force M to a
-    // fixed value to map the GETs-vs-recall curve and the M-scaling law
-    // (linear fraction vs N^e vs log). Must stay ≥ k (need ≥ top-k survivors).
-    if let Some(pool) = std::env::var("PROXIMADB_PAX_RABITQ_POOL")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|m| *m >= k)
-    {
+    if let Some(pool) = pinned_survivor_pool(k) {
         // TD-SECSCAN-1 §5: the pool can never usefully exceed the segment's
         // rows, and an unclamped value derived from a client `top_k` used to
         // drive a multi-TB merge allocation downstream.
         return pool.min(n.max(1));
     }
-    static C: std::sync::OnceLock<(usize, usize, f64)> = std::sync::OnceLock::new();
-    let (mult, min, rate) = C.get_or_init(|| {
-        let mult = std::env::var("PROXIMADB_PAX_RABITQ_POOL_MULT")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(100);
-        let min = std::env::var("PROXIMADB_PAX_RABITQ_POOL_MIN")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1000);
-        let rate = std::env::var("PROXIMADB_PAX_RABITQ_POOL_RATE")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|f| *f > 0.0)
-            .unwrap_or(0.01);
-        (mult, min, rate)
-    });
-    let by_k = k.saturating_mul(*mult);
+    let LegacyPoolFormula {
+        mult, min, rate, ..
+    } = *legacy_pool_formula();
+    let by_k = k.saturating_mul(mult);
     let by_n = ((n as f64) * rate).ceil() as usize;
     // TD-SECSCAN-1 §5: clamp to the segment rows — with `k = u32::MAX` (an
     // uncapped surface) `by_k` alone was a ~4e11 survivor pool feeding a
     // `Vec::with_capacity(pool * degree)` merge buffer.
-    by_k.max(by_n).max(*min).min(n.max(1))
+    by_k.max(by_n).max(min).min(n.max(1))
+}
+
+/// The survivor pool an evaluation harness pins for its sweep: force M to a fixed value
+/// to map the GETs-vs-recall curve and the M-scaling law (linear fraction vs N^e vs
+/// log). Read on every call, so a harness can change it between searches. It must stay
+/// ≥ k (top-k survivors are needed at the very least), and it only ever sets what neither
+/// a request nor a collection named.
+fn pinned_survivor_pool(k: usize) -> Option<usize> {
+    std::env::var("PROXIMADB_PAX_RABITQ_POOL")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|m| *m >= k)
+}
+
+/// The formula's three terms, with the environment's values where it gave usable ones.
+#[derive(Clone, Copy)]
+struct LegacyPoolFormula {
+    mult: usize,
+    min: usize,
+    rate: f64,
+    /// The environment supplied at least one term.
+    from_env: bool,
+}
+
+fn legacy_pool_formula() -> &'static LegacyPoolFormula {
+    static C: std::sync::OnceLock<LegacyPoolFormula> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let term = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+        };
+        let mult = term("PROXIMADB_PAX_RABITQ_POOL_MULT");
+        let min = term("PROXIMADB_PAX_RABITQ_POOL_MIN");
+        let rate = std::env::var("PROXIMADB_PAX_RABITQ_POOL_RATE")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|f| *f > 0.0);
+        LegacyPoolFormula {
+            mult: mult.unwrap_or(100),
+            min: min.unwrap_or(1000),
+            rate: rate.unwrap_or(0.01),
+            from_env: mult.is_some() || min.is_some() || rate.is_some(),
+        }
+    })
+}
+
+/// Whether a top-`k` survivor pool on this process comes from an environment setting
+/// rather than from the formula's defaults: the pinned pool, or one of the terms. This is
+/// what the access trace reports as the pool's source for a query that named no
+/// multiplier.
+pub(crate) fn pax_rabitq_pool_overridden_by_environment(k: usize) -> bool {
+    pinned_survivor_pool(k).is_some() || legacy_pool_formula().from_env
 }
 
 /// Morsel merge-buffer capacity for ranking a region of `n_rows` rows into a
@@ -4868,6 +4904,7 @@ async fn coarse_probe_survivors(
     query: &[f32],
     metric: RankMetric,
     k: usize,
+    shortlist: ShortlistPolicy,
     trace_on: bool,
     cached: Option<&SegmentInvariants>,
     prefix: &[u8],
@@ -4957,7 +4994,8 @@ async fn coarse_probe_survivors(
         Some(allow) => {
             // TD-SECSCAN-1 §5: probing stops at the pool (or the allowed
             // rows — there is nothing more to match).
-            let target = pax_rabitq_pool_for_top_k(k, allow.len().max(1))
+            let target = shortlist
+                .pool_for(k, allow.len().max(1))
                 .max(k)
                 .min(allow.len());
             let mut selected = Vec::new();
@@ -5362,7 +5400,7 @@ async fn coarse_probe_survivors(
             });
         }
     }
-    let pool = pax_rabitq_pool_for_top_k(k, probed_rows as usize);
+    let pool = shortlist.pool_for(k, probed_rows as usize);
     // TD-FPRUNE-1 M3: rank the probed cells' codes RESTRICTED to allowed rows
     // (`row_allow`) so the survivor pool fills with predicate-matching candidates;
     // `None` is the unfiltered whole-cell rank (unchanged).
@@ -5677,6 +5715,7 @@ pub async fn rabitq_search_segment_coalesced(
         path,
         query,
         k,
+        ShortlistPolicy::LEGACY,
         metric,
         cache,
         survivor_cache,
@@ -5700,6 +5739,7 @@ pub async fn rabitq_search_segment_coalesced_allowed(
     path: &str,
     query: &[f32],
     k: usize,
+    shortlist: ShortlistPolicy,
     metric: RankMetric,
     cache: Option<&SegmentInvariantsCache>,
     survivor_cache: Option<&SurvivorRangeCache>,
@@ -5861,6 +5901,7 @@ pub async fn rabitq_search_segment_coalesced_allowed(
             query,
             metric,
             k,
+            shortlist,
             trace_on,
             cached.as_deref(),
             &header_bytes,
@@ -5920,7 +5961,8 @@ pub async fn rabitq_search_segment_coalesced_allowed(
             // deliberate: the allowed count is typically well below the morsel
             // threshold; morsel-parallel allowed rank is a P3 follow-up.
             Some(allow) => {
-                let pool = pax_rabitq_pool_for_top_k(k, allow.len().max(1))
+                let pool = shortlist
+                    .pool_for(k, allow.len().max(1))
                     .max(k)
                     .min(allow.len().max(1));
                 region.rank_allowed(query, metric, pool, allow)
@@ -5928,7 +5970,7 @@ pub async fn rabitq_search_segment_coalesced_allowed(
             None => {
                 // ADR-062 PR2: adaptive survivor pool — scale M with the
                 // segment's rows.
-                let pool = pax_rabitq_pool_for_top_k(k, region.n_rows());
+                let pool = shortlist.pool_for(k, region.n_rows());
                 rank_region_morsels(region, query, metric, pool.max(k)).await
             }
         };
