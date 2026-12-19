@@ -226,7 +226,7 @@ link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence r
 |RaBitQ scan → SQ8 rerank, the default cascade, N=100k|0.9870|Top-10, unfiltered, 1000 survivors kept per segment, survivor range cache disarmed: 19.3 GETs and 14.47 MB per query|`quant_matrix_default_cascade_sift100000`
 |RaBitQ scan → SQ8 rerank, the default cascade, N=1M|0.9870|Top-10, unfiltered, 1112 survivors kept per segment, survivor range cache disarmed: 124.5 GETs and 67.13 MB per query|`quant_matrix_default_cascade_sift1000000`
 |The same cascade at top-100|0.9946 at N=10k, 0.9925 at 100k, 0.9922 at 1M|Unfiltered, engine caches as shipped|`quant_matrix_sift_top100`
-|The same cascade on a 384-d text-embedding corpus (Hacker News MiniLM, cosine)|0.9810|299,900 rows, 100 held-out queries, 108.1 GETs and 97.03 MB per query warm|`quant_matrix_hn_minilm_384d_cosine`
+|The same cascade on a 384-d text-embedding corpus (Hacker News MiniLM, cosine)|0.9810|299,900 rows, 100 held-out queries, 108.0 GETs and 97.03 MB per query warm|`quant_matrix_hn_minilm_384d_cosine`
 |Under a metadata filter, filter-first cascade (N=100k)|0.9940 at 1% selectivity, 0.9880 at 12.5% selectivity, 0.9880 at 50% selectivity|Filter-column region off; with it written the recall is the same and a warm query reads 37% to 39% fewer bytes|`quant_matrix_filter_region_g4`
 |RaBitQ scan → SQ8 rerank, the default cascade|0.9905 at N=100k; 0.9920 at N=1M|L0-only, uncompacted layout, measured 2026-06-30 (TD-SIFTCOMPACT-1 records the layout caveat)|`pax_rabitq_sq8_sift1m_recall_at_10`
 |RaBitQ scan → SQ8 rerank, IVF off (the production flush path)|0.985 at N=1M|40 GETs per query; flush 35 s, against about 47 min with IVF at flush|`coalesced_rabitq_noivf_decisive_sift1m`
