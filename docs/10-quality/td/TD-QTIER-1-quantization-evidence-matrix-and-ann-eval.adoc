@@ -181,7 +181,7 @@ declared as ratchet constants that are raised and never lowered.
 == Results of the first run (2026-12-18)
 
 One release build with `--features io-trace` on a local development machine (Apple M1 Max, 64 GB, macOS 26.2),
-tree `e4412c55d`. Every table of the run is in
+tree `62b41edbe (its own sources`. Every table of the run is in
 link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence record], and the
 ledger rows are `quant_matrix_*`, `quant_probe_*` and `ann_quality_eval_ci_scale` in
 `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`. This section records the three probes and what
