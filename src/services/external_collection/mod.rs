@@ -14,7 +14,10 @@
 
 mod registry;
 mod service;
-mod source_reader;
+/// Crate-visible: the I/O-cost benchmark harness (`crate::bench::io_cost`)
+/// reuses this module's Parquet batch reader and Arrow vector extraction
+/// instead of carrying a second copy.
+pub(crate) mod source_reader;
 mod types;
 
 pub use registry::ExternalCollectionRegistry;

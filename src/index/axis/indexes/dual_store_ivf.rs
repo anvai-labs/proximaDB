@@ -25,6 +25,16 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tracing::info;
 
+// The binary tier's rotation — the padded single-layer randomized Hadamard
+// transform `H·D` (sign vector, butterfly, padded residual) — is the codec
+// crate's, which owns every Hadamard rotation in the tree. Its packed codes are
+// persisted in the IVF cold tier, so the transform must stay byte-for-byte what
+// it was: it is imported unchanged, not switched to the seeded structured
+// rotation that the PAX RaBitQ path uses.
+use proximadb_codec::functions::rotation::{
+    rotate_residual_padded as rotate_residual, sign_vector as rotation_signs,
+};
+
 use crate::compute::distance_computation::DistanceMetric;
 use crate::compute::distance_computation::engine::UnifiedDistanceCompute;
 use crate::core::search::bounded_queue::TopKHeap;
@@ -881,58 +891,9 @@ fn next_pow2(n: usize) -> usize {
     if n == 0 { 0 } else { n.next_power_of_two() }
 }
 
-/// Deterministic ±1 sign vector of length `n` (the `D` of the randomized
-/// Hadamard rotation `H·D`). Pure splitmix64 over `(seed, i)` — no RNG crate, so
-/// `BinaryCode` stays self-contained and the rotation is byte-for-byte stable
-/// across builds/restarts.
-fn rotation_signs(n: usize, seed: u64) -> Vec<f32> {
-    (0..n)
-        .map(|i| {
-            let mut z = seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            if z & 1 == 0 { 1.0 } else { -1.0 }
-        })
-        .collect()
-}
-
-/// In-place unnormalized Walsh–Hadamard transform (`len` must be a power of 2).
-/// We only take the sign of the result, so the `1/√n` normalization is omitted.
-fn walsh_hadamard_in_place(a: &mut [f32]) {
-    let n = a.len();
-    let mut h = 1;
-    while h < n {
-        let mut i = 0;
-        while i < n {
-            for j in i..i + h {
-                let x = a[j];
-                let y = a[j + h];
-                a[j] = x + y;
-                a[j + h] = x - y;
-            }
-            i += 2 * h;
-        }
-        h *= 2;
-    }
-}
-
-/// Rotate the residual `vector - centroid` via the randomized Hadamard transform
-/// `H·D` (ADR-023 R1). Zero-pads to the next power of two, applies the fixed sign
-/// vector `signs` (= `D`), then the Walsh–Hadamard transform (`H`). Returns the
-/// rotated residual; the caller sign-quantizes it. `signs.len()` is the padded
-/// length; `vector`/`centroid` are the unpadded `dim`-length vectors.
-fn rotate_residual(vector: &[f32], centroid: &[f32], signs: &[f32]) -> Vec<f32> {
-    let n = signs.len();
-    let mut out = vec![0.0f32; n];
-    let dim = vector.len().min(centroid.len()).min(n);
-    for i in 0..dim {
-        out[i] = (vector[i] - centroid[i]) * signs[i];
-    }
-    // Padded positions: residual 0, already 0.
-    walsh_hadamard_in_place(&mut out);
-    out
-}
+// `rotation_signs` (the fixed `D`) and `rotate_residual` (zero-pad, sign, WHT)
+// are the codec crate's `sign_vector` / `rotate_residual_padded`, imported at the
+// top of this file under their original names.
 
 /// 1-bit sign-quantized vector (TD-087 binary tier; ADR-023 R1 cold-path code).
 /// One bit per (rotated) dimension (`>= 0.0`), packed 8 dims per byte.

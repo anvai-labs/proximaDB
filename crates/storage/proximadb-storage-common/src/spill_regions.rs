@@ -263,7 +263,7 @@ impl DiskVectorSpool {
             seed,
             centroid: centroid.to_vec(),
         };
-        let rotation = build_rotation(self.dim, seed);
+        let rotation = build_rotation(self.dim, seed)?;
         let mut scratch = RaBitQEncodeScratch::new(self.dim);
         let mut input = vector_reader(&self.vectors_path)?;
         let mut vector = vec![0.0f32; self.dim];
@@ -408,7 +408,7 @@ mod tests {
         let task_path = {
             let mut spool = DiskVectorSpool::new(root.path()).expect("spool");
             spool.push(Some(&[1.0, 2.0])).expect("push");
-            let regions = spool.finish(7, false).expect("finish");
+            let regions = spool.finish(RABITQ_SEED_BASE ^ 7, false).expect("finish");
             regions.scratch_path().to_path_buf()
         };
         assert!(!task_path.exists());

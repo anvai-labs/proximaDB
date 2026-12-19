@@ -135,33 +135,17 @@ Hybrid search combines vector similarity with BM25 text search for enhanced rele
 
 === ANN-Benchmark Results
 
-ProximaDB submitted to ANN-benchmark (SIFT 1M, 10 recall@10):
-
-[.table-striped]
-[cols="1,1,1"]
-|===
-|System|Recall@10|Latency (ms)
-
-|ProximaDB (SST)|97.8%|5.3
-|Milvus 2.3|97.5%|6.2
-|Weaviate 1.23|96.8%|7.1
-|Qdrant 1.7|98.1%|5.8
-|Pgvector (HNSW)|96.2%|8.5
-|===]
+The SIFT 1M table that stood here, ProximaDB against Milvus, Weaviate, Qdrant and pgvector,
+had no dated artifact and was removed on 2026-12-18. There is no ANN-benchmark submission.
+The measured ProximaDB numbers on SIFT are in "Quantization Impact" below and in
+`docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`. A head-to-head against another system is
+published only from a dated ledger entry, under the evidence gates in
+link:../../12-design/adr/ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104].
 
 === Performance per Dollar
 
-On equivalent cloud instances (c6i.4xlarge AWS):
-
-[.table-striped]
-[cols="1,1,1"]
-|===
-|Metric|ProximaDB|Milvus|Weaviate
-
-|Search QPS per $|45|38|32
-|Storage cost per GB|$0.12|$0.15|$0.18
-|Memory efficiency|1.2x|1.0x|0.8x
-|===]
+The QPS-per-dollar and cost-per-GB table that stood here had no artifact and was removed on
+the same date. Cloud-cost claims are made only from a dated ledger entry.
 
 == Scaling Characteristics
 
@@ -226,16 +210,34 @@ Search latency grows logarithmically with dataset size:
 
 === Quantization Impact
 
-[.table-striped]
-[cols="1,1,1"]
-|===
-|Format|Memory|Recall@10|Latency
+Every row below is a `measured` claim in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`;
+the last column names it. None is a service-level figure. The rows measured on 2026-12-18 use
+SIFT (128-d, Euclidean) or the corpus named, 100 queries, an uncompacted L0 layout and a local
+file store, so bytes per query describe the local I/O profile. The full tables, the filter
+selectivities, the shortlist sweep and the probes are in
+link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence record].
 
-|FP32|1.0x|97.8%|5.3ms
-|FP16|0.5x|97.1%|4.9ms
-|INT8|0.25x|94.2%|4.7ms
-|Product Quantization|0.125x|91.5%|5.1ms
-|===]
+[.table-striped]
+[cols="3,2,3,2"]
+|===
+|Path|Recall@10|Conditions|Evidence
+
+|RaBitQ scan → SQ8 rerank, the default cascade, N=10k|0.9890|Top-10, unfiltered, 1000 survivors kept per segment, survivor range cache disarmed: 3.0 GETs and 1.96 MB per query|`quant_matrix_default_cascade_sift10000`
+|RaBitQ scan → SQ8 rerank, the default cascade, N=100k|0.9870|Top-10, unfiltered, 1000 survivors kept per segment, survivor range cache disarmed: 19.3 GETs and 14.47 MB per query|`quant_matrix_default_cascade_sift100000`
+|RaBitQ scan → SQ8 rerank, the default cascade, N=1M|0.9870|Top-10, unfiltered, 1112 survivors kept per segment, survivor range cache disarmed: 124.5 GETs and 67.13 MB per query|`quant_matrix_default_cascade_sift1000000`
+|The same cascade at top-100|0.9946 at N=10k, 0.9925 at 100k, 0.9922 at 1M|Unfiltered, engine caches as shipped|`quant_matrix_sift_top100`
+|The same cascade on a 384-d text-embedding corpus (Hacker News MiniLM, cosine)|0.9810|299,900 rows, 100 held-out queries, 108.1 GETs and 97.03 MB per query warm|`quant_matrix_hn_minilm_384d_cosine`
+|Under a metadata filter, filter-first cascade (N=100k)|0.9940 at 1% selectivity, 0.9880 at 12.5% selectivity, 0.9880 at 50% selectivity|Filter-column region off; with it written the recall is the same and a warm query reads 37% to 39% fewer bytes|`quant_matrix_filter_region_g4`
+|RaBitQ scan → SQ8 rerank, the default cascade|0.9905 at N=100k; 0.9920 at N=1M|L0-only, uncompacted layout, measured 2026-06-30 (TD-SIFTCOMPACT-1 records the layout caveat)|`pax_rabitq_sq8_sift1m_recall_at_10`
+|RaBitQ scan → SQ8 rerank, IVF off (the production flush path)|0.985 at N=1M|40 GETs per query; flush 35 s, against about 47 min with IVF at flush|`coalesced_rabitq_noivf_decisive_sift1m`
+|===
+
+Not measured, so not listed: the FP16 rerank tier on the engine's default path (the cascade cannot
+select it), INT8, TurboQuant, product quantization, any 768-d corpus and the compacted layout.
+INT8 distance is a placeholder that the scalar-kernels change replaces, and the
+product-quantization encoder assigns its codes by hashing; neither has a measured row.
+The matrix is produced by the `proximadb-ann-bench io-cost` harness:
+link:../td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1].
 
 === SIMD Acceleration
 
