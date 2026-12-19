@@ -31,6 +31,7 @@ lib.rs
 multimodal_integration_test.rs
 openapi_helpers.rs
 pgwire_upsert_constraints_e2e.rs
+quant_matrix_eval.rs
 release_smoke_v2.rs
 rest_grpc_parity_test.rs
 search_top_k_cap_e2e.rs

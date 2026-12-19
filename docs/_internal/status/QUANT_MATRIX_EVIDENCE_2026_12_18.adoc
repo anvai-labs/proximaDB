@@ -1,0 +1,446 @@
+= Quantization evidence matrix: first measured cells (2026-12-18)
+
+:toc: macro
+:toclevels: 3
+
+toc::[]
+
+== Why this run
+
+The quantization program (ADR-104) gates every default change on one measured matrix
+(TD-QTIER-1). Before this run the evidence ledger held recall for SIFT at 128-d and
+top-10 only: nothing at a modern embedding dimension, at top-100, under filters of
+different selectivity, for any shortlist size other than the default formula, or for
+any rerank tier. This record is the first set of cells: the default cascade on SIFT
+at three scales and on a 384-d text-embedding corpus, the shortlist pinned per arm,
+the filter-column region off and on, and three in-memory recall probes that answer the
+go/no-go questions of the format tracks.
+
+== Provenance
+
+* **Date:** 2026-12-18
+* **Hardware:** Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)
+* **Build:** `cargo test --release --features io-trace`, the CI ratchet job's form; toolchain from `rust-toolchain.toml`
+* **Code:** feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace
+* **Measured sources, by content.** A commit id is rewritten by every rebase; a
+  blob id is the content. Every cell in this record was produced by a tree in which
+  each file below had the blob id shown (`git rev-parse <commit>:<path>` to compare),
+  so a later commit reproduces the cells from the same sources exactly when all of
+  them still match:
+
+[cols="4,2",options="header"]
+|===
+| Source | Blob
+| `src/bench/io_cost.rs` | `16d5c593531b6344276f817f61fa0f25cb2c8316`
+| `src/bench/mod.rs` | `99bd5ea814daa9dd9638ac9c50bd561e0cecbba5`
+| `src/services/external_collection/source_reader.rs` | `da43fc4d0d953a74f206d5942fd626ff890c7ffe`
+| `tests/quant_matrix_eval.rs` | `940dfc2fcc4a35dc830bced5eabf643234bba307`
+| `tests/ann_quality_eval.rs` | `e1cdeb6078b75110acfa909d8426af7c96abe32e`
+| `tests/sift_pax_recall_ratchet_test.rs` | `4db374b1228284d0a9e5726444ba993baa8ab7ee`
+| `apps/proximadb-ann-bench/src/io_cost_cmd.rs` | `e58d06e2eb1dd65850d2898c6a87b090c166acc3`
+| `apps/proximadb-ann-bench/src/main.rs` | `52d2600eff15e5f78dd4ac522f0530341bdd9f2c`
+| `src/storage/engines/sst/segment_format.rs` | `405d0d296a336d4f8049ebdd8d6e94848ef195df`
+| `src/storage/engines/sst/survivor_range_cache.rs` | `c2c1724363e915e38ae63ce923eec1b3a1b3df27`
+| `src/storage/engines/sst/metrics.rs` | `aeca288d02998d5493ee424b74ec9862c0fa3c7f`
+| `src/storage/engines/sst/flush/mod.rs` | `fc8120af186db975cdf32124445b3ae537e8b68a`
+| `crates/storage/proximadb-block-format/src/reader.rs` | `fe13a2f32d08c17a6466bec3f7b2bdb4fec41f5c`
+| `crates/storage/proximadb-block-format/src/ranged.rs` | `8ae5383554236c1d11fbf33345abfc70a5addaf9`
+| `crates/storage/proximadb-block-format/src/writer.rs` | `754f85f0235cb36db4fc9b365cb0155e1bebf436`
+| `crates/storage/proximadb-block-format/src/coalesced_rabitq.rs` | `3a7c573f096115637ce8f35fd509d681111ef016`
+| `crates/storage/proximadb-block-format/src/coalesced_sq8.rs` | `97bbfb7663b667742b3edb209f040714a900c0ef`
+| `crates/storage/proximadb-storage-common/src/pax_block.rs` | `220c8b3616fbed4c736a9b369e92cba3fe918cf7`
+| `crates/horizontal/proximadb-codec/src/baseline/functions/rabitq.rs` | `ff41dfa8581909cdbc2ccba2f50bf5ddeadb1c19`
+| `crates/horizontal/proximadb-codec/src/baseline/functions/rotation.rs` | `6b18979ab7647955cbfa890292e85b48ababa304`
+| `crates/horizontal/proximadb-codec/src/baseline/functions/sq8.rs` | `347b98d73d569c6132330fc89ef5cfe48c07be3a`
+| `crates/modalities/proximadb-observability-engine/src/io_trace.rs` | `bf0c43bb313e1f457c296c2440f4957fccfa35f2`
+|===
+
+* **Datasets:** SIFT1M (TEXMEX `.fvecs`, 128-d, Euclidean, provided ground truth; the
+  first N base vectors and the first 100 queries); Hacker News MiniLM
+  (`hackernews_part_1_of_1.parquet`, 384-d, cosine: the first 300,000 usable rows,
+  the last 100 of them held out as queries, ground truth by brute force over the
+  inserted rows).
+* **Tool:** `tests/quant_matrix_eval.rs`, `tests/ann_quality_eval.rs` and the SIFT ratchet,
+  all through `proximadb::bench::io_cost`. Each ledger row's `bench_command`
+  reproduces its leg.
+* **One process per leg.** The engine's warm-tier caches are process-wide, so legs
+  that shared a process read what earlier legs left in them. Every leg here is a
+  fresh process, as it is under nextest.
+
+== How to read the cells
+
+* *Uncompacted layout only.* Collections are flushed with compaction off. The cells
+  describe the L0 layout the CI ratchets measure, not the trained, compacted one.
+  The number of L0 segments is stated with every cell: GETs per query depend on it.
+* *`cold` is the first query after the flush, not empty caches.* The engine arms its
+  warm-tier caches by default and the writer seeds a flushed segment's control metadata
+  and RaBitQ code region into them, so the code scan is resident before the first
+  query. A `cold` cell prices the survivor fetch, the filter pass and rehydration,
+  never the code scan.
+* *`warm` is the same 100 queries run again,* after an unmeasured warm-up pass.
+* *Every cell says whether the survivor range cache was armed.* That cache serves a
+  range only to a query that repeats it. A harness that measures the same queries twice
+  is such a query, so an armed cache can remove survivor bytes from a warm cell for a
+  reason that is not the read plan. Most legs therefore run with it disarmed
+  (`PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0`) and refuse to run otherwise; one leg per
+  scale runs with the caches as shipped and is reported apart.
+* *Bytes are the local-disk profile.* Survivor ranges are planned for the backend's
+  I/O size (`IopsBudget::for_path`), here the local profile of a `file://` store. On
+  object storage the same query is planned for that backend's target block size, so
+  bytes per query do not transfer. GET counts and recall do not depend on it.
+* *Latency is indicative.* It comes from one shared development machine. Recall, GET
+  counts and byte counts are what the cells are for.
+* `stage_us_per_query` carries the engine's stage accumulators per query (`search` is the
+  whole query as the harness timed it; the others are summed over the per-segment cascades,
+  so they are task time). They are reported once, as indicative.
+* No leg returned a hit that is not a row of the corpus; every leg asserts on it.
+* Tier names are the engine's trace labels. `IdxA` is the RaBitQ code scan (Region A),
+  resident in every cell here, so it never appears; `Surv` is the survivor payload
+  (Region B, SQ8); `FiltD` is the filter pass over row blocks (Region D); `Rehyd` is
+  rehydration of the returned rows (Region D).
+
+== Default cascade on SIFT (RaBitQ scan, SQ8 rerank)
+
+Top-10, unfiltered, 100 queries. The default shortlist is `max(k·100, 1% of n, 1000)` evaluated per
+segment, so `Pool` below is the survivors kept from each segment.
+
+=== With the survivor range cache disarmed
+
+Every query pays its own survivor fetch. These are the cells the other legs are
+compared with.
+
+[cols="1,1,1,1,1,1,1",options="header"]
+|===
+| Rows | L0 segments | Pool per segment | Recall@10 | GETs/query (warm) | MB/query (warm) | p50 ms (warm)
+| 10,000 | 1 | 1000 | 0.9890 | 3.0 | 1.96 | 2.0
+| 100,000 | 5 | 1000 | 0.9870 | 19.3 | 14.47 | 13.1
+| 1,000,000 | 9 | 1112 | 0.9870 | 124.5 | 67.13 | 45.7
+|===
+
+[cols="1,1,1,1,1,1",options="header"]
+|===
+| Rows | Recall@10 | GETs (first query) | MB (first query) | ms (first query) | MB by tier (first query)
+| 10,000 | 1.0000 | 3 | 1.96 | 5.2 | Surv 1.22, Rehyd 0.74
+| 100,000 | 1.0000 | 20 | 16.86 | 40.0 | Surv 11.53, Rehyd 5.33
+| 1,000,000 | 1.0000 | 142 | 68.72 | 242.1 | Surv 59.04, Rehyd 9.68
+|===
+
+[cols="1,1,1,1",options="header"]
+|===
+| Rows | Surv MB/query (warm) | FiltD MB/query (warm) | Rehyd MB/query (warm)
+| 10,000 | 1.23 | 0.00 | 0.74
+| 100,000 | 10.72 | 0.00 | 3.75
+| 1,000,000 | 59.44 | 0.00 | 7.69
+|===
+
+For scale: the SQ8 codes of the whole corpus are `n × dim` bytes, 1.28 MB at 10k,
+12.8 MB at 100k and 128 MB at 1M. A query's survivor fetch, as a fraction of the
+whole rerank region:
+
+* 10,000 rows: 1.23 MB of 1.28 MB (96%), to re-rank 1,000 rows (1000 from each of 1 segment) whose SQ8 codes are 0.13 MB.
+* 100,000 rows: 10.72 MB of 12.80 MB (84%), to re-rank 5,000 rows (1000 from each of 5 segments) whose SQ8 codes are 0.64 MB.
+* 1,000,000 rows: 59.44 MB of 128.00 MB (46%), to re-rank 10,008 rows (1112 from each of 9 segments) whose SQ8 codes are 1.28 MB.
+
+=== Where the time goes (indicative)
+
+Milliseconds per warm query, same cells as above. `Search` is the query's wall time as
+the harness timed it. The other columns are the engine's stage accumulators: each is
+summed over the per-segment cascades a query runs, several of them at a time, so a
+stage's number is task time and can exceed the query's wall time. A stage's share of
+`Search` is therefore an upper bound. `Region B` is the engine's Region B timer: the
+survivor ranges planned, fetched and re-ranked, the fetch included, so the SQ8 rerank
+alone is a smaller share still. The numbers come from one shared development machine
+and are not a latency claim; they show which stage a change moves.
+
+[cols="1,1,1,1,1,1",options="header"]
+|===
+| Rows | Search (wall) | Cascade (task) | Region B (survivor fetch and rerank) (task) | Rehydrate (task) | Region B share of search, at most
+| 10,000 | 2.1 | 0.5 | 0.1 | 1.5 | 5%
+| 100,000 | 13.1 | 4.9 | 0.8 | 8.1 | 6%
+| 1,000,000 | 45.4 | 142.4 | 4.2 | 16.9 | 9%
+|===
+
+=== With the engine's caches as shipped
+
+The same leg with the survivor range cache armed, as it is by default (1024 MB).
+
+[cols="1,1,1,1,1,1,1",options="header"]
+|===
+| Rows | GETs (first query) | MB (first query) | Recall@10 | GETs/query (warm) | MB/query (warm) | MB by tier (warm)
+| 10,000 | 3 | 1.96 | 0.9890 | 1.0 | 0.74 | Rehyd 0.74
+| 100,000 | 20 | 16.86 | 0.9870 | 4.2 | 3.75 | Rehyd 3.75
+| 1,000,000 | 142 | 68.72 | 0.9870 | 101.5 | 56.31 | Surv 48.62, Rehyd 7.69
+|===
+
+* At 10,000, 100,000 rows the warm cell reads no survivor bytes: the cache served every survivor range, because the measured pass repeats the 100 queries of the warm-up pass and their ranges fit the budget.
+* At 1,000,000 rows it reads 48.62 MB of survivor payload per warm query: the ranges of the repeated query set do not fit the budget, so they are read again.
+* This is a property of repeating a query set, not of the read plan. A query that
+  has not been seen before reads its survivors in full. The disarmed cells above are
+  the ones to quote for a query's cost.
+
+=== The same effect inside one process (why every leg runs alone)
+
+The engine creates its warm-tier caches once per process. In an earlier run of
+this matrix the three rerank-tier flushes shared one process with the cache
+armed; each was warmed, then measured:
+
+[cols="1,1,1,1,1",options="header"]
+|===
+| Rows | Flush (in order) | GETs/query | MB/query | of which Surv MB
+| 10,000 | sq8 | 1.0 | 0.74 | 0.00
+| 10,000 | fp16 | 1.0 | 0.74 | 0.00
+| 10,000 | f32 | 1.0 | 0.74 | 0.00
+| 100,000 | sq8 | 4.2 | 3.75 | 0.00
+| 100,000 | fp16 | 18.1 | 13.70 | 9.95
+| 100,000 | f32 | 19.3 | 14.47 | 10.72
+| 1,000,000 | sq8 | 102.1 | 56.31 | 48.62
+| 1,000,000 | fp16 | 124.5 | 67.13 | 59.44
+| 1,000,000 | f32 | 124.5 | 67.13 | 59.44
+|===
+
+The first collection's repeated queries were served and the later ones were not,
+although nothing differs but the order of the flushes. Comparing bytes across
+collections, or across arms, in one process would have compared cache states.
+That run is not used for any other number here.
+
+== Shortlist size against recall (gate G2)
+
+The shortlist is pinned per arm with `PROXIMADB_PAX_RABITQ_POOL`, which fixes the survivors
+kept from each segment. The engine reads it on every search and the cell records the pool
+it used. Each arm is warmed immediately
+before it is measured. The survivor range cache is disarmed, so every arm pays its
+own survivor fetch.
+
+[cols="1,1,1,1,1,1",options="header"]
+|===
+| Rows | Pool per segment | Recall@10 | GETs/query | MB/query | of which Surv MB
+| 10,000 | 1000 | 0.9890 | 3.0 | 1.96 | 1.23
+| 10,000 | 50 | 0.9200 | 2.9 | 1.43 | 0.69
+| 10,000 | 200 | 0.9860 | 3.0 | 1.71 | 0.97
+| 100,000 | 1000 | 0.9870 | 19.3 | 14.47 | 10.72
+| 100,000 | 50 | 0.9480 | 19.1 | 8.62 | 4.82
+| 100,000 | 200 | 0.9860 | 18.4 | 11.45 | 7.70
+| 1,000,000 | 1112 | 0.9870 | 124.5 | 67.13 | 59.44
+| 1,000,000 | 50 | 0.9110 | 79.8 | 21.66 | 13.84
+| 1,000,000 | 200 | 0.9830 | 99.0 | 39.14 | 31.44
+| 1,000,000 | 1000 | 0.9870 | 122.4 | 65.27 | 57.58
+|===
+
+== Filter-column region, off and on (gate G4)
+
+Every partition count is flushed twice, identically except for the region's write
+gate, `PROXIMADB_PAX_WRITE_FILTER_REGION` (off by default). The survivor range cache
+is disarmed, so both arms pay the same survivor fetch. No hit crossed the filter
+boundary in any arm.
+
+[cols="1,1,1,1,1,1,1,1,1",options="header"]
+|===
+| Rows | Selectivity | Recall@10 off | MB/query off | FiltD MB off | Recall@10 on | MB/query on | FiltD MB on | Warm bytes, on vs off
+| 10,000 | 0.010 | 0.9980 | 3.38 | 1.08 | 0.9980 | 2.31 | 0.01 | -32%
+| 10,000 | 0.125 | 0.9960 | 3.41 | 1.07 | 0.9960 | 2.35 | 0.00 | -31%
+| 10,000 | 0.500 | 0.9920 | 3.38 | 1.07 | 0.9920 | 2.32 | 0.00 | -32%
+| 100,000 | 0.010 | 0.9940 | 29.60 | 10.93 | 0.9940 | 18.77 | 0.09 | -37%
+| 100,000 | 0.125 | 0.9880 | 28.86 | 10.83 | 0.9880 | 18.06 | 0.04 | -37%
+| 100,000 | 0.500 | 0.9880 | 27.49 | 10.83 | 0.9880 | 16.67 | 0.01 | -39%
+| 1,000,000 | 0.010 | 0.9930 | 246.82 | 111.00 | 0.9930 | 136.71 | 0.89 | -45%
+| 1,000,000 | 0.125 | 0.9850 | 195.68 | 110.05 | 0.9850 | 86.01 | 0.38 | -56%
+| 1,000,000 | 0.500 | 0.9840 | 182.91 | 110.05 | 0.9840 | 72.99 | 0.13 | -60%
+|===
+
+The first query after the flush, same arms:
+
+[cols="1,1,1,1,1,1",options="header"]
+|===
+| Rows | Selectivity | GETs off | MB off | GETs on | MB on
+| 10,000 | 0.010 | 4 | 3.39 | 4 | 2.32
+| 10,000 | 0.125 | 4 | 3.41 | 4 | 2.35
+| 10,000 | 0.500 | 4 | 3.38 | 4 | 2.31
+| 100,000 | 0.010 | 31 | 30.41 | 26 | 19.57
+| 100,000 | 0.125 | 30 | 30.29 | 25 | 19.49
+| 100,000 | 0.500 | 29 | 28.18 | 24 | 17.36
+| 1,000,000 | 0.010 | 215 | 246.89 | 143 | 136.78
+| 1,000,000 | 0.125 | 229 | 194.05 | 157 | 84.38
+| 1,000,000 | 0.500 | 213 | 185.21 | 141 | 75.29
+|===
+
+== top-100
+
+The engine's caches as shipped. At 10k and 100k the repeated query set's survivor ranges
+are served by the survivor range cache, so those warm cells read no survivor bytes.
+
+[cols="1,1,1,1,1,1,1,1",options="header"]
+|===
+| Rows | Pool per segment | Recall@100 | GETs/query (warm) | MB/query (warm) | Surv MB (warm) | GETs (first query) | MB (first query)
+| 10,000 | 10000 | 0.9946 | 1.0 | 0.74 | 0.00 | 3 | 2.02
+| 100,000 | 10000 | 0.9925 | 8.2 | 6.54 | 0.00 | 21 | 18.56
+| 1,000,000 | 10000 | 0.9922 | 145.9 | 119.97 | 88.85 | 165 | 140.07
+|===
+
+== 384-d text-embedding corpus (cosine)
+
+[cols="1,1,1,1,1,1,1,1,1",options="header"]
+|===
+| Cache | Rows | L0 segments | Pool per segment | Recall@10 | GETs/query | MB/query | p50 ms | MB by tier
+| cold | 299,900 | 9 | 1000 | 1.0000 | 145.0 | 83.18 | 163.7 | Surv 76.63, Rehyd 6.54
+| warm | 299,900 | 9 | 1000 | 0.9810 | 108.1 | 97.03 | 44.6 | Surv 89.91, Rehyd 7.11
+|===
+
+== Probes (in memory, recall only)
+
+A probe runs the codec against a brute-force oracle and answers a go/no-go question.
+No performance claim is taken from a probe. A probe ranks one shortlist over the whole
+corpus with one centroid and one SQ8 fit, where the cascade keeps a shortlist from each
+segment with its own; its largest shortlist is the engine's default in all, so that row
+is the one to compare with the engine's cells.
+
+=== Rerank precision (gate G1)
+
+A shortlist is chosen by the one-plane RaBitQ code, then re-ranked by distances
+computed from each stored precision. Values are recall@10 of the true neighbours.
+
+[cols="1,1,1,1,1,1,1,1",options="header"]
+|===
+| Rows | Shortlist (rows) | In shortlist | SQ8 | FP16 | Top 1 byte | Top 2 bytes (bFloat16) | Exact f32
+| 10,000 | 100 | 0.9770 | 0.9700 | 0.9770 | 0.3740 | 0.9770 | 0.9770
+| 10,000 | 500 | 0.9990 | 0.9880 | 0.9990 | 0.3200 | 0.9990 | 0.9990
+| 10,000 | 1000 | 1.0000 | 0.9890 | 1.0000 | 0.3160 | 1.0000 | 1.0000
+| 100,000 | 100 | 0.8720 | 0.8680 | 0.8720 | 0.3030 | 0.8720 | 0.8720
+| 100,000 | 500 | 0.9940 | 0.9840 | 0.9940 | 0.2340 | 0.9940 | 0.9940
+| 100,000 | 1000 | 0.9990 | 0.9880 | 0.9990 | 0.2220 | 0.9990 | 0.9990
+| 100,000 | 5000 | 1.0000 | 0.9890 | 1.0000 | 0.2160 | 1.0000 | 1.0000
+| 1,000,000 | 100 | 0.7400 | 0.7390 | 0.7400 | 0.2250 | 0.7400 | 0.7400
+| 1,000,000 | 500 | 0.9470 | 0.9400 | 0.9470 | 0.1730 | 0.9470 | 0.9470
+| 1,000,000 | 1000 | 0.9810 | 0.9710 | 0.9800 | 0.1530 | 0.9800 | 0.9800
+| 1,000,000 | 10008 | 1.0000 | 0.9880 | 0.9990 | 0.1320 | 0.9990 | 0.9990
+| MiniLM 299,900 | 100 | 0.9760 | 0.9660 | 0.9750 | 0.7800 | 0.9720 | 0.9760
+| MiniLM 299,900 | 500 | 0.9980 | 0.9830 | 0.9930 | 0.7750 | 0.9910 | 0.9980
+| MiniLM 299,900 | 1000 | 0.9980 | 0.9830 | 0.9930 | 0.7750 | 0.9910 | 0.9980
+| MiniLM 299,900 | 9000 | 1.0000 | 0.9810 | 0.9900 | 0.7730 | 0.9890 | 0.9980
+|===
+
+=== A second bit plane
+
+The sign plane alone against the sign plane plus a magnitude-class plane (one more
+bit per dimension) at equal shortlist sizes: recall@10 of the true neighbours inside
+the shortlist, before any rerank.
+
+[cols="1,1,1,1",options="header"]
+|===
+| Rows | Shortlist (rows) | Sign plane | Sign + magnitude plane
+| 10,000 | 100 | 0.9770 | 0.9990
+| 10,000 | 500 | 0.9990 | 1.0000
+| 10,000 | 1000 | 1.0000 | 1.0000
+| 100,000 | 100 | 0.8720 | 0.9960
+| 100,000 | 500 | 0.9940 | 1.0000
+| 100,000 | 1000 | 0.9990 | 1.0000
+| 100,000 | 5000 | 1.0000 | 1.0000
+| 1,000,000 | 100 | 0.7400 | 0.9730
+| 1,000,000 | 500 | 0.9470 | 1.0000
+| 1,000,000 | 1000 | 0.9810 | 1.0000
+| 1,000,000 | 10008 | 1.0000 | 1.0000
+|===
+
+=== A prefix of the rotated code (gate G3)
+
+Recall@10 of the true neighbours inside a shortlist chosen from only the first part
+of the rotated code.
+
+[cols="1,1,1,1,1,1",options="header"]
+|===
+| Rows | Shortlist (rows) | Whole code | First half | First quarter | First eighth
+| 10,000 | 100 | 0.9770 | 0.7260 | 0.2120 | 0.0470
+| 10,000 | 500 | 0.9990 | 0.9780 | 0.6250 | 0.2280
+| 10,000 | 1000 | 1.0000 | 0.9950 | 0.8440 | 0.3900
+| 100,000 | 100 | 0.8720 | 0.4160 | 0.0490 | 0.0070
+| 100,000 | 500 | 0.9940 | 0.7350 | 0.1590 | 0.0360
+| 100,000 | 1000 | 0.9990 | 0.8710 | 0.2760 | 0.0600
+| 100,000 | 5000 | 1.0000 | 0.9950 | 0.7000 | 0.2250
+| 1,000,000 | 100 | 0.7400 | 0.2020 | 0.0030 | 0.0010
+| 1,000,000 | 500 | 0.9470 | 0.4570 | 0.0240 | 0.0030
+| 1,000,000 | 1000 | 0.9810 | 0.5910 | 0.0440 | 0.0030
+| 1,000,000 | 10008 | 1.0000 | 0.9630 | 0.3330 | 0.0610
+|===
+
+== Negative control: the rerank-tier gate
+
+`PROXIMADB_PAX_RERANK_QUANT` names an in-block stripe. On the default coalesced layout
+the cascade re-ranks from Region B, which is always encoded as SQ8, so the gate
+cannot reach it. One flush per gate value, the survivor range cache disarmed:
+
+[cols="1,1,1,1,1",options="header"]
+|===
+| Rows | Gate value | Recall@10 | GETs/query | MB/query
+| 10,000 | sq8 | 0.9890 | 3.0 | 1.96
+| 10,000 | fp16 | 0.9890 | 3.0 | 1.96
+| 10,000 | f32 | 0.9890 | 3.0 | 1.96
+| 100,000 | sq8 | 0.9870 | 19.3 | 14.47
+| 100,000 | fp16 | 0.9870 | 19.3 | 14.47
+| 100,000 | f32 | 0.9870 | 19.3 | 14.47
+| 1,000,000 | sq8 | 0.9870 | 124.5 | 67.13
+| 1,000,000 | fp16 | 0.9870 | 124.5 | 67.13
+| 1,000,000 | f32 | 0.9870 | 124.5 | 67.13
+|===
+
+== Gate readings
+
+What the cells say for each gate of TD-QTIER-1. Each line restates a number from
+the tables above.
+
+G1, a finer rerank tier over SQ8 (in memory)::
+* 10,000 rows, shortlist of 1,000 rows (the engine's default in all): the shortlist holds 1.0000 of the true neighbours; re-ranked from SQ8 0.9890, from FP16 1.0000, from bFloat16 1.0000, from exact f32 1.0000. The most significant byte alone keeps 0.3160.
+* 100,000 rows, shortlist of 5,000 rows (the engine's default in all): the shortlist holds 1.0000 of the true neighbours; re-ranked from SQ8 0.9890, from FP16 1.0000, from bFloat16 1.0000, from exact f32 1.0000. The most significant byte alone keeps 0.2160.
+* 1,000,000 rows, shortlist of 10,008 rows (the engine's default in all): the shortlist holds 1.0000 of the true neighbours; re-ranked from SQ8 0.9880, from FP16 0.9990, from bFloat16 0.9990, from exact f32 0.9990. The most significant byte alone keeps 0.1320.
+* MiniLM 384-d (cosine), shortlist of 9,000 rows: shortlist 1.0000; SQ8 0.9810; FP16 0.9900; bFloat16 0.9890; exact f32 0.9980; most significant byte alone 0.7730.
+
+G2, the shortlist against recall (through the engine)::
+* 10,000 rows: the default keeps 1000 survivors per segment and reads 0.9890 at 3.0 GETs and 1.96 MB per query (warm). The smallest pinned arm within 0.002 of it is 1000 per segment: 0.9890 at 3.0 GETs and 1.96 MB.
+* 100,000 rows: the default keeps 1000 survivors per segment and reads 0.9870 at 19.3 GETs and 14.47 MB per query (warm). The smallest pinned arm within 0.002 of it is 200 per segment: 0.9860 at 18.4 GETs and 11.45 MB.
+* 1,000,000 rows: the default keeps 1112 survivors per segment and reads 0.9870 at 124.5 GETs and 67.13 MB per query (warm). The smallest pinned arm within 0.002 of it is 1000 per segment: 0.9870 at 122.4 GETs and 65.27 MB.
+
+G3, a prefix of the code (in memory)::
+* 10,000 rows, shortlist of 1,000 rows: the whole code keeps 1.0000 of the true neighbours in the shortlist, the first half 0.9950, the first quarter 0.8440, the first eighth 0.3900.
+* 100,000 rows, shortlist of 5,000 rows: the whole code keeps 1.0000 of the true neighbours in the shortlist, the first half 0.9950, the first quarter 0.7000, the first eighth 0.2250.
+* 1,000,000 rows, shortlist of 10,008 rows: the whole code keeps 1.0000 of the true neighbours in the shortlist, the first half 0.9630, the first quarter 0.3330, the first eighth 0.0610.
+
+G4, the filter-column region (through the engine)::
+* 10,000 rows, selectivity 0.010: recall@10 0.9980 off, 0.9980 on; the filter pass reads 1.08 MB per warm query off and 0.01 MB on; the survivor fetch is the same (1.23 MB off, 1.23 MB on).
+* 10,000 rows, selectivity 0.125: recall@10 0.9960 off, 0.9960 on; the filter pass reads 1.07 MB per warm query off and 0.00 MB on; the survivor fetch is the same (1.28 MB off, 1.28 MB on).
+* 10,000 rows, selectivity 0.500: recall@10 0.9920 off, 0.9920 on; the filter pass reads 1.07 MB per warm query off and 0.00 MB on; the survivor fetch is the same (1.25 MB off, 1.25 MB on).
+* 100,000 rows, selectivity 0.010: recall@10 0.9940 off, 0.9940 on; the filter pass reads 10.93 MB per warm query off and 0.09 MB on; the survivor fetch is the same (12.42 MB off, 12.42 MB on).
+* 100,000 rows, selectivity 0.125: recall@10 0.9880 off, 0.9880 on; the filter pass reads 10.83 MB per warm query off and 0.04 MB on; the survivor fetch is the same (12.26 MB off, 12.26 MB on).
+* 100,000 rows, selectivity 0.500: recall@10 0.9880 off, 0.9880 on; the filter pass reads 10.83 MB per warm query off and 0.01 MB on; the survivor fetch is the same (11.25 MB off, 11.25 MB on).
+* 1,000,000 rows, selectivity 0.010: recall@10 0.9930 off, 0.9930 on; the filter pass reads 111.00 MB per warm query off and 0.89 MB on; the survivor fetch is the same (124.33 MB off, 124.33 MB on).
+* 1,000,000 rows, selectivity 0.125: recall@10 0.9850 off, 0.9850 on; the filter pass reads 110.05 MB per warm query off and 0.38 MB on; the survivor fetch is the same (74.73 MB off, 74.73 MB on).
+* 1,000,000 rows, selectivity 0.500: recall@10 0.9840 off, 0.9840 on; the filter pass reads 110.05 MB per warm query off and 0.13 MB on; the survivor fetch is the same (62.40 MB off, 62.40 MB on).
+
+== Observations about the read path (recorded, not fixed)
+
+* *10,000 rows, unfiltered, warm.* A query reads 1.96 MB: 1.23 MB of survivor payload (62%) to re-rank 1,000 rows whose SQ8 codes are 0.13 MB, and 0.74 MB to return 10 rows; the fetch reads more than the codes it needs because ranges are planned on the backend's block size.
+* *10,000 rows, Region B* (the survivor ranges planned, fetched and re-ranked) accounts for at most 0.1 ms of a 2.1 ms query (at most 5% of its wall time), so the SQ8 rerank alone is a smaller share still, on the same shared machine.
+* *100,000 rows, unfiltered, warm.* A query reads 14.47 MB: 10.72 MB of survivor payload (74%) to re-rank 5,000 rows whose SQ8 codes are 0.64 MB, and 3.75 MB to return 10 rows; the fetch reads more than the codes it needs because ranges are planned on the backend's block size.
+* *100,000 rows, Region B* (the survivor ranges planned, fetched and re-ranked) accounts for at most 0.8 ms of a 13.1 ms query (at most 6% of its wall time), so the SQ8 rerank alone is a smaller share still, on the same shared machine.
+* *1,000,000 rows, unfiltered, warm.* A query reads 67.13 MB: 59.44 MB of survivor payload (89%) to re-rank 10,008 rows whose SQ8 codes are 1.28 MB, and 7.69 MB to return 10 rows; the fetch reads more than the codes it needs because ranges are planned on the backend's block size.
+* *1,000,000 rows, Region B* (the survivor ranges planned, fetched and re-ranked) accounts for at most 4.2 ms of a 45.4 ms query (at most 9% of its wall time), so the SQ8 rerank alone is a smaller share still, on the same shared machine.
+* *10,000 rows, filtered, warm.* With the filter-column region off the filter pass reads 1.07 to 1.08 MB per query at every selectivity measured; with it on, 0.00 to 0.01 MB.
+* *100,000 rows, filtered, warm.* With the filter-column region off the filter pass reads 10.83 to 10.93 MB per query at every selectivity measured; with it on, 0.01 to 0.09 MB.
+* *1,000,000 rows, filtered, warm.* With the filter-column region off the filter pass reads 110.05 to 111.00 MB per query at every selectivity measured; with it on, 0.13 to 0.89 MB.
+* The survivor ranges are planned per query on data inserted in random order, so the
+  engine's survivor range cache, which serves a range only to a query that repeats
+  it, does not serve them. A clustered layout is what makes survivors repeat.
+* None of this is changed by the PR that measured it. These cells are the
+  before-measurement for the rerank-precision, shortlist-policy and filter-region
+  tracks.
+
+== Cross-checks
+
+* The SIFT ratchets through the same harness at N=100000, 1,000 queries: cascade recall@10 0.9896, 0.9896 on the row-group layout; filtered (1/8) 0.9907.
+* The ANN quality eval at N=10,000, 100 queries, in the form CI runs it: unfiltered recall@10 0.9890 and recall@100 0.9946; filtered 1/100 → 0.9980, 1/8 → 0.9960, 1/2 → 0.9920. GETs and bytes per query, unfiltered: first 3 GETs / 1.96 MB, warm 1.0 GETs / 0.74 MB; filtered (1/100): first 4 GETs / 3.31 MB, warm 2.0 GETs / 2.07 MB.
+* Shortlist monotonicity in the same eval: pool 100 → recall@10 0.9700; pool 200 → recall@10 0.9860; pool 1000 → recall@10 0.9890.
+
+== Not measured here
+
+* The trained, compacted layout, and compaction wall time.
+* A query whose code scan is not resident (many collections, or the warm-tier caches disabled).
+* Survivor bytes on an object-store backend profile.
+* A 768-d corpus.
+* The memtable (unflushed) leg.

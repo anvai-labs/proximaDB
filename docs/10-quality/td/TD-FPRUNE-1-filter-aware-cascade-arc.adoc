@@ -207,3 +207,47 @@ a bed on it again.
 
 Refs: ADR-089 (decision + full file:line evidence), ADR-026/-055/-062/-065,
 TD-RDSTRAT-8, TD-CTXCORR-1, TD-073, TD-064, TD-FILT-1.
+
+== Premise check on the multiplier sweep (2026-12-18, re-opened for measurement)
+
+The MOOT record above rests on a sweep whose three arms could not have differed.
+The survivor pool is `M = max(k·mult, ceil(n·rate), min)` with defaults `mult = 100`,
+`rate = 0.01`, `min = 1000` (`pax_rabitq_pool_for_top_k` in
+`src/storage/engines/sst/segment_format.rs`). At top-10 the multipliers ×10, ×30 and ×100
+give `k·mult` = 100, 300 and 1,000, all at or below the 1,000 floor, so every arm computed
+the same pool. "Recall was identical at every multiplier" is what a constant pool produces.
+This is an arithmetic reading of the code, not a re-run: the sweep left no artifact and does
+not record `k`, or whether `rate` or `min` moved with the multiplier.
+
+The O1 conclusion is unaffected and stands: deferred rehydrate removed the per-segment k′
+excess from Region D. What re-opens is only the claim that the pool is oversized for
+quality. A sweep that pins `M` itself (`PROXIMADB_PAX_RABITQ_POOL`) is the first leg of the
+quantization evidence matrix,
+link:TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1]. Until that
+measurement exists, do not cite the section above as evidence about pool size, and do not
+shrink the default pool.
+
+== The sweep re-run, and the filter-column region measured (2026-12-18)
+
+link:TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1] ran the sweep the
+section above could not: the survivors kept from each segment pinned with
+`PROXIMADB_PAX_RABITQ_POOL`, the engine's survivor range cache disarmed, 100 queries, top-10.
+Recall@10 by pool per segment. 100,000 rows: 1000 per segment keeps 0.9870; 50 per segment keeps 0.9480; 200 per segment keeps 0.9860. 1,000,000 rows: 1112 per segment keeps 0.9870; 50 per segment keeps 0.9110; 200 per segment keeps 0.9830; 1000 per segment keeps 0.9870.
+Ledger row `quant_matrix_shortlist_pinned_sweep`.
+
+* The pool is not oversized for quality. Recall is flat at the 1,000 floor and falls quickly
+  below it, at both scales. The O1 conclusion above stands and the reopened question is closed
+  in the same direction: do not shrink the default pool, and do not spend a bed on it again.
+* The filter-column region was measured off and on at three selectivities and three scales, both
+  arms paying the same survivor fetch. Recall@10 is identical in every pair. Warm bytes per
+  query at 1% selectivity, off → on: 10,000 rows 3.38 MB → 2.31 MB (-32%); 100,000 rows 29.60 MB → 18.77 MB (-37%); 1,000,000 rows 246.82 MB → 136.71 MB (-45%).
+  With the region written the filter pass itself reads under 1 MB per query at every scale.
+  Ledger row `quant_matrix_filter_region_g4`.
+
+Whether `PROXIMADB_PAX_WRITE_FILTER_REGION` becomes the default is still open, and it is the
+rerank-precision track's decision against the bake criterion in this TD: it must also show the
+filtered recall floor unchanged on the ratchet and no rise in GETs, and it must first fix the
+open item that Region-E codes are held in RAM until a segment finishes.
+
+Evidence record: link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[Quantization
+evidence matrix, 2026-12-18].
