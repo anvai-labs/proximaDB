@@ -468,6 +468,7 @@ jobs:
             dup_ratchet:
               - 'scripts/dup_ratchet.py'
               - 'docs/10-quality/DUP_RATCHET_BASELINE.json'
+              - 'docs/10-quality/DUP_CLONE_BASELINE.json'
               - 'Makefile'
               - 'docs/**'
               - '*.md'
@@ -1026,6 +1027,16 @@ jobs:
       # ~40s: npx fetch + 4s scan.
       - name: Duplication ratchet
         run: make dup-ratchet-check
+      # Per-clone duplication gate: every EXACT clone must be covered by
+      # docs/10-quality/DUP_CLONE_BASELINE.json (fingerprint -> occurrence
+      # count), so a new copy-paste fails even while the aggregate line cap
+      # still has headroom. Exact clones only — the AST-similar pairs jscpd
+      # emits are not stable between runs. Refresh via `make dup-clone-baseline`
+      # only with a justification in the same PR; the refresh is additive, so
+      # it never drops fingerprints that live on other open branches.
+      # ~13 s: npx is already warm from the step above.
+      - name: Duplication new-clone ratchet
+        run: make dup-new-clones-check
       # Capability-facade ratchet (TD-FACADE-1): counts functions whose own
       # comments say they are not the implementation their name promises
       # ("Placeholder", "in a real implementation", "For now, fall back"...).
