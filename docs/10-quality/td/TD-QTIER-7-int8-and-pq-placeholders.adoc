@@ -200,6 +200,22 @@ x86_64 runner).
   and the oracle fails (`row 380: scalar 29.158237 against fused 0.00038083078 (L2)`)
   while `ranged_rabitq_cascade_matches_whole_block` stays green — which is the reason the
   oracle exists. Restoring the code returns both to passing.
+* *The direct-AVX2 test failed in CI, and the bound was wrong, not the kernels.* The
+  first x86_64 run of `avx2_kernels_match_the_scalar_reference_when_the_selector_picks_them`
+  reported `dim 384: AVX2 dot -0.43014526 vs scalar -0.4301554`, a difference of 1.01e-5
+  against the crate's usual absolute floor of 1e-5. That fixture's inner product is a
+  difference of cancelling terms: at 384-d the terms sum in magnitude to about 2,000 while
+  the result is about -0.43, so summing in eight lanes instead of one reassociates the
+  rounding below the floor the other tests use on results that do not cancel. The signed
+  fixture is now bounded by `1e-5 · Σ|xᵢqᵢ|` (about 2.0e-2 at 384-d — still four orders of
+  magnitude below what a wrong lane, a wrong decode or a missing tail would produce), and a
+  second, non-negative fixture that does not cancel carries the tight bound. That CI failure
+  is also the evidence the intrinsics execute on the runner: the message came from inside the
+  AVX2 branch, so its selector reported AVX2. On this machine's x86_64 emulation the test
+  prints its skip, because the emulation does not expose AVX2.
+* *x86_64 emulation run.* The block-format crate's 103 unit tests pass under
+  `--target x86_64-apple-darwin` as well, so the reader's changed paths are exercised on
+  x86_64 codegen too (through the scalar kernels there, since that path exposes no AVX2).
 * *The rerank stage's share of a query.* The ratchet harness reports no
   per-stage time, so none was claimed here. The quantization evidence matrix
   measured afterwards (the evidence PR, whose harness records the engine's
