@@ -900,6 +900,7 @@ impl SstEngine {
                 pax_filtered_cascade_enabled, pax_filtered_row_allow,
                 rabitq_search_segment_coalesced_allowed,
             };
+            use crate::storage::engines::sst::shortlist_policy::ShortlistPolicy;
             // ADR-089 / TD-FPRUNE-1 P1: a filtered query builds a predicate
             // row allow-set from the Region-D metadata (Stage F) and runs the
             // cascade restricted to matching rows — instead of declining into
@@ -949,6 +950,8 @@ impl SstEngine {
                     sstable_path,
                     query_vector,
                     k,
+                    // ADR-104 D4: the survivor pool is the query's shortlist policy.
+                    ShortlistPolicy::LEGACY,
                     rank_metric,
                     self.segment_invariants_cache.as_deref(),
                     self.survivor_cache.as_deref(),
