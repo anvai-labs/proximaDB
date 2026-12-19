@@ -1867,20 +1867,65 @@ impl UnifiedDistanceCompute {
             .collect()
     }
 
-    /// Calculate INT8 quantized distance (compatibility placeholder)
+    /// Distance between two INT8-quantized vectors. Each side is reconstructed
+    /// with its own affine parameters — `value = (code - zero_point) * scale`,
+    /// the convention every `Int8VectorData` producer encodes with — and the
+    /// pair is scored by the f32 kernels, so the result carries the same
+    /// raw-value meaning as [`Self::calculate_distance`].
+    ///
+    /// Until 2026-12 this was a compatibility placeholder that returned 0.0 for
+    /// every pair, which tied all INT8 candidates at one "distance".
     pub fn calculate_int8_distance(
         &self,
-        _vec_a: &[i8],
-        _vec_b: &[i8],
-        _scale_a: f32,
-        _scale_b: f32,
-        _zero_point_a: i8,
-        _zero_point_b: i8,
+        vec_a: &[i8],
+        vec_b: &[i8],
+        scale_a: f32,
+        scale_b: f32,
+        zero_point_a: i8,
+        zero_point_b: i8,
         metric: &DistanceMetric,
     ) -> SimilarityResult {
-        // Deferred: Implement actual INT8 distance calculation
-        // For now, return a default result
-        SimilarityResult::new(0.0, *metric)
+        if !int8_scale_is_usable(scale_a) || !int8_scale_is_usable(scale_b) {
+            return SimilarityResult::new(unusable_quantized_score(metric), *metric);
+        }
+        let a = self.dequantize_int8(vec_a, scale_a, zero_point_a);
+        let b = self.dequantize_int8(vec_b, scale_b, zero_point_b);
+        self.calculate_distance(&a, &b, metric)
+    }
+
+    /// Asymmetric INT8 distance: the f32 query against one INT8-quantized
+    /// vector, reconstructed as `(code - zero_point) * scale`. Asymmetric on
+    /// purpose — quantizing the query as well adds the query's own
+    /// quantization error to every comparison.
+    ///
+    /// An unusable scale or a width mismatch scores worst-possible, exactly as
+    /// [`Self::calculate_distance`] does for a mismatch: never a finite
+    /// distance that looks plausible.
+    pub fn calculate_int8_distance_asymmetric(
+        &self,
+        query: &[f32],
+        codes: &[i8],
+        scale: f32,
+        zero_point: i8,
+        metric: &DistanceMetric,
+    ) -> SimilarityResult {
+        if !int8_scale_is_usable(scale) || query.len() != codes.len() {
+            return SimilarityResult::new(unusable_quantized_score(metric), *metric);
+        }
+        let reconstructed = self.dequantize_int8(codes, scale, zero_point);
+        self.calculate_distance(query, &reconstructed, metric)
+    }
+
+    /// Reconstruct INT8 codes into a pooled f32 buffer.
+    fn dequantize_int8(&self, codes: &[i8], scale: f32, zero_point: i8) -> PooledItem<Vec<f32>> {
+        let zero_point = f32::from(zero_point);
+        let mut decoded = self.acquire_f32_buffer(codes.len());
+        decoded.extend(
+            codes
+                .iter()
+                .map(|&code| (f32::from(code) - zero_point) * scale),
+        );
+        decoded
     }
 
     /// Calculate PQ distance with 2D codebook structure using asymmetric distance computation (ADC)
@@ -2110,6 +2155,30 @@ fn dimension_mismatch_score(len_a: usize, len_b: usize, metric: &DistanceMetric)
             len_b,
             "distance kernel called with mismatched vector dimensions; scoring the pair as \
              worst-possible (a caller skipped query-vector dimension validation)"
+        );
+    }
+    match metric {
+        DistanceMetric::DotProduct => f32::NEG_INFINITY,
+        _ => f32::INFINITY,
+    }
+}
+
+/// An INT8 scale that can reconstruct a vector: finite and strictly positive.
+fn int8_scale_is_usable(scale: f32) -> bool {
+    scale.is_finite() && scale > 0.0
+}
+
+/// Raw score for a quantized pair whose parameters or width make it
+/// unscorable. Fail-closed: worst-possible under the metric, the same
+/// convention as [`dimension_mismatch_score`]. Logged once per process.
+#[cold]
+#[inline(never)]
+fn unusable_quantized_score(metric: &DistanceMetric) -> f32 {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, AtomicOrdering::Relaxed) {
+        tracing::error!(
+            "INT8 distance called with an unusable scale or a width mismatch; scoring the pair \
+             as worst-possible"
         );
     }
     match metric {
@@ -3350,5 +3419,173 @@ mod tests {
         let dist_neg_inf =
             euclidean_calc.calculate_distance(&normal, &with_neg_inf, &DistanceMetric::Euclidean);
         assert!(dist_neg_inf.raw_value.is_infinite());
+    }
+
+    // ------------------------------------------------------------------
+    // INT8 — the real metric distance, not a constant
+    // ------------------------------------------------------------------
+
+    /// Scalar f64 oracle over two already-reconstructed vectors, with the same
+    /// raw-value meaning as the f32 kernel (rooted L2, `1 - cos`, plain dot).
+    fn reconstructed_oracle(left: &[f64], right: &[f64], metric: &DistanceMetric) -> f64 {
+        let dot: f64 = left.iter().zip(right).map(|(a, b)| a * b).sum();
+        let norm_left = left.iter().map(|value| value * value).sum::<f64>().sqrt();
+        let norm_right = right.iter().map(|value| value * value).sum::<f64>().sqrt();
+        match metric {
+            DistanceMetric::Euclidean => left
+                .iter()
+                .zip(right)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f64>()
+                .sqrt(),
+            DistanceMetric::Cosine => 1.0 - dot / (norm_left * norm_right),
+            DistanceMetric::DotProduct => dot,
+            other => panic!("unsupported metric in the INT8 oracle: {other:?}"),
+        }
+    }
+
+    /// `code = round(value / scale) + zero_point`, the producer convention, so a
+    /// code reconstructs to `(code - zero_point) * scale`.
+    fn reconstruct(codes: &[i8], scale: f32, zero_point: i8) -> Vec<f64> {
+        codes
+            .iter()
+            .map(|&code| (f64::from(code) - f64::from(zero_point)) * f64::from(scale))
+            .collect()
+    }
+
+    /// Deterministic xor-shift noise; one generator for every INT8 fixture.
+    fn int8_noise(state: &mut u32) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state
+    }
+
+    /// The metrics the INT8 paths serve.
+    fn int8_metrics() -> [DistanceMetric; 3] {
+        [
+            DistanceMetric::Euclidean,
+            DistanceMetric::Cosine,
+            DistanceMetric::DotProduct,
+        ]
+    }
+
+    /// Worst-possible raw score under a metric: last place, never a tie.
+    fn worst_possible(metric: &DistanceMetric) -> f32 {
+        if *metric == DistanceMetric::DotProduct {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        }
+    }
+
+    fn int8_codes(seed: u32, len: usize) -> Vec<i8> {
+        let mut state = seed;
+        // Widen before the offset so the range [-100, 100] cannot overflow `i8`.
+        (0..len)
+            .map(|_| ((int8_noise(&mut state) % 201) as i32 - 100) as i8)
+            .collect()
+    }
+
+    /// `calculate_int8_distance` used to be a compatibility placeholder that
+    /// returned 0.0 for every pair. It must be the metric distance between the
+    /// two reconstructions, each with its own scale and zero point.
+    #[test]
+    fn int8_distance_matches_dequantize_then_exact_with_per_vector_scales() {
+        let codes_a = int8_codes(0x9e37_79b9, 384);
+        let codes_b = int8_codes(0x85eb_ca6b, 384);
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for metric in int8_metrics() {
+            let actual =
+                compute.calculate_int8_distance(&codes_a, &codes_b, 0.02, 0.01, 5, -3, &metric);
+            let expected = reconstructed_oracle(
+                &reconstruct(&codes_a, 0.02, 5),
+                &reconstruct(&codes_b, 0.01, -3),
+                &metric,
+            );
+            assert_eq!(actual.metric, metric);
+            assert!(
+                (f64::from(actual.raw_value) - expected).abs() <= 1e-4,
+                "{metric:?}: INT8 distance {} vs dequantize-then-exact {expected}",
+                actual.raw_value
+            );
+        }
+    }
+
+    /// An unscorable pair (non-positive or non-finite scale, width mismatch)
+    /// must score worst-possible — the convention the f32 kernel uses for a
+    /// mismatch — never a plausible-looking finite distance.
+    #[test]
+    fn unusable_int8_input_scores_worst_possible() {
+        let codes = int8_codes(0xc2b2_ae35, 16);
+        let short = int8_codes(0x27d4_eb2f, 15);
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for metric in int8_metrics() {
+            let worst = worst_possible(&metric);
+            for (scale_a, scale_b) in [(0.0, 0.01), (0.01, f32::NAN), (-0.5, 0.01)] {
+                let result = compute
+                    .calculate_int8_distance(&codes, &codes, scale_a, scale_b, 0, 0, &metric);
+                assert_eq!(
+                    result.raw_value, worst,
+                    "{metric:?}: scale {scale_a}/{scale_b} must not score a finite distance"
+                );
+            }
+            let mismatched =
+                compute.calculate_int8_distance(&codes, &short, 0.01, 0.01, 0, 0, &metric);
+            assert_eq!(mismatched.raw_value, worst, "{metric:?}: width mismatch");
+        }
+    }
+
+    /// Query components in [-0.5, 0.5).
+    fn int8_query(seed: u32, len: usize) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| (int8_noise(&mut state) % 1001) as f32 / 1000.0 - 0.5)
+            .collect()
+    }
+
+    /// The asymmetric entry point is the f32 kernel applied to the one
+    /// reconstruction — bit-identical to scoring the query against the same
+    /// values as f32 — and never quantizes the query.
+    #[test]
+    fn asymmetric_int8_distance_is_the_f32_distance_of_the_reconstruction() {
+        let codes = int8_codes(0x27d4_eb2f, 384);
+        let query = int8_query(0x9e37_79b9, 384);
+        // `(code - zero_point) * scale` with zero_point = -3, scale = 0.01.
+        let reconstructed: Vec<f32> = codes
+            .iter()
+            .map(|&code| (f32::from(code) + 3.0) * 0.01)
+            .collect();
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for metric in int8_metrics() {
+            let expected = compute.calculate_distance(&query, &reconstructed, &metric);
+            let actual =
+                compute.calculate_int8_distance_asymmetric(&query, &codes, 0.01, -3, &metric);
+            assert_eq!(
+                actual.raw_value.to_bits(),
+                expected.raw_value.to_bits(),
+                "{metric:?}: asymmetric INT8 distance must be the f32 distance of the reconstruction"
+            );
+        }
+    }
+
+    /// An unusable scale or a width mismatch scores worst-possible — a finite
+    /// distance that looks plausible would be a silent wrong answer.
+    #[test]
+    fn asymmetric_int8_distance_fails_closed_on_unusable_input() {
+        let codes = int8_codes(0x1656_672b, 16);
+        let query = int8_query(0x94d0_49bb, 16);
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for metric in int8_metrics() {
+            let worst = worst_possible(&metric);
+            for scale in [0.0, -0.01, f32::NAN, f32::INFINITY] {
+                let result =
+                    compute.calculate_int8_distance_asymmetric(&query, &codes, scale, 0, &metric);
+                assert_eq!(result.raw_value, worst, "{metric:?}: scale {scale}");
+            }
+            let mismatched =
+                compute.calculate_int8_distance_asymmetric(&query[..15], &codes, 0.01, 0, &metric);
+            assert_eq!(mismatched.raw_value, worst, "{metric:?}: width mismatch");
+        }
     }
 }
