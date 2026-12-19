@@ -30,7 +30,7 @@ they are the controls that must keep working.
 | `fixture_postgresql.json` | `pgwire_probe.py`'s document for the oracle, PostgreSQL 19.0 (Homebrew `postgresql@19/19.0`; its `server_version` is in the file). |
 | `matrix.tsv` | The case list every driver executes (`driver_matrix.py --write-matrix` regenerates it from `pgwire_probe.py`'s cases): name, kind, parameter types, SQL. |
 | `driver_matrix.py` | Runs the matrix with asyncpg 0.31.0, psycopg2 2.9.12 or psycopg 3.3.10; `--compare` diffs outcome files. |
-| `pgx/` | A Go module that runs the matrix with pgx v5.7.5 (`go run .`). |
+| `pgx/` | A Go module that runs the matrix with pgx v5.9.2 (`go run .`; the version in `pgx/go.mod`, bumped from v5.7.5 by #2737 on 2026-12-18). The recorded pgx outcomes in `fixture_postgresql_drivers/pgx.tsv` were taken at v5.7.5 (2026-12-16) and have not been re-measured at v5.9.2. |
 | `jdbc/PgwireJdbcProbe.java` | Runs the matrix with pgjdbc 42.7.5. |
 | `fixture_postgresql_drivers/*.tsv` | Each driver's outcomes on PostgreSQL 19.0 (a first `#` line names the oracle), to compare against without a PostgreSQL install. |
 

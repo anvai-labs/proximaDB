@@ -174,3 +174,43 @@ Exit for these two rows: a PR adds a step beside `wal_fsync_crash_recovery` in t
 proving each passes 3/3 locally, and cites the CI run id in which both ran. A guard that lists
 `apps/*/tests/*.rs` and fails when a target is named by no workflow step (the server-crate
 analogue of `scripts/ci_lane_baseline.txt`) would stop the next one.
+
+== Embedded-crate targets in no lane (2026-12-19)
+
+The author of PR #2728 ran `cargo nextest run -p proximadb-embedded` over all
+of that crate's test targets on an export of develop `e3c95eeb2` and got 240
+of 243. The three failures are below. They were not re-run for this filing,
+which records the report and the wiring, read on develop `2704b53ef`.
+
+The wiring: since #2728 (`d4454150e`) the storage lane runs the embedded
+crate's `--lib` tests only (`.github/workflows/ci.yml:3226`, with a comment
+saying the unit lane runs the root package alone); two of its integration
+targets are named by a step (`embedded_tenant_context` at `ci.yml:3218`,
+`embedded_code_graph_parity_e2e` at `ci.yml:3616`); none of the three below is
+in the `--test` list of the lane at `ci.yml:3750`. Where each target stands:
+
+[cols="3,3,2,4", options="header"]
+|===
+| Target :: test | Failure as reported | Lane on develop `2704b53ef` | Notes
+
+| `embedded_flush_recovery` :: `embedded_flush_persists_and_recovers`
+| Fails; the report did not record the assertion
+| Compiles in qa-gate (`qa-gate.yml:163`); runs there only under the name filter `recall` (`qa-gate.yml:188`), which this test's name does not match
+| `crates/binding/proximadb-embedded/tests/embedded_flush_recovery.rs:86`. It runs in no lane on any tier. `scripts/check_ci_lane_coverage.py` counts the target as covered because the `--test` invocation is inside a `run:` block; the `recall` filter is invisible to it. **investigate**
+
+| `fp16_canonical_bytes_metric_e2e` :: `fp16_records_increment_canonical_bytes_metric_at_flush`
+| Fails; as reported, the metrics scrape labels by collection id while the test looks by name
+| None; on the committed baseline (`scripts/ci_lane_baseline.txt:19`)
+| `crates/binding/proximadb-embedded/tests/fp16_canonical_bytes_metric_e2e.rs:91`. **investigate**: a stale test or a metric-label regression, not yet proven
+
+| `all_engines_50k_benchmark` :: `test_all_engines_quick_smoke_test`
+| `Expected at least 4 engines to pass smoke test, got 3` (the assertion at `:524–528`)
+| None; on the committed baseline (`scripts/ci_lane_baseline.txt:1`)
+| `crates/binding/proximadb-embedded/tests/all_engines_50k_benchmark.rs:459`. **stale or real, undecided**: which engine no longer passes, and whether that is deliberate (ADR-093 deprecates VIPER), was not checked for this filing
+|===
+
+Exit for these three rows: each is triaged by the key above, fixed on one
+side, and moved into a lane in the same PR; `embedded_flush_recovery` either
+runs whole in qa-gate (the `recall` filter dropped once its other tests pass)
+or gains a feat→develop step, so the coverage guard's "covered" verdict
+matches what runs.
