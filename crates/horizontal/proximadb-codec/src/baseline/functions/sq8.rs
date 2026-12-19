@@ -578,6 +578,15 @@ mod tests {
     /// reference over the same dimension classes, including the tails that are not a
     /// multiple of the eight-lane step. On an x86_64 runner with AVX2 — CI's unit lane
     /// — it is the AVX2 code that is judged.
+    ///
+    /// Two fixtures, because one tolerance cannot serve both. The signed fixture's
+    /// inner product is a difference of cancelling terms (at 384-d the terms sum in
+    /// magnitude to about 2,000 while the result is about −0.43), so the bound there
+    /// is scaled by the magnitude actually accumulated: `1e-5 · Σ|xᵢqᵢ|`, which is the
+    /// reassociation noise of summing in eight lanes instead of one, and still four
+    /// orders of magnitude below what a wrong lane, a wrong decode or a missing tail
+    /// would produce. The non-negative fixture does not cancel, so it carries the
+    /// tight bound the other fused tests use.
     #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn avx2_kernels_match_the_scalar_reference_when_the_selector_picks_them() {
@@ -591,46 +600,72 @@ mod tests {
             vmin: -3.5,
             vmax: 4.46875,
         };
-        let tolerance = |value: f32| value.abs().max(1.0) * 1e-5;
+        let tight = |value: f32| value.abs().max(1.0) * 1e-5;
         for dim in [1usize, 7, 8, 9, 15, 16, 31, 128, 384, 385] {
             let codes = (0..dim)
                 .map(|i| ((i * 73 + 19) % 256) as u8)
                 .collect::<Vec<_>>();
-            let query = (0..dim)
-                .map(|i| ((i * 29 + 7) as f32 * 0.017).sin() * 4.0)
-                .collect::<Vec<_>>();
-            // SAFETY: the selector above proved AVX2 is available on this CPU.
-            let fused_l2 = unsafe { l2_squared_avx2(&codes, &query, &params) };
-            let expected_l2 = l2_squared_scalar(&codes, &query, &params);
-            assert!(
-                (fused_l2 - expected_l2).abs() <= tolerance(expected_l2),
-                "dim {dim}: AVX2 l2 {fused_l2} vs scalar {expected_l2}"
-            );
-            // SAFETY: as above.
-            let (dot, norm) = unsafe { dot_and_norm_squared_avx2(&codes, &query, &params) };
-            let expected = dot_and_norm_squared_scalar(&codes, &query, &params);
-            assert!(
-                (dot - expected.0).abs() <= tolerance(expected.0),
-                "dim {dim}: AVX2 dot {dot} vs scalar {}",
-                expected.0
-            );
-            assert!(
-                (norm - expected.1).abs() <= tolerance(expected.1),
-                "dim {dim}: AVX2 norm {norm} vs scalar {}",
-                expected.1
-            );
-            // The public entry points reach the same functions on this CPU, so they
-            // must agree with the direct call exactly.
-            assert_eq!(
-                l2_squared(&codes, &query, &params),
-                Some(fused_l2),
-                "dim {dim}: dispatched l2 differs from the direct AVX2 call"
-            );
-            assert_eq!(
-                dot_and_norm_squared(&codes, &query, &params),
-                Some((dot, norm)),
-                "dim {dim}: dispatched dot/norm differs from the direct AVX2 call"
-            );
+            for (label, query, dot_tolerance) in [
+                (
+                    "signed",
+                    (0..dim)
+                        .map(|i| ((i * 29 + 7) as f32 * 0.017).sin() * 4.0)
+                        .collect::<Vec<_>>(),
+                    // Bound by the magnitude accumulated, not by the cancelling result.
+                    codes
+                        .iter()
+                        .zip((0..dim).map(|i| ((i * 29 + 7) as f32 * 0.017).sin() * 4.0))
+                        .map(|(&code, q)| (dequantize_one(code, &params) * q).abs())
+                        .sum::<f32>()
+                        .max(1.0)
+                        * 1e-5,
+                ),
+                (
+                    "non-negative",
+                    (0..dim)
+                        .map(|i| ((i * 29 + 7) as f32 * 0.017).sin().abs() * 4.0 + 0.5)
+                        .collect::<Vec<_>>(),
+                    0.0, // set below: the tight bound, on the result itself
+                ),
+            ] {
+                // SAFETY: the selector above proved AVX2 is available on this CPU.
+                let fused_l2 = unsafe { l2_squared_avx2(&codes, &query, &params) };
+                let expected_l2 = l2_squared_scalar(&codes, &query, &params);
+                assert!(
+                    (fused_l2 - expected_l2).abs() <= tight(expected_l2),
+                    "{label} dim {dim}: AVX2 l2 {fused_l2} vs scalar {expected_l2}"
+                );
+                // SAFETY: as above.
+                let (dot, norm) = unsafe { dot_and_norm_squared_avx2(&codes, &query, &params) };
+                let expected = dot_and_norm_squared_scalar(&codes, &query, &params);
+                let dot_bound = if dot_tolerance > 0.0 {
+                    dot_tolerance
+                } else {
+                    tight(expected.0)
+                };
+                assert!(
+                    (dot - expected.0).abs() <= dot_bound,
+                    "{label} dim {dim}: AVX2 dot {dot} vs scalar {} (bound {dot_bound})",
+                    expected.0
+                );
+                assert!(
+                    (norm - expected.1).abs() <= tight(expected.1),
+                    "{label} dim {dim}: AVX2 norm {norm} vs scalar {}",
+                    expected.1
+                );
+                // The public entry points reach the same functions on this CPU, so they
+                // must agree with the direct call exactly.
+                assert_eq!(
+                    l2_squared(&codes, &query, &params),
+                    Some(fused_l2),
+                    "{label} dim {dim}: dispatched l2 differs from the direct AVX2 call"
+                );
+                assert_eq!(
+                    dot_and_norm_squared(&codes, &query, &params),
+                    Some((dot, norm)),
+                    "{label} dim {dim}: dispatched dot/norm differs from the direct AVX2 call"
+                );
+            }
         }
     }
 
