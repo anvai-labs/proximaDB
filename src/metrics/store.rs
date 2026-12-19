@@ -9,12 +9,10 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use super::MetricsConfig;
 use super::schema::{CollectionMetrics, GlobalMetrics};
-use super::updater::MetricsUpdate;
-use crate::storage::cache::orchestrator::CrossCacheOrchestrator;
 use crate::storage::persistence::filesystem::{FileOptions, FilesystemFactory};
 
 /// Metrics persistence layer with cross-cloud support
@@ -30,16 +28,8 @@ pub struct MetricsPersistenceLayer {
     /// Configuration
     config: MetricsConfig,
 
-    /// Unified cache orchestrator for metrics snapshots
-    cache_orchestrator: Option<Arc<CrossCacheOrchestrator>>,
     /// Legacy in-memory cache for backwards compatibility
     snapshot_cache: Arc<RwLock<HashMap<String, MetricsStoreSnapshot>>>,
-
-    /// Pending updates buffer
-    pending_updates: Arc<RwLock<Vec<MetricsUpdate>>>,
-
-    /// Last snapshot timestamp
-    last_snapshot: Arc<RwLock<i64>>,
 }
 
 /// A snapshot of metrics at a point in time
@@ -91,93 +81,8 @@ impl MetricsPersistenceLayer {
             filesystem_factory,
             base_path: normalized_base,
             config,
-            cache_orchestrator: None,
             snapshot_cache: Arc::new(RwLock::new(HashMap::new())),
-            pending_updates: Arc::new(RwLock::new(Vec::new())),
-            last_snapshot: Arc::new(RwLock::new(0)),
         })
-    }
-
-    /// Record a metrics update (async, non-blocking)
-    pub async fn record_update(&self, update: MetricsUpdate) -> Result<()> {
-        // Add to pending updates buffer
-        let mut pending = self.pending_updates.write().await;
-        pending.push(update);
-
-        // Check if we should trigger a snapshot
-        let now = chrono::Utc::now().timestamp();
-        let last = *self.last_snapshot.read().await;
-
-        if now - last > self.config.snapshot_interval_seconds as i64 {
-            // Trigger snapshot in background (fire and forget)
-            let store = self.clone_for_snapshot();
-            tokio::spawn(async move {
-                if let Err(e) = store.create_snapshots().await {
-                    warn!("Failed to create metrics snapshot: {}", e);
-                }
-            });
-        }
-
-        Ok(())
-    }
-
-    /// Create snapshots for all collections
-    pub async fn create_snapshots(&self) -> Result<()> {
-        let timestamp = chrono::Utc::now().timestamp_millis();
-        info!("Creating metrics snapshots at {}", timestamp);
-
-        // Get current cache state
-        let cache = self.snapshot_cache.read().await;
-
-        // Process each collection
-        for (collection_id, snapshot) in cache.iter() {
-            let path = format!(
-                "{}/snapshots/collections/{}/snapshot_{}.bincode",
-                self.base_path, collection_id, timestamp
-            );
-
-            // Serialize to Bincode (3-5x faster than Avro, 20-30% smaller)
-            let bincode_data = self.serialize_snapshot(snapshot)?;
-
-            // Use overwrite option (FileOptions already imported below)
-            let options = FileOptions {
-                overwrite: true,
-                create_dirs: true,
-                ..Default::default()
-            };
-
-            // Write to filesystem
-            self.filesystem_factory
-                .write(&path, &bincode_data, Some(options.clone()))
-                .await
-                .context(format!("Failed to write snapshot for {}", collection_id))?;
-
-            // Also update latest snapshot
-            let latest_path = format!(
-                "{}/snapshots/collections/{}/snapshot_latest.bincode",
-                self.base_path, collection_id
-            );
-            self.filesystem_factory
-                .write(&latest_path, &bincode_data, Some(options))
-                .await?;
-
-            debug!(
-                "Created snapshot for collection {} ({} bytes)",
-                collection_id,
-                bincode_data.len()
-            );
-        }
-
-        // Update last snapshot timestamp
-        *self.last_snapshot.write().await = chrono::Utc::now().timestamp();
-
-        // Clear pending updates
-        self.pending_updates.write().await.clear();
-
-        // Cleanup old snapshots
-        self.cleanup_old_snapshots().await?;
-
-        Ok(())
     }
 
     /// Load latest snapshot for a collection
@@ -307,7 +212,7 @@ impl MetricsPersistenceLayer {
             self.base_path, metrics.collection_id
         );
 
-        // Serialize using the same format as create_snapshots
+        // Serialize with the snapshot format the readers above deserialize
         let bincode_data = self.serialize_snapshot(&snapshot)?;
 
         // Use overwrite option to allow updating existing metrics
@@ -365,49 +270,6 @@ impl MetricsPersistenceLayer {
         (hash as usize) % self.config.collection_partitions
     }
 
-    /// Cleanup old snapshots based on retention policy
-    async fn cleanup_old_snapshots(&self) -> Result<()> {
-        let retention_millis = self.config.retention_days as i64 * 24 * 60 * 60 * 1000;
-        let cutoff = chrono::Utc::now().timestamp_millis() - retention_millis;
-
-        let collections_path = format!("{}/snapshots/collections", self.base_path);
-        let entries = self.filesystem_factory.list(&collections_path).await?;
-
-        let mut deleted_count = 0;
-
-        for entry in entries {
-            if entry.metadata.is_directory {
-                let collection_path = format!("{}/{}", collections_path, entry.name);
-                let snapshots = self.filesystem_factory.list(&collection_path).await?;
-
-                for snapshot in snapshots {
-                    if snapshot.name.starts_with("snapshot_")
-                        && snapshot.name != "snapshot_latest.bincode"
-                    {
-                        // Extract timestamp from filename
-                        if let Some(timestamp_str) = snapshot
-                            .name
-                            .strip_prefix("snapshot_")
-                            .and_then(|s| s.strip_suffix(".bincode"))
-                            && let Ok(timestamp) = timestamp_str.parse::<i64>()
-                            && timestamp < cutoff
-                        {
-                            let path = format!("{}/{}", collection_path, snapshot.name);
-                            self.filesystem_factory.delete(&path).await?;
-                            deleted_count += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        if deleted_count > 0 {
-            info!("Cleaned up {} old metric snapshots", deleted_count);
-        }
-
-        Ok(())
-    }
-
     /// Serialize a snapshot to Avro format
     fn serialize_snapshot(&self, snapshot: &MetricsStoreSnapshot) -> Result<Vec<u8>> {
         // Use Bincode for optimal performance (3-5x faster than Avro, 20-30% smaller)
@@ -432,20 +294,6 @@ impl MetricsPersistenceLayer {
             .context("Failed to deserialize metrics snapshot with Bincode")?;
 
         Ok(snapshot)
-    }
-
-    /// Clone store for background snapshot creation
-    fn clone_for_snapshot(&self) -> Arc<Self> {
-        // This is a simplified clone - in production, we'd properly share the Arc fields
-        Arc::new(Self {
-            filesystem_factory: self.filesystem_factory.clone(),
-            base_path: self.base_path.clone(),
-            config: self.config.clone(),
-            cache_orchestrator: self.cache_orchestrator.clone(),
-            snapshot_cache: self.snapshot_cache.clone(),
-            pending_updates: self.pending_updates.clone(),
-            last_snapshot: self.last_snapshot.clone(),
-        })
     }
 
     /// Get approximate start time (for uptime calculation)

@@ -51,9 +51,7 @@ pub use proximadb_metrics::exporters::{
 pub use proximadb_metrics::schema::{CollectionMetrics, GlobalMetrics, QueryOptimizationHints};
 pub use query_service::{MetricsQueryOptions, MetricsQueryService};
 pub use store::MetricsPersistenceLayer;
-pub use updater::{
-    CompactionMetricsUpdate, FlushMetricsUpdate, InternalMetricsUpdater, MetricsUpdate,
-};
+pub use updater::{CompactionMetricsUpdate, FlushMetricsUpdate, InternalMetricsUpdater};
 
 pub use proximadb_config::MetricsConfig;
 pub use proximadb_metrics::exporters::MetricsExportSnapshot;

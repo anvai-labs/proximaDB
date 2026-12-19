@@ -20,7 +20,6 @@ use tracing::debug;
 use crate::storage::persistence::filesystem::{
     DirEntry, FileMetadata, FileOptions, FileSystem, FilesystemFile, FsResult,
 };
-use proximadb_kernel::error::ProximaDBError;
 
 use super::access_tracker::AccessPatternTracker;
 use super::cache_config::{UnifiedCacheConfig, WorkloadType};
@@ -170,11 +169,6 @@ impl UnifiedCachingFilesystem {
     ) -> Self {
         let config = UnifiedCacheConfig::from_workload(workload);
         Self::with_config(underlying_fs, config, collection_id, engine_type)
-    }
-
-    /// Builder pattern for configuration
-    pub fn builder() -> UnifiedFilesystemBuilder {
-        UnifiedFilesystemBuilder::new()
     }
 
     /// Create a new unified caching filesystem with local backend for testing
@@ -714,72 +708,6 @@ impl UnifiedCachingFilesystem {
         }
 
         Ok(data)
-    }
-}
-
-/// Builder for UnifiedCachingFilesystem
-pub struct UnifiedFilesystemBuilder {
-    underlying_fs: Option<Arc<dyn FileSystem>>,
-    config: Option<UnifiedCacheConfig>,
-    collection_id: Option<String>,
-    engine_type: Option<String>,
-}
-
-impl UnifiedFilesystemBuilder {
-    pub fn new() -> Self {
-        Self {
-            underlying_fs: None,
-            config: None,
-            collection_id: None,
-            engine_type: None,
-        }
-    }
-
-    pub fn with_filesystem(mut self, fs: Arc<dyn FileSystem>) -> Self {
-        self.underlying_fs = Some(fs);
-        self
-    }
-
-    pub fn with_config(mut self, config: UnifiedCacheConfig) -> Self {
-        self.config = Some(config);
-        self
-    }
-
-    pub fn with_workload(mut self, workload: WorkloadType) -> Self {
-        self.config = Some(UnifiedCacheConfig::from_workload(workload));
-        self
-    }
-
-    pub fn with_collection(mut self, collection_id: String) -> Self {
-        self.collection_id = Some(collection_id);
-        self
-    }
-
-    pub fn with_engine(mut self, engine_type: String) -> Self {
-        self.engine_type = Some(engine_type);
-        self
-    }
-
-    pub fn build(self) -> Result<UnifiedCachingFilesystem, ProximaDBError> {
-        let underlying_fs = self
-            .underlying_fs
-            .ok_or_else(|| ProximaDBError::InvalidInput("Filesystem required".into()))?;
-        let collection_id = self.collection_id.unwrap_or_else(|| "default".to_string());
-        let engine_type = self.engine_type.unwrap_or_else(|| "unknown".to_string());
-        let config = self.config.unwrap_or_default();
-
-        Ok(UnifiedCachingFilesystem::with_config(
-            underlying_fs,
-            config,
-            collection_id,
-            engine_type,
-        ))
-    }
-}
-
-impl Default for UnifiedFilesystemBuilder {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

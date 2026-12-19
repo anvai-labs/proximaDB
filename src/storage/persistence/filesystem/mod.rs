@@ -204,7 +204,6 @@ pub mod caching_filesystem;
 pub mod disk_cache;
 pub mod metadata_cache;
 pub mod metadata_traits;
-pub mod orchestrator_integration;
 pub mod prefetch_engine;
 pub mod range_optimizer;
 pub mod smart_io;

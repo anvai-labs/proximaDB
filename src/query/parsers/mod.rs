@@ -37,13 +37,8 @@ pub use mongodb::{
 
 // Re-export Cypher types
 pub use cypher::{
-    // Function types
-    CypherFunction,
-    CypherLexer,
     // Parser types
     CypherParser,
-    // Visitor pattern
-    CypherVisitor,
     // Statement opcode (renamed ExecutableGraphQueryType 2026-11-07; the
     // GraphQueryType alias re-exports the deprecated upstream alias)
     ExecutableGraphQueryType,
@@ -51,10 +46,6 @@ pub use cypher::{
     // 2026-11-07; aliased back at the cypher.rs re-export site)
     GraphQuery,
     GraphQueryType,
-    LocatedToken,
-    QueryValidator as CypherQueryValidator,
-    // Token types
-    Token as CypherToken,
     cypher_to_graph_query,
 };
 

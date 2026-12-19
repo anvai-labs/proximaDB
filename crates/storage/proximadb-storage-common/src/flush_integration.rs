@@ -1,8 +1,10 @@
 //! Flush-to-index integration stubs.
 //!
-//! Deprecated: storage engines now notify the EventLog directly through their
-//! own flush_eventlog_integration modules. These types are preserved for
-//! compatibility with existing root-crate import paths.
+//! Deprecated (TD-AXIS-3): flush-to-AXIS goes through the shared
+//! `axis_flush_hook`. The only per-engine EventLog module left is the SST one
+//! (`sst/flush_eventlog_integration.rs`), which consults the EventLog for
+//! compaction readiness. These types are preserved for compatibility with
+//! existing root-crate import paths.
 
 /// Placeholder for compatibility
 pub struct FlushIntegration;

@@ -119,7 +119,6 @@ pub mod eventlog; // Event Sourcing Engine
 pub mod tst; // TST: Time-Series Storage
 
 // Keep these at the top level for now (will be moved/refactored later)
-pub mod event_log_integration;
 pub mod factory;
 pub mod migration;
 pub mod universal;
