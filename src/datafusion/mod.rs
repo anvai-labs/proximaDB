@@ -102,7 +102,8 @@ pub use table_provider::{
     // Factory functions
 };
 
-pub use cross_modal::{GraphTraverseExec, TimeseriesRangeExec};
+pub use cross_modal::{DocumentScanExec, GraphTraverseExec, TimeseriesRangeExec};
+pub use document_pax_provider::DocumentPaxScanExec;
 pub use filtered_ann_exec::FilteredAnnExec;
 
 pub use scan_executor::{PartitionInfo, ProximaDBScanExec};
