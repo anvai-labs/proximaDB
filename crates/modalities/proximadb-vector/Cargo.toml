@@ -33,6 +33,7 @@ async-trait.workspace = true
 chrono.workspace = true
 proximadb-hardware = { path = "../../foundation/proximadb-hardware" }
 proximadb-kernel = { path = "../../foundation/proximadb-kernel" }
+proximadb-clustering-kernel = { path = "../../foundation/proximadb-clustering-kernel" }
 proximadb-proto = { path = "../../foundation/proximadb-proto" }
 proximadb-quantization-types = { path = "../../foundation/proximadb-quantization-types" }
 proximadb-quantization-model = { workspace = true }

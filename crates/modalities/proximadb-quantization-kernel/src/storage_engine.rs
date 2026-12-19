@@ -7,10 +7,10 @@
 use anyhow::Result;
 use dashmap::DashMap;
 use std::sync::Arc;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use super::quantization_engine::{
-    InMemoryCodebookStore, QuantizationMetadata, QuantizationScheme, QuantizedVector,
+    CodebookData, InMemoryCodebookStore, QuantizationMetadata, QuantizationScheme, QuantizedVector,
     UnifiedQuantizationEngine, UnifiedQuantizationLevel,
 };
 use proximadb_distance_kernel::engine::{DistanceMetric, UnifiedDistanceCompute};
@@ -64,7 +64,6 @@ pub struct StorageQuantizationEngine {
     distance_compute: Arc<UnifiedDistanceCompute>,
     config: StorageQuantizationConfig,
     codebooks: Arc<DashMap<String, Arc<Vec<Vec<f32>>>>>,
-    hardware: Option<SimdLevel>,
 }
 
 impl StorageQuantizationEngine {
@@ -74,25 +73,21 @@ impl StorageQuantizationEngine {
         distance_compute: Arc<UnifiedDistanceCompute>,
         config: StorageQuantizationConfig,
     ) -> Self {
-        // Detect hardware capabilities using foundation crate
-        let hardware = if config.enable_hardware_acceleration {
+        // Log the SIMD level the distance kernels will use (detected by the
+        // hardware crate; the field that held it went with the private PQ
+        // scorer that read it — the kernels pick their own path).
+        if config.enable_hardware_acceleration {
             let level = best_simd_level();
             if level > SimdLevel::Scalar {
                 info!("✅ StorageQuantization using SIMD level: {:?}", level);
-                Some(level)
-            } else {
-                None
             }
-        } else {
-            None
-        };
+        }
 
         Self {
             unified_engine,
             distance_compute,
             config,
             codebooks: Arc::new(DashMap::new()),
-            hardware,
         }
     }
 
@@ -155,18 +150,18 @@ impl StorageQuantizationEngine {
                 )
                 .await?;
 
-            // Cache the trained codebook centroids for fast access
-            // The centroids are stored as flattened arrays for efficient distance computation
-            let centroids_cache: Vec<Vec<f32>> = (0..pq.num_subvectors)
-                .map(|_subspace| {
-                    // For now, create placeholder centroids - in production these would be loaded
-                    // from the codebook store after training
-                    let num_centroids = 1 << pq.bits_per_code;
-                    let subvector_dim = training_vectors[0]
-                        .len()
-                        .div_ceil(pq.num_subvectors as usize);
-                    vec![0.0f32; num_centroids as usize * subvector_dim]
-                })
+            // Cache the trained codebook's centroids, flattened per subspace,
+            // for the public `get_cached_codebook` accessors. Scoring does not
+            // read this copy: PQ distances go through the unified engine, whose
+            // lookup tables are the one implementation (TD-QTIER-7 part 2).
+            // Until 2026-12 this cached all-zero centroids.
+            let trained = self.unified_engine.codebook(&codebook_id).await?;
+            let CodebookData::ProductQuantization { centroids, .. } = &trained.data else {
+                anyhow::bail!("codebook {codebook_id} is not a product-quantization codebook");
+            };
+            let centroids_cache: Vec<Vec<f32>> = centroids
+                .iter()
+                .map(|subspace| subspace.iter().flatten().copied().collect())
                 .collect();
 
             self.codebooks
@@ -425,8 +420,12 @@ impl StorageQuantizationEngine {
                 Ok(hamming_dist as f32)
             }
             Some(QuantizationScheme::Pq(_)) => {
-                // Use PQ lookup table optimization
-                self.calculate_pq_simd_distance(query, quantized_vector, metric)
+                // Dequantize through the unified engine and score with the f32
+                // kernel: the reconstruction's distance, for every metric. The
+                // former private lookup-table path scored against a codebook
+                // of all-zero centroids (TD-QTIER-7 part 2); the table
+                // implementation lives in the distance kernel now.
+                self.calculate_fp32_simd_distance(query, quantized_vector, metric)
             }
             _ => {
                 // Fallback to FP32 SIMD distance calculation
@@ -455,88 +454,6 @@ impl StorageQuantizationEngine {
             .calculate_distance(query, &reconstructed, metric);
 
         Ok(result.raw_value)
-    }
-
-    /// PQ SIMD distance calculation using lookup tables
-    fn calculate_pq_simd_distance(
-        &self,
-        query: &[f32],
-        quantized_vector: &QuantizedVector,
-        metric: &DistanceMetric,
-    ) -> Result<f32> {
-        // Extract PQ parameters from quantization level
-        let (num_subvectors, bits_per_code, codebook_id) = if let Some(QuantizationScheme::Pq(pq)) =
-            &quantized_vector.quantization_level.level_type
-        {
-            (
-                pq.num_subvectors as usize,
-                pq.bits_per_code as u8,
-                pq.codebook_id.clone().unwrap_or_default(),
-            )
-        } else {
-            // Fallback if not PQ
-            return self.calculate_fp32_simd_distance(query, quantized_vector, metric);
-        };
-
-        // Try to get cached codebook
-        if let Some(codebook_centroids) = self.codebooks.get(&codebook_id) {
-            // Build lookup tables for this query
-            let lookup_tables = self.build_pq_lookup_tables(
-                query,
-                &codebook_centroids,
-                num_subvectors,
-                bits_per_code,
-                metric,
-            )?;
-
-            // Calculate distance using lookup tables and SIMD where possible
-            let mut total_distance = 0.0f32;
-            let codes = &quantized_vector.data;
-
-            // Process multiple codes at once if SIMD is available
-            if self.hardware.is_some() {
-                // Use SIMD to sum up distances from lookup tables
-                // Process 4 or 8 codes at a time depending on SIMD width
-                let simd_width = 4; // AVX can process 8 floats, but we're indexing
-
-                for chunk in codes.chunks(simd_width) {
-                    for (idx, &code) in chunk.iter().enumerate() {
-                        let subspace_idx = codes.len() - chunk.len() + idx;
-                        if subspace_idx < lookup_tables.len() {
-                            let code_idx = code as usize;
-                            if code_idx < lookup_tables[subspace_idx].len() {
-                                total_distance += lookup_tables[subspace_idx][code_idx];
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Scalar fallback
-                for (subspace_idx, &code) in codes.iter().enumerate() {
-                    if subspace_idx >= lookup_tables.len() {
-                        break;
-                    }
-                    let code_idx = code as usize;
-                    if code_idx < lookup_tables[subspace_idx].len() {
-                        total_distance += lookup_tables[subspace_idx][code_idx];
-                    }
-                }
-            }
-
-            // For L2 distance, take square root
-            if matches!(metric, DistanceMetric::Euclidean) {
-                Ok(total_distance.sqrt())
-            } else {
-                Ok(total_distance)
-            }
-        } else {
-            // No cached codebook, fallback to dequantization
-            warn!(
-                "Codebook {} not found in cache, falling back to FP32 calculation",
-                codebook_id
-            );
-            self.calculate_fp32_simd_distance(query, quantized_vector, metric)
-        }
     }
 
     /// Convert FP32 to INT8 using quantization parameters
@@ -571,70 +488,6 @@ impl StorageQuantizationEngine {
         }
 
         binary
-    }
-
-    /// Build lookup tables for PQ distance calculation
-    fn build_pq_lookup_tables(
-        &self,
-        query: &[f32],
-        codebook_centroids: &[Vec<f32>],
-        num_subvectors: usize,
-        bits_per_code: u8,
-        metric: &DistanceMetric,
-    ) -> Result<Vec<Vec<f32>>> {
-        let num_centroids = 1 << bits_per_code;
-        let subvector_dim = query.len().div_ceil(num_subvectors);
-        let mut lookup_tables = Vec::with_capacity(num_subvectors);
-
-        for subspace_idx in 0..num_subvectors {
-            let start = subspace_idx * subvector_dim;
-            let end = (start + subvector_dim).min(query.len());
-            let query_subvec = &query[start..end];
-
-            let mut table = Vec::with_capacity(num_centroids);
-
-            // Calculate distance to each centroid in this subspace
-            if subspace_idx < codebook_centroids.len() {
-                let subspace_centroids = &codebook_centroids[subspace_idx];
-                let centroid_dim = subspace_centroids.len() / num_centroids;
-
-                for centroid_idx in 0..num_centroids {
-                    let centroid_start = centroid_idx * centroid_dim;
-                    let centroid_end =
-                        (centroid_start + centroid_dim).min(subspace_centroids.len());
-
-                    if centroid_end > centroid_start {
-                        let centroid = &subspace_centroids[centroid_start..centroid_end];
-
-                        // Calculate distance using the unified distance compute engine
-                        let result = self.distance_compute.calculate_distance(
-                            query_subvec,
-                            centroid,
-                            metric,
-                        );
-
-                        // For PQ, we typically store squared distances for L2
-                        let distance = if matches!(metric, DistanceMetric::Euclidean) {
-                            // Store squared distance, will take sqrt at the end
-                            result.raw_value * result.raw_value
-                        } else {
-                            result.raw_value
-                        };
-
-                        table.push(distance);
-                    } else {
-                        table.push(0.0);
-                    }
-                }
-            } else {
-                // No centroids for this subspace, use zeros
-                table.resize(num_centroids, 0.0);
-            }
-
-            lookup_tables.push(table);
-        }
-
-        Ok(lookup_tables)
     }
 
     #[allow(dead_code)]
@@ -729,11 +582,13 @@ impl StorageQuantizationEngine {
             .calculate_batch_distances(query, &pq_batch, metric)
             .await?;
 
-        // Combine with indices and sort
+        // Combine with indices and sort by the rank value (lower is more
+        // similar under every metric; the raw value is the plain dot product
+        // for DotProduct, which would have sorted the worst candidates first).
         let mut scored: Vec<(usize, f32)> = candidates
             .iter()
             .zip(distances.iter())
-            .map(|(&idx, dist)| (idx, dist.raw_value))
+            .map(|(&idx, dist)| (idx, dist.rank_value))
             .collect();
 
         scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));

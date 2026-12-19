@@ -36,8 +36,8 @@ pub mod benchmark; // Benchmarking code (moved from distance/benchmark.rs)
 // Re-export main types from engine
 pub use affine_u8::{AffineU8BatchResults, AffineU8BatchView, AffineU8Params};
 pub use engine::{
-    DistanceComputeProvider, DistanceMetric, DistanceMode, MetricProperties, SimilarityResult,
-    UnifiedDistanceCompute,
+    DistanceComputeProvider, DistanceMetric, DistanceMode, MetricProperties, PqDistanceTables,
+    PqMetric, PqSymmetricTables, SimilarityResult, UnifiedDistanceCompute, pq_metric,
 };
 
 // GPU-accelerator injection hook (issue #162): the `compute::gpu` layer registers
