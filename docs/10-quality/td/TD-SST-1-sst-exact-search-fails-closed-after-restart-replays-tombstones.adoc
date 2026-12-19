@@ -1,24 +1,36 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
-= TD-SST-1: every vector search on the default route fails with HTTP 500 after a restart that replays delete markers
+= TD-SST-1: every vector search fails with HTTP 500 after a restart that replays delete markers, on a collection whose default route is the exact scan
 
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-12-19).** Reproduced once, by a parallel session's probe, on a tree of develop `2704b53ef` plus two open PRs that do not touch the files below, so the behaviour recorded here is develop's. The filer of this entry has not reproduced it. The sibling observation in the last section was seen once and is not reproduced. Every line number was read on `origin/develop` `2704b53ef` on 2026-12-19.
-| Priority | **HIGH.** After a routine restart of a collection that has deleted rows and was flushed, every vector search on the default route answers HTTP 500. Nothing is lost and nothing wrong is returned; the read path is down until the segment that recovery wrote is compacted away or the collection is recreated. The unreproduced sibling, if it reproduces, would be a wrong answer in a success (a deleted record returned by search, mandate 16a).
-| Component | `src/storage/engines/sst/search/mod.rs` (`search_pax_file_exact` :3771; the raw-f32 authority check :3787–3797, its message :3793; `handle_per_file_scan_failure` :2565–2579, the exact-scan bail :2571); `src/storage/engines/sst/segment_format.rs` (`pax_segment_has_exact_vector_authority` :1325–1353: a segment with no block answers false, and a coalesced segment answers its footer's `has_f32_tier`); `src/storage/engines/sst/flush/mod.rs` (:171–180, the `L0_recovery_<id>.pax` name of a recovery-materialization flush); `src/core/search/merge.rs` (`is_wal_tombstone` :53; `reconcile_against_wal_state` :202–233, the `wal_state` match :221)
+| Status | **Open (filed 2026-12-19).** Reproduced once, by a parallel session's probe, on a tree of develop `2704b53ef` plus two open PRs that do not touch the files below, so the behaviour recorded here is develop's. The filer of this entry has not reproduced it. The sibling observation, in the section "Observed once, not reproduced", was seen once and is not reproduced. Every line number was read on `origin/develop` `2704b53ef` on 2026-12-19.
+| Priority | **HIGH.** After a routine restart of a collection that has deleted rows and was flushed, every vector search on it answers HTTP 500 when its default route is the exact scan: a collection whose f32 tier was explicitly requested (a `pax_f32_tier:on` tag, the env opt-in, or a declared fp32 `canonical_embedding_precision`) or whose base quant is RawF32, and that is small enough for `Adaptive` to choose exact (or whose policy mode is `exact`). A collection at the default precision (no tag, no env opt-in, fp32 not declared, the default RaBitQ base) takes the cascade and is not affected. Nothing is lost and nothing wrong is returned. How long the outage lasts was not tested; by reading, the searches fail for as long as the recovery segment is among the collection's segments, which is an inference (compaction or recreation clearing it was not tried). The unreproduced sibling, if it reproduces, would be a wrong answer in a success (a deleted record returned by search, mandate 16a).
+| Component | `src/storage/engines/sst/search/mod.rs` (`f32_tier_exact_route_eligible` :559–566 and `want_exact_search` :2307–2340, which decide whether `Adaptive` takes the exact scan; `search_pax_file_exact` :3771; the raw-f32 authority check :3787–3797, its message :3793; `handle_per_file_scan_failure` :2565–2579, the exact-scan bail :2571); `src/storage/engines/sst/segment_format.rs` (`pax_segment_has_exact_vector_authority` :1325–1353: a segment with no block answers false, and a coalesced segment answers its footer's `has_f32_tier`); `src/storage/engines/sst/flush/mod.rs` (:171–180, the `L0_recovery_<id>.pax` name of a recovery-materialization flush; `explicitly_requested` :1742–1744 and the `DeclaredFp32` decision :1755–1758, the eligibility the route reads); `src/core/search/merge.rs` (`is_wal_tombstone` :53; `reconcile_against_wal_state` :202–233, the `wal_state` match :221)
 | Relates to | link:TD-USUB-1-durable-relational-record-store-and-wal-rotation.adoc[TD-USUB-1] (flush keeps tombstone-only batches), link:TD-ENGINE-MVCC-1-flushed-search-no-newest-version-resolution.adoc[TD-ENGINE-MVCC-1], link:TD-SEARCH-DEAD-OVERFETCH-1-many-deletes-empty-result.adoc[TD-SEARCH-DEAD-OVERFETCH-1], link:TD-DELVEC-1-cold-tier-deletion-vectors.adoc[TD-DELVEC-1], link:archive/TD-PGWIRE-VECDEL-1-vector-table-delete-still-visible.adoc[TD-PGWIRE-VECDEL-1] (the same symptom shape on the pgwire scan path, resolved 2026-10-17), PR #1709 (`5d772a895`, which introduced both the authority check and the exact-scan bail), CLAUDE.md directive 16a
 | Found | 2026-12-19, reported by a parallel session's probe. The probe's attribution of the fail-closed check to PR #1709 was confirmed with `git log -S` on the message text: `5d772a895` introduced it and the `SST exact scan failed for segment` bail.
 |===
 
 == Severity, stated plainly
 
-Every vector search on the default route fails after a routine restart. The
-route is the default `SearchMode::Adaptive`, which resolves to the exact scan
-on a small collection. The restart is any restart that replays unflushed
-delete markers. The failure is an HTTP 500 on every search, not a degraded
-answer.
+Every vector search fails after a routine restart, on a collection whose
+default route is the exact scan. The route is the default
+`SearchMode::Adaptive`, which resolves to the exact scan only for a collection
+that is eligible for it. `f32_tier_exact_route_eligible`
+(`search/mod.rs:559–566`) requires an f32 tier the collection explicitly asked
+for, `explicitly_requested` being `Tag(true) | Env(true) | DeclaredFp32`
+(`flush/mod.rs:1742–1744`; a declared fp32 `canonical_embedding_precision` is
+`DeclaredFp32`, :1755–1758), or a RawF32 base column; `want_exact_search`
+then requires the collection to be small enough, its scan bytes at or under
+the exact byte budget and its vector count at or under the Adaptive threshold
+(:2327–2340), unless the policy's mode is `exact` (:2324–2326). A collection
+not eligible answers false and takes the approximate cascade (:2327–2334).
+The default base quant is RaBitQ (`flush/mod.rs:1633`), so a collection
+created without the fp32 declaration, the tag or the env opt-in is not
+affected. The probe's collection declared fp32. The restart is any restart
+that replays unflushed delete markers. The failure is an HTTP 500 on every
+search, not a degraded answer.
 
 == Reproduced: the HTTP 500 (reported by a parallel session's probe, 2026-12-19)
 
@@ -41,10 +53,10 @@ SST exact scan failed for segment '<…>/L0_recovery_<id>.pax': exact vector sea
 ----
 
 Not affected, on the same data: the approximate cascade. With the collection
-created with `index_policy.byte_budget = 1`, which makes `want_exact_search`
-(`search/mod.rs:2307`) answer false, 0 of the 60 deleted ids are returned
-before and after the restart, 120 of 120 live control rows are found, and no
-error is raised.
+created with `index_policy.byte_budget = 1`, under which `want_exact_search`
+(`search/mod.rs:2307`) answers false because the scan's bytes exceed that
+budget (:2336–2339), 0 of the 60 deleted ids are returned before and after
+the restart, 120 of 120 live control rows are found, and no error is raised.
 
 Neither result was re-run for this filing.
 
@@ -78,10 +90,12 @@ footer without the tier) was not determined.
 
 == Observed once, not reproduced: a deleted record still returned by search
 
-Seen by a reviewer of PR #2728: after a REST v2 delete, a flush and a restart,
-the record's GET answered 404 while a vector search still returned it. A later
-probe with the same steps, but without tenant scoping and with 32-dimensional
-rows, returned 0 of 60 deleted ids.
+Seen once, by the round-3 reviewer of PR #2728, on a server built from that
+PR's pre-merge head `33e8bb76f` (on develop `ccad49358`) and flagged at the
+time as incidental, "to verify on develop": after a REST v2 delete, a flush
+and a restart, the record's GET answered 404 while ANN search still returned
+it. A later probe with the same steps, but without tenant scoping and with
+32-dimensional rows, returned 0 of 60 deleted ids.
 
 The flush path is not a variable. Every server flush trigger, Arrow Flight's
 `flush_collection` included, goes through the same `force_flush_collection`:
@@ -127,6 +141,9 @@ filters dead records (CLAUDE.md directive 16a).
   deletes, a restart) and asserts that every search after the restart answers
   200 with none of the 60 deleted ids and the live control rows present. It is
   run red first on develop `2704b53ef`.
+. The same steps on a collection created at the default precision (fp32 not
+  declared, no tier tag, no env opt-in) answer 200 throughout, which pins
+  that only the exact route was affected.
 . A negative control in the same test or beside it: an exact search over a
   genuinely lossy segment, one that carries vector rows and no raw-f32 tier,
   still fails with the PR #1709 message.

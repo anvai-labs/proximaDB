@@ -13,6 +13,8 @@ Garage, window and admission controls (#2679, #2684 and #2686).
 The full review date is unchanged.
 The SQL admission, tenant validation and relational WAL candidates are recorded
 below as a targeted update on 2026-12-15.
+A targeted update on 2026-12-19 adds TD-PGWIRE-COPY-2 (COPY into a relational
+table stores nothing under a success tag) to the PgWire execution row.
 See the link:README.adoc#_weekly_tracker_review[weekly review procedure].
 Scope is repository state. Recheck ownership and PR heads at pickup.
 An unassigned residual does not imply a failed test or a release decision.

@@ -177,17 +177,22 @@ analogue of `scripts/ci_lane_baseline.txt`) would stop the next one.
 
 == Embedded-crate targets in no lane (2026-12-19)
 
-The author of PR #2728 ran `cargo nextest run -p proximadb-embedded` over all
-of that crate's test targets on an export of develop `e3c95eeb2` and got 240
-of 243. The three failures are below. They were not re-run for this filing,
+PR #2728's author ran `cargo nextest run -p proximadb-embedded` over all of
+that crate's test targets locally, on the PR tree, and got 240 of 243; the
+three failures were then reproduced on an export of develop `e3c95eeb2`, as
+the PR's body records. They are below. They were not re-run for this filing,
 which records the report and the wiring, read on develop `2704b53ef`.
 
 The wiring: since #2728 (`d4454150e`) the storage lane runs the embedded
 crate's `--lib` tests only (`.github/workflows/ci.yml:3226`, with a comment
-saying the unit lane runs the root package alone); two of its integration
-targets are named by a step (`embedded_tenant_context` at `ci.yml:3218`,
-`embedded_code_graph_parity_e2e` at `ci.yml:3616`); none of the three below is
-in the `--test` list of the lane at `ci.yml:3750`. Where each target stands:
+saying the unit lane runs the root package alone). Six of the crate's eleven
+integration targets are named by a `run:` step: `embedded_tenant_context`
+(`ci.yml:3218`) and `embedded_code_graph_parity_e2e` (`ci.yml:3616`) on their
+own, and `axis_edge_cases_test`, `embedded_engine_parity_test`,
+`engine_ttl_conformance_test` and `objstore_zero_vector_recovery_test` in the
+nextest `--test` list at `ci.yml:3750` (which selects `-p proximadb-embedded`
+as well). None of the three below is named by any workflow. Where each target
+stands:
 
 [cols="3,3,2,4", options="header"]
 |===

@@ -1,6 +1,6 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
-= TD-RESTV2-1: a typed float32 value out of its range is stored as Infinity (or 0.0) by the REST v2 record routes
+= TD-RESTV2-1: a typed float32 value out of its range is stored as Infinity (or 0.0) by the REST v2 record batch route
 
 [cols="1,3", options="header"]
 |===
@@ -36,7 +36,7 @@ verified.
 
 == The code: a reading, not a measurement
 
-`rest_value_to_proxima` (`records.rs:388`) sends a typed value to
+`rest_value_to_proxima` (`records.rs:389`) sends a typed value to
 `typed_json_value` (`:427`), which converts by `type_name`. The integer arms
 narrow with `try_from` and answer
 `ApiError::InvalidArgument("<type> out of range")` (`:459–487`), which the

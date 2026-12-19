@@ -58,7 +58,7 @@ the PR, whose range checks are on the write path. Not re-run for this filing.
 | Statement | PostgreSQL 19.0 | This server
 | `SELECT 2.5::int4` | `3` | `2`
 | `SELECT 1e300::float4` | 22003 | `Infinity`
-| `SELECT 3000000000::int4` | 22003 `integer out of range` | 22P02 (the row above, under its `int` spelling)
+| `SELECT 3000000000::int4` | 22003 `integer out of range` | 22P02 (the same answer as section 1's first table gives for `SELECT 3000000000::int`)
 | `SELECT '3000000000'::int4` | 22003 | 22P02
 | a value past a `NUMERIC(p, s)` column's scale, `999.995` into `DECIMAL(5,2)` | 22003 | XX000 `"999.995" is not a valid DECIMAL(5,2)`
 | `SELECT … WHERE dd >= '2020-01-04'` on the legacy single-table reader, `dd` a DATE | the rows whose date is on or after that day | more rows: it returns rows PostgreSQL excludes
@@ -82,12 +82,14 @@ SELECT path as on the write path, with PostgreSQL's rounding for a fractional
 value into an integer; and the legacy reader's `WHERE` comparing a DATE by
 value as its `ORDER BY` does. The table is the fixture set.
 
-Premise correction, 2026-12-19: the Component row above names
-`constant_select` in `src/query/execution/datafusion_engine.rs`; no function
-of that name exists on develop `2704b53ef`. A from-less SELECT is classified
-in `src/network/postgres/relational_pipeline.rs` (`is_constant_select` :800,
-`from_less_select` :858) and evaluated by the engine from there. The row is
-left as written on 2026-12-11.
+Where the evaluation lives, 2026-12-19: the Component row above names
+`constant_select` in `src/query/execution/datafusion_engine.rs`. On develop
+`2704b53ef` that is a module there (`pub(crate) mod constant_select`, :1818),
+as it has been since PR #2617. A from-less SELECT is classified in
+`src/network/postgres/relational_pipeline.rs` (`is_constant_select` :800,
+`from_less_select` :858) and evaluated through `constant_select::execute`
+(:1153) and described through `constant_select::describe` (:1177). The row's
+pointer stands; the casts above are to be looked for in that module.
 
 == 2. Unaliased columns carry the engine's rendering
 

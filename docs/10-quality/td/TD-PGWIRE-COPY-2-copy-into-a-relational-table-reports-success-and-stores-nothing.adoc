@@ -9,7 +9,7 @@
 | Priority | **HIGH.** A client is told a write succeeded. The text format answers the tag `COPY 0` and stores 0 rows; the CSV format answers `COPY 2` and stores 0 rows. A success tag with a count, for a write that did not happen, is worse than an error: nothing in the client's view says to retry.
 | Component | `src/network/postgres/protocol.rs` (`execute_copy` :7795, the completion tag :7857; `receive_copy_data` :7902; `copy_insert` :7985; `process_csv_copy_data` :8072; `process_text_copy_data` :8135; `detect_insert_store_type` :7678); `src/services/operations/vectors/legacy.rs` (`insert_records_only_with_tenant_context` :2726)
 | Relates to | link:TD-PGWIRE-COPY-1-copy-and-write-gate-tenant-parity.adoc[TD-PGWIRE-COPY-1] (the tenant-parity fix of COPY; its section "Pre-existing COPY gaps" deferred relational COPY to a follow-up TD, which is this one), link:TD-CONN-1-surface-parity-gaps.adoc[TD-CONN-1] (COPY partial), link:TD-PGWIRE-PARITY-2-constant-select-differences-from-postgresql.adoc[TD-PGWIRE-PARITY-2] (the parity reference, PostgreSQL 19.0), PR #2738 (its follow-up list records this observation and says it needs its own TD), ADR-018
-| Found | 2026-12-19, from the two reviews of PR #2738 (2026-12-17 and 2026-12-18), each having measured it live against the PostgreSQL 19.0 oracle.
+| Found | 2026-12-19, from the two reviews of PR #2738, its issue comments 7844276891 (2026-12-18) and 7862677681 (2026-12-19), each having measured it live against the PostgreSQL 19.0 oracle.
 |===
 
 == What was observed
@@ -27,8 +27,8 @@ later and from PR #2738's heads, against PostgreSQL 19.0:
 The target is a relational table, the kind PR #2738's probes create with
 `CREATE TABLE` over pgwire. Neither run was repeated for this filing, and the
 row shapes the reviewers sent are not recorded here beyond what their reports
-state: the text rows yielded no record at all, and the CSV rows yielded a
-count equal to the rows sent with nothing stored.
+state: `COPY 0` with "not even an in-range row" stored for the text rows, and
+`COPY 2` with 0 rows stored for the CSV rows.
 
 == Why it matters
 
@@ -70,9 +70,9 @@ the relational table has no such guard because it has no row path at all.
 PR #2738 puts range and rounding checks on the INSERT and UPDATE write path.
 Its body records that COPY into a relational table writes nothing on develop
 and on both of its heads, and defers it to its own TD. The "in-range row"
-phrase above comes from that report: the PR's checks would have refused an
-out-of-range value, so the reviewers also sent an in-range one, and it was not
-stored either.
+phrase above is the report's own: it records `COPY 0` and "not even an
+in-range row" stored. The rows the reviewers sent are not detailed in it
+beyond that.
 
 == Acceptance
 
