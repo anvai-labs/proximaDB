@@ -1,10 +1,10 @@
 = ENV GATE REGISTRY — the authoritative catalog of `PROXIMADB_*` environment gates
 :status: Authoritative (CI-enforced by `scripts/check_env_gates.py`)
-:updated: 2026-12-16
+:updated: 2026-12-18
 
 == Why this exists
 
-373 unique `PROXIMADB_*` tokens are registered in this catalog (347 live catalog rows, 16
+373 unique `PROXIMADB_*` tokens are registered in this catalog (346 live catalog rows, 16
 misregistered/dead prune-worklist rows, plus retired/pruned tokens). Unregistered
 proliferation is a cognitive-load tax and produces near-miss names — the
 canonical incident: `PROXIMADB_IVF2` (WRITE: train A0 at compaction) vs
@@ -36,7 +36,7 @@ feature, flip-precondition documented) · *kill-switch* (default-ON, env is
 the emergency off) · *config-mirror* (env overrides a config field) ·
 *test-only* (never read in production paths).
 
-== Catalog (347 live gates)
+== Catalog (346 live gates)
 
 [cols="3,4,2,2,3", options="header"]
 |===
@@ -115,7 +115,6 @@ the emergency off) · *config-mirror* (env overrides a config field) ·
 | `PROXIMADB_EVICTION_WATCH` | Spot IMDS watch (azure|aws|gcp) | OFF | TD-CACHE-1 S4 | `src/database.rs (+1)`
 | `PROXIMADB_EXTERNAL_TABLE_ROOTS` | Comma-separated allowlist of URI-prefix roots permitted for external locations (fail-closed): CREATE EXTERNAL TABLE **and** `POST /api/v2/external-collections`. Deliberately ONE gate for both — external collections shipped with no allowlist at all (TD-SECSCAN-1, `rust/path-injection`), and a second near-miss name is the `PROXIMADB_IVF2` mistake again. | unset = no roots allowed (feature rejected) | opt-in; — | src/services/ddl/mod.rs, src/services/external_collection/source_reader.rs
 | `PROXIMADB_FILTER_FAIL_LOUD` | Metadata filter eval fails loud on error (vs silent drop) in the vectors legacy path. | ON (true unless 0/false/off/no) | kill-switch; — | src/services/operations/vectors/legacy.rs (shared `env_kill_switch!` read)
-| `PROXIMADB_FILTER_STRICT` | Metadata filtering is fail-loud (strict) in the progressive search pipeline. | ON (true unless 0/false/off/no) | kill-switch; TD-FILT-1 | src/core/search/progressive_search_pipeline.rs (shared `env_kill_switch!` read)
 | `PROXIMADB_FS_READ_RANGES_PARALLEL` | Bound on concurrent ranged reads in `FileSystem::read_ranges`. | `0`/1 → sequential (the default) | opt-in; — | crates/storage/proximadb-storage-filesystem-types/src/lib.rs:551
 | `PROXIMADB_READ_RANGES_INFLIGHT` | Prefetch cap for pure I/O-bound ranged reads in `FileSystem::read_ranges_prefetch` (higher than the decode-bound `PROXIMADB_FS_READ_RANGES_PARALLEL` cap, for workloads that don't decode: zstd, SQ8 parse, distance kernels). Resolved per path by `read_ranges_prefetch_inflight`; the object-store schemes are `ObjectStoreScheme` (shared with `IopsBudget`). | unset = **16 on object-store paths** (s3/http(s), azure/abfs/adls/az, gs/gcs — TD-PAXDIR-1 D6: a wave's GETs run in parallel, same requests) and defer to `PROXIMADB_FS_READ_RANGES_PARALLEL` elsewhere; `0` = defer to PARALLEL everywhere (restores sequential object-store waves); N > 0 = separate cap everywhere | tuning; TD-RDSTRAT-12, TD-PAXDIR-1 D6 | crates/storage/proximadb-storage-filesystem-types/src/lib.rs
 | `PROXIMADB_READ_RANGES_WAVE_SPLIT_MB` | Minimum size (MiB) of a Region-B whole-region-fallback GET eligible for an opt-in wave split into `IopsBudget`-sized (~4 MiB on azure://) ranges fetched through one bounded-concurrent `read_ranges_prefetch` call. Trades +N−1 billed GETs for ceil(N/width)×RTT cold latency on mega-GETs (TD-RDSTRAT-8 GET-economy vs RTT-economy). Inert unless the `read_ranges_prefetch` width is > 1 — `PROXIMADB_READ_RANGES_INFLIGHT` > 1, or unset on an object-store path (16 since TD-PAXDIR-1 D6, so this gate alone now splits there); with a width ≤ 1 the split wave runs sequentially. | OFF (unset) — the fallback issues its single whole-region GET unchanged | opt-in; TD-RDSTRAT-12 | src/storage/engines/sst/segment_format.rs
@@ -422,6 +421,14 @@ source; each S3 prune PR deletes the source reference AND its row here.
 |===
 
 == Pruned (S3, 2026-07-26 first pass)
+
+Deleted from source + registry, 2026-12-18 (dedup round 5):
+`PROXIMADB_FILTER_STRICT` (the progressive-search pipeline's strict-filter
+kill-switch; TD-FILT-1). Its only reader was
+that pipeline's `env_kill_switch!` call in `core/search/progressive_search_pipeline.rs`,
+a production-dead module retired together with the `universal` engine adapter
+(TD-FILT-1 keeps the record). The live strict-filter gates — the hybrid path
+and the vectors legacy path above — are unchanged.
 
 Deleted from source + registry: `PROXIMADB_PAX_VECTOR_SEGMENTS` (vestigial
 no-op reader), 4 stale doc-comment-only names (`PARTITION_LEASE_ON`,

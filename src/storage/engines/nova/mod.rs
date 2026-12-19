@@ -96,18 +96,12 @@
 //! - **Schema Management**: Uses the shared Arrow schema builders (storage-common) for consistent schemas
 //! - **Optimization**: Leverages `ColumnarOptimizer` for query planning
 //!
-//! ### 2. Universal Adapter Integration (`universal::`)
-//! - **Progressive Search**: Uses universal's multi-stage refinement pipeline
-//! - **Distance Computation**: All distance calculations through UniversalDistanceAdapter
-//! - **Format Conversion**: Automatic conversion between columnar formats
-//! - **Hardware Acceleration**: SIMD optimization via universal adapter
-//!
-//! ### 3. Compute Module Integration (`compute::`)
+//! ### 2. Compute Module Integration (`compute::`)
 //! - **Quantization**: Uses unified `StorageQuantizationEngine` instead of local impl
 //! - **Distance Metrics**: Full suite of 13 metrics from `UnifiedDistanceCompute`
 //! - **Memory Pools**: Shared `VectorMemoryPool` for buffer reuse
 //!
-//! ### 4. Core Module Integration (`core::`)
+//! ### 3. Core Module Integration (`core::`)
 //! - **Compression**: Uses unified compression with Mixed strategy for columns
 //! - **Hardware Detection**: Automatic SIMD capability detection
 //! - **Serialization**: Arrow-based serialization with VectorRecord compatibility

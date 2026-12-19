@@ -163,6 +163,20 @@ the "prod"-labeled volume in this census was inline test scaffolding).
   consumers, and the engine-core ColumnarSchema twin.
 - PR-A (#2100) landed the four drift-born correctness fixes (fusion folds, audit fail-closed,
   embedded ids parity, TD-CODEC-1 PFor pins).
+- 2026-12-18 (dedup round 5) — the rest of the progressive-stages chain that #11 + #28 classed
+  "prod-dead" is retired: the `storage::engines::universal` module (9 files), `core::search::`
+  `engine_benchmarks`, `integrated_search_optimization` and `progressive_search_pipeline` with
+  `optimization_tests.rs` (which also tested three surviving modules — each retains equivalent
+  inline tests, so nothing lost its only coverage) and `examples/universal_adapter_demo.rs`
+  — 14 files, 7,491 lines. By path,
+  the only importers anywhere (benches and examples included) were the example and the test
+  module; `UnifiedProgressiveSearchPipeline` was constructed only by an optimizer that nothing
+  constructs, `StorageEngineBenchmark` by nothing. Rule applied: a file was deleted whole only
+  when no non-test file imported any of its public items by path or by name, namesakes resolved
+  to their definitions, and `cargo check -p proximadb --all-targets` stayed clean. Its only env
+  gate, `PROXIMADB_FILTER_STRICT`, lost its reader and is pruned from the env-gate registry
+  (TD-FILT-1 keeps the record). Still in place, pending the engine-retirement branch: the NOVA
+  half of the chain (`nova/progressive_search.rs`, `streaming_search.rs`, `columnar_search.rs`).
 
 ## Planning-path migration (2026-10-26)
 
