@@ -21,7 +21,40 @@ go/no-go questions of the format tracks.
 * **Date:** 2026-12-18
 * **Hardware:** Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)
 * **Build:** `cargo test --release --features io-trace`, the CI ratchet job's form; toolchain from `rust-toolchain.toml`
-* **Code:** feat/quant-evidence-matrix @ e4412c55d, stacked on feat/quant-hadamard-rotation @ 027064015 (develop base f0d47d60b); cargo test --release --features io-trace
+* **Code:** feat/quant-evidence-matrix @ 62b41edbe (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ 72a86814d (develop base f0d47d60b); cargo test --release --features io-trace
+* **Measured sources, by content.** A commit id is rewritten by every rebase; a
+  blob id is the content. Every cell in this record was produced by a tree in which
+  each file below had the blob id shown (`git rev-parse <commit>:<path>` to compare),
+  so a later commit reproduces the cells from the same sources exactly when all of
+  them still match:
+
+[cols="4,2",options="header"]
+|===
+| Source | Blob
+| `src/bench/io_cost.rs` | `16d5c593531b6344276f817f61fa0f25cb2c8316`
+| `src/bench/mod.rs` | `99bd5ea814daa9dd9638ac9c50bd561e0cecbba5`
+| `src/services/external_collection/source_reader.rs` | `da43fc4d0d953a74f206d5942fd626ff890c7ffe`
+| `tests/quant_matrix_eval.rs` | `f2e522dd3c3196b1b1623296d5a788b1671d13fb`
+| `tests/ann_quality_eval.rs` | `e1cdeb6078b75110acfa909d8426af7c96abe32e`
+| `tests/sift_pax_recall_ratchet_test.rs` | `4db374b1228284d0a9e5726444ba993baa8ab7ee`
+| `apps/proximadb-ann-bench/src/io_cost_cmd.rs` | `e58d06e2eb1dd65850d2898c6a87b090c166acc3`
+| `apps/proximadb-ann-bench/src/main.rs` | `52d2600eff15e5f78dd4ac522f0530341bdd9f2c`
+| `src/storage/engines/sst/segment_format.rs` | `405d0d296a336d4f8049ebdd8d6e94848ef195df`
+| `src/storage/engines/sst/survivor_range_cache.rs` | `c2c1724363e915e38ae63ce923eec1b3a1b3df27`
+| `src/storage/engines/sst/metrics.rs` | `aeca288d02998d5493ee424b74ec9862c0fa3c7f`
+| `src/storage/engines/sst/flush/mod.rs` | `fc8120af186db975cdf32124445b3ae537e8b68a`
+| `crates/storage/proximadb-block-format/src/reader.rs` | `fe13a2f32d08c17a6466bec3f7b2bdb4fec41f5c`
+| `crates/storage/proximadb-block-format/src/ranged.rs` | `8ae5383554236c1d11fbf33345abfc70a5addaf9`
+| `crates/storage/proximadb-block-format/src/writer.rs` | `754f85f0235cb36db4fc9b365cb0155e1bebf436`
+| `crates/storage/proximadb-block-format/src/coalesced_rabitq.rs` | `3a7c573f096115637ce8f35fd509d681111ef016`
+| `crates/storage/proximadb-block-format/src/coalesced_sq8.rs` | `97bbfb7663b667742b3edb209f040714a900c0ef`
+| `crates/storage/proximadb-storage-common/src/pax_block.rs` | `220c8b3616fbed4c736a9b369e92cba3fe918cf7`
+| `crates/horizontal/proximadb-codec/src/baseline/functions/rabitq.rs` | `ff41dfa8581909cdbc2ccba2f50bf5ddeadb1c19`
+| `crates/horizontal/proximadb-codec/src/baseline/functions/rotation.rs` | `6b18979ab7647955cbfa890292e85b48ababa304`
+| `crates/horizontal/proximadb-codec/src/baseline/functions/sq8.rs` | `347b98d73d569c6132330fc89ef5cfe48c07be3a`
+| `crates/modalities/proximadb-observability-engine/src/io_trace.rs` | `bf0c43bb313e1f457c296c2440f4957fccfa35f2`
+|===
+
 * **Datasets:** SIFT1M (TEXMEX `.fvecs`, 128-d, Euclidean, provided ground truth; the
   first N base vectors and the first 100 queries); Hacker News MiniLM
   (`hackernews_part_1_of_1.parquet`, 384-d, cosine: the first 300,000 usable rows,
@@ -80,16 +113,16 @@ compared with.
 |===
 | Rows | L0 segments | Pool per segment | Recall@10 | GETs/query (warm) | MB/query (warm) | p50 ms (warm)
 | 10,000 | 1 | 1000 | 0.9890 | 3.0 | 1.96 | 2.0
-| 100,000 | 5 | 1000 | 0.9870 | 19.3 | 14.47 | 12.4
-| 1,000,000 | 9 | 1112 | 0.9870 | 124.5 | 67.13 | 43.2
+| 100,000 | 5 | 1000 | 0.9870 | 19.3 | 14.47 | 12.3
+| 1,000,000 | 9 | 1112 | 0.9870 | 124.5 | 67.13 | 44.7
 |===
 
 [cols="1,1,1,1,1,1",options="header"]
 |===
 | Rows | Recall@10 | GETs (first query) | MB (first query) | ms (first query) | MB by tier (first query)
-| 10,000 | 1.0000 | 3 | 1.96 | 5.3 | Surv 1.22, Rehyd 0.74
-| 100,000 | 1.0000 | 20 | 16.86 | 38.4 | Surv 11.53, Rehyd 5.33
-| 1,000,000 | 1.0000 | 142 | 68.72 | 162.9 | Surv 59.04, Rehyd 9.68
+| 10,000 | 1.0000 | 3 | 1.96 | 5.4 | Surv 1.22, Rehyd 0.74
+| 100,000 | 1.0000 | 20 | 16.86 | 42.7 | Surv 11.53, Rehyd 5.33
+| 1,000,000 | 1.0000 | 142 | 68.72 | 158.3 | Surv 59.04, Rehyd 9.68
 |===
 
 [cols="1,1,1,1",options="header"]
@@ -122,9 +155,9 @@ and are not a latency claim; they show which stage a change moves.
 [cols="1,1,1,1,1,1",options="header"]
 |===
 | Rows | Search (wall) | Cascade (task) | Region B (survivor fetch and rerank) (task) | Rehydrate (task) | Region B share of search, at most
-| 10,000 | 2.0 | 0.5 | 0.1 | 1.5 | 5%
-| 100,000 | 12.3 | 4.6 | 0.8 | 7.7 | 6%
-| 1,000,000 | 43.1 | 136.5 | 3.8 | 15.9 | 9%
+| 10,000 | 2.1 | 0.5 | 0.1 | 1.5 | 5%
+| 100,000 | 12.3 | 4.6 | 0.8 | 7.6 | 6%
+| 1,000,000 | 44.5 | 141.1 | 4.0 | 16.3 | 9%
 |===
 
 === With the engine's caches as shipped
@@ -136,7 +169,7 @@ The same leg with the survivor range cache armed, as it is by default (1024 MB).
 | Rows | GETs (first query) | MB (first query) | Recall@10 | GETs/query (warm) | MB/query (warm) | MB by tier (warm)
 | 10,000 | 3 | 1.96 | 0.9890 | 1.0 | 0.74 | Rehyd 0.74
 | 100,000 | 20 | 16.86 | 0.9870 | 4.2 | 3.75 | Rehyd 3.75
-| 1,000,000 | 142 | 68.72 | 0.9870 | 102.1 | 56.31 | Surv 48.62, Rehyd 7.69
+| 1,000,000 | 142 | 68.72 | 0.9870 | 101.9 | 56.31 | Surv 48.62, Rehyd 7.69
 |===
 
 * At 10,000, 100,000 rows the warm cell reads no survivor bytes: the cache served every survivor range, because the measured pass repeats the 100 queries of the warm-up pass and their ranges fit the budget.
@@ -248,8 +281,8 @@ are served by the survivor range cache, so those warm cells read no survivor byt
 [cols="1,1,1,1,1,1,1,1,1",options="header"]
 |===
 | Cache | Rows | L0 segments | Pool per segment | Recall@10 | GETs/query | MB/query | p50 ms | MB by tier
-| cold | 299,900 | 9 | 1000 | 1.0000 | 145.0 | 83.18 | 160.6 | Surv 76.63, Rehyd 6.54
-| warm | 299,900 | 9 | 1000 | 0.9810 | 108.1 | 97.03 | 44.5 | Surv 89.91, Rehyd 7.11
+| cold | 299,900 | 9 | 1000 | 1.0000 | 145.0 | 83.18 | 163.6 | Surv 76.63, Rehyd 6.54
+| warm | 299,900 | 9 | 1000 | 0.9810 | 108.0 | 97.03 | 42.6 | Surv 89.91, Rehyd 7.11
 |===
 
 == Probes (in memory, recall only)
@@ -383,11 +416,11 @@ G4, the filter-column region (through the engine)::
 == Observations about the read path (recorded, not fixed)
 
 * *10,000 rows, unfiltered, warm.* A query reads 1.96 MB: 1.23 MB of survivor payload (62%) to re-rank 1,000 rows whose SQ8 codes are 0.13 MB, and 0.74 MB to return 10 rows; the fetch reads more than the codes it needs because ranges are planned on the backend's block size.
-* *10,000 rows, Region B* (the survivor ranges planned, fetched and re-ranked) accounts for at most 0.1 ms of a 2.0 ms query (at most 5% of its wall time), so the SQ8 rerank alone is a smaller share still, on the same shared machine.
+* *10,000 rows, Region B* (the survivor ranges planned, fetched and re-ranked) accounts for at most 0.1 ms of a 2.1 ms query (at most 5% of its wall time), so the SQ8 rerank alone is a smaller share still, on the same shared machine.
 * *100,000 rows, unfiltered, warm.* A query reads 14.47 MB: 10.72 MB of survivor payload (74%) to re-rank 5,000 rows whose SQ8 codes are 0.64 MB, and 3.75 MB to return 10 rows; the fetch reads more than the codes it needs because ranges are planned on the backend's block size.
 * *100,000 rows, Region B* (the survivor ranges planned, fetched and re-ranked) accounts for at most 0.8 ms of a 12.3 ms query (at most 6% of its wall time), so the SQ8 rerank alone is a smaller share still, on the same shared machine.
 * *1,000,000 rows, unfiltered, warm.* A query reads 67.13 MB: 59.44 MB of survivor payload (89%) to re-rank 10,008 rows whose SQ8 codes are 1.28 MB, and 7.69 MB to return 10 rows; the fetch reads more than the codes it needs because ranges are planned on the backend's block size.
-* *1,000,000 rows, Region B* (the survivor ranges planned, fetched and re-ranked) accounts for at most 3.8 ms of a 43.1 ms query (at most 9% of its wall time), so the SQ8 rerank alone is a smaller share still, on the same shared machine.
+* *1,000,000 rows, Region B* (the survivor ranges planned, fetched and re-ranked) accounts for at most 4.0 ms of a 44.5 ms query (at most 9% of its wall time), so the SQ8 rerank alone is a smaller share still, on the same shared machine.
 * *10,000 rows, filtered, warm.* With the filter-column region off the filter pass reads 1.07 to 1.08 MB per query at every selectivity measured; with it on, 0.00 to 0.01 MB.
 * *100,000 rows, filtered, warm.* With the filter-column region off the filter pass reads 10.83 to 10.93 MB per query at every selectivity measured; with it on, 0.01 to 0.09 MB.
 * *1,000,000 rows, filtered, warm.* With the filter-column region off the filter pass reads 110.05 to 111.00 MB per query at every selectivity measured; with it on, 0.13 to 0.89 MB.
