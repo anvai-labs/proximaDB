@@ -1974,6 +1974,23 @@ mod tests {
         Ok(())
     }
 
+    /// Score three rows of an eight-row `stripe` with a query one lane narrower
+    /// than the stored width, under every metric, and require the shared scorer to
+    /// refuse: a narrow query must never be scored against a truncated row.
+    fn assert_narrow_query_is_refused(entry: &crate::vparam::VectorParamEntry, stripe: &[u8]) {
+        let rows = [0usize, 3, 7];
+        let narrow_query = vec![0.5; entry.dim as usize - 1];
+        for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
+            let error =
+                score_rerank_rows_from_stripe(entry, None, stripe, 8, &narrow_query, &rows, metric)
+                    .expect_err("a query narrower than the stored width must not be scored");
+            assert!(
+                error.to_string().contains("does not match the query width"),
+                "{metric:?}: unexpected error: {error}"
+            );
+        }
+    }
+
     /// A query narrower than the stored dimension used to be scored against a
     /// silently truncated row. It must fail closed.
     #[test]
@@ -1995,24 +2012,7 @@ mod tests {
             quant_kind: QUANT_SQ8,
             params,
         };
-        let rows = [0usize, 3, 7];
-        let narrow_query = vec![0.5; DIM - 1];
-        for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
-            let error = score_rerank_rows_from_stripe(
-                &entry,
-                None,
-                &stripe,
-                8,
-                &narrow_query,
-                &rows,
-                metric,
-            )
-            .expect_err("a width mismatch must not be scored");
-            assert!(
-                error.to_string().contains("does not match the query width"),
-                "{metric:?}: unexpected error: {error}"
-            );
-        }
+        assert_narrow_query_is_refused(&entry, &stripe);
         Ok(())
     }
 
@@ -2043,24 +2043,7 @@ mod tests {
             quant_kind: QUANT_FP16,
             params,
         };
-        let rows = [0usize, 3, 7];
-        let narrow_query = vec![0.5; DIM - 1];
-        for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
-            let error = score_rerank_rows_from_stripe(
-                &entry,
-                None,
-                &stripe,
-                8,
-                &narrow_query,
-                &rows,
-                metric,
-            )
-            .expect_err("a narrow query must not be scored against a wider row");
-            assert!(
-                error.to_string().contains("does not match the query width"),
-                "{metric:?}: unexpected error: {error}"
-            );
-        }
+        assert_narrow_query_is_refused(&entry, &stripe);
         Ok(())
     }
 
@@ -2701,25 +2684,28 @@ mod tests {
         );
     }
 
-    /// Run the RaBitQ→SQ8 cold-scan cascade over `q` deterministic near-neighbor
-    /// queries against `corpus` (read back via `reader`), returning mean recall@k
-    /// vs the exact-f32 top-k. `refine` is the stage-1 RaBitQ candidate pool size.
-    fn cold_cascade_recall_mean(
+    /// Mean recall@k of the RaBitQ→SQ8 cascade over `q` deterministic near-neighbour
+    /// queries against `corpus` (read back through `reader`), against the exact top-k
+    /// under `exact`. `refine` is the stage-1 RaBitQ candidate pool size; both stages
+    /// rank by `metric`. Each query is a corpus vector plus 1% noise. Under cosine it
+    /// is also re-normalized, so that its true neighbours are well defined on the
+    /// unit sphere.
+    fn cascade_recall_mean(
         reader: &PaxBlockReader,
         corpus: &[Vec<f32>],
         q: usize,
         k: usize,
         refine: usize,
+        metric: RankMetric,
+        exact: impl Fn(&[f32], &[f32]) -> f32,
     ) -> f32 {
         let n = corpus.len();
         let dim = corpus[0].len();
-        let l2 =
-            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum() };
         let exact_topk = |qv: &[f32]| -> std::collections::HashSet<usize> {
             let mut idx: Vec<usize> = (0..n).collect();
             idx.sort_by(|&a, &b| {
-                l2(&corpus[a], qv)
-                    .partial_cmp(&l2(&corpus[b], qv))
+                exact(&corpus[a], qv)
+                    .partial_cmp(&exact(&corpus[b], qv))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
             idx.into_iter().take(k).collect()
@@ -2729,20 +2715,24 @@ mod tests {
         for qi in 0..q {
             let base = (qi * (n / q)) % n;
             let noise = lcg_vec((qi as u64).wrapping_add(7_000_000), dim);
-            let query: Vec<f32> = corpus[base]
+            let mut query: Vec<f32> = corpus[base]
                 .iter()
                 .zip(&noise)
                 .map(|(v, nn)| v + nn * 0.01)
                 .collect();
+            if matches!(metric, RankMetric::Cosine) {
+                let qnorm: f32 = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+                if qnorm > 0.0 {
+                    query = query.iter().map(|x| x / qnorm).collect();
+                }
+            }
 
             // Stage 1: RaBitQ candidate prefilter; Stage 2: SQ8 rerank over the pool.
             let cand = reader
-                .rabitq_rank(&query, refine, RankMetric::L2)
-                .unwrap()
-                .unwrap();
-            let reranked = reader
-                .rerank_rows(0, &query, &cand, RankMetric::L2)
-                .unwrap();
+                .rabitq_rank(&query, refine, metric)
+                .expect("the fixture is written with the current seed base")
+                .expect("EMBED_BASE is RaBitQ-coded");
+            let reranked = reader.rerank_rows(0, &query, &cand, metric).unwrap();
             let got: std::collections::HashSet<usize> =
                 reranked.into_iter().take(k).map(|(row, _)| row).collect();
 
@@ -2751,6 +2741,42 @@ mod tests {
             recalls.push(hits as f32 / k as f32);
         }
         recalls.iter().sum::<f32>() / recalls.len() as f32
+    }
+
+    /// The cold-scan cascade under squared L2, vs the exact-f32 top-k.
+    fn cold_cascade_recall_mean(
+        reader: &PaxBlockReader,
+        corpus: &[Vec<f32>],
+        q: usize,
+        k: usize,
+        refine: usize,
+    ) -> f32 {
+        cascade_recall_mean(reader, corpus, q, k, refine, RankMetric::L2, |a, b| {
+            a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+        })
+    }
+
+    /// Phase E — cosine analog of `cold_cascade_recall_mean`: stage-1
+    /// `RankMetric::Cosine` (RaBitQ `ip_rank_score`) → stage-2 exact cosine rerank,
+    /// scored vs the exact-cosine top-k. Query is a perturbed, re-normalized corpus
+    /// vector so its true cosine-NN is well-defined.
+    fn cold_cascade_recall_mean_cosine(
+        reader: &PaxBlockReader,
+        corpus: &[Vec<f32>],
+        q: usize,
+        k: usize,
+        refine: usize,
+    ) -> f32 {
+        cascade_recall_mean(reader, corpus, q, k, refine, RankMetric::Cosine, |a, b| {
+            let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+            let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if na > 0.0 && nb > 0.0 {
+                1.0 - dot / (na * nb)
+            } else {
+                1.0
+            }
+        })
     }
 
     /// Phase E — normalized-corpus variant of `build_cold_recall_corpus_and_block`:
@@ -2769,67 +2795,6 @@ mod tests {
         let corpus: Vec<Vec<f32>> = (0..n).map(|i| normalize(lcg_vec(i as u64, DIM))).collect();
         let block = rabitq_block_of(&corpus);
         (corpus, block)
-    }
-
-    /// Phase E — cosine analog of `cold_cascade_recall_mean`: stage-1
-    /// `RankMetric::Cosine` (RaBitQ `ip_rank_score`) → stage-2 exact cosine rerank,
-    /// scored vs the exact-cosine top-k. Query is a perturbed, re-normalized corpus
-    /// vector so its true cosine-NN is well-defined.
-    fn cold_cascade_recall_mean_cosine(
-        reader: &PaxBlockReader,
-        corpus: &[Vec<f32>],
-        q: usize,
-        k: usize,
-        refine: usize,
-    ) -> f32 {
-        let n = corpus.len();
-        let dim = corpus[0].len();
-        let cos_dist = |a: &[f32], b: &[f32]| -> f32 {
-            let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
-            let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-            let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if na > 0.0 && nb > 0.0 {
-                1.0 - dot / (na * nb)
-            } else {
-                1.0
-            }
-        };
-        let exact_topk = |qv: &[f32]| -> std::collections::HashSet<usize> {
-            let mut idx: Vec<usize> = (0..n).collect();
-            idx.sort_by(|&a, &b| {
-                cos_dist(&corpus[a], qv)
-                    .partial_cmp(&cos_dist(&corpus[b], qv))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            idx.into_iter().take(k).collect()
-        };
-        let mut recalls = Vec::with_capacity(q);
-        for qi in 0..q {
-            let base = (qi * (n / q)) % n;
-            let noise = lcg_vec((qi as u64).wrapping_add(7_000_000), dim);
-            let mut query: Vec<f32> = corpus[base]
-                .iter()
-                .zip(&noise)
-                .map(|(v, nn)| v + nn * 0.01)
-                .collect();
-            let qnorm: f32 = query.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if qnorm > 0.0 {
-                query = query.iter().map(|x| x / qnorm).collect();
-            }
-            let cand = reader
-                .rabitq_rank(&query, refine, RankMetric::Cosine)
-                .unwrap()
-                .expect("EMBED_BASE is RaBitQ-coded");
-            let reranked = reader
-                .rerank_rows(0, &query, &cand, RankMetric::Cosine)
-                .unwrap();
-            let got: std::collections::HashSet<usize> =
-                reranked.into_iter().take(k).map(|(row, _)| row).collect();
-            let truth = exact_topk(&query);
-            let hits = truth.iter().filter(|i| got.contains(i)).count();
-            recalls.push(hits as f32 / k as f32);
-        }
-        recalls.iter().sum::<f32>() / recalls.len() as f32
     }
 
     /// TD-RDSTRAT-3 S1b parity, as an independent oracle for the Stage-2
