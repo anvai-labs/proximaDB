@@ -21,7 +21,7 @@ go/no-go questions of the format tracks.
 * **Date:** 2026-12-18
 * **Hardware:** Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)
 * **Build:** `cargo test --release --features io-trace`, the CI ratchet job's form; toolchain from `rust-toolchain.toml`
-* **Code:** feat/quant-evidence-matrix @ 7e497ff56 (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ cae5ced75 (develop base cf1147b3c); cargo test --release --features io-trace
+* **Code:** feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace
 * **Measured sources, by content.** A commit id is rewritten by every rebase; a
   blob id is the content. Every cell in this record was produced by a tree in which
   each file below had the blob id shown (`git rev-parse <commit>:<path>` to compare),

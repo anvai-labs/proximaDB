@@ -1733,7 +1733,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=10000 
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "feat/quant-evidence-matrix @ 7e497ff56 (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ cae5ced75 (develop base cf1147b3c); cargo test --release --features io-trace"
+version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_matrix_default_cascade_sift100000"
@@ -1750,7 +1750,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "feat/quant-evidence-matrix @ 7e497ff56 (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ cae5ced75 (develop base cf1147b3c); cargo test --release --features io-trace"
+version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_matrix_default_cascade_sift1000000"
@@ -1767,7 +1767,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "feat/quant-evidence-matrix @ 7e497ff56 (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ cae5ced75 (develop base cf1147b3c); cargo test --release --features io-trace"
+version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_matrix_shortlist_pinned_sweep"
@@ -1784,7 +1784,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "feat/quant-evidence-matrix @ 7e497ff56 (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ cae5ced75 (develop base cf1147b3c); cargo test --release --features io-trace"
+version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_matrix_filter_region_g4"
@@ -1801,7 +1801,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "feat/quant-evidence-matrix @ 7e497ff56 (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ cae5ced75 (develop base cf1147b3c); cargo test --release --features io-trace"
+version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_matrix_sift_top100"
@@ -1818,7 +1818,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "feat/quant-evidence-matrix @ 7e497ff56 (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ cae5ced75 (develop base cf1147b3c); cargo test --release --features io-trace"
+version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_probe_rerank_precision_g1"
@@ -1834,7 +1834,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "feat/quant-evidence-matrix @ 7e497ff56 (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ cae5ced75 (develop base cf1147b3c); cargo test --release --features io-trace"
+version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_probe_two_plane"
@@ -1850,7 +1850,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "feat/quant-evidence-matrix @ 7e497ff56 (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ cae5ced75 (develop base cf1147b3c); cargo test --release --features io-trace"
+version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_probe_prefix_scan_g3"
@@ -1866,7 +1866,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "feat/quant-evidence-matrix @ 7e497ff56 (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ cae5ced75 (develop base cf1147b3c); cargo test --release --features io-trace"
+version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_rerank_tier_gate_negative_control"
@@ -1882,7 +1882,7 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "feat/quant-evidence-matrix @ 7e497ff56 (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ cae5ced75 (develop base cf1147b3c); cargo test --release --features io-trace"
+version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
 
 [[claims]]
 id = "quant_matrix_hn_minilm_384d_cosine"
@@ -1899,7 +1899,7 @@ bench_command = "PROXIMADB_QUANT_MATRIX_PARQUET=<hackernews_part_1_of_1.parquet>
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "feat/quant-evidence-matrix @ 7e497ff56 (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ cae5ced75 (develop base cf1147b3c); cargo test --release --features io-trace"
+version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
 
 [[claims]]
 id = "ann_quality_eval_ci_scale"
@@ -1915,4 +1915,4 @@ bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=10000 
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
-version = "feat/quant-evidence-matrix @ 7e497ff56 (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ cae5ced75 (develop base cf1147b3c); cargo test --release --features io-trace"
+version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
