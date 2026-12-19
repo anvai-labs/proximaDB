@@ -727,6 +727,20 @@ fn emit_probe_rows(
     Ok(())
 }
 
+/// Run one probe end to end: score every query with each variant at every
+/// shortlist size the harness evaluates, then print and emit its rows.
+fn run_probe(
+    kind: &str,
+    corpus: &Corpus,
+    coded: &Coded,
+    variants: &[&ScoringVariant<'_>],
+) -> Result<()> {
+    let top_k = top_k();
+    let pools = harness::probe_shortlist_sizes(top_k, corpus.base.len());
+    let rows = sweep(corpus, coded, &pools, top_k, variants)?;
+    emit_probe_rows(kind, corpus, top_k, &pools, &rows)
+}
+
 /// G3. Recall of the exact top-`k` inside a shortlist chosen by the first
 /// 1/2, 1/4 and 1/8 of the rotated code, against the whole code, at equal
 /// shortlist sizes. Columns: recall from 1/1, 1/2, 1/4, 1/8 of the code. A
@@ -739,22 +753,18 @@ fn quant_probe_prefix_recall() -> Result<()> {
     let Some((_serial, corpus)) = probe_corpus()? else {
         return Ok(());
     };
-    let top_k = top_k();
     let coded = Coded::encode(&corpus.base, false, EUCLIDEAN)?;
     let dim = coded.params.dim;
     let whole = |coded: &Coded, q: &[f32]| coded.scores(q, dim);
     let half = |coded: &Coded, q: &[f32]| coded.scores(q, dim / 2);
     let quarter = |coded: &Coded, q: &[f32]| coded.scores(q, dim / 4);
     let eighth = |coded: &Coded, q: &[f32]| coded.scores(q, (dim / 8).max(8));
-    let pools = harness::probe_shortlist_sizes(top_k, corpus.base.len());
-    let rows = sweep(
+    run_probe(
+        "prefix_recall",
         &corpus,
         &coded,
-        &pools,
-        top_k,
         &[&whole, &half, &quarter, &eighth],
-    )?;
-    emit_probe_rows("prefix_recall", &corpus, top_k, &pools, &rows)
+    )
 }
 
 /// Does a second bit plane (sign plus a magnitude class) rank better than the
@@ -770,15 +780,12 @@ fn quant_probe_two_plane() -> Result<()> {
     let Some((_serial, corpus)) = probe_corpus()? else {
         return Ok(());
     };
-    let top_k = top_k();
     let coded = Coded::encode(&corpus.base, true, EUCLIDEAN)?;
     ensure!(!coded.second_plane.is_empty(), "second plane was requested");
     let dim = coded.params.dim;
     let one = |coded: &Coded, q: &[f32]| coded.scores(q, dim);
     let both = |coded: &Coded, q: &[f32]| coded.scores_two_plane(q);
-    let pools = harness::probe_shortlist_sizes(top_k, corpus.base.len());
-    let rows = sweep(&corpus, &coded, &pools, top_k, &[&one, &both])?;
-    emit_probe_rows("two_plane", &corpus, top_k, &pools, &rows)?;
+    run_probe("two_plane", &corpus, &coded, &[&one, &both])?;
     emit_probe(
         "two_plane",
         serde_json::json!({"extra_bytes_per_vector": dim.div_ceil(8)}),
