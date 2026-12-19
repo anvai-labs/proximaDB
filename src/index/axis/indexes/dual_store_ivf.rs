@@ -45,6 +45,7 @@ use crate::infrastructure::adaptive_structures::{
     IndexStructure, MetricsConfig, PromotionCriteria, TierConfig, UnifiedTierPolicy,
 };
 use crate::infrastructure::tier_policy_engine::InfrastructureTier;
+use proximadb_clustering_kernel::kmeans_clustering_seeded;
 // VectorRecord eliminated - using ZeroOverheadVector for optimal memory
 use crate::index::axis::clustering::{AxisClusteringEngine, ClusteringAlgorithm, ClusteringConfig};
 use crate::index::axis::eventlog::{ExtractionMode, IndexEvent};
@@ -464,7 +465,13 @@ pub struct TieredPostingList {
     pub access_count: u64,
 }
 
-/// Product Quantizer for vector compression
+/// Product Quantizer for vector compression.
+///
+/// Training and scoring delegate to the shared kernels (TD-QTIER-7 part 2):
+/// the clustering kernel's k-means trains each subspace and the distance
+/// kernel's lookup tables score codes. Until 2026-12 it carried a private
+/// ten-iteration k-means and summed the rooted per-subspace Euclidean
+/// distances, which is not the distance of the reconstruction.
 pub struct ProductQuantizer {
     /// Number of subspaces
     pub n_subspaces: usize,
@@ -474,6 +481,8 @@ pub struct ProductQuantizer {
     pub codebooks: Vec<Vec<Vec<f32>>>,
     /// Number of bits per code (usually 8)
     pub bits_per_code: usize,
+    /// Scores codes through the distance kernel's lookup tables.
+    distance_compute: UnifiedDistanceCompute,
 }
 
 impl ProductQuantizer {
@@ -485,6 +494,7 @@ impl ProductQuantizer {
             subspace_dim,
             codebooks: vec![vec![vec![0.0; subspace_dim]; 256]; n_subspaces],
             bits_per_code: 8,
+            distance_compute: UnifiedDistanceCompute::new(DistanceMetric::Euclidean),
         }
     }
 
@@ -546,57 +556,34 @@ impl ProductQuantizer {
         vector
     }
 
-    /// Compute asymmetric distance between query and PQ codes
-    pub fn asymmetric_distance(&self, query: &[f32], codes: &[u8]) -> f32 {
-        let mut total_dist = 0.0;
-
-        for (subspace_idx, &code_val) in codes.iter().enumerate().take(self.n_subspaces) {
-            let start_idx = subspace_idx * self.subspace_dim;
-            let end_idx = start_idx + self.subspace_dim;
-            let subquery = &query[start_idx..end_idx];
-
-            let code = code_val as usize;
-            let centroid = &self.codebooks[subspace_idx][code];
-
-            total_dist += euclidean_distance(subquery, centroid);
-        }
-
-        total_dist
+    /// The Euclidean distance between `query` and the reconstruction of
+    /// `codes`, through the distance kernel's per-subspace lookup tables: the
+    /// distance of the reconstruction, with the kernel's fail-closed rules (a
+    /// code outside its codebook, a query of the wrong width, is an error).
+    pub fn asymmetric_distance(&self, query: &[f32], codes: &[u8]) -> Result<f32> {
+        let subspaces: Vec<Vec<&[f32]>> = self
+            .codebooks
+            .iter()
+            .map(|centroids| centroids.iter().map(Vec::as_slice).collect())
+            .collect();
+        let tables = self.distance_compute.pq_distance_tables(
+            query,
+            &subspaces,
+            &DistanceMetric::Euclidean,
+        )?;
+        Ok(tables.distance(codes)?)
     }
 
+    /// One k-means per subspace, through the foundation clustering kernel.
     fn train_subspace_kmeans(&self, vectors: &[Vec<f32>], k: usize) -> Result<Vec<Vec<f32>>> {
-        // Simple k-means implementation for subspace
-        // In production, use optimized k-means from clustering module
-        use rand::seq::SliceRandom;
-        let mut rng = rand::thread_rng();
-
-        // Random initialization
-        let mut centroids: Vec<Vec<f32>> = vectors.choose_multiple(&mut rng, k).cloned().collect();
-
-        // Run iterations (simplified)
-        for _ in 0..10 {
-            // Assign points to clusters (Lloyd step 1)
-            let mut clusters: Vec<Vec<Vec<f32>>> = vec![Vec::new(); k];
-            for (vector, best) in vectors
-                .iter()
-                .zip(assign_nearest_centroids(vectors, &centroids))
-            {
-                clusters[best].push(vector.clone());
-            }
-
-            // Update centroids (Lloyd step 2)
-            for (idx, cluster) in clusters.iter().enumerate() {
-                if !cluster.is_empty() {
-                    let dim = cluster[0].len();
-                    let members: Vec<&[f32]> = cluster.iter().map(|v| v.as_slice()).collect();
-                    centroids[idx] = cluster_mean(&members, dim);
-                }
-            }
-        }
-
-        Ok(centroids)
+        kmeans_clustering_seeded(vectors, k, 100, 1e-4, SUBSPACE_KMEANS_SEED)
+            .map_err(|cause| anyhow!("k-means for a PQ subspace: {cause}"))
     }
 }
+
+/// The seed `train_subspace_kmeans` gives the clustering kernel, so the same
+/// sample in the same order gives the same codebook.
+const SUBSPACE_KMEANS_SEED: u64 = 0x4158_4953_5f50_512b;
 
 /// K-means++ seeding: first centroid uniform at random, the rest with
 /// probability proportional to squared distance to the nearest chosen

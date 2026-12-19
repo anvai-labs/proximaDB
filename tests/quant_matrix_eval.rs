@@ -29,6 +29,8 @@
 //!   `quant_probe_truncated_rerank`     G1  rerank from truncated f32 bit planes,
 //!                                           on SIFT (Euclidean) and, through
 //!                                           `..._parquet`, on the Parquet corpus (cosine)
+//!   `quant_probe_pq_recall`                 product quantization on its own: codes
+//!                                           against brute-force f32 (TD-QTIER-7)
 //!
 //! Cells carry a `cache` label. The first query after a flush pays for what
 //! later queries find cached, so arms that are compared with each other are
@@ -68,11 +70,15 @@
 //! nextest, which isolates each test in its own process. The checks that
 //! need no dataset are unit tests of the harness library, where CI runs them.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use proximadb::bench::io_cost::{
     self as harness, CellAccumulator, CellHeader, Corpus, Flushed, IoCostCell, rabitq_stage1_score,
 };
 use proximadb::compute::distance_computation::DistanceMetric;
+use proximadb::compute::distance_computation::engine::UnifiedDistanceCompute;
+use proximadb::compute::quantization::{
+    CodebookData, InMemoryCodebookStore, UnifiedQuantizationEngine,
+};
 use proximadb_codec::functions::rabitq::{
     RaBitQCode, RaBitQParams, encode, fit_params, rotate_query,
 };
@@ -80,6 +86,7 @@ use proximadb_codec::functions::rotation::Rotation;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 const DEFAULT_SWEEP_N: usize = 100_000;
 const DEFAULT_PARQUET_ROWS: usize = 300_000;
@@ -1052,6 +1059,170 @@ fn polish_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()> {
     eprintln!("polish probe ({metric:?}) columns: {}", columns.join(", "));
     let names: Vec<&str> = columns.iter().map(String::as_str).collect();
     emit_probe_rows("polish", corpus, top_k, &pools, &names, &rows)
+}
+
+/// Product quantization as the unified engine ships it (TD-QTIER-7 part 2),
+/// on its own and in memory — no storage engine, no scan, no rerank. The
+/// codebook is trained by `UnifiedQuantizationEngine::train_pq_codebook` on
+/// the first [`PQ_TRAINING_ROWS`] rows (one k-means per subspace, 256
+/// centroids, 8 subspaces of 16 coordinates on SIFT), every row is encoded by
+/// `quantize_to_pq` (nearest centroid), and each query is ranked over every
+/// row by the distance kernel's asymmetric lookup tables (Euclidean, SIFT's
+/// metric). Recall@10 is the overlap of that ranking with the exact top-10
+/// (`Corpus::ground_truth`). Also reports the bytes a vector occupies as codes
+/// and the encode time per vector, so the ledger row carries the compression
+/// and the cost beside the recall. A recall probe: it is never a performance
+/// claim, and the k-means start is unseeded, so two runs may differ in the
+/// last digit.
+#[tokio::test]
+#[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
+async fn quant_probe_pq_recall() -> Result<()> {
+    let _serial = harness::serial_leg();
+    let Some(corpus) = load_sift(None)? else {
+        return Ok(());
+    };
+    pq_recall_probe(&corpus, EUCLIDEAN).await
+}
+
+/// Rows the PQ codebook is trained on: the engine's documented sample size.
+const PQ_TRAINING_ROWS: usize = 10_000;
+/// Subspaces per vector: the NOVA default of 8 segments, 16 coordinates each
+/// on SIFT, one byte per code.
+const PQ_SUBSPACES: usize = 8;
+const PQ_BITS: u8 = 8;
+
+async fn pq_recall_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()> {
+    let top_k = top_k();
+    let rows = corpus.base.len();
+    ensure!(
+        rows >= PQ_TRAINING_ROWS,
+        "PQ recall needs at least {PQ_TRAINING_ROWS} rows, got {rows}"
+    );
+    ensure!(
+        rows > top_k,
+        "PQ recall needs more than {top_k} rows, got {rows}"
+    );
+    let dimension = corpus.dimension();
+    ensure!(
+        dimension.is_multiple_of(PQ_SUBSPACES),
+        "the probe assumes {PQ_SUBSPACES} subspaces split the {dimension} coordinates evenly"
+    );
+
+    let distance_compute = Arc::new(UnifiedDistanceCompute::new(metric));
+    let store = Arc::new(InMemoryCodebookStore::new());
+    let engine = UnifiedQuantizationEngine::new(distance_compute.clone(), store);
+    let codebook_id = "pq_recall_probe";
+
+    let train_started = std::time::Instant::now();
+    engine
+        .train_pq_codebook(
+            &corpus.base[..PQ_TRAINING_ROWS],
+            PQ_SUBSPACES,
+            PQ_BITS,
+            codebook_id,
+        )
+        .await
+        .context("train the PQ codebook")?;
+    let train_s = train_started.elapsed().as_secs_f64();
+
+    // The synchronous encoder finds the codebook training left in the engine.
+    let encode_started = std::time::Instant::now();
+    let codes: Vec<Vec<u8>> = corpus
+        .base
+        .par_iter()
+        .map(|vector| engine.quantize_to_pq(vector, codebook_id, PQ_SUBSPACES, PQ_BITS as u32))
+        .collect::<Result<Vec<_>>>()
+        .context("encode the corpus")?;
+    let encode_s = encode_started.elapsed().as_secs_f64();
+
+    let codebook = engine
+        .codebook(codebook_id)
+        .await
+        .context("reload the codebook")?;
+    let CodebookData::ProductQuantization { centroids, .. } = &codebook.data else {
+        bail!("the trained codebook is not a product-quantization one");
+    };
+    ensure!(
+        centroids
+            .iter()
+            .all(|subspace| subspace.len() == 1 << PQ_BITS),
+        "every subspace must have {} centroids",
+        1 << PQ_BITS
+    );
+    let views: Vec<Vec<&[f32]>> = centroids
+        .iter()
+        .map(|subspace| subspace.iter().map(Vec::as_slice).collect())
+        .collect();
+    let views = Arc::new(views);
+
+    // One query per rayon task; each ranks every row by its codes (eight
+    // lookups a row), then the top-k is compared with the exact set.
+    let truth = corpus.ground_truth(top_k, metric)?;
+    let compute = distance_compute.clone();
+    let hits: Vec<usize> = truth
+        .par_iter()
+        .zip(&corpus.queries)
+        .map(|(truth, query)| -> Result<usize> {
+            let tables = compute.pq_distance_tables(query, &views, &metric)?;
+            let mut scored = Vec::with_capacity(codes.len());
+            for (row, row_codes) in codes.iter().enumerate() {
+                let raw = tables.distance(row_codes)?;
+                scored.push((
+                    row,
+                    if metric == DistanceMetric::DotProduct {
+                        -raw
+                    } else {
+                        raw
+                    },
+                ));
+            }
+            let pivot = top_k.min(scored.len() - 1);
+            scored.select_nth_unstable_by(pivot, |a, b| a.1.total_cmp(&b.1));
+            Ok(scored[..top_k]
+                .iter()
+                .filter(|(row, _)| truth.contains(&corpus.ids[*row]))
+                .count())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let recall = hits.iter().sum::<usize>() as f64 / (top_k as f64 * hits.len() as f64);
+
+    let code_bytes = PQ_SUBSPACES * PQ_BITS.div_ceil(8) as usize;
+    let codebook_bytes: usize = centroids
+        .iter()
+        .map(|subspace| subspace.iter().map(|c| c.len()).sum::<usize>())
+        .sum::<usize>()
+        * std::mem::size_of::<f32>();
+    eprintln!(
+        "pq-recall probe: N={rows} dim={dimension} m={PQ_SUBSPACES} k={} metric={metric:?} top-{top_k}: \\
+         recall@{top_k} {recall:.4} over {} queries; {code_bytes} bytes/vector (f32 {}); \\
+         encode {:.2} us/vector; train {:.1} s on {PQ_TRAINING_ROWS} rows; codebook {} KiB",
+        1 << PQ_BITS,
+        hits.len(),
+        dimension * 4,
+        encode_s * 1e6 / rows as f64,
+        train_s,
+        codebook_bytes / 1024,
+    );
+    emit_probe(
+        "pq_recall",
+        serde_json::json!({
+            "corpus_n": rows,
+            "dim": dimension,
+            "subspaces": PQ_SUBSPACES,
+            "centroids_per_subspace": 1 << PQ_BITS,
+            "bits_per_code": PQ_BITS,
+            "metric": format!("{metric:?}"),
+            "top_k": top_k,
+            "queries": hits.len(),
+            "recall_at_k": recall,
+            "bytes_per_vector": code_bytes,
+            "f32_bytes_per_vector": dimension * 4,
+            "encode_us_per_vector": encode_s * 1e6 / rows as f64,
+            "train_s": train_s,
+            "training_rows": PQ_TRAINING_ROWS,
+            "codebook_bytes": codebook_bytes,
+        }),
+    )
 }
 
 /// G1 on SIFT (Euclidean).
