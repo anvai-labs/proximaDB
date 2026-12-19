@@ -9,7 +9,6 @@
 //! verifies the clean-break ticket routing: a non-file/non-graph/non-v2 ticket
 //! is rejected with `InvalidArgument` instead of being silently coerced to v1.
 
-use std::net::TcpListener;
 use std::time::Duration;
 
 use arrow_array::{Array, RecordBatch, StringArray};
@@ -24,12 +23,10 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
 
 struct FlightServer {
     flight_port: u16,

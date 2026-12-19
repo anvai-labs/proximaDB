@@ -30,7 +30,6 @@
 //!   asserts the endpoint surfaces the gauge family, the ingest
 //!   loop is covered by `fp16_canonical_bytes_metric_e2e`)
 
-use std::net::TcpListener;
 use std::time::Duration;
 
 use proximadb::core::Config;
@@ -38,15 +37,10 @@ use proximadb::database::ProximaDB;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
-/// Allocate a free TCP port by binding to port 0 and reading back the
-/// kernel-assigned port. There's an inherent race between releasing the
-/// socket and the server binding it; the server's bind retry tolerates it.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener); // release before returning so the server can bind
-    port
-}
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
 
 /// In-process test server holding a `ProximaDB` instance + the ports it
 /// listens on. The `Drop` impl signals shutdown so port leaks across

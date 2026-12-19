@@ -25,7 +25,6 @@
 //! Run with the real server-side cause behind any opaque pgwire `db error`:
 //!   RUST_LOG=proximadb=debug cargo nextest run --test native_route_pgwire_e2e -- --nocapture
 
-use std::net::TcpListener;
 use std::time::Duration;
 
 use proximadb::core::Config;
@@ -35,12 +34,10 @@ use tempfile::TempDir;
 use tokio::time::sleep;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let p = l.local_addr().expect("addr").port();
-    drop(l);
-    p
-}
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
 
 struct PgServer {
     pg_port: u16,

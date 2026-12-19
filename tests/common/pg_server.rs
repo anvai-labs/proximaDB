@@ -28,6 +28,10 @@ use proximadb::database::ProximaDB;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
+/// An unused kernel-assigned loopback port. There is an inherent race between
+/// releasing the socket and the server binding it; the servers' bind retries
+/// tolerate it (this note travelled here from the per-file copies this helper
+/// replaced — dedup round 5).
 pub fn free_port() -> u16 {
     reserve_port().expect("reserve loopback port").0
 }

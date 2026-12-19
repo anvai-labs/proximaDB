@@ -15,7 +15,6 @@
 //!   collection (single-tenant deployments are unchanged);
 //! * a collection created on any surface records its creator as owner.
 
-use std::net::TcpListener;
 use std::time::Duration;
 
 use arrow_flight::Ticket;
@@ -34,6 +33,11 @@ use tokio::time::sleep;
 #[path = "common/tenant_scope.rs"]
 mod tenant_scope;
 use tenant_scope::{Observed, Rest, flight_client, mask, normalise};
+
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
 
 const DIM: usize = 4;
 const ACME: &str = "acme";
@@ -70,14 +74,6 @@ fn run_fixture_process(test: &str) -> bool {
     );
     true
 }
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
-
 struct Server {
     rest_port: u16,
     grpc_port: u16,

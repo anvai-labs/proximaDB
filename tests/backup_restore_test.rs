@@ -1,6 +1,6 @@
 // Integration tests for backup/restore system
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use proximadb::storage::persistence::filesystem::{FilesystemFactory, UnifiedCachingFilesystem};
 
@@ -33,23 +33,23 @@ async fn setup_test_database(base_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Test full backup and restore cycle
-#[tokio::test]
-async fn test_full_backup_restore_cycle() {
-    let temp_dir = tempfile::TempDir::new().unwrap();
-    let base_path = temp_dir.path();
+/// A backup manager over a freshly prepared test database, built exactly as
+/// every test here builds it; `retention_count` is the only setting the tests
+/// vary. Also returns the backup directory. (Tests that restore build their
+/// own storage over the restore directory.)
+async fn setup_backup_manager(
+    base_path: &Path,
+    retention_count: usize,
+) -> anyhow::Result<(BackupManager, PathBuf)> {
+    setup_test_database(base_path).await?;
 
-    // Setup test database
-    setup_test_database(base_path).await.unwrap();
-
-    // Setup backup manager
-    let backup_base = temp_dir.path().join("backups");
-    tokio::fs::create_dir_all(&backup_base).await.unwrap();
+    let backup_base = base_path.join("backups");
+    tokio::fs::create_dir_all(&backup_base).await?;
 
     let wal_writer = std::sync::Arc::new(tokio::sync::Mutex::new(None));
-    let factory = std::sync::Arc::new(FilesystemFactory::create(Default::default()).await.unwrap());
+    let factory = std::sync::Arc::new(FilesystemFactory::create(Default::default()).await?);
     let base_path_str = base_path.to_string_lossy().to_string();
-    let base_fs = factory.get_filesystem(&base_path_str).unwrap();
+    let base_fs = factory.get_filesystem(&base_path_str)?;
     let storage = std::sync::Arc::new(UnifiedCachingFilesystem::with_serializer(
         base_fs,
         "backup_test".to_string(),
@@ -62,15 +62,26 @@ async fn test_full_backup_restore_cycle() {
     let backup_config = BackupConfig {
         enabled: true,
         backup_interval_secs: 3600,
-        retention_count: 5,
+        retention_count,
         target: BackupTarget::Local {
             path: backup_base.clone(),
         },
-        compression_enabled: false, // Disable for simplicity
+        compression_enabled: false,
         verify_checksums: true,
     };
 
-    let backup_manager = BackupManager::new(base_path, wal_writer, storage, backup_config).unwrap();
+    let backup_manager = BackupManager::new(base_path, wal_writer, storage.clone(), backup_config)?;
+
+    Ok((backup_manager, backup_base))
+}
+
+/// Test full backup and restore cycle
+#[tokio::test]
+async fn test_full_backup_restore_cycle() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let base_path = temp_dir.path();
+
+    let (backup_manager, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create backup
     let manifest = backup_manager.create_incremental_backup().await.unwrap();
@@ -136,37 +147,7 @@ async fn test_incremental_backup() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    // Setup test database
-    setup_test_database(base_path).await.unwrap();
-
-    let backup_base = temp_dir.path().join("backups");
-    tokio::fs::create_dir_all(&backup_base).await.unwrap();
-
-    let wal_writer = std::sync::Arc::new(tokio::sync::Mutex::new(None));
-    let factory = std::sync::Arc::new(FilesystemFactory::create(Default::default()).await.unwrap());
-    let base_path_str = base_path.to_string_lossy().to_string();
-    let base_fs = factory.get_filesystem(&base_path_str).unwrap();
-    let storage = std::sync::Arc::new(UnifiedCachingFilesystem::with_serializer(
-        base_fs,
-        "backup_test".to_string(),
-        "test_engine".to_string(),
-        std::sync::Arc::new(
-            proximadb::storage::persistence::filesystem::metadata_traits::GenericMetadataSerializer,
-        ),
-    ));
-
-    let backup_config = BackupConfig {
-        enabled: true,
-        backup_interval_secs: 3600,
-        retention_count: 5,
-        target: BackupTarget::Local {
-            path: backup_base.clone(),
-        },
-        compression_enabled: false,
-        verify_checksums: true,
-    };
-
-    let backup_manager = BackupManager::new(base_path, wal_writer, storage, backup_config).unwrap();
+    let (backup_manager, _backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create first backup (full)
     let manifest1 = backup_manager.create_incremental_backup().await.unwrap();
@@ -204,36 +185,8 @@ async fn test_backup_retention() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    setup_test_database(base_path).await.unwrap();
-
-    let backup_base = temp_dir.path().join("backups");
-    tokio::fs::create_dir_all(&backup_base).await.unwrap();
-
-    let wal_writer = std::sync::Arc::new(tokio::sync::Mutex::new(None));
-    let factory = std::sync::Arc::new(FilesystemFactory::create(Default::default()).await.unwrap());
-    let base_path_str = base_path.to_string_lossy().to_string();
-    let base_fs = factory.get_filesystem(&base_path_str).unwrap();
-    let storage = std::sync::Arc::new(UnifiedCachingFilesystem::with_serializer(
-        base_fs,
-        "backup_test".to_string(),
-        "test_engine".to_string(),
-        std::sync::Arc::new(
-            proximadb::storage::persistence::filesystem::metadata_traits::GenericMetadataSerializer,
-        ),
-    ));
-
-    let backup_config = BackupConfig {
-        enabled: true,
-        backup_interval_secs: 3600,
-        retention_count: 3, // Keep only 3 backups
-        target: BackupTarget::Local {
-            path: backup_base.clone(),
-        },
-        compression_enabled: false,
-        verify_checksums: true,
-    };
-
-    let backup_manager = BackupManager::new(base_path, wal_writer, storage, backup_config).unwrap();
+    // Keep only 3 backups
+    let (backup_manager, _backup_base) = setup_backup_manager(base_path, 3).await.unwrap();
 
     // Create 5 backups
     for _ in 0..5 {
@@ -253,36 +206,7 @@ async fn test_checksum_verification() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    setup_test_database(base_path).await.unwrap();
-
-    let backup_base = temp_dir.path().join("backups");
-    tokio::fs::create_dir_all(&backup_base).await.unwrap();
-
-    let wal_writer = std::sync::Arc::new(tokio::sync::Mutex::new(None));
-    let factory = std::sync::Arc::new(FilesystemFactory::create(Default::default()).await.unwrap());
-    let base_path_str = base_path.to_string_lossy().to_string();
-    let base_fs = factory.get_filesystem(&base_path_str).unwrap();
-    let storage = std::sync::Arc::new(UnifiedCachingFilesystem::with_serializer(
-        base_fs,
-        "backup_test".to_string(),
-        "test_engine".to_string(),
-        std::sync::Arc::new(
-            proximadb::storage::persistence::filesystem::metadata_traits::GenericMetadataSerializer,
-        ),
-    ));
-
-    let backup_config = BackupConfig {
-        enabled: true,
-        backup_interval_secs: 3600,
-        retention_count: 5,
-        target: BackupTarget::Local {
-            path: backup_base.clone(),
-        },
-        compression_enabled: false,
-        verify_checksums: true,
-    };
-
-    let backup_manager = BackupManager::new(base_path, wal_writer, storage, backup_config).unwrap();
+    let (backup_manager, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create backup
     let manifest = backup_manager.create_incremental_backup().await.unwrap();
@@ -330,36 +254,7 @@ async fn test_backup_validation() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    setup_test_database(base_path).await.unwrap();
-
-    let backup_base = temp_dir.path().join("backups");
-    tokio::fs::create_dir_all(&backup_base).await.unwrap();
-
-    let wal_writer = std::sync::Arc::new(tokio::sync::Mutex::new(None));
-    let factory = std::sync::Arc::new(FilesystemFactory::create(Default::default()).await.unwrap());
-    let base_path_str = base_path.to_string_lossy().to_string();
-    let base_fs = factory.get_filesystem(&base_path_str).unwrap();
-    let storage = std::sync::Arc::new(UnifiedCachingFilesystem::with_serializer(
-        base_fs,
-        "backup_test".to_string(),
-        "test_engine".to_string(),
-        std::sync::Arc::new(
-            proximadb::storage::persistence::filesystem::metadata_traits::GenericMetadataSerializer,
-        ),
-    ));
-
-    let backup_config = BackupConfig {
-        enabled: true,
-        backup_interval_secs: 3600,
-        retention_count: 5,
-        target: BackupTarget::Local {
-            path: backup_base.clone(),
-        },
-        compression_enabled: false,
-        verify_checksums: true,
-    };
-
-    let backup_manager = BackupManager::new(base_path, wal_writer, storage, backup_config).unwrap();
+    let (backup_manager, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create backup
     let manifest = backup_manager.create_incremental_backup().await.unwrap();
@@ -401,36 +296,7 @@ async fn test_restore_statistics() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    setup_test_database(base_path).await.unwrap();
-
-    let backup_base = temp_dir.path().join("backups");
-    tokio::fs::create_dir_all(&backup_base).await.unwrap();
-
-    let wal_writer = std::sync::Arc::new(tokio::sync::Mutex::new(None));
-    let factory = std::sync::Arc::new(FilesystemFactory::create(Default::default()).await.unwrap());
-    let base_path_str = base_path.to_string_lossy().to_string();
-    let base_fs = factory.get_filesystem(&base_path_str).unwrap();
-    let storage = std::sync::Arc::new(UnifiedCachingFilesystem::with_serializer(
-        base_fs,
-        "backup_test".to_string(),
-        "test_engine".to_string(),
-        std::sync::Arc::new(
-            proximadb::storage::persistence::filesystem::metadata_traits::GenericMetadataSerializer,
-        ),
-    ));
-
-    let backup_config = BackupConfig {
-        enabled: true,
-        backup_interval_secs: 3600,
-        retention_count: 5,
-        target: BackupTarget::Local {
-            path: backup_base.clone(),
-        },
-        compression_enabled: false,
-        verify_checksums: true,
-    };
-
-    let backup_manager = BackupManager::new(base_path, wal_writer, storage, backup_config).unwrap();
+    let (backup_manager, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create backup
     let manifest = backup_manager.create_incremental_backup().await.unwrap();
@@ -488,36 +354,7 @@ async fn test_dry_run_restore() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    setup_test_database(base_path).await.unwrap();
-
-    let backup_base = temp_dir.path().join("backups");
-    tokio::fs::create_dir_all(&backup_base).await.unwrap();
-
-    let wal_writer = std::sync::Arc::new(tokio::sync::Mutex::new(None));
-    let factory = std::sync::Arc::new(FilesystemFactory::create(Default::default()).await.unwrap());
-    let base_path_str = base_path.to_string_lossy().to_string();
-    let base_fs = factory.get_filesystem(&base_path_str).unwrap();
-    let storage = std::sync::Arc::new(UnifiedCachingFilesystem::with_serializer(
-        base_fs,
-        "backup_test".to_string(),
-        "test_engine".to_string(),
-        std::sync::Arc::new(
-            proximadb::storage::persistence::filesystem::metadata_traits::GenericMetadataSerializer,
-        ),
-    ));
-
-    let backup_config = BackupConfig {
-        enabled: true,
-        backup_interval_secs: 3600,
-        retention_count: 5,
-        target: BackupTarget::Local {
-            path: backup_base.clone(),
-        },
-        compression_enabled: false,
-        verify_checksums: true,
-    };
-
-    let backup_manager = BackupManager::new(base_path, wal_writer, storage, backup_config).unwrap();
+    let (backup_manager, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create backup
     let manifest = backup_manager.create_incremental_backup().await.unwrap();
@@ -569,36 +406,7 @@ async fn test_backup_list_ordering() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    setup_test_database(base_path).await.unwrap();
-
-    let backup_base = temp_dir.path().join("backups");
-    tokio::fs::create_dir_all(&backup_base).await.unwrap();
-
-    let wal_writer = std::sync::Arc::new(tokio::sync::Mutex::new(None));
-    let factory = std::sync::Arc::new(FilesystemFactory::create(Default::default()).await.unwrap());
-    let base_path_str = base_path.to_string_lossy().to_string();
-    let base_fs = factory.get_filesystem(&base_path_str).unwrap();
-    let storage = std::sync::Arc::new(UnifiedCachingFilesystem::with_serializer(
-        base_fs,
-        "backup_test".to_string(),
-        "test_engine".to_string(),
-        std::sync::Arc::new(
-            proximadb::storage::persistence::filesystem::metadata_traits::GenericMetadataSerializer,
-        ),
-    ));
-
-    let backup_config = BackupConfig {
-        enabled: true,
-        backup_interval_secs: 3600,
-        retention_count: 10,
-        target: BackupTarget::Local {
-            path: backup_base.clone(),
-        },
-        compression_enabled: false,
-        verify_checksums: true,
-    };
-
-    let backup_manager = BackupManager::new(base_path, wal_writer, storage, backup_config).unwrap();
+    let (backup_manager, _backup_base) = setup_backup_manager(base_path, 10).await.unwrap();
 
     // Create 3 backups with small delay between them
     let mut timestamps = Vec::new();
@@ -625,36 +433,7 @@ async fn test_continue_on_error() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    setup_test_database(base_path).await.unwrap();
-
-    let backup_base = temp_dir.path().join("backups");
-    tokio::fs::create_dir_all(&backup_base).await.unwrap();
-
-    let wal_writer = std::sync::Arc::new(tokio::sync::Mutex::new(None));
-    let factory = std::sync::Arc::new(FilesystemFactory::create(Default::default()).await.unwrap());
-    let base_path_str = base_path.to_string_lossy().to_string();
-    let base_fs = factory.get_filesystem(&base_path_str).unwrap();
-    let storage = std::sync::Arc::new(UnifiedCachingFilesystem::with_serializer(
-        base_fs,
-        "backup_test".to_string(),
-        "test_engine".to_string(),
-        std::sync::Arc::new(
-            proximadb::storage::persistence::filesystem::metadata_traits::GenericMetadataSerializer,
-        ),
-    ));
-
-    let backup_config = BackupConfig {
-        enabled: true,
-        backup_interval_secs: 3600,
-        retention_count: 5,
-        target: BackupTarget::Local {
-            path: backup_base.clone(),
-        },
-        compression_enabled: false,
-        verify_checksums: true,
-    };
-
-    let backup_manager = BackupManager::new(base_path, wal_writer, storage, backup_config).unwrap();
+    let (backup_manager, backup_base) = setup_backup_manager(base_path, 5).await.unwrap();
 
     // Create backup
     let manifest = backup_manager.create_incremental_backup().await.unwrap();

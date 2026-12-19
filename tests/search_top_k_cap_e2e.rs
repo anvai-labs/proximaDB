@@ -15,7 +15,6 @@
 //! Boots one in-process server with separate REST / gRPC / Flight ports and
 //! drives each surface with a real client.
 
-use std::net::TcpListener;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
@@ -36,19 +35,16 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
+
 /// Far above the default cap (10,000), harmless to serve on an unfixed build.
 const OVER_CAP_TOP_K: u32 = 1_000_000;
 /// The documented default cap — exactly-at-cap must still be served.
 const AT_CAP_TOP_K: u32 = 10_000;
 const DIM: usize = 4;
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
-
 struct Server {
     rest_port: u16,
     grpc_port: u16,

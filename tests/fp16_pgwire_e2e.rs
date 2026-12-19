@@ -21,7 +21,6 @@
 //! handshake. Keeping it in its own file keeps the REST/gRPC fixture
 //! focused.
 
-use std::net::TcpListener;
 use std::time::Duration;
 
 use proximadb::core::Config;
@@ -29,12 +28,10 @@ use proximadb::database::ProximaDB;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
 
 /// In-process test server holding a `ProximaDB` instance bound to a
 /// free pgwire port (plus a REST port so the existing `/health` probe
