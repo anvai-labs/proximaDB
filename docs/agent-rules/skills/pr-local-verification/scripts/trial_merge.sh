@@ -5,18 +5,23 @@
 #
 #   usage: trial_merge.sh <ref> [<ref> ...]
 #          CHECK='<cargo check arguments>' trial_merge.sh ...   also compile-check each result
+#          SLOT=<path> trial_merge.sh ...   run cargo through a build-slot wrapper, if the
+#                                           machine has one (default ~/.claude/plans/notes/cargo_slot.sh)
 #   e.g.  CHECK='-p proximadb --lib --bins' trial_merge.sh feat/a feat/b feat/c
 #
 # The merges are made with plumbing (merge-tree + commit-tree), so only unreferenced
-# trial commits are created; each result is checked out in a throwaway detached worktree.
+# trial commits are created; each result is checked out in a throwaway detached worktree,
+# which is removed when its checks finish or when this script exits or is interrupted.
+# Needs git >= 2.38 (`git merge-tree --write-tree`).
 # Prints ONE line per combination. Logs: /tmp/proxima-trial-merge/<n>.<kind>.log
 set -u
 
 OUT="${OUT:-/tmp/proxima-trial-merge}"
-SLOT="$HOME/.claude/plans/notes/cargo_slot.sh"
+SLOT="${SLOT:-$HOME/.claude/plans/notes/cargo_slot.sh}"
 [ $# -ge 1 ] || { echo "usage: trial_merge.sh <ref> [<ref> ...]"; exit 2; }
 mkdir -p "$OUT"
-rm -f "$OUT"/*.log 2>/dev/null
+# Only this script's own numbered logs; a user-set OUT may hold other files.
+rm -f "$OUT"/[0-9]*.log 2>/dev/null
 
 # Resolve every ref once; a name that does not exist is reported, not guessed.
 REFS=()
@@ -25,6 +30,31 @@ for ref in "$@"; do
   REFS+=("$ref")
 done
 BASE="$(git rev-parse --verify -q origin/develop^{commit})" || { echo "TRIAL: origin/develop not found (git fetch origin develop)"; exit 2; }
+git merge-tree --write-tree "$BASE" "$BASE" >/dev/null 2>&1 \
+  || { echo "TRIAL: git merge-tree --write-tree is unavailable (needs git >= 2.38)"; exit 2; }
+
+# The worktree currently under test, so an exit or an interrupt removes it.
+CURRENT_TREE=""
+cleanup() {
+  if [ -n "$CURRENT_TREE" ]; then
+    git worktree remove --force "$CURRENT_TREE" >/dev/null 2>&1
+    CURRENT_TREE=""
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Cargo settings for a throwaway worktree: no incremental dirs, sccache when installed
+# (RUSTC_WRAPPER=sccache without the binary fails the build).
+cargo_env() {
+  : "${CARGO_INCREMENTAL:=0}"
+  export CARGO_INCREMENTAL
+  if [ -z "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
+    RUSTC_WRAPPER=sccache
+    export RUSTC_WRAPPER
+  fi
+}
 
 # Merge the given refs in order onto the base. On success sets TRIAL_COMMIT; on a
 # conflict sets TRIAL_CONFLICT to the ref that conflicted and returns 1.
@@ -54,18 +84,26 @@ check_result() {
   local label="$1" n="$2" tmp clones ratchet check="check skipped"
   tmp="$(mktemp -d "$OUT/tree.XXXXXX")"
   rmdir "$tmp"
-  git worktree add --detach -q "$tmp" "$TRIAL_COMMIT" >/dev/null 2>&1 || { BAD=$((BAD + 1)); printf 'TRIAL %-34s WORKTREE_FAILED\n' "$label"; return; }
+  if ! git worktree add --detach -q "$tmp" "$TRIAL_COMMIT" >/dev/null 2>&1; then
+    git worktree remove --force "$tmp" >/dev/null 2>&1
+    git worktree prune >/dev/null 2>&1
+    BAD=$((BAD + 1))
+    printf 'TRIAL %-34s WORKTREE_FAILED\n' "$label"
+    return
+  fi
+  CURRENT_TREE="$tmp"
   ( cd "$tmp" && make dup-new-clones-check ) > "$OUT/$n.clones.log" 2>&1 && clones="clones OK" || clones="CLONES NEW"
   ( cd "$tmp" && make dup-ratchet-check ) > "$OUT/$n.ratchet.log" 2>&1 && ratchet="ratchet OK" || ratchet="RATCHET OVER"
   if [ -n "${CHECK:-}" ]; then
     if [ -x "$SLOT" ]; then
-      ( cd "$tmp" && RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}" "$SLOT" cargo check $CHECK ) > "$OUT/$n.check.log" 2>&1 \
+      ( cd "$tmp" && cargo_env && "$SLOT" cargo check $CHECK ) > "$OUT/$n.check.log" 2>&1 \
         && check="check OK" || check="CHECK FAILED"
     else
-      ( cd "$tmp" && cargo check $CHECK ) > "$OUT/$n.check.log" 2>&1 && check="check OK" || check="CHECK FAILED"
+      ( cd "$tmp" && cargo_env && cargo check $CHECK ) > "$OUT/$n.check.log" 2>&1 && check="check OK" || check="CHECK FAILED"
     fi
   fi
   git worktree remove --force "$tmp" >/dev/null 2>&1
+  CURRENT_TREE=""
   if [ "$clones" != "clones OK" ] || [ "$ratchet" != "ratchet OK" ] || [ "$check" = "CHECK FAILED" ]; then
     BAD=$((BAD + 1))
   fi

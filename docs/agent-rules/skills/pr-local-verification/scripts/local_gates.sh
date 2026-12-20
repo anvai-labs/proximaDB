@@ -14,7 +14,9 @@ NAME="$(basename "$W")"
 LOGDIR="${LOGDIR:-/tmp/proximadb-local-gates/$NAME}"
 mkdir -p "$LOGDIR"
 
-# The guard scripts need a python3 that imports yaml and a GNU base64. Find them once.
+# The chain needs a python3 that imports yaml (qa-gate-summary-check) and a GNU base64 on
+# PATH (release-evidence-contract-check runs test_release_smoke.py, whose Homebrew cases
+# call `base64 -w0`, which the BSD/macOS base64 rejects). Find them once.
 find_python() {
   local c
   for c in "${PYTHON:-}" python3 \
@@ -35,6 +37,9 @@ mkdir -p "$BINDIR" "$GNUBIN"
 ln -sf "$PY" "$BINDIR/python3"
 if ! base64 --version 2>/dev/null | grep -q GNU && command -v gbase64 >/dev/null 2>&1; then
   ln -sf "$(command -v gbase64)" "$GNUBIN/base64"
+fi
+if ! "$GNUBIN/base64" --version 2>/dev/null | grep -q GNU && ! base64 --version 2>/dev/null | grep -q GNU; then
+  echo "WARN: no GNU base64 (gbase64) found; release-evidence-contract-check will fail on test_release_smoke.py"
 fi
 export PATH="$BINDIR:$GNUBIN:$PATH"
 export PYTHON="$PY"
@@ -59,20 +64,20 @@ gate() {
     failed_names+=("$name")
     printf 'FAIL %s (%ss)\n' "$name" "$(( $(date +%s) - started ))"
     # The lines that say why: compiler errors, make failures, a gate's own ERROR line, and
-    # the clone pairs the per-clone gate lists. Anchored at line start so the output of
-    # passing tests (which may contain the word FAIL) is not mistaken for the reason.
-    grep -E '^[[:space:]]*(error(\[E[0-9]+])?:|make(\[[0-9]+\])?: \*\*\*|ERROR:|FAIL:|found [0-9]+ new|doc-references: NEW|NEW integration tests|[A-Za-z][A-Za-z -]*check failed|(tests|src|crates)/[^ ]+ <-> )' "$log" \
+    # the clone pairs the per-clone gate lists ("<file>:a-b  <->  <file>:c-d  (N lines)",
+    # two spaces around the arrow). Anchored at line start so the output of passing tests
+    # (which may contain the word FAIL) is not mistaken for the reason.
+    grep -E '^[[:space:]]*(error(\[E[0-9]+])?:|make(\[[0-9]+\])?: \*\*\*|ERROR:|FAIL:|found [0-9]+ new|doc-references: NEW|NEW integration tests|[A-Za-z][A-Za-z -]*check failed|(tests|src|crates|clients|apps|scripts)/[^ ]+  <->  )' "$log" \
       | head -5 | cut -c1-200 | sed 's/^[[:space:]]*/     /'
   fi
 }
 
 # The repo's umbrella chain: fmt, qa-gate wiring, commit contract, docs claims, status
-# freshness, both duplication gates, the release-evidence contract, orphan files.
+# freshness, document references, env gates, both duplication gates, the release-evidence
+# contract, orphan files.
 gate work-commit-check make work-commit-check
-# By-hand guards CI does not run in that chain.
+# Guards CI runs outside that chain (doc references and env gates are already in it).
 gate td-adr-unique python3 scripts/check_td_adr_unique.py
-gate doc-references python3 scripts/check_doc_references.py
-gate env-gates python3 scripts/check_env_gates.py
 gate benchmark-evidence python3 scripts/validate_benchmark_evidence.py
 gate perf-claims python3 scripts/check_perf_claims.py
 

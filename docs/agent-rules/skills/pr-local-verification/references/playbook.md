@@ -9,12 +9,13 @@ replaces the repo's guards, it runs them in the right order and prints one line 
   edit first, then build once.
 - Fix every error in the compiler output before rebuilding. One cycle per slip (an
   unhandled `Result`, a missing `mut`, a `usize` passed as `u64`) is the expensive way.
-- One cargo command at a time per worktree. Where a build-slot helper exists
-  (`~/.claude/plans/notes/cargo_slot.sh`), put heavy cargo through it; for direct calls
-  export `RUSTC_WRAPPER=sccache CARGO_INCREMENTAL=0`.
-- **Cargo's `Fresh` is not evidence.** On this workspace build scripts rerun on every
-  invocation: about 120 dependency crates are re-checked (minutes) while the crate you
-  changed can be reported `Fresh` and not be re-linted. Look for the line
+- One cargo command at a time per worktree. If your machine has a build-slot wrapper — a
+  script such as `cargo_slot.sh <command…>` that runs a command while holding one of N
+  slots — put heavy cargo through it; for direct calls export `CARGO_INCREMENTAL=0` and,
+  when `sccache` is installed, `RUSTC_WRAPPER=sccache`.
+- **Cargo's `Fresh` is not evidence.** In this workspace build scripts rerun on every
+  invocation, so a run re-checks dependency crates before it reaches yours (minutes), and
+  the crate you changed can be reported `Fresh` without being re-linted. Look for the line
   `Checking <your crate> v…` in the log; if it is absent, the unit was not re-checked —
   use a fresh `CARGO_TARGET_DIR` for a definitive lint.
 
@@ -37,20 +38,21 @@ cargo nextest run -p <crate> -E 'test(<module>)'                        # one pr
 RUST_MIN_STACK=67108864 cargo test -p proximadb --test <file> -- --nocapture
 ```
 
-- `cargo test --lib` shares one process: tests that set environment variables interfere.
-  Three cascade tests failed that way and passed under nextest. Use nextest.
+- `cargo test --lib` shares one process: tests that set environment variables interfere
+  with one another and have failed that way, passing under nextest. Use nextest.
 - An end-to-end test that starts in-process servers overflows the default 2 MiB test
   stack; `RUST_MIN_STACK` is why the line above carries it.
 - Integration tests are flat in `tests/`, each file its own crate; shared fixtures live in
   `tests/common/` and are included with `#[path = "common/<file>.rs"] mod <name>;`.
-  A new REST test starts from `in_process_server.rs` (`InProcessServer::start()`,
-  `unique_collection_name`, `http`) and does not copy server scaffolding: the per-clone
-  gate fails a new copy of already-duplicated code.
+  A new REST or pgwire test starts from the existing shared fixture `tests/common/pg_server.rs`
+  (`TestPgServer::start()`, `rest_client()`, `unique_name`, `db()`) and does not copy
+  server scaffolding: the fixture anchors the catalog to its own temp dir (`metadata_url`;
+  without the anchor the CWD-relative default shares one catalog across processes and a
+  fixed collection name answers 409 — TD-CONV-1), holds its port reservations, and shuts
+  down on `Drop`. The per-clone gate fails a new copy of already-duplicated code.
 - A new integration file must be executed by a CI lane
   (`scripts/check_ci_lane_coverage.py`). The storage lane runs `tests/*sst*.rs`,
   `tests/*storage*.rs` and `tests/*wal*.rs`; anything else needs a lane's run list.
-- The catalog outlives a test's temp directory: a fixed collection name answers 409 on
-  the next run. `unique_collection_name(prefix)` (or the file's `unique_name`) fixes that.
 - Wait for a condition with a bounded poll, not a fixed sleep: right after a flush a
   search can still be answered without touching storage.
 
@@ -77,19 +79,27 @@ scripts/local_gates.sh [worktree]        # one line per gate, logs under /tmp/pr
 ```
 
 It runs `make work-commit-check` (fmt-check, the qa-gate wiring test, the deterministic
-commit contract, branch-promotion policy, docs claims, design status, both duplication
-gates, the release-evidence contract, orphan files) and then the by-hand guards CI does
-not run: `check_td_adr_unique.py`, `check_doc_references.py`, `check_env_gates.py`,
-`validate_benchmark_evidence.py`, `check_perf_claims.py`.
+commit contract, branch-promotion policy, docs claims, design status, document references,
+env gates, both duplication gates, the release-evidence contract, orphan files) and then
+the three guards CI runs outside that chain: `scripts/check_td_adr_unique.py`,
+`scripts/validate_benchmark_evidence.py`, `scripts/check_perf_claims.py`. All of them run
+in CI; running them by hand before the first push is what keeps the first CI run clean.
 
-- The chain needs a `python3` that imports `yaml` and a GNU `base64`; the script finds
-  them or says so. When the chain stops at its first step, fix the environment — skipping
-  the step is how a gate gets reported as run when it was not.
+- The chain needs a `python3` that imports `yaml` (`qa-gate-summary-check`) and a GNU
+  `base64` first on PATH: `release-evidence-contract-check` runs `test_release_smoke.py`,
+  whose Homebrew cases execute `scripts/release_homebrew_publish.sh`, which calls
+  `base64 -w0`; the BSD/macOS `base64` rejects `-w0` with `invalid argument`. The script
+  finds a suitable `python3`, and a `gbase64`, and says so when either is missing. When
+  the chain stops at its first step, fix the environment — skipping the step is how a gate
+  gets reported as run when it was not.
 - The per-clone gate (`make dup-new-clones-check`) fails on a new copy of already-duplicated
   code (reuse instead), on an existing clone edited in lock-step in all its copies, and on
   a clone an edit split or re-merged. For the last two, and for a justified first,
   `make dup-clone-baseline` in the same PR and say which case. Where a helper is natural,
   collapse the twins: that is the cheaper end state.
+- The per-clone baseline is additive: `make dup-clone-baseline` adds the tree's new
+  fingerprints and keeps fingerprints whose clone has since left the tree; dropping those
+  is the separate `make dup-clone-baseline-prune`.
 - `check_doc_references.py` resolves ids and links against the TRACKED tree, so an
   untracked TD fails the pre-push hook until it is committed.
 - The aggregate ratchet (`make dup-ratchet-check`) caps duplicated lines; extraction lowers it.
@@ -101,16 +111,23 @@ In this order, all in the same PR as the `.proto` change:
 1. Edit the `.proto`.
 2. Hand-edit the v1 mirror `crates/foundation/proximadb-proto/src/proto/proximadb.v1.rs`
    (`build.rs` regenerates v2 only).
-3. Python stubs, per file, into both trees, with a generator pinned to the version the
-   committed stubs name ("Protobuf Python Version:" in the file header), then `black`:
+3. Python stubs: generate into the SDK tree only, one file, with a generator pinned to the
+   version the committed stubs name ("Protobuf Python Version:" in the file header), then
+   `black`:
    ```bash
    python -m grpc_tools.protoc -Iproto --python_out=<tmp> proto/<pkg>/<name>.proto
    black -q --config clients/python/pyproject.toml <tmp>/<pkg>/<name>_pb2.py
-   cp <tmp>/<pkg>/<name>_pb2.py clients/python/src/proximadb/<v>/<name>_pb2.py
    sed 's/^from proximadb\.<v> import/from proximadb_sdk.<v> import/' \
      <tmp>/<pkg>/<name>_pb2.py > clients/python/src/proximadb_sdk/<v>/<name>_pb2.py
    ```
-   Never `make -C clients/python gen-proto`: it rewrites ~48 files and the shim tree.
+   `clients/python/src/proximadb/<v>/*_pb2.py` are re-export shims of `proximadb_sdk.<v>`
+   (written by `write_legacy_shims` in `clients/python/scripts/generate_protos.py`); they
+   re-export `*`, so a message-only change leaves them alone. Writing a generated module
+   over one re-creates the double tree the shims collapse. A service `.proto` whose RPCs
+   changed also needs its `_pb2_grpc.py`, generated the same way. Never
+   `make -C clients/python gen-proto`: it rewrites ~48 files. The drift tests
+   (`clients/python/tests/unit/test_grpc_proto_drift.py`, `test_proto_schema_drift.py`)
+   follow a shim to the canonical module; run them.
 4. v2: `PROXIMADB_PROTO_REGEN=1 cargo build -p proximadb-proto`.
 5. OpenAPI: `UPDATE_OPENAPI_SPEC=1 cargo test -p proximadb --test openapi_spec_gen`.
 6. SDKs: `make gen-python-sdk gen-go-sdk gen-ts-sdk gen-rust-sdk` (set `PYTHON=<python 3.12>`;
@@ -133,6 +150,12 @@ scripts/worktree.sh new <type/topic> feat/<program>-waveN-stack
   out in a throwaway worktree, and prints `CONFLICT (<ref>)` or
   `clones OK | ratchet OK | check OK`. Its exit status is non-zero when any combination
   needs attention. Its base is `origin/develop`: fetch first, and re-run when develop moves.
+  It removes the throwaway worktree on exit or interrupt and uses `sccache` only when
+  installed. Both `trial_merge.sh` and `stack_base.sh` need git ≥ 2.38
+  (`merge-tree --write-tree`) and exit 2 with that message when it is absent.
+- `stack_base.sh` refuses an existing branch and an invalid name; nothing existing is moved.
+  The `scripts/worktree.sh` in the line above is the repository's own script, not this
+  skill's.
 - State the merge order in every body. GitHub's `MERGEABLE` is textual and per PR; two PRs
   can each be mergeable alone and conflict with each other.
 - When the stacked branches merge, move each dependent branch with

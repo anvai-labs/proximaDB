@@ -60,9 +60,9 @@ A PR whose content is already on develop (zero remaining delta) is closed with a
 
 Run every local gate before the first push and report a gate only with its output read;
 trial-merge sibling and stacked PRs (each, every pair, the whole set); start a new
-integration test from `tests/common/in_process_server.rs`. Each of these was paid for
-once. Full directive: `CLAUDE.md` mandate 21. Commands and order: the `pr-local-verification` skill (`docs/agent-rules/skills/pr-local-verification`).
-
+integration test from the shared `tests/common/pg_server.rs` fixture (`TestPgServer`).
+Each of these was paid for once. Full directive: `CLAUDE.md` mandate 21. Commands and
+order: the `pr-local-verification` skill (`docs/agent-rules/skills/pr-local-verification`).
 
 ## 🚨 Active Development Trajectory (2026-06-04 Pivot) 🚨
 

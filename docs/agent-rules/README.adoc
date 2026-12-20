@@ -45,12 +45,16 @@ filename; `AGENTS.md` remains the canonical shared index.
 
 `.claude/skills/` is gitignored too (it is per-machine state). Shared skill
 *seeds* live under `docs/agent-rules/skills/` and are committed. To activate one
-on a fresh clone or new machine, copy the seed into the local skills tree:
+on a fresh clone or new machine, copy the whole seed directory — `SKILL.md` alone
+leaves out its `references/` and `scripts/`:
 
-    mkdir -p .claude/skills/td-adr-convention
-    cp docs/agent-rules/skills/td-adr-convention/SKILL.md \
-       .claude/skills/td-adr-convention/SKILL.md
+    mkdir -p .claude/skills
+    cp -R docs/agent-rules/skills/td-adr-convention .claude/skills/td-adr-convention
+    cp -R docs/agent-rules/skills/pr-local-verification .claude/skills/pr-local-verification
 
 The `td-adr-convention` skill operationalizes the TD/ADR filing rules above (it
 points at the same `HOW_TO_FILE_TD_AND_ADR` source of truth) so an agent can file
 or migrate TD/ADR entries collision-free without re-deriving the convention.
+The `pr-local-verification` skill operationalizes `CLAUDE.md` mandate 21
+(verification economics): its scripts run every local gate, trial-merge sibling
+PRs and build a stack base, one line per step.
