@@ -735,6 +735,35 @@ impl StorageQuantizationEngine {
     }
 }
 
+// Slice D — StorageQuantizationEnginePort impl: exposes the collection-aware batch
+// quantize/dequantize surface as a storage dependency-inversion port so `src/storage`
+// can hold `Arc<dyn StorageQuantizationEnginePort>` instead of the concrete engine.
+// Facade-FREE: all return types (Vec<StorageQuantizedData>, Vec<f32>) + params
+// (UnifiedQuantizationLevel, &QuantizedVector) are foundation types (moved by #842).
+// Fully-qualified calls delegate to the inherent methods (no recursion).
+#[async_trait::async_trait]
+impl StorageQuantizationEnginePort for StorageQuantizationEngine {
+    async fn quantize_batch(
+        &self,
+        vectors: &[Vec<f32>],
+        ids: Option<&[String]>,
+    ) -> Result<Vec<StorageQuantizedData>> {
+        StorageQuantizationEngine::quantize_batch(self, vectors, ids).await
+    }
+
+    async fn quantize_batch_with_level(
+        &self,
+        vectors: &[Vec<f32>],
+        level: UnifiedQuantizationLevel,
+    ) -> Result<Vec<StorageQuantizedData>> {
+        StorageQuantizationEngine::quantize_batch_with_level(self, vectors, level).await
+    }
+
+    async fn dequantize(&self, quantized: &QuantizedVector) -> Result<Vec<f32>> {
+        StorageQuantizationEngine::dequantize(self, quantized).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,13 +917,13 @@ mod tests {
         assert!(max.is_infinite() && max.is_sign_negative());
 
         // Test with single value
-        let single = vec![3.14];
+        let single = vec![std::f32::consts::PI];
         let (packed, min, max, num) = engine.quantize_to_u4(&single);
         assert_eq!(num, 1);
         assert_eq!(packed.len(), 1);
         let reconstructed = engine.dequantize_u4(&packed, min, max, num);
         assert_eq!(reconstructed.len(), 1);
-        assert!((reconstructed[0] - 3.14).abs() < 0.01);
+        assert!((reconstructed[0] - std::f32::consts::PI).abs() < 0.01);
 
         // Test with negative values
         let negative = vec![-5.0, -2.5, 0.0, 2.5, 5.0];
@@ -1138,34 +1167,5 @@ mod tests {
         let original_size = vectors.len() * vectors[0].len() * 4;
         let savings = engine.calculate_savings(original_size, &quantized);
         assert!(savings > 0.2); // Should have at least 20% savings (relaxed for simple test vectors)
-    }
-}
-
-// Slice D — StorageQuantizationEnginePort impl: exposes the collection-aware batch
-// quantize/dequantize surface as a storage dependency-inversion port so `src/storage`
-// can hold `Arc<dyn StorageQuantizationEnginePort>` instead of the concrete engine.
-// Facade-FREE: all return types (Vec<StorageQuantizedData>, Vec<f32>) + params
-// (UnifiedQuantizationLevel, &QuantizedVector) are foundation types (moved by #842).
-// Fully-qualified calls delegate to the inherent methods (no recursion).
-#[async_trait::async_trait]
-impl StorageQuantizationEnginePort for StorageQuantizationEngine {
-    async fn quantize_batch(
-        &self,
-        vectors: &[Vec<f32>],
-        ids: Option<&[String]>,
-    ) -> Result<Vec<StorageQuantizedData>> {
-        StorageQuantizationEngine::quantize_batch(self, vectors, ids).await
-    }
-
-    async fn quantize_batch_with_level(
-        &self,
-        vectors: &[Vec<f32>],
-        level: UnifiedQuantizationLevel,
-    ) -> Result<Vec<StorageQuantizedData>> {
-        StorageQuantizationEngine::quantize_batch_with_level(self, vectors, level).await
-    }
-
-    async fn dequantize(&self, quantized: &QuantizedVector) -> Result<Vec<f32>> {
-        StorageQuantizationEngine::dequantize(self, quantized).await
     }
 }

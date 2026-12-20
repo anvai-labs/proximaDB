@@ -1070,10 +1070,10 @@ fn polish_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()> {
 /// row by the distance kernel's asymmetric lookup tables (Euclidean, SIFT's
 /// metric). Recall@10 is the overlap of that ranking with the exact top-10
 /// (`Corpus::ground_truth`). Also reports the bytes a vector occupies as codes
-/// and the encode time per vector, so the ledger row carries the compression
-/// and the cost beside the recall. A recall probe: it is never a performance
-/// claim, and the k-means start is unseeded, so two runs may differ in the
-/// last digit.
+/// and the encode time per vector (wall time over all cores, and on one
+/// thread), so the ledger row carries the compression and the cost beside the
+/// recall. A recall probe: it is never a performance claim, and the k-means
+/// start is unseeded, so two runs may differ by about a hundredth.
 #[tokio::test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_probe_pq_recall() -> Result<()> {
@@ -1090,6 +1090,8 @@ const PQ_TRAINING_ROWS: usize = 10_000;
 /// on SIFT, one byte per code.
 const PQ_SUBSPACES: usize = 8;
 const PQ_BITS: u8 = 8;
+/// Rows the single-thread encode timing covers.
+const PQ_SEQUENTIAL_ENCODE_ROWS: usize = 10_000;
 
 async fn pq_recall_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()> {
     let top_k = top_k();
@@ -1134,6 +1136,16 @@ async fn pq_recall_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()> 
         .collect::<Result<Vec<_>>>()
         .context("encode the corpus")?;
     let encode_s = encode_started.elapsed().as_secs_f64();
+
+    // The per-vector encode cost on one thread, for the first
+    // `PQ_SEQUENTIAL_ENCODE_ROWS` rows (the figure above is wall time over
+    // all cores).
+    let sequential_rows = PQ_SEQUENTIAL_ENCODE_ROWS.min(rows);
+    let sequential_started = std::time::Instant::now();
+    for vector in &corpus.base[..sequential_rows] {
+        engine.quantize_to_pq(vector, codebook_id, PQ_SUBSPACES, PQ_BITS as u32)?;
+    }
+    let sequential_us = sequential_started.elapsed().as_secs_f64() * 1e6 / sequential_rows as f64;
 
     let codebook = engine
         .codebook(codebook_id)
@@ -1195,12 +1207,12 @@ async fn pq_recall_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()> 
     eprintln!(
         "pq-recall probe: N={rows} dim={dimension} m={PQ_SUBSPACES} k={} metric={metric:?} top-{top_k}: \\
          recall@{top_k} {recall:.4} over {} queries; {code_bytes} bytes/vector (f32 {}); \\
-         encode {:.2} us/vector; train {:.1} s on {PQ_TRAINING_ROWS} rows; codebook {} KiB",
+         encode {encode_s:.2} s wall for all rows, {:.2} us/vector on one thread; \
+         train {train_s:.1} s on {PQ_TRAINING_ROWS} rows; codebook {} KiB",
         1 << PQ_BITS,
         hits.len(),
         dimension * 4,
-        encode_s * 1e6 / rows as f64,
-        train_s,
+        sequential_us,
         codebook_bytes / 1024,
     );
     emit_probe(
@@ -1217,7 +1229,8 @@ async fn pq_recall_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()> 
             "recall_at_k": recall,
             "bytes_per_vector": code_bytes,
             "f32_bytes_per_vector": dimension * 4,
-            "encode_us_per_vector": encode_s * 1e6 / rows as f64,
+            "encode_wall_s": encode_s,
+            "encode_us_per_vector_single_thread": sequential_us,
             "train_s": train_s,
             "training_rows": PQ_TRAINING_ROWS,
             "codebook_bytes": codebook_bytes,

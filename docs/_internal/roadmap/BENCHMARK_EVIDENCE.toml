@@ -1942,3 +1942,19 @@ artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
 version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
+
+[[claims]]
+id = "quant_pq8_recall_sift100000"
+claim = "Product quantization on its own, in memory (TD-QTIER-7 part 2), on SIFT, 128-d, Euclidean, top-10, 100 queries, the first 100,000 rows: PQ8 — 8 subquantizers of 16 coordinates, 256 centroids per subquantizer (8 bits per code), one codebook trained by the unified engine on the first 10,000 rows (k-means per subspace, unseeded start), every row encoded to its nearest centroid, each query ranked over every row by the distance kernel's asymmetric lookup tables. recall@10 0.440 on the run recorded here, 0.440 to 0.454 over four runs of the same command; 8 bytes per vector against 512 as f32, plus a 128 KiB codebook; encode 69.9 microseconds per vector on one thread (the first 10,000 rows, sequential) and 2.5 s of wall time for all 100,000 rows across all cores; training 15.1 s. No scan, no shortlist, no rerank: this is PQ's own number, well below the default RaBitQ→SQ8 cascade's 0.987 at the same scale (quant_matrix_default_cascade_sift100000). Recall and bytes are the claim; the timings are indicative on a shared development machine."
+metric = "recall@10, bytes per vector and encode time per vector of PQ8 codes (in memory)"
+status = "measured"
+asserted_in = [
+  "docs/10-quality/td/TD-QTIER-7-int8-and-pq-placeholders.adoc",
+  "docs/SUPPORTED_SURFACE.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000 PROXIMADB_SIFT_QUERIES=100 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_probe_pq_recall -- --ignored --exact --nocapture --test-threads=1"
+artifact = "docs/10-quality/td/TD-QTIER-7-int8-and-pq-placeholders.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2, arm64 (NEON kernels; shared development machine: recall and bytes are the claim, timings are not)"
+date = "2026-12-19"
+version = "feat/quant-pq-completion @ a9ad51f3e stacked on feat/quant-wave1-stack @ 408755e7b (develop base 2704b53ef), plus the probe's single-thread timing in the commit that adds this row; cargo test --release --features io-trace"

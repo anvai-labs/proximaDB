@@ -25,6 +25,7 @@ experimental-turboquant = [
     "dep:statrs",
     "dep:chacha20",
     "dep:rand_distr",
+    "dep:rand",
 ]
 
 [dependencies]
@@ -37,7 +38,7 @@ proximadb-clustering-kernel = { path = "../../foundation/proximadb-clustering-ke
 proximadb-proto = { path = "../../foundation/proximadb-proto" }
 proximadb-quantization-types = { path = "../../foundation/proximadb-quantization-types" }
 proximadb-quantization-model = { workspace = true }
-rand = "0.10"
+rand = { version = "0.10", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -595,8 +595,14 @@ must not list them under "supported", "production", or "ready":
   `pax_rerank_polish:<c>`. Writing Region E filter columns remains opt-in with
   `PROXIMADB_PAX_WRITE_FILTER_REGION=1`. Experimental:
   **TurboQuant** — Cargo feature `experimental-turboquant`; an in-memory AXIS adapter with a `.tq`
-  sidecar, not a PAX segment codec (ADR-021, Proposed). **Product quantization** — placeholder
-  encoder and distance; not selectable (tracked by the quantization program, ADR-104). **AXIS HNSW/IVF** — in-memory indexes, opt-in
+  sidecar, not a PAX segment codec (ADR-021, Proposed). **Product quantization** — complete in
+  memory and not selectable in a collection: codes are assigned by nearest centroid against a
+  trained codebook and scored by lookup tables that give the distance of the reconstruction, for
+  Euclidean, Manhattan, dot product and cosine; there is no PAX PQ region. Measured on its own on
+  SIFT (PQ8, 8 subquantizers, 8 bytes per vector, 100,000 rows, 100 queries): recall@10 0.440
+  against the exact top-10 — far below the default cascade's 0.987 — so it is a shortlist tier to
+  investigate, not a replacement (ledger entry `quant_pq8_recall_sift100000`; TD-QTIER-7 part 2).
+  **AXIS HNSW/IVF** — in-memory indexes, opt-in
   through `index_configs` (ADR-070). No recall SLA is claimed for any experimental path.
 * Arrow Flight / gRPC service multiplexing as a customer-facing transport.
 * Trino / Spark compute adapters — _scaffolded_ (Spark JNI bridge per TD-097; Trino Flight per TD-098). Structural contract gates land in 2026-05-30 connector sprint (`tests/connectors_flight_contract.rs`); end-to-end wire impl deferred.
