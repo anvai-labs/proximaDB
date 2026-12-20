@@ -55,15 +55,7 @@ pub struct CoreOpsFilterableColumn {
 }
 
 /// Column data types for type-safe filtering
-#[derive(Debug, Clone)]
-pub enum ColumnData {
-    String,
-    Integer,
-    Float,
-    Boolean,
-    DateTime,
-    Json,
-}
+pub use crate::core::search::search_interface::ColumnData;
 
 // Zero-copy I/O moved to core/io/zero_copy
 
@@ -436,13 +428,7 @@ pub struct CoreOpsBloomFilterConfig {
     pub filter_type: BloomFilter,
 }
 
-#[derive(Debug, Clone)]
-pub enum BloomFilter {
-    Standard,
-    Counting,
-    Cuckoo,
-    XorFilter,
-}
+pub use proximadb_engine_core::proximablocks::index_structures::BloomFilter;
 
 /// Index maintenance configuration
 #[derive(Debug, Clone)]

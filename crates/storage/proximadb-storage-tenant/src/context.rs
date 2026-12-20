@@ -147,12 +147,7 @@ pub struct PerformanceRequirements {
 }
 
 /// Domain status
-#[derive(Debug, Clone, PartialEq)]
-pub enum DomainStatus {
-    Active,
-    Inactive,
-    Migrating,
-}
+pub use crate::domain::DomainStatus;
 
 impl StorageTenantContext {
     /// Build a minimal tenant context carrying just the tenant identity, with

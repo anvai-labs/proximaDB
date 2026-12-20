@@ -271,13 +271,7 @@ pub struct BlockBloomFilterMetadata {
     pub bit_array_size: u64,
 }
 
-#[derive(Debug, Clone)]
-pub enum BloomFilter {
-    Standard,
-    Counting,
-    Cuckoo,
-    XorFilter,
-}
+pub use super::index_structures::BloomFilter;
 
 /// Backwards-compat alias for [`BlockQuantizationMetadata`].
 pub type QuantizationMetadata = BlockQuantizationMetadata;

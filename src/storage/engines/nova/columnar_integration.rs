@@ -155,13 +155,7 @@ pub struct NovaColumnarProgressiveSearchConfig {
 }
 
 /// Quality thresholds for progressive search
-#[derive(Debug, Clone)]
-pub struct QualityThresholds {
-    pub binary_threshold: f32,
-    pub int8_threshold: f32,
-    pub pq_threshold: f32,
-    pub fp32_threshold: f32,
-}
+pub use proximadb_engine_core::proximablocks::columnar_common::QualityThresholds;
 
 /// NOVA collection metadata with hierarchical statistics
 #[derive(Debug, Clone)]
