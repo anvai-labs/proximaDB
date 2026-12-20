@@ -142,7 +142,9 @@ each is:
   model) and `shortlist_section_names_the_pool_and_its_source_only_when_reported` (route
   explain): a named multiplier or count enters the cost-cell key and the explain's Shortlist
   section; the legacy policy adds neither, so cells observed before D4 keep their identity.
-* **Over REST, end to end** — `tests/sst_shortlist_policy_e2e.rs`, one server per test. A
+* **Over REST, end to end** — `tests/sst_shortlist_policy_e2e.rs`, one server per test from
+  the shared `tests/common/pg_server.rs` fixture (`TestPgServer`, its catalog anchored to
+  its temp dir). A
   2,000-row collection that names a multiplier of 20 and a count of 4 is flushed to one
   coalesced segment (`PXH1`) and declares no index. The debug explain's Shortlist section
   reads `top_k x 20 survivors per segment (collection)` and `coarse probe: 4 cells per
@@ -157,8 +159,10 @@ each is:
   a plan-cache hit, 0 ms). Observed red before the fix was kept.
 * **The count's rule is load-bearing** — with the `nprobe > 0` guard removed and nothing
   else changed, `a_zero_on_the_wire_names_nothing` fails and the other two pass:
-  `nprobe: 0 must name nothing, but the engine answered`. Observed red before the fix was
-  kept. The boundary passes the zero through, so this one test sees that one rule.
+  `nprobe: 0 was expected to be answered from the query cache; sections: Some([...])` — the
+  search reached the engine. Observed red on the final test file (2026-12-20, after the
+  `TestPgServer` move), restored from the backup (`cmp` clean) and green again. The boundary
+  passes the zero through, so this one test sees that one rule.
 * **The rules in isolation** — `request_scope_tests`: `None` and `Some(0)` both give the
   default mode and `Some(4)` gives `Approximate { nprobe: Some(4) }`; a request that names
   nothing — including a multiplier of `0` — shares a cache entry with an unconfigured one
