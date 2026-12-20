@@ -3846,8 +3846,9 @@ pub async fn prefetch_segment_invariants(
 /// 1. **Scan** the coalesced RaBitQ header region (one ranged GET, header-prefix
 ///    coalesced in) — `keep=100%`: rank ALL codes → approximate distance for
 ///    every vector (zero prune loss).
-/// 2. **Select** the top-M survivors (M = `pax_rabitq_pool_for_top_k(k, n)`,
-///    scaled with the segment's row count so it stays ~1% of the corpus).
+/// 2. **Select** the top-M survivors. M is the query's shortlist policy
+///    ([`ShortlistPolicy::pool_for`]): a multiplier named on the request or the
+///    collection, else the legacy formula `max(k·100, 1% of the rows, 1000)`.
 /// 3. **Rerank** survivors: because the segment is cluster-ordered
 ///    (`cluster_order_pca_ivf`), survivors fall in few adjacent blocks → the
 ///    `ObjectRangeCoalescePolicy` plans merged/coalesced ranged GETs → fetch the

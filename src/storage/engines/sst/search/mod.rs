@@ -402,6 +402,12 @@ use proximadb_index_traits::{
     IndexHybridQuery, IndexMetadataFilter, IndexSearchEffort, IndexVectorQuery,
 };
 
+/// Per-segment directory choices for one query, keyed by segment URL.
+type DirectoryChoices = std::collections::HashMap<
+    String,
+    std::sync::Arc<crate::storage::engines::sst::centroid_directory_reader::DirectoryChoice>,
+>;
+
 #[cfg(test)] // TD-SCANDEG-1 #4: test-only; production uses search_vectors_unified
 pub use coordinator::SearchCoordinator;
 pub use operations::SearchOperations;
@@ -2168,38 +2174,27 @@ impl SstEngine {
                                 distance_metric,
                                 prune_config,
                             ) {
-                                match crate::storage::engines::sst::segment_format::scope_directory_cells(
-directory_choice,
-self.try_pax_cascade(
-                                        sstable_path,
-                                        query_vector,
-                                        filter_expression,
-                                        k,
-                                        distance_metric,
-                                        collection_id,
-                                        storage_url,
-                                        snapshot_lsn,
-                                        known_size,
-                                        deferred.as_deref(),
-                                        shortlist,
-),
-)
-.await
-                                {
-                                    Ok(Some(records)) => Some(records),
-                                    Ok(None) => None,
-                                    Err(e) if Self::scan_needs_reingest(&e) => {
-                                        return Err(format!("{sstable_path}: {e:#}"));
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            file = sstable_path,
-                                            error = %e,
-                                            "PAX cascade unavailable; falling back to generic scan"
-                                        );
-                                        None
-                                    }
-                                }
+                                Self::cascade_or_fallback(
+                                    crate::storage::engines::sst::segment_format::scope_directory_cells(
+                                        directory_choice,
+                                        self.try_pax_cascade(
+                                            sstable_path,
+                                            query_vector,
+                                            filter_expression,
+                                            k,
+                                            distance_metric,
+                                            collection_id,
+                                            storage_url,
+                                            snapshot_lsn,
+                                            known_size,
+                                            deferred.as_deref(),
+                                            shortlist,
+                                        ),
+                                    ),
+                                    sstable_path,
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?
                             } else {
                                 None
                             };
@@ -2642,7 +2637,7 @@ self.try_pax_cascade(
         // PAX RaBitQ→SQ8 cascade first for `.pax` under a validated metric.
         let pax_cascade: Option<Vec<OptimizedSearchRecord>> =
             if Self::should_try_pax_cascade(sstable_path, distance_metric, prune_config) {
-                match Self::cascade_or_fallback(
+                Self::cascade_or_fallback(
                     self.try_pax_cascade(
                         sstable_path,
                         query_vector,
@@ -2659,10 +2654,6 @@ self.try_pax_cascade(
                     sstable_path,
                 )
                 .await?
-                {
-                    Some(records) => Some(records),
-                    None => None,
-                }
             } else {
                 None
             };
@@ -2777,10 +2768,10 @@ self.try_pax_cascade(
         proximadb_codec::functions::rotation::is_reingest_required(&format!("{error:#}"))
     }
 
-    /// The cascade's answer for one segment, for a caller that returns
-    /// `anyhow::Error`: a re-ingest error goes back to that caller, any other
-    /// error is logged and leaves the segment to the generic scan. One rule for
-    /// every such caller, so none can fall back on the one error it must return.
+    /// The cascade's answer for one segment: a re-ingest error goes back to the
+    /// caller, any other error is logged and leaves the segment to the generic
+    /// scan. One rule for every caller, so none can fall back on the one error it
+    /// must return.
     async fn cascade_or_fallback(
         cascade: impl std::future::Future<Output = anyhow::Result<Option<Vec<OptimizedSearchRecord>>>>
         + Send,
@@ -2841,10 +2832,7 @@ self.try_pax_cascade(
         filter_expression: Option<&FilterExpression>,
         force_exact: bool,
         shortlist: ShortlistPolicy,
-    ) -> std::collections::HashMap<
-        String,
-        std::sync::Arc<crate::storage::engines::sst::centroid_directory_reader::DirectoryChoice>,
-    > {
+    ) -> DirectoryChoices {
         match filter_expression {
             Some(filter) => {
                 self.filtered_directory_choices(storage_url, files, filter)
@@ -2878,10 +2866,7 @@ self.try_pax_cascade(
         storage_url: &str,
         files: &[DiscoveredSstFile],
         filter: &FilterExpression,
-    ) -> std::collections::HashMap<
-        String,
-        std::sync::Arc<crate::storage::engines::sst::centroid_directory_reader::DirectoryChoice>,
-    > {
+    ) -> DirectoryChoices {
         use crate::storage::engines::sst::centroid_directory_reader as reader;
         if !(reader::centroid_directory_read_enabled()
             && reader::directory_decode_keys_read_enabled()
@@ -2889,10 +2874,7 @@ self.try_pax_cascade(
         {
             return Default::default();
         }
-        let Ok(fs) = self.filesystem().get_filesystem(storage_url) else {
-            return Default::default();
-        };
-        let Some(dir) = reader::load_directory(fs.as_ref(), storage_url).await else {
+        let Some(dir) = self.loaded_centroid_directory(storage_url).await else {
             return Default::default();
         };
         let (choices, counts) = reader::plan_filtered_segments(
@@ -2919,6 +2901,18 @@ self.try_pax_cascade(
         choices
     }
 
+    /// The collection's centroid directory, when its storage can be opened and the
+    /// directory read.
+    async fn loaded_centroid_directory(
+        &self,
+        storage_url: &str,
+    ) -> Option<std::sync::Arc<proximadb_storage_common::centroid_directory::PaxCentroidDirectory>>
+    {
+        use crate::storage::engines::sst::centroid_directory_reader as reader;
+        let fs = self.filesystem().get_filesystem(storage_url).ok()?;
+        reader::load_directory(fs.as_ref(), storage_url).await
+    }
+
     /// TD-PAXDIR-1 D2: the collection centroid directory's per-segment A0
     /// cell choice for this query, keyed by segment URL (empty map = unused).
     ///
@@ -2939,10 +2933,7 @@ self.try_pax_cascade(
         distance_metric: DistanceMetric,
         filtered_or_exact: bool,
         shortlist: ShortlistPolicy,
-    ) -> std::collections::HashMap<
-        String,
-        std::sync::Arc<crate::storage::engines::sst::centroid_directory_reader::DirectoryChoice>,
-    > {
+    ) -> DirectoryChoices {
         use crate::storage::engines::sst::centroid_directory_reader as reader;
         if filtered_or_exact
             || !Self::is_pax_cascade_metric(distance_metric)
@@ -2954,10 +2945,7 @@ self.try_pax_cascade(
         {
             return Default::default();
         }
-        let Ok(fs) = self.filesystem().get_filesystem(storage_url) else {
-            return Default::default();
-        };
-        let Some(dir) = reader::load_directory(fs.as_ref(), storage_url).await else {
+        let Some(dir) = self.loaded_centroid_directory(storage_url).await else {
             return Default::default();
         };
         reader::plan_segments(

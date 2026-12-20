@@ -553,6 +553,21 @@ const DELAY_CRITICAL_MS: u32 = 500;
 /// Maximum pending items before blocking (for flow control)
 const MAX_PENDING_ITEMS: u32 = 1000;
 
+/// The transport-neutral request of a v2 search: the collection, the vector, `top_k`
+/// and the rich form of the typed filters. ADR-104 D4: the shortlist fields are `0` on
+/// the wire when the client names none; the proto fields have no presence, so that `0`
+/// arrives as `None`.
+fn rich_search_request(req: &TypedSearchRequest) -> Result<RichSearchRequest, Status> {
+    Ok(RichSearchRequest {
+        collection_id: req.collection_id.clone(),
+        query_vector: req.query_vector.clone(),
+        top_k: req.top_k,
+        shortlist_multiplier: (req.shortlist_multiplier != 0).then_some(req.shortlist_multiplier),
+        nprobe: (req.nprobe != 0).then_some(req.nprobe),
+        filters: grpc_filters_to_rich(&req.filters)?,
+    })
+}
+
 fn grpc_filters_to_rich(
     filters: &[proximadb_v2::TypedFilterCondition],
 ) -> Result<Vec<RichFilterCondition>, Status> {
@@ -1582,16 +1597,7 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
             req.collection_id, req.top_k
         );
 
-        let search_request = RichSearchRequest {
-            collection_id: req.collection_id.clone(),
-            query_vector: req.query_vector.clone(),
-            top_k: req.top_k,
-            // ADR-104 D4: `0` on the wire names nothing.
-            shortlist_multiplier: (req.shortlist_multiplier != 0)
-                .then_some(req.shortlist_multiplier),
-            nprobe: (req.nprobe != 0).then_some(req.nprobe),
-            filters: grpc_filters_to_rich(&req.filters)?,
-        };
+        let search_request = rich_search_request(&req)?;
 
         // TD-064: scope the search in a predicate-diagnostics context so
         // any AxisManager-deep shortfall is captured here. Phase K: also
@@ -1689,16 +1695,7 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
             req.collection_id, req.top_k
         );
 
-        let search_request = RichSearchRequest {
-            collection_id: req.collection_id.clone(),
-            query_vector: req.query_vector.clone(),
-            top_k: req.top_k,
-            // ADR-104 D4: `0` on the wire names nothing.
-            shortlist_multiplier: (req.shortlist_multiplier != 0)
-                .then_some(req.shortlist_multiplier),
-            nprobe: (req.nprobe != 0).then_some(req.nprobe),
-            filters: grpc_filters_to_rich(&req.filters)?,
-        };
+        let search_request = rich_search_request(&req)?;
 
         let include_vector = req.include_vector;
 

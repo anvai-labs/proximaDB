@@ -145,6 +145,9 @@ implements D4).* Four details the decision left open are now fixed:
   recall-target table has nothing to map on SIFT. A named multiplier governs the pool and
   not the probe's width: where the probe covers fewer rows than `top_k × multiplier`, the
   pool is what it covered.
+* A request's shortlist policy is part of its identity in the query cache, with its search
+  mode: two requests that differ in either are different queries. The key had no need of
+  either while no surface could name them.
 
 === D5. A refinement plane is the multi-bit tier-1
 
