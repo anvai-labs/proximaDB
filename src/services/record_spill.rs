@@ -63,6 +63,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use dashmap::DashMap;
+pub(crate) use proximadb_kernel::time::now_unix_ns as now_ns;
 use proximadb_records::{
     ProximaRecord, RecordKey, RecordScan, RecordScanOptions, RecordScanPredicate, RecordScanView,
     RecordStore, RecordStoreResult,
@@ -2088,14 +2089,6 @@ impl RecordStore for SpillRecordStorage {
     async fn flush(&self) -> RecordStoreResult<()> {
         SpillRecordStorage::flush(self).await.map(|_| ())
     }
-}
-
-/// Wall clock in nanoseconds, for the canonical dead-record predicate.
-pub(crate) fn now_ns() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0)
 }
 
 /// `true` when a `list` error means "this path does not exist" rather than a real

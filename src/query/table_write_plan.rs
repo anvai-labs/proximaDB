@@ -1440,7 +1440,11 @@ fn target_primary_format(schema: &CatalogTableSchema) -> Option<CatalogPhysicalF
     primary_layout(schema).map(|layout| layout.physical_format.clone())
 }
 
-fn primary_layout(schema: &CatalogTableSchema) -> Option<&proximadb_catalog::CatalogStorageLayout> {
+/// The layout a table's writes go to: the one named `primary`, else the first.
+/// Shared by the write plan, the write executor and the record store.
+pub(crate) fn primary_layout(
+    schema: &CatalogTableSchema,
+) -> Option<&proximadb_catalog::CatalogStorageLayout> {
     schema
         .storage_layouts
         .iter()

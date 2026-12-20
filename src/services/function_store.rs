@@ -18,6 +18,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use proximadb_data_model::{ProximaType, ProximaValue};
+use proximadb_kernel::time::now_unix_ns as now_ns;
 use proximadb_records::{ProximaRecord, ProximaTreeNode};
 use proximadb_storage_common::{CanonicalOperation, CanonicalWalEntry};
 use serde::{Deserialize, Serialize};
@@ -131,14 +132,6 @@ pub fn register_stored_function(f: &StoredFunction) -> Result<()> {
         body_expr,
     ));
     Ok(())
-}
-
-/// Current wall-clock time in nanoseconds since the Unix epoch.
-fn now_ns() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0)
 }
 
 fn function_to_record(f: &StoredFunction) -> ProximaRecord {
