@@ -13,17 +13,19 @@
 //! no Shortlist section; the same vector with another multiplier is a different query
 //! and reaches the engine.
 //!
-//! One server per test function. The storage lane runs this file by its `sst` name.
+//! One server per test function, from the shared `tests/common/pg_server.rs` fixture (its
+//! catalog is anchored to its own temp dir). The storage lane runs this file by its `sst`
+//! name.
 
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
-#[path = "common/in_process_server.rs"]
-mod in_process_server;
+#[path = "common/pg_server.rs"]
+mod pg_server;
 
-use in_process_server::{InProcessServer, http, unique_collection_name};
+use pg_server::TestPgServer;
 
 const DIM: usize = 32;
 const ROWS: usize = 2_000;
@@ -56,12 +58,13 @@ fn gen_vec(seed: u64, dim: usize) -> Vec<f32> {
 }
 
 async fn create_collection(
-    server: &InProcessServer,
+    http: &reqwest::Client,
+    base: &str,
     name: &str,
     policy: Value,
 ) -> (reqwest::StatusCode, String) {
-    let response = http()
-        .post(format!("{}/api/v2/collections", server.base))
+    let response = http
+        .post(format!("{base}/api/v2/collections"))
         .json(&json!({
             "name": name,
             "dimension": DIM,
@@ -79,17 +82,19 @@ async fn create_collection(
 }
 
 /// Insert `ROWS` records and flush them into one segment.
-async fn insert_and_flush(server: &mut InProcessServer, name: &str) -> anyhow::Result<()> {
+async fn insert_and_flush(
+    http: &reqwest::Client,
+    base: &str,
+    server: &TestPgServer,
+    name: &str,
+) -> anyhow::Result<()> {
     for (batch, seeds) in (0..ROWS).collect::<Vec<_>>().chunks(250).enumerate() {
         let records: Vec<Value> = seeds
             .iter()
             .map(|&seed| json!({ "id": format!("r{seed}"), "vector": gen_vec(seed as u64, DIM) }))
             .collect();
-        let response = http()
-            .post(format!(
-                "{}/api/v2/collections/{name}/records/batch",
-                server.base
-            ))
+        let response = http
+            .post(format!("{base}/api/v2/collections/{name}/records/batch"))
             .json(&json!({ "records": records }))
             .send()
             .await
@@ -102,14 +107,15 @@ async fn insert_and_flush(server: &mut InProcessServer, name: &str) -> anyhow::R
         );
     }
     sleep(Duration::from_millis(750)).await;
-    server.db.force_flush_collection(name).await?;
+    server.db().force_flush_collection(name).await?;
     Ok(())
 }
 
 /// One debug search for the vector `seed` builds, with `extra` merged into the request
 /// body. Two requests with the same seed differ only in what `extra` names.
 async fn search(
-    server: &InProcessServer,
+    http: &reqwest::Client,
+    base: &str,
     name: &str,
     seed: u64,
     extra: Value,
@@ -118,8 +124,8 @@ async fn search(
     for (key, value) in extra.as_object().expect("an object of request fields") {
         body[key.as_str()] = value.clone();
     }
-    let response = http()
-        .post(format!("{}/api/v2/collections/{name}/search", server.base))
+    let response = http
+        .post(format!("{base}/api/v2/collections/{name}/search"))
         .json(&body)
         .send()
         .await
@@ -177,9 +183,14 @@ fn assert_cached(label: &str, body: &Value) {
 /// Wait until the flushed segment serves a search: a vector never searched before comes
 /// back with its shortlist. Right after a flush returns, a search can still be answered
 /// without touching storage, so this waits for the cascade, bounded.
-async fn wait_for_the_cascade(server: &InProcessServer, name: &str) -> anyhow::Result<()> {
+async fn wait_for_the_cascade(
+    http: &reqwest::Client,
+    base: &str,
+    name: &str,
+) -> anyhow::Result<()> {
     for attempt in 0..50u64 {
-        if shortlist_section(&search(server, name, 1_000 + attempt, json!({})).await?).is_some() {
+        let searched = search(http, base, name, 1_000 + attempt, json!({})).await?;
+        if shortlist_section(&searched).is_some() {
             return Ok(());
         }
         sleep(Duration::from_millis(100)).await;
@@ -189,18 +200,20 @@ async fn wait_for_the_cascade(server: &InProcessServer, name: &str) -> anyhow::R
 
 /// A collection that names a multiplier of 20 and a probe count of 4, flushed and
 /// serving: what every test below starts from.
-async fn named_collection(prefix: &str) -> anyhow::Result<(InProcessServer, String)> {
-    let mut server = InProcessServer::start().await?;
-    let name = unique_collection_name(prefix);
+async fn named_collection(prefix: &str) -> anyhow::Result<(TestPgServer, String)> {
+    let server = TestPgServer::start().await?;
+    let (http, base) = server.rest_client()?;
+    let name = server.unique_name(prefix);
     let (status, body) = create_collection(
-        &server,
+        &http,
+        &base,
         &name,
         json!({ "shortlist_multiplier": 20, "nprobe": 4 }),
     )
     .await;
     assert!(status.is_success(), "create: {status} {body}");
-    insert_and_flush(&mut server, &name).await?;
-    wait_for_the_cascade(&server, &name).await?;
+    insert_and_flush(&http, &base, &server, &name).await?;
+    wait_for_the_cascade(&http, &base, &name).await?;
     Ok((server, name))
 }
 
@@ -208,14 +221,21 @@ async fn named_collection(prefix: &str) -> anyhow::Result<(InProcessServer, Stri
 async fn a_shortlist_named_on_the_request_outranks_the_collection_and_is_its_own_cached_query()
 -> anyhow::Result<()> {
     let (server, named) = named_collection("shortlist_policy").await?;
+    let (http, base) = server.rest_client()?;
 
-    let plain = search(&server, &named, QUERY, json!({})).await?;
+    let plain = search(&http, &base, &named, QUERY, json!({})).await?;
     assert_eq!(reported(&plain), vec![COLLECTION_POOL, PROBE_4]);
 
     // The same vector, a multiplier on the request: the request wins, and the
     // collection's probe count stands.
-    let request_named =
-        search(&server, &named, QUERY, json!({ "shortlist_multiplier": 5 })).await?;
+    let request_named = search(
+        &http,
+        &base,
+        &named,
+        QUERY,
+        json!({ "shortlist_multiplier": 5 }),
+    )
+    .await?;
     assert_eq!(
         reported(&request_named),
         vec![REQUEST_POOL, PROBE_4],
@@ -224,26 +244,37 @@ async fn a_shortlist_named_on_the_request_outranks_the_collection_and_is_its_own
 
     // The same vector, a count on the request: it is the probe's width, and the
     // collection's multiplier stands.
-    let narrow = search(&server, &named, QUERY, json!({ "nprobe": 2 })).await?;
+    let narrow = search(&http, &base, &named, QUERY, json!({ "nprobe": 2 })).await?;
     assert_eq!(reported(&narrow), vec![COLLECTION_POOL, PROBE_2]);
 
     // The control that makes the two above mean something: the same request again is
     // answered from the query cache, so it carries no engine access.
-    assert_cached("plain", &search(&server, &named, QUERY, json!({})).await?);
+    assert_cached(
+        "plain",
+        &search(&http, &base, &named, QUERY, json!({})).await?,
+    );
     assert_cached(
         "a multiplier of 5",
-        &search(&server, &named, QUERY, json!({ "shortlist_multiplier": 5 })).await?,
+        &search(
+            &http,
+            &base,
+            &named,
+            QUERY,
+            json!({ "shortlist_multiplier": 5 }),
+        )
+        .await?,
     );
 
-    server.shutdown().await?;
+    server.shutdown().await;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_zero_on_the_wire_names_nothing() -> anyhow::Result<()> {
     let (server, named) = named_collection("shortlist_policy_zero").await?;
+    let (http, base) = server.rest_client()?;
     assert_eq!(
-        reported(&search(&server, &named, QUERY, json!({})).await?),
+        reported(&search(&http, &base, &named, QUERY, json!({})).await?),
         vec![COLLECTION_POOL, PROBE_4]
     );
 
@@ -253,31 +284,40 @@ async fn a_zero_on_the_wire_names_nothing() -> anyhow::Result<()> {
     // engine instead.
     assert_cached(
         "shortlist_multiplier: 0",
-        &search(&server, &named, QUERY, json!({ "shortlist_multiplier": 0 })).await?,
+        &search(
+            &http,
+            &base,
+            &named,
+            QUERY,
+            json!({ "shortlist_multiplier": 0 }),
+        )
+        .await?,
     );
     assert_cached(
         "nprobe: 0",
-        &search(&server, &named, QUERY, json!({ "nprobe": 0 })).await?,
+        &search(&http, &base, &named, QUERY, json!({ "nprobe": 0 })).await?,
     );
 
     // A positive count is a different query, and the engine says so.
     assert_eq!(
-        reported(&search(&server, &named, QUERY, json!({ "nprobe": 2 })).await?),
+        reported(&search(&http, &base, &named, QUERY, json!({ "nprobe": 2 })).await?),
         vec![COLLECTION_POOL, PROBE_2]
     );
 
-    server.shutdown().await?;
+    server.shutdown().await;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_index_policy_cannot_name_a_shortlist_for_an_exact_collection() -> anyhow::Result<()> {
-    let server = InProcessServer::start().await?;
+    let server = TestPgServer::start().await?;
+    let (http, base) = server.rest_client()?;
 
     // The exact scan keeps no shortlist, so the combination is refused at the boundary.
     let (status, body) = create_collection(
-        &server,
-        &unique_collection_name("shortlist_policy_exact"),
+        &http,
+        &base,
+        &server.unique_name("shortlist_policy_exact"),
         json!({ "mode": "exact", "shortlist_multiplier": 20 }),
     )
     .await;
@@ -286,14 +326,15 @@ async fn an_index_policy_cannot_name_a_shortlist_for_an_exact_collection() -> an
 
     // `nprobe` is refused with `exact` too.
     let (status, body) = create_collection(
-        &server,
-        &unique_collection_name("shortlist_policy_exact_nprobe"),
+        &http,
+        &base,
+        &server.unique_name("shortlist_policy_exact_nprobe"),
         json!({ "mode": "exact", "nprobe": 4 }),
     )
     .await;
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("nprobe"), "{body}");
 
-    server.shutdown().await?;
+    server.shutdown().await;
     Ok(())
 }
