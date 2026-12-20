@@ -73,7 +73,8 @@ Two fields of `IndexPolicy` were validated by REST and read by nothing: `nprobe`
   the end-to-end file's first run saw no shortlist at all.
 * `0` on the wire names nothing, and the rule lives once, where each value is used:
   `request_nprobe_search_mode` keeps the default mode for a count of zero, and
-  `ShortlistPolicy::resolve` reads a multiplier of zero as unset. REST v2 passes an explicit
+  `ShortlistOverride::new` reads a multiplier of zero as unset (`NonZeroU32`), so
+  `ShortlistPolicy::resolve` only ever sees a multiplier that was named. REST v2 passes an explicit
   `0` through as it is; gRPC v2's proto fields have no presence, so their default arrives as
   `None`. A count of zero kept as a real value became `SearchMode::Approximate`, which moves
   a collection the cost model serves exactly onto the approximate route — a recall drop for
@@ -106,10 +107,17 @@ Two fields of `IndexPolicy` were validated by REST and read by nothing: `nprobe`
   run: 0 ms, a plan-cache hit, no Shortlist section, and ten results; the mechanism was
   not established. The file now waits for the cascade rather than sleeping past it. A
   lead for whoever owns the segment listing and the query cache.
-* The three other cached entry points that take a `UnifiedSearchConfig`
-  (`unified_search_with_tenant_context`, `unified_search_with_hints`,
-  `unified_search_with_hints_v1`) build their key without the request's distance metric.
-  Unchanged here beyond the request's scope; pre-existing.
+* Two other cached entry points that take a `UnifiedSearchConfig` —
+  `unified_search_with_tenant_context`, and `unified_search_with_hints`, which delegates to it —
+  name the request's scope in their cache key but do not run it: their execution path
+  (`execute_search_internal_with_expiry`) still hands the plan the default search mode and no
+  multiplier. Their only caller today passes no configuration, so nothing reachable is affected. A
+  caller that named a mode or a multiplier on them would get the default-policy result, cached
+  under the named policy; and `unified_search_with_hints_v1`, whose pre-check reads the same keys
+  with no freshness gate, would then be served it. Open (found by the delta review, 2026-12-20).
+* None of those three keys carries the request's distance metric, and a fourth cached site — the
+  execution path itself — keys on the collection, the vector, `k` and the filter alone.
+  Pre-existing; unchanged here beyond the request's scope.
 
 == Verification
 
@@ -169,3 +177,19 @@ each is:
   and keeps the key every filterless request had; two requests that differ in their
   multiplier, or in their mode, are different queries.
 
+
+== Review
+
+* *Adversarial review, 2026-12-19 (zero-context, on the tree before the fixes): NOT CLEAR on
+  one finding.* A REST `nprobe: 0` arrived as `Some(0)`, became `SearchMode::Approximate`, and
+  moved a collection the cost model serves exactly onto the approximate route — fixed above, the
+  rule now living once where the count is used. Two notes: a doc comment naming the old pool
+  function (fixed) and a request `nprobe` on an exact-pinned collection being ignored (recorded
+  under "What this does not do"). The review did not find the cache key; the end-to-end file did.
+* *Delta review, 2026-12-20 (zero-context, on the four commits after those fixes): CLEAR, no
+  finding on behaviour.* Two notes on the record, both corrected here: where the multiplier's
+  zero rule lives (`ShortlistOverride::new`, not `ShortlistPolicy::resolve`), and that the list of
+  what the cache key still ignores was incomplete (the two entry points above). The reviewer also
+  re-derived the four baseline fingerprints: three stand for existing twins this change extended
+  in lock-step, the fourth for the fixture that was later removed when the end-to-end file moved
+  to `TestPgServer`; the baseline is additive, so the stale entry changes no verdict.

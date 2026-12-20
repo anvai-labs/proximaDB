@@ -1656,7 +1656,7 @@ pub async fn search_with_typed_filters(
         query_vector: request.vector.clone(),
         top_k: request.top_k as u32,
         // ADR-104 D4: the wire's `0` means "unset" and is read as such where these are
-        // used — `request_nprobe_search_mode` for the count, `ShortlistPolicy::resolve`
+        // used — `request_nprobe_search_mode` for the count, `ShortlistOverride::new`
         // for the multiplier — so an explicit `0` passes through like an omitted field.
         shortlist_multiplier: request.shortlist_multiplier,
         nprobe: request.nprobe,
