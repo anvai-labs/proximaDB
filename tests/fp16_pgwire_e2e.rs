@@ -23,122 +23,21 @@
 
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
-use tempfile::TempDir;
-use tokio::time::sleep;
-
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
+use pg_server::TestPgServer;
 
-/// In-process test server holding a `ProximaDB` instance bound to a
-/// free pgwire port (plus a REST port so the existing `/health` probe
-/// can report readiness — the pgwire listener doesn't have an
-/// equivalent simple probe). Drop signals shutdown.
-struct PgwireTestServer {
-    pg_port: u16,
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
-
-impl PgwireTestServer {
-    async fn start() -> anyhow::Result<Self> {
-        // SCHEMA_V2 enables the v2 WAL serializer that accepts non-fp32
-        // records. For DDL-only tests this isn't strictly needed, but
-        // we set it so a follow-up INSERT path (when added) doesn't
-        // surprise the test with a v1 refuse-error.
-        unsafe {
-            std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-        }
-
-        let pg_port = free_port();
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.unified_mode = false;
-        // The new field — drives the pgwire bind override in database.rs.
-        config.api.pg_port = Some(pg_port);
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        // Wait for REST /health to confirm boot, then assume pgwire is
-        // up too (they share the same `start()` await; both listeners
-        // bind before `start()` returns).
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match http_client.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!(
-                            "REST server didn't become ready on port {} within 15s",
-                            rest_port
-                        );
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-
-        // Give pgwire's TCP listener a brief moment after REST is up.
-        // The startup path binds both before returning from start(),
-        // but the OS may briefly have one bound and the other not
-        // yet `accept`-ready.
-        sleep(Duration::from_millis(200)).await;
-
-        Ok(Self {
-            pg_port,
-            rest_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
+/// The shared in-process server with this file's env gate set before it boots.
+async fn start_server() -> anyhow::Result<TestPgServer> {
+    // SCHEMA_V2 enables the v2 WAL serializer that accepts non-fp32
+    // records. For DDL-only tests this isn't strictly needed, but
+    // we set it so a follow-up INSERT path (when added) doesn't
+    // surprise the test with a v1 refuse-error.
+    unsafe {
+        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
     }
-
-    fn pg_connection_string(&self) -> String {
-        // sslmode=disable: no TLS on the test fixture
-        // user=postgres: the pgwire impl accepts any user in the
-        // permissive default; we use the standard "postgres" name.
-        format!(
-            "host=127.0.0.1 port={} user=postgres dbname=proximadb sslmode=disable",
-            self.pg_port
-        )
-    }
-
-    fn rest_base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-}
-
-impl Drop for PgwireTestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+    TestPgServer::start().await
 }
 
 /// Connect via a real Postgres wire-protocol client and verify that a
@@ -149,14 +48,13 @@ impl Drop for PgwireTestServer {
 /// in-process API level.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pgwire_create_table_with_canonical_embedding_precision_fp16() {
-    let server = PgwireTestServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
 
     // Connect via tokio-postgres. `connect` returns the client and a
     // future that drives the connection — spawn it onto the runtime.
-    let (client, connection) =
-        tokio_postgres::connect(&server.pg_connection_string(), tokio_postgres::NoTls)
-            .await
-            .expect("tokio-postgres connect");
+    let (client, connection) = tokio_postgres::connect(&server.conn_str(), tokio_postgres::NoTls)
+        .await
+        .expect("tokio-postgres connect");
 
     tokio::spawn(async move {
         if let Err(e) = connection.await {
@@ -199,11 +97,7 @@ async fn pgwire_create_table_with_canonical_embedding_precision_fp16() {
         .no_proxy()
         .build()
         .unwrap();
-    let get_url = format!(
-        "{}/api/v2/collections/{}",
-        server.rest_base_url(),
-        table_name
-    );
+    let get_url = format!("{}/api/v2/collections/{}", server.rest_url(), table_name);
     // Read as the SAME tenant the pgwire session wrote as: the startup
     // `database` (here `proximadb`) is the pgwire tenant boundary, and a REST
     // request with no header would act as the default tenant — a different

@@ -20,14 +20,11 @@ use std::time::Duration;
 use arrow_flight::Ticket;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use futures::TryStreamExt;
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use proximadb::proto::proximadb_v2 as pv2;
 use pv2::proxima_entity_service_client::ProximaEntityServiceClient;
 use pv2::proxima_fusion_service_client::ProximaFusionServiceClient;
 use pv2::proxima_record_service_client::ProximaRecordServiceClient;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::time::sleep;
 
 #[path = "common/tenant_scope.rs"]
@@ -37,7 +34,7 @@ use tenant_scope::{Observed, Rest, flight_client, mask, normalise};
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
+use pg_server::TestPgServer;
 
 const DIM: usize = 4;
 const ACME: &str = "acme";
@@ -74,93 +71,19 @@ fn run_fixture_process(test: &str) -> bool {
     );
     true
 }
-struct Server {
-    rest_port: u16,
-    grpc_port: u16,
-    flight_port: u16,
-    pg_port: u16,
-    db: Option<ProximaDB>,
-    tmp: Option<TempDir>,
+/// The shared in-process server with the pgwire listener explicitly on.
+async fn start_server() -> anyhow::Result<TestPgServer> {
+    TestPgServer::start_with(|cfg| cfg.api.enable_pgwire = true).await
 }
 
-impl Server {
-    async fn start() -> anyhow::Result<Self> {
-        Self::start_in(TempDir::new()?).await
-    }
-
-    /// Stop the server and start a new one on the same data directory.
-    async fn restart(mut self) -> anyhow::Result<Self> {
-        if let Some(mut db) = self.db.take() {
-            db.shutdown().await?;
-        }
-        let tmp = self.tmp.take().expect("data directory");
-        sleep(Duration::from_millis(500)).await;
-        Self::start_in(tmp).await
-    }
-
-    async fn start_in(tmp: TempDir) -> anyhow::Result<Self> {
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let flight_port = free_port();
-        let pg_port = free_port();
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp.path().to_path_buf();
-        config.api.unified_mode = false;
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.arrow_flight_port = flight_port;
-        config.api.pg_port = Some(pg_port);
-        config.api.enable_pgwire = true;
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp.path().display()),
-            ..Default::default()
-        }];
-        config.storage.metadata_url = format!("file://{}/metadata", tmp.path().display());
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()?;
-        let health = format!("http://127.0.0.1:{rest_port}/health");
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http.get(&health).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ if std::time::Instant::now() > deadline => {
-                    anyhow::bail!("server did not become ready in 20s")
-                }
-                _ => sleep(Duration::from_millis(100)).await,
-            }
-        }
-        sleep(Duration::from_millis(300)).await;
-
-        Ok(Self {
-            rest_port,
-            grpc_port,
-            flight_port,
-            pg_port,
-            db: Some(db),
-            tmp: Some(tmp),
+/// Stop the server and start a new one on the same data directory. The pause
+/// lets the old generation's listeners and file handles go away first.
+async fn restart(server: TestPgServer) -> anyhow::Result<TestPgServer> {
+    server
+        .restart_with(Duration::from_millis(500), |cfg| {
+            cfg.api.enable_pgwire = true
         })
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+        .await
 }
 
 /// A response reduced to what a client can observe, comparable across
@@ -256,7 +179,7 @@ fn rest_surfaces() -> Vec<RestSurface> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn search_resolution_is_scoped_to_the_request_tenant() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let rest = Rest::new(server.rest_port);
 
     let acme_id = rest.create(Some(ACME), ACME_DOCS, DIM).await;
@@ -856,7 +779,7 @@ fn beyond_search_probes() -> Vec<RestProbe> {
 /// changes, and listings omit it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_collection_surface_is_scoped_to_the_request_tenant() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let rest = Rest::new(server.rest_port);
     rest.create(Some(ACME), ACME_DOCS, DIM).await;
     let globex_id = rest.create(Some(GLOBEX), GLOBEX_DOCS, DIM).await;
@@ -1106,7 +1029,7 @@ fn compare_probe(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tenant_owned_resources_are_reachable_only_by_their_owner() {
     const OWNER_VALUE: &str = "owner-value";
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let rest = Rest::new(server.rest_port);
     let mut failures: Vec<String> = Vec::new();
     // --- Change feed. globex and acme each own a table named `orders`;
@@ -1544,7 +1467,7 @@ async fn pg_outcome(client: &tokio_postgres::Client, sql: &str, name: &str) -> S
 /// owner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_default_tenant_sees_other_tenants_collections_as_missing() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let rest = Rest::new(server.rest_port);
     rest.create(Some(GLOBEX), GLOBEX_DOCS, DIM).await;
     rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX, DIM).await;
@@ -1751,8 +1674,8 @@ async fn the_default_tenant_sees_other_tenants_collections_as_missing() {
 /// restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catalog_entries_introspection_and_lifecycle_are_tenant_scoped() {
-    let server = Server::start().await.expect("server start");
-    let rest_for = |server: &Server| Rest {
+    let server = start_server().await.expect("server start");
+    let rest_for = |server: &TestPgServer| Rest {
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .no_proxy()
@@ -1763,7 +1686,7 @@ async fn catalog_entries_introspection_and_lifecycle_are_tenant_scoped() {
     let rest = rest_for(&server);
     let globex_id = rest.create(Some(GLOBEX), GLOBEX_DOCS, DIM).await;
     rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX, DIM).await;
-    let pg = |server: &Server, tenant: &'static str| {
+    let pg = |server: &TestPgServer, tenant: &'static str| {
         let conn = format!(
             "host=127.0.0.1 port={} user=postgres dbname={tenant} sslmode=disable",
             server.pg_port
@@ -1923,7 +1846,7 @@ async fn catalog_entries_introspection_and_lifecycle_are_tenant_scoped() {
     // Owners' data survives a restart.
     drop(globex_pg);
     drop(acme_pg);
-    let server = server.restart().await.expect("restart");
+    let server = restart(server).await.expect("restart");
     let rest = rest_for(&server);
     let (status, body) = rest
         .call(
@@ -1964,8 +1887,8 @@ async fn iceberg_catalog_alter_truncate_and_restart_are_tenant_scoped() {
     if run_fixture_process("iceberg_catalog_alter_truncate_and_restart_are_tenant_scoped") {
         return;
     }
-    let server = Server::start().await.expect("server start");
-    let rest_for = |server: &Server| Rest {
+    let server = start_server().await.expect("server start");
+    let rest_for = |server: &TestPgServer| Rest {
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .no_proxy()
@@ -1976,7 +1899,7 @@ async fn iceberg_catalog_alter_truncate_and_restart_are_tenant_scoped() {
     let rest = rest_for(&server);
     rest.create(Some(GLOBEX), GLOBEX_DOCS, DIM).await;
     rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX, DIM).await;
-    let pg = |server: &Server, database: &'static str| {
+    let pg = |server: &TestPgServer, database: &'static str| {
         let conn = format!(
             "host=127.0.0.1 port={} user=postgres dbname={database} sslmode=disable",
             server.pg_port
@@ -2196,7 +2119,7 @@ async fn iceberg_catalog_alter_truncate_and_restart_are_tenant_scoped() {
     drop(globex_pg);
     drop(acme_pg);
     drop(default_pg);
-    let server = server.restart().await.expect("restart");
+    let server = restart(server).await.expect("restart");
     let default_pg = pg(&server, "default").await;
     let rows = default_pg
         .simple_query("SELECT id, note FROM orders_d")
@@ -2232,7 +2155,7 @@ async fn iceberg_catalog_alter_truncate_and_restart_are_tenant_scoped() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn diagnostics_observability_and_prepared_statements_are_tenant_scoped() {
     const VALUE: &str = "owner-column-value";
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let rest = Rest::new(server.rest_port);
     let globex_id = rest.create(Some(GLOBEX), GLOBEX_DOCS, DIM).await;
     rest.insert(Some(GLOBEX), GLOBEX_DOCS, GLOBEX, DIM).await;
@@ -2490,7 +2413,7 @@ async fn diagnostics_observability_and_prepared_statements_are_tenant_scoped() {
 /// bench harness records verbatim into result.json.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn flight_compact_collection_payload_carries_provenance() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let rest = Rest::new(server.rest_port);
     let name = "acme_compact_provenance";
     rest.create(Some(ACME), &name, DIM).await;
@@ -2581,7 +2504,7 @@ async fn scoped_discovery_and_flight() -> anyhow::Result<()> {
     use reqwest::{Method, StatusCode};
     use std::sync::Arc;
 
-    let server = Server::start().await?;
+    let server = start_server().await?;
     let rest = Rest {
         http: reqwest::Client::builder()
             .no_proxy()
@@ -2646,7 +2569,7 @@ async fn scoped_discovery_and_flight() -> anyhow::Result<()> {
     assert!(put.into_inner().message().await?.is_some());
 
     // Stage a valid IPC file in the directory the Flight exporter uses.
-    let dir = server.tmp.as_ref().unwrap().path().join(&id).join("data");
+    let dir = server.data_dir().join(&id).join("data");
     std::fs::create_dir_all(&dir)?;
     let file = dir.join("sample.arrow");
     let mut writer =

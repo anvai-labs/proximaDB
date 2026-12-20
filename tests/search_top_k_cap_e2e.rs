@@ -25,98 +25,29 @@ use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::{FlightData, FlightDescriptor};
 use futures::{StreamExt, TryStreamExt, stream};
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use proximadb::network::arrow_ipc::codec::ArrowProtoCodec;
 use proximadb::proto::proximadb_v2::TypedSearchRequest;
 use proximadb::proto::proximadb_v2::proxima_record_service_client::ProximaRecordServiceClient;
 use proximadb_records::{EmbeddingCell, ProximaRecord};
 use serde_json::json;
-use tempfile::TempDir;
 use tokio::time::sleep;
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
+use pg_server::TestPgServer;
 
 /// Far above the default cap (10,000), harmless to serve on an unfixed build.
 const OVER_CAP_TOP_K: u32 = 1_000_000;
 /// The documented default cap — exactly-at-cap must still be served.
 const AT_CAP_TOP_K: u32 = 10_000;
 const DIM: usize = 4;
-struct Server {
-    rest_port: u16,
-    grpc_port: u16,
-    flight_port: u16,
-    db: Option<ProximaDB>,
-    _tmp: TempDir,
-}
-
-impl Server {
-    async fn start() -> anyhow::Result<Self> {
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let flight_port = free_port();
-        let tmp = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp.path().to_path_buf();
-        config.api.unified_mode = false;
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.arrow_flight_port = flight_port;
-        config.api.pg_port = Some(free_port());
-        config.api.enable_pgwire = false;
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp.path().display()),
-            ..Default::default()
-        }];
-        config.storage.metadata_url = format!("file://{}/metadata", tmp.path().display());
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()?;
-        let health = format!("http://127.0.0.1:{rest_port}/health");
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http.get(&health).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ if std::time::Instant::now() > deadline => {
-                    anyhow::bail!("server did not become ready in 20s")
-                }
-                _ => sleep(Duration::from_millis(100)).await,
-            }
-        }
-        // Grace for the gRPC / Arrow IPC listeners to start accepting.
-        sleep(Duration::from_millis(300)).await;
-
-        Ok(Self {
-            rest_port,
-            grpc_port,
-            flight_port,
-            db: Some(db),
-            _tmp: tmp,
-        })
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+/// The shared in-process server with this file's config hook applied before it boots.
+async fn start_server() -> anyhow::Result<TestPgServer> {
+    TestPgServer::start_with(|cfg| {
+        cfg.api.enable_pgwire = false;
+    })
+    .await
 }
 
 async fn connect_grpc(port: u16) -> ProximaRecordServiceClient<tonic::transport::Channel> {
@@ -223,7 +154,7 @@ async fn flight_bulk_search(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_search_surface_rejects_over_cap_top_k() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
@@ -552,7 +483,7 @@ fn memory_predicate(top_k: u32) -> serde_json::Value {
 /// cap rather than tripping it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn aql_semantic_match_rejects_over_cap_top_k() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
@@ -704,7 +635,7 @@ fn memory_predicate_with(vector: Option<Vec<f32>>, top_k: u32) -> serde_json::Va
 /// server must keep serving afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_dimension_query_vectors_are_client_errors() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
@@ -862,7 +793,7 @@ async fn wrong_dimension_is_a_client_error_on_every_search_route() {
     use pv2::proxima_entity_service_client::ProximaEntityServiceClient;
     use pv2::proxima_fusion_service_client::ProximaFusionServiceClient;
 
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()

@@ -10,7 +10,6 @@
 //! streaming, or the `FlightDataEncoder` across a socket.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_flight::decode::FlightRecordBatchStream;
@@ -19,97 +18,13 @@ use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::{FlightData, FlightDescriptor, Ticket};
 use futures::{StreamExt, TryStreamExt, stream};
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use proximadb::graph::model::{EmbeddingVersion, Node, PropertyValue, property_value::Value};
 use proximadb::network::arrow_ipc::graph_codec;
-use tempfile::TempDir;
-use tokio::time::sleep;
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
-
-struct FlightTestServer {
-    flight_port: u16,
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
-
-impl FlightTestServer {
-    async fn start() -> anyhow::Result<Self> {
-        let flight_port = free_port();
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let pg_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.arrow_flight_port = flight_port;
-        config.api.pg_port = Some(pg_port);
-        config.api.unified_mode = false;
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match http.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!("REST server not ready on {rest_port} within 15s");
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-        // Grace for the Arrow Flight listener.
-        sleep(Duration::from_millis(300)).await;
-
-        Ok(Self {
-            flight_port,
-            rest_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
-    }
-
-    fn flight_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.flight_port)
-    }
-    fn rest_base(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-}
-
-impl Drop for FlightTestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
+use pg_server::TestPgServer;
 
 fn sample_node(id: &str, dim: usize) -> Node {
     let mut properties = HashMap::new();
@@ -152,7 +67,7 @@ async fn encode_exchange_frames(batch: RecordBatch, graph_id: &str) -> Vec<Fligh
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graph_nodes_exchange_and_get_over_socket() {
-    let server = FlightTestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let graph_id = format!(
         "g_socket_{}",
         std::time::SystemTime::now()
@@ -164,7 +79,7 @@ async fn graph_nodes_exchange_and_get_over_socket() {
     // 1. Create the graph collection via REST (the Flight routes assume it exists).
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let resp = http
-        .post(format!("{}/api/v2/graphs", server.rest_base()))
+        .post(format!("{}/api/v2/graphs", server.rest_url()))
         .json(&serde_json::json!({ "graph_id": graph_id, "name": graph_id }))
         .send()
         .await
@@ -255,7 +170,7 @@ async fn graph_nodes_exchange_and_get_over_socket() {
 /// graph, to INTERNAL). It must also not provision the graph as a side effect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graph_doget_on_missing_graph_is_not_found() {
-    let server = FlightTestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let channel = tonic::transport::Endpoint::from_shared(server.flight_url())
         .expect("endpoint")
         .connect()
@@ -292,7 +207,7 @@ async fn graph_doget_on_missing_graph_is_not_found() {
     // The failed reads must not have provisioned the graph.
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let listed = http
-        .get(format!("{}/api/v2/graphs", server.rest_base()))
+        .get(format!("{}/api/v2/graphs", server.rest_url()))
         .send()
         .await
         .expect("list graphs")

@@ -28,19 +28,15 @@
 
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use proximadb::security::SecurityConfig;
 use proximadb::security::auth_service::{
     ApiKeyInfo, AuthenticationConfig, AuthenticationMethod, JwtConfig, SSOConfig,
 };
-use tempfile::TempDir;
-use tokio::time::sleep;
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
+use pg_server::TestPgServer;
 
 fn auth_config_with_dev_key() -> SecurityConfig {
     let mut api_keys = std::collections::HashMap::new();
@@ -104,92 +100,23 @@ fn auth_config_with_dev_key() -> SecurityConfig {
     }
 }
 
-struct AuthTestServer {
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
+/// The shared in-process server on the unified port with the dev API key
+/// enabled. Unified-port mode is the path the convergence change actually
+/// touched (multi-port already worked), and auth must be on to prove the
+/// converged dispatch survives the middleware. `/health` is auth-exempt, so
+/// the shared readiness poll works with auth enabled.
+async fn start_server() -> anyhow::Result<TestPgServer> {
+    TestPgServer::start_with(|cfg| {
+        cfg.api.unified_mode = true;
+        cfg.api.unified_port = cfg.api.rest_port;
+        cfg.security = Some(auth_config_with_dev_key());
+        cfg.api.enable_pgwire = false;
+    })
+    .await
 }
 
-impl AuthTestServer {
-    async fn start() -> anyhow::Result<Self> {
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let pg_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        // Unified-port mode is the path the convergence change
-        // actually touched. Multi-port already worked.
-        config.api.unified_mode = true;
-        config.api.unified_port = rest_port;
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.pg_port = Some(pg_port);
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        // metadata_url defaults to `file://./metadata` — a path
-        // relative to the cargo working directory, NOT the test's
-        // tempdir. Without this override, every run shares the same
-        // metadata catalog and the collection name collides between
-        // runs ("create_collection returned no collection:
-        // error_code=Some(COLLECTION_EXISTS)").
-        config.storage.metadata_url = format!("file://{}/metadata", tmp_data.path().display());
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-        config.security = Some(auth_config_with_dev_key());
-        config.api.enable_pgwire = false;
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        // Health probe — auth is skip-listed by `should_skip_auth`
-        // for `/health`, so this works even with auth enabled.
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .no_proxy()
-            .build()?;
-        let health = format!("http://127.0.0.1:{rest_port}/health");
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match http.get(&health).send().await {
-                Ok(r) if r.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!("REST not ready on {rest_port} within 15s");
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-        // Extra settle so the auth middleware is fully wired by
-        // the time we probe it.
-        sleep(Duration::from_millis(200)).await;
-
-        Ok(Self {
-            rest_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("http://127.0.0.1:{}{}", self.rest_port, path)
-    }
-}
-
-impl Drop for AuthTestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+fn url(server: &TestPgServer, path: &str) -> String {
+    format!("{}{}", server.rest_url(), path)
 }
 
 // Creates its IVF collection via the canonical `POST /api/v2/collections`
@@ -197,7 +124,7 @@ impl Drop for AuthTestServer {
 // then proves auth-converged recall-tune dispatches to the IVF arm.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unified_port_auth_converged_recall_tune_e2e() {
-    let server = AuthTestServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -210,7 +137,7 @@ async fn unified_port_auth_converged_recall_tune_e2e() {
     // Hits the v2 collections list endpoint which is auth-gated
     // by `auth_middleware_unified` at the router layer.
     let resp = http
-        .get(server.url("/api/v2/collections"))
+        .get(url(&server, "/api/v2/collections"))
         .send()
         .await
         .expect("send no-auth");
@@ -225,7 +152,7 @@ async fn unified_port_auth_converged_recall_tune_e2e() {
     // Auth middleware strips `Bearer ` → JWT extractor. An opaque
     // key under the wrong scheme must NOT succeed.
     let resp = http
-        .get(server.url("/api/v2/collections"))
+        .get(url(&server, "/api/v2/collections"))
         .header("Authorization", "Bearer dev-key")
         .send()
         .await
@@ -241,7 +168,7 @@ async fn unified_port_auth_converged_recall_tune_e2e() {
     // List collections — wildcard "*" includes TenantRead so this
     // must succeed.
     let resp = http
-        .get(server.url("/api/v2/collections"))
+        .get(url(&server, "/api/v2/collections"))
         .header("Authorization", "Api-Key dev-key")
         .send()
         .await
@@ -269,7 +196,7 @@ async fn unified_port_auth_converged_recall_tune_e2e() {
         }]
     });
     let resp = http
-        .post(server.url("/api/v2/collections"))
+        .post(url(&server, "/api/v2/collections"))
         .header("Authorization", "Api-Key dev-key")
         .json(&create_body)
         .send()
@@ -311,7 +238,10 @@ async fn unified_port_auth_converged_recall_tune_e2e() {
     // proof; the `algorithm:"ivf"` field is the P2.4 dispatch
     // proof.
     let resp = http
-        .post(server.url("/api/v2/_diagnostics/collections/ivf_auth_e2e/recall-tune"))
+        .post(url(
+            &server,
+            "/api/v2/_diagnostics/collections/ivf_auth_e2e/recall-tune",
+        ))
         .header("Authorization", "Api-Key dev-key")
         .send()
         .await
@@ -344,7 +274,10 @@ async fn unified_port_auth_converged_recall_tune_e2e() {
     // invariant: removing the "*" fan-out would silently demote
     // the dev-key to this state.
     let resp = http
-        .post(server.url("/api/v2/_diagnostics/collections/ivf_auth_e2e/recall-tune"))
+        .post(url(
+            &server,
+            "/api/v2/_diagnostics/collections/ivf_auth_e2e/recall-tune",
+        ))
         .header("Authorization", "Api-Key read-only-key")
         .send()
         .await
@@ -362,7 +295,7 @@ async fn unified_port_auth_converged_recall_tune_e2e() {
     // booting a second ProximaDB (which is what the standalone version did;
     // it failed under the libtest shared-process fallback).
     let resp = http
-        .post(server.url("/api/v2/collections"))
+        .post(url(&server, "/api/v2/collections"))
         .header("Authorization", "Api-Key dev-key")
         .json(&serde_json::json!({
             "name": "props_refused",
@@ -384,7 +317,7 @@ async fn unified_port_auth_converged_recall_tune_e2e() {
         "the refusal must name the working path: {body}"
     );
     let resp = http
-        .post(server.url("/api/v2/collections"))
+        .post(url(&server, "/api/v2/collections"))
         .header("Authorization", "Api-Key dev-key")
         .json(&serde_json::json!({
             "name": "props_target",
@@ -403,7 +336,7 @@ async fn unified_port_auth_converged_recall_tune_e2e() {
     // capability that does not exist). Restoring a write door should be a
     // conscious route addition, not a status-code flip.
     let resp = http
-        .patch(server.url("/api/v2/collections/props_target/properties"))
+        .patch(url(&server, "/api/v2/collections/props_target/properties"))
         .header("Authorization", "Api-Key dev-key")
         .json(&serde_json::json!({"properties": {"cache.index.mode": "pin"}}))
         .send()

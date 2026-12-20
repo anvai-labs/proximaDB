@@ -13,89 +13,13 @@
 
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::time::sleep;
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
-
-struct ReleaseSmokeServer {
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
-
-impl ReleaseSmokeServer {
-    async fn start() -> anyhow::Result<Self> {
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let flight_port = free_port();
-        let pg_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.arrow_flight_port = flight_port;
-        config.api.pg_port = Some(pg_port);
-        config.api.unified_mode = false;
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Ok(resp) = http.get(&health_url).send().await
-                && resp.status().is_success()
-            {
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                anyhow::bail!("REST didn't become ready in 20s");
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-
-        Ok(Self {
-            rest_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
-    }
-
-    fn base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-}
-
-impl Drop for ReleaseSmokeServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
+use pg_server::TestPgServer;
 
 /// CREATE → INSERT → SEARCH → route-health → DELETE on the v2 record path.
 ///
@@ -107,7 +31,7 @@ impl Drop for ReleaseSmokeServer {
 /// 4. Delete tombstones the record so a subsequent search returns 0 matches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_v2_record_release_smoke_round_trip() {
-    let server = ReleaseSmokeServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
@@ -127,7 +51,7 @@ async fn rest_v2_record_release_smoke_round_trip() {
     // 1. CREATE — fp32 SST cosine collection (no fp16, so this test isolates
     //    the v2 INSERT→SEARCH path from any precision-coercion confounds).
     let create_resp = http
-        .post(format!("{}/api/v2/collections", server.base_url()))
+        .post(format!("{}/api/v2/collections", server.rest_url()))
         .json(&json!({
             "name": coll,
             "dimension": dim,
@@ -158,7 +82,7 @@ async fn rest_v2_record_release_smoke_round_trip() {
     let insert_resp = http
         .post(format!(
             "{}/api/v2/collections/{}/records/batch",
-            server.base_url(),
+            server.rest_url(),
             coll
         ))
         .json(&json!({ "records": records }))
@@ -180,7 +104,7 @@ async fn rest_v2_record_release_smoke_round_trip() {
     let search_resp = http
         .post(format!(
             "{}/api/v2/collections/{}/search",
-            server.base_url(),
+            server.rest_url(),
             coll
         ))
         .json(&json!({ "vector": q, "top_k": 10 }))
@@ -208,7 +132,7 @@ async fn rest_v2_record_release_smoke_round_trip() {
     let rh_resp = http
         .get(format!(
             "{}/api/v2/_diagnostics/collections/{}/route-health",
-            server.base_url(),
+            server.rest_url(),
             coll
         ))
         .send()
@@ -254,7 +178,7 @@ async fn rest_v2_record_release_smoke_round_trip() {
     let delete_resp = http
         .delete(format!(
             "{}/api/v2/collections/{}/records/rec-0",
-            server.base_url(),
+            server.rest_url(),
             coll
         ))
         .send()
@@ -271,7 +195,7 @@ async fn rest_v2_record_release_smoke_round_trip() {
     let search2 = http
         .post(format!(
             "{}/api/v2/collections/{}/search",
-            server.base_url(),
+            server.rest_url(),
             coll
         ))
         .json(&json!({ "vector": q, "top_k": 10 }))
@@ -302,7 +226,7 @@ async fn rest_v2_record_release_smoke_round_trip() {
 /// only by adversarial calls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_v2_insert_to_missing_collection_returns_404() {
-    let server = ReleaseSmokeServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()
@@ -313,7 +237,7 @@ async fn rest_v2_insert_to_missing_collection_returns_404() {
     let resp = http
         .post(format!(
             "{}/api/v2/collections/{}/records/batch",
-            server.base_url(),
+            server.rest_url(),
             missing
         ))
         .json(&json!({ "records": [{ "id": "x", "vector": [0.0, 0.0] }] }))
@@ -335,7 +259,7 @@ async fn rest_v2_insert_to_missing_collection_returns_404() {
 /// requests one above the cap and asserts HTTP 400.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_v2_search_top_k_above_cap_returns_400() {
-    let server = ReleaseSmokeServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()
@@ -350,7 +274,7 @@ async fn rest_v2_search_top_k_above_cap_returns_400() {
             .as_nanos()
     );
     let create_resp = http
-        .post(format!("{}/api/v2/collections", server.base_url()))
+        .post(format!("{}/api/v2/collections", server.rest_url()))
         .json(&json!({
             "name": coll,
             "dimension": 4,
@@ -366,7 +290,7 @@ async fn rest_v2_search_top_k_above_cap_returns_400() {
     let resp = http
         .post(format!(
             "{}/api/v2/collections/{}/search",
-            server.base_url(),
+            server.rest_url(),
             coll
         ))
         .json(&json!({ "vector": [0.0, 0.0, 0.0, 0.0], "top_k": 100_001 }))
@@ -387,7 +311,7 @@ async fn rest_v2_search_top_k_above_cap_returns_400() {
 /// (Beta), which the auto-router used to pick for this exact shape.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_v2_create_without_engine_defaults_to_sst() {
-    let server = ReleaseSmokeServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()
@@ -402,7 +326,7 @@ async fn rest_v2_create_without_engine_defaults_to_sst() {
             .as_nanos()
     );
     let create_resp = http
-        .post(format!("{}/api/v2/collections", server.base_url()))
+        .post(format!("{}/api/v2/collections", server.rest_url()))
         .json(&json!({
             "name": coll,
             "dimension": 4,
@@ -418,7 +342,7 @@ async fn rest_v2_create_without_engine_defaults_to_sst() {
     );
 
     let got: Value = http
-        .get(format!("{}/api/v2/collections/{}", server.base_url(), coll))
+        .get(format!("{}/api/v2/collections/{}", server.rest_url(), coll))
         .send()
         .await
         .expect("v2 get")

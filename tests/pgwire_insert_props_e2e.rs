@@ -25,102 +25,19 @@
 
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
-use tempfile::TempDir;
 use tokio::time::sleep;
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
+use pg_server::TestPgServer;
 
-struct PgwireTestServer {
-    pg_port: u16,
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
-
-impl PgwireTestServer {
-    async fn start() -> anyhow::Result<Self> {
-        unsafe {
-            std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-        }
-
-        let pg_port = free_port();
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.unified_mode = false;
-        config.api.pg_port = Some(pg_port);
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http_client.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!(
-                            "REST server didn't become ready on port {} within 20s",
-                            rest_port
-                        );
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-        sleep(Duration::from_millis(200)).await;
-
-        Ok(Self {
-            pg_port,
-            rest_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
+/// The shared in-process server with this file's env gate set before it boots.
+async fn start_server() -> anyhow::Result<TestPgServer> {
+    unsafe {
+        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
     }
-
-    fn pg_connection_string(&self) -> String {
-        format!(
-            "host=127.0.0.1 port={} user=postgres dbname=proximadb sslmode=disable",
-            self.pg_port
-        )
-    }
-
-    fn rest_base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-}
-
-impl Drop for PgwireTestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+    TestPgServer::start().await
 }
 
 /// TD-084 acceptance test: `INSERT INTO` over pgwire with typed columns
@@ -128,12 +45,11 @@ impl Drop for PgwireTestServer {
 /// such that a follow-up REST v2 record fetch sees the same typed values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pgwire_insert_typed_columns_persist_to_v2_record_props() {
-    let server = PgwireTestServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
 
-    let (client, connection) =
-        tokio_postgres::connect(&server.pg_connection_string(), tokio_postgres::NoTls)
-            .await
-            .expect("tokio-postgres connect");
+    let (client, connection) = tokio_postgres::connect(&server.conn_str(), tokio_postgres::NoTls)
+        .await
+        .expect("tokio-postgres connect");
     tokio::spawn(async move {
         if let Err(e) = connection.await {
             eprintln!("pgwire connection error: {e}");
@@ -193,7 +109,7 @@ async fn pgwire_insert_typed_columns_persist_to_v2_record_props() {
         .unwrap();
     let get_url = format!(
         "{}/api/v2/collections/{}/records/{}?include_text=true",
-        server.rest_base_url(),
+        server.rest_url(),
         table_name,
         "rec-1"
     );

@@ -1,15 +1,20 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared in-process pgwire e2e server harness.
+//! Shared in-process server harness for the e2e suites: pgwire, REST, gRPC and
+//! Arrow Flight.
 //!
-//! Every pgwire/relational e2e target used to hand-roll the same ~80 lines:
+//! Every server-backed e2e target used to hand-roll the same ~80 lines:
 //! `free_port`, a `PgServer { pg_port, db, _tmp }` with `start()` wiring
 //! `Config::default()` (bind address, rest/grpc/pg ports, temp data dir,
 //! storage location, WAL buffer dir, the TD-CONV-1 `metadata_url` anchor),
 //! a `/health` poll, `conn_str()`, and a `Drop` shutdown — plus a
-//! `SimpleQuery` row-extraction helper. This module is the single copy;
-//! include it per test target with:
+//! `SimpleQuery` row-extraction helper. This module is the copy nearly every
+//! server-backed target uses (dedup rounds 5–6 moved 36 private `*Server`
+//! structs onto it); three keep their own because theirs is not scaffolding —
+//! `auth_failclosed_e2e`, `documents_convergence_bake` and
+//! `pgwire_sqlstate_e2e`. A target's own config or env gate goes into the
+//! `start_with` hook or runs before `start()`; include it per test target with:
 //!
 //! ```ignore
 //! #[path = "common/pg_server.rs"]
@@ -20,13 +25,22 @@
 
 #![allow(dead_code, unused_imports, unused_variables)]
 
+use std::future::Future;
 use std::net::TcpListener;
+use std::pin::Pin;
 use std::time::Duration;
 
 use proximadb::core::Config;
 use proximadb::database::ProximaDB;
 use tempfile::TempDir;
 use tokio::time::sleep;
+
+/// A server start (or restart) in progress. Boxed on purpose — see
+/// [`TestPgServer::start`]. `'a` is what the config hook may borrow. Not
+/// `Send`, like the future it boxes: booting a server awaits a queue-crate
+/// future that holds tracing fields across an await, so no caller could ever
+/// spawn the start onto another task.
+pub type ServerStart<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + 'a>>;
 
 /// An unused kernel-assigned loopback port. There is an inherent race between
 /// releasing the socket and the server binding it; the servers' bind retries
@@ -49,12 +63,20 @@ pub struct TestPgServer {
     pub grpc_port: u16,
     pub flight_port: u16,
     db: Option<ProximaDB>,
-    _tmp: TempDir,
+    // `Option` only so `restart_with` can carry the directory into the next
+    // generation; it is always `Some` while the server is alive.
+    _tmp: Option<TempDir>,
 }
 
 impl TestPgServer {
-    pub async fn start() -> anyhow::Result<Self> {
-        Self::start_with(|_| {}).await
+    /// The server-start future, boxed on purpose. In a debug build the state
+    /// machine that boots a server is large, and every layer a test wraps it
+    /// in (a per-file `start_server()`, a fixture builder) used to embed
+    /// another copy of it in the test's own future — which lives on the test
+    /// thread's stack. Two layers were enough to overflow the tests with the
+    /// largest bodies; a box makes each layer a pointer.
+    pub fn start() -> ServerStart<'static, Self> {
+        Self::start_with(|_| {})
     }
 
     /// [`start`] with a config hook run after the defaults (ports, temp
@@ -64,7 +86,31 @@ impl TestPgServer {
     /// must NOT reassign the ports: the health poll and the returned
     /// struct fields keep the pre-hook values, so a reassigned port
     /// would health-check a dead port and leave `conn_str()` stale.
-    pub async fn start_with(customize: impl FnOnce(&mut Config)) -> anyhow::Result<Self> {
+    pub fn start_with<'a>(customize: impl FnOnce(&mut Config) + 'a) -> ServerStart<'a, Self> {
+        Box::pin(async move { Self::start_in(TempDir::new()?, customize).await })
+    }
+
+    /// Stop the server (shutdown awaited), pause for `settle`, then start a
+    /// new generation on the SAME data directory with fresh ports — for tests
+    /// that must read persisted state back after a restart. Consumes the
+    /// server; the hook configures the new generation exactly as
+    /// [`start_with`] does. Ports change across the restart.
+    pub fn restart_with<'a>(
+        mut self,
+        settle: Duration,
+        customize: impl FnOnce(&mut Config) + 'a,
+    ) -> ServerStart<'a, Self> {
+        Box::pin(async move {
+            if let Some(mut db) = self.db.take() {
+                db.shutdown().await?;
+            }
+            let tmp = self._tmp.take().expect("data directory");
+            sleep(settle).await;
+            Self::start_in(tmp, customize).await
+        })
+    }
+
+    async fn start_in(tmp: TempDir, customize: impl FnOnce(&mut Config)) -> anyhow::Result<Self> {
         // Hold the reservations together so the kernel assigns distinct ports
         // and keeps them assigned while the database is constructed.
         let (pg_port, pg_listener) = reserve_port()?;
@@ -74,7 +120,6 @@ impl TestPgServer {
         // concurrent nextest processes can each boot a server without
         // colliding on the Flight listener.
         let (flight_port, flight_listener) = reserve_port()?;
-        let tmp = TempDir::new()?;
         let mut config = Config::default();
         config.server.bind_address = "127.0.0.1".to_string();
         config.server.port = rest_port;
@@ -117,6 +162,22 @@ impl TestPgServer {
                 _ => sleep(Duration::from_millis(100)).await,
             }
         }
+        // REST answers. The gRPC and Arrow Flight listeners are bound in tasks
+        // that `db.start()` returns before, and a tonic `Endpoint::connect`
+        // does not retry its first attempt, so a test that connects to one of
+        // them first thing would race a fixed sleep. Wait, up to 300 ms, until
+        // both ports accept a connection; they usually already do. In
+        // unified-port mode they never do, and the wait simply runs out.
+        let bound_by = std::time::Instant::now() + Duration::from_millis(300);
+        loop {
+            let listening = |port: u16| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+            if (listening(grpc_port) && listening(flight_port))
+                || std::time::Instant::now() >= bound_by
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
         sleep(Duration::from_millis(200)).await;
         Ok(Self {
             pg_port,
@@ -124,7 +185,7 @@ impl TestPgServer {
             grpc_port,
             flight_port,
             db: Some(db),
-            _tmp: tmp,
+            _tmp: Some(tmp),
         })
     }
 
@@ -176,6 +237,22 @@ impl TestPgServer {
         }
     }
 
+    /// `http://127.0.0.1:{rest_port}` — the REST base URL. In unified mode the
+    /// one listener serves every surface from `api.unified_port` instead.
+    pub fn rest_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.rest_port)
+    }
+
+    /// `http://127.0.0.1:{flight_port}` — the Arrow Flight endpoint.
+    pub fn flight_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.flight_port)
+    }
+
+    /// `http://127.0.0.1:{grpc_port}` — the gRPC endpoint.
+    pub fn grpc_endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.grpc_port)
+    }
+
     /// A no-proxy REST client pointed at this server's base URL, for the
     /// REST-surface e2e waves.
     pub fn rest_client(&self) -> anyhow::Result<(reqwest::Client, String)> {
@@ -183,7 +260,7 @@ impl TestPgServer {
             .timeout(Duration::from_secs(30))
             .no_proxy()
             .build()?;
-        Ok((client, format!("http://127.0.0.1:{}", self.rest_port)))
+        Ok((client, self.rest_url()))
     }
 
     /// Collision-free per-test object name: `{prefix}_{port}_{counter}`.
@@ -202,7 +279,10 @@ impl TestPgServer {
 
     /// The server's temp data dir (also the single storage location's root).
     pub fn data_dir(&self) -> &std::path::Path {
-        self._tmp.path()
+        self._tmp
+            .as_ref()
+            .expect("data directory kept until the server is dropped")
+            .path()
     }
 
     /// The running server handle, for tests that inspect shared services.

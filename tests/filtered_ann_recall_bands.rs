@@ -21,89 +21,13 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::time::sleep;
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
-
-struct RecallBandsServer {
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
-
-impl RecallBandsServer {
-    async fn start() -> anyhow::Result<Self> {
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let flight_port = free_port();
-        let pg_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.arrow_flight_port = flight_port;
-        config.api.pg_port = Some(pg_port);
-        config.api.unified_mode = false;
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Ok(resp) = http.get(&health_url).send().await
-                && resp.status().is_success()
-            {
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                anyhow::bail!("REST didn't become ready in 20s");
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-
-        Ok(Self {
-            rest_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
-    }
-
-    fn base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-}
-
-impl Drop for RecallBandsServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
+use pg_server::TestPgServer;
 
 fn deterministic_vec(seed: usize, dim: usize) -> Vec<f32> {
     // Deterministic vector with seed-dependent dominant dimension. Enough
@@ -163,7 +87,7 @@ fn filtered_ann_recall_across_selectivity_bands() {
 }
 
 async fn filtered_ann_recall_across_selectivity_bands_impl() {
-    let server = RecallBandsServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
@@ -182,7 +106,7 @@ async fn filtered_ann_recall_across_selectivity_bands_impl() {
     let top_k: usize = 10;
 
     let create_resp = http
-        .post(format!("{}/api/v2/collections", server.base_url()))
+        .post(format!("{}/api/v2/collections", server.rest_url()))
         .json(&json!({
             "name": coll,
             "dimension": dim,
@@ -225,7 +149,7 @@ async fn filtered_ann_recall_across_selectivity_bands_impl() {
     let insert_resp = http
         .post(format!(
             "{}/api/v2/collections/{}/records/batch",
-            server.base_url(),
+            server.rest_url(),
             coll
         ))
         .json(&json!({ "records": records }))
@@ -321,7 +245,7 @@ async fn filtered_ann_recall_across_selectivity_bands_impl() {
     };
 
     // Low selectivity (~10%): bucket=0
-    let base = server.base_url();
+    let base = server.rest_url();
     let low_ann = run_band(&http, &base, &coll, query.clone(), top_k, Some(0), "low").await;
     let low_exact = exact_filtered(Some(0));
     let low_recall = recall(&low_exact, &low_ann);
@@ -377,7 +301,7 @@ fn filtered_search_under_top_k_surfaces_predicate_shortfall() {
 }
 
 async fn filtered_search_under_top_k_surfaces_predicate_shortfall_impl() {
-    let server = RecallBandsServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
@@ -395,7 +319,7 @@ async fn filtered_search_under_top_k_surfaces_predicate_shortfall_impl() {
     let top_k: usize = 10;
 
     let create_resp = http
-        .post(format!("{}/api/v2/collections", server.base_url()))
+        .post(format!("{}/api/v2/collections", server.rest_url()))
         .json(&json!({
             "name": coll,
             "dimension": dim,
@@ -429,7 +353,7 @@ async fn filtered_search_under_top_k_surfaces_predicate_shortfall_impl() {
     let insert_resp = http
         .post(format!(
             "{}/api/v2/collections/{}/records/batch",
-            server.base_url(),
+            server.rest_url(),
             coll
         ))
         .json(&json!({ "records": records }))
@@ -445,7 +369,7 @@ async fn filtered_search_under_top_k_surfaces_predicate_shortfall_impl() {
     sleep(Duration::from_millis(750)).await;
 
     let query = deterministic_vec(0, dim);
-    let base = server.base_url();
+    let base = server.rest_url();
 
     // ── Filtered search: bucket=0 has only 4 records (< top_k=10). ──
     let filtered = http

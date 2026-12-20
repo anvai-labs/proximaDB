@@ -8,91 +8,25 @@
 
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use proximadb::proto::proximadb_v2::proxima_record_service_client::ProximaRecordServiceClient;
 use proximadb::proto::proximadb_v2::{
     BatchWriteMode, GetSchemaRequest, ListSchemasRequest, ProximaRecord, ProximaRecordBatch,
     TypedSearchRequest, V2CollectionConfig, V2ListCollectionsRequest,
 };
 use serde_json::json;
-use tempfile::TempDir;
 use tokio::time::sleep;
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
+use pg_server::TestPgServer;
 
-struct Server {
-    rest_port: u16,
-    grpc_port: u16,
-    db: Option<ProximaDB>,
-    _tmp: TempDir,
-}
-
-impl Server {
-    async fn start() -> anyhow::Result<Self> {
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let tmp = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp.path().to_path_buf();
-        config.api.unified_mode = false;
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.arrow_flight_port = free_port();
-        config.api.pg_port = Some(free_port());
-        config.api.enable_pgwire = false;
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp.path().display()),
-            ..Default::default()
-        }];
-        config.storage.metadata_url = format!("file://{}/metadata", tmp.path().display());
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()?;
-        let health = format!("http://127.0.0.1:{rest_port}/health");
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http.get(&health).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ if std::time::Instant::now() > deadline => {
-                    anyhow::bail!("server did not become ready in 20s")
-                }
-                _ => sleep(Duration::from_millis(100)).await,
-            }
-        }
-        // Grace for the gRPC / Arrow IPC listeners to start accepting.
-        sleep(Duration::from_millis(300)).await;
-
-        Ok(Self {
-            rest_port,
-            grpc_port,
-            db: Some(db),
-            _tmp: tmp,
-        })
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+/// The shared in-process server with this file's config hook applied before it boots.
+async fn start_server() -> anyhow::Result<TestPgServer> {
+    TestPgServer::start_with(|cfg| {
+        cfg.api.enable_pgwire = false;
+    })
+    .await
 }
 
 async fn connect_grpc(port: u16) -> ProximaRecordServiceClient<tonic::transport::Channel> {
@@ -210,7 +144,7 @@ async fn grpc_create_cosine_3d(
 /// the REST v2 create path: within a minute of now, not 58 millennia out.
 #[tokio::test]
 async fn collection_created_at_renders_in_the_present_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let mut grpc = connect_grpc(server.grpc_port).await;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -287,7 +221,7 @@ async fn collection_created_at_renders_in_the_present_e2e() {
 
 #[tokio::test]
 async fn grpc_created_collection_stores_and_serves_records_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let mut grpc = connect_grpc(server.grpc_port).await;
     let name = "grpc_created";
 
@@ -424,7 +358,7 @@ async fn rest_search_ids(http: &reqwest::Client, base: &str, name: &str) -> Vec<
 /// "Duplicate column name: embedding" AND left the collection with no table.
 #[tokio::test]
 async fn rest_schema_update_naming_embedding_keeps_collection_usable_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
     let name = "schema_embedding";
@@ -463,7 +397,7 @@ async fn rest_schema_update_naming_embedding_keeps_collection_usable_e2e() {
 /// there too; the tests above are the ones that fail without the fix.
 #[tokio::test]
 async fn rejected_schema_update_does_not_destroy_collection_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
     let name = "schema_rejected";
@@ -553,7 +487,7 @@ async fn rest_lists(http: &reqwest::Client, base: &str, name: &str) -> bool {
 /// collection vanished from the listing and its rows were unreachable.
 #[tokio::test]
 async fn making_a_column_filterable_keeps_the_collection_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
     let name = "flip_filterable";
@@ -601,7 +535,7 @@ async fn making_a_column_filterable_keeps_the_collection_e2e() {
 /// reserved columns of the same name (`embedding`, filterable columns).
 #[tokio::test]
 async fn schema_get_returns_every_declared_column_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
     let name = "schema_complete";
@@ -636,7 +570,7 @@ async fn schema_get_returns_every_declared_column_e2e() {
 /// collection keeps working: it is not silently ignored.
 #[tokio::test]
 async fn conflicting_embedding_dimension_is_rejected_and_collection_survives_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
     let name = "schema_conflict";
@@ -678,7 +612,7 @@ async fn conflicting_embedding_dimension_is_rejected_and_collection_survives_e2e
 /// identical update (which folds into the existing filterable columns).
 #[tokio::test]
 async fn narrowed_filterable_types_are_accepted_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
     let name = "narrowed_types";
@@ -712,7 +646,7 @@ async fn narrowed_filterable_types_are_accepted_e2e() {
 /// NotFound. The REST GET answers the same catalog-authoritative view.
 #[tokio::test]
 async fn grpc_created_collection_serves_its_schema_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let mut grpc = connect_grpc(server.grpc_port).await;
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
@@ -768,7 +702,7 @@ async fn grpc_created_collection_serves_its_schema_e2e() {
 /// while an additive PUT still works.
 #[tokio::test]
 async fn schema_read_and_evolution_baseline_agree_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let mut grpc = connect_grpc(server.grpc_port).await;
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
@@ -851,7 +785,7 @@ async fn schema_read_and_evolution_baseline_agree_e2e() {
 /// enableable afterwards via a schema update; GetSchema surfaces the mode.
 #[tokio::test]
 async fn record_mode_is_settable_and_enableable_over_grpc_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let mut grpc = connect_grpc(server.grpc_port).await;
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
@@ -963,7 +897,7 @@ async fn rest_get_status(http: &reqwest::Client, base: &str, name: &str) -> reqw
 
 #[tokio::test]
 async fn get_missing_collection_is_404_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
     let resp = http
@@ -978,7 +912,7 @@ async fn get_missing_collection_is_404_e2e() {
 
 #[tokio::test]
 async fn create_rejects_unknown_and_misspelt_fields_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
 
@@ -1044,7 +978,7 @@ async fn create_rejects_unknown_and_misspelt_fields_e2e() {
 
 #[tokio::test]
 async fn create_accepts_canonical_and_legacy_spellings_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
 
@@ -1101,7 +1035,7 @@ async fn create_accepts_canonical_and_legacy_spellings_e2e() {
 
 #[tokio::test]
 async fn schema_put_rejections_are_400_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
     let name = "schema_put_rejects";
@@ -1139,7 +1073,7 @@ async fn grpc_schema_declaration_errors_are_invalid_argument_e2e() {
         ColumnDataType, CreateSchemaRequest, RecordSchema, TypedColumn,
     };
 
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
     rest_create(&http, &base, "grpc_sysdecl").await;
@@ -1172,7 +1106,7 @@ async fn grpc_schema_declaration_errors_are_invalid_argument_e2e() {
 /// a Flat request is a routing policy and declares none.
 #[tokio::test]
 async fn sdk_index_shapes_are_accepted_e2e() {
-    let server = Server::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
     let base = format!("http://127.0.0.1:{}", server.rest_port);
 
