@@ -2024,8 +2024,7 @@ impl UnifiedDistanceCompute {
         codebook: &[Vec<&[f32]>],
         metric: &DistanceMetric,
     ) -> Result<PqDistanceTables> {
-        let kind = pq_metric(metric)?;
-        ensure!(!codebook.is_empty(), "PQ codebook has no subspaces");
+        let kind = pq_table_kind(codebook, metric)?;
         let cosine = kind == PqMetric::Cosine;
         let mut tables = Vec::with_capacity(codebook.len());
         let mut centroid_norm_sq = cosine.then(|| Vec::with_capacity(codebook.len()));
@@ -2073,12 +2072,11 @@ impl UnifiedDistanceCompute {
         codebook: &[Vec<&[f32]>],
         metric: &DistanceMetric,
     ) -> Result<PqSymmetricTables> {
-        let kind = pq_metric(metric)?;
-        ensure!(!codebook.is_empty(), "PQ codebook has no subspaces");
-        let cosine = kind == PqMetric::Cosine;
-        let mut tables = Vec::with_capacity(codebook.len());
+        let kind = pq_table_kind(codebook, metric)?;
         let mut counts = Vec::with_capacity(codebook.len());
-        let mut centroid_norm_sq = cosine.then(|| Vec::with_capacity(codebook.len()));
+        let mut tables = Vec::with_capacity(codebook.len());
+        let mut centroid_norm_sq =
+            (kind == PqMetric::Cosine).then(|| Vec::with_capacity(codebook.len()));
         for (subspace, centroids) in codebook.iter().enumerate() {
             let count = checked_subspace(subspace, centroids)?.0;
             let mut flat = Vec::with_capacity(count * count);
@@ -2446,6 +2444,49 @@ pub fn pq_metric(metric: &DistanceMetric) -> Result<PqMetric> {
         other => bail!(
             "{other:?} cannot be scored from PQ lookup tables (served: Euclidean, Manhattan, DotProduct, Cosine)"
         ),
+    }
+}
+
+/// What both PQ table builders start from: the [`PqMetric`] `metric` maps
+/// to, once the codebook is known to have subspaces.
+fn pq_table_kind(codebook: &[Vec<&[f32]>], metric: &DistanceMetric) -> Result<PqMetric> {
+    let kind = pq_metric(metric)?;
+    ensure!(!codebook.is_empty(), "PQ codebook has no subspaces");
+    Ok(kind)
+}
+
+/// Scalar f64 reference distance with the raw-value convention of
+/// [`UnifiedDistanceCompute::calculate_distance`]: the rooted L2, the L1, the
+/// plain dot product, `1 − cos`. Written for the tests of the SIMD kernels and
+/// of the quantized paths built on them, which need an oracle that shares no
+/// code with what it checks; a metric it does not define is an error.
+pub fn scalar_distance_f64(left: &[f64], right: &[f64], metric: &DistanceMetric) -> Result<f64> {
+    if left.len() != right.len() {
+        bail!(
+            "oracle vectors differ in width ({} and {})",
+            left.len(),
+            right.len()
+        );
+    }
+    let dot: f64 = left.iter().zip(right).map(|(a, b)| a * b).sum();
+    match metric {
+        DistanceMetric::Euclidean => Ok(left
+            .iter()
+            .zip(right)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f64>()
+            .sqrt()),
+        DistanceMetric::Manhattan => Ok(left.iter().zip(right).map(|(a, b)| (a - b).abs()).sum()),
+        DistanceMetric::DotProduct => Ok(dot),
+        DistanceMetric::Cosine => {
+            let norm_left = left.iter().map(|value| value * value).sum::<f64>().sqrt();
+            let norm_right = right.iter().map(|value| value * value).sum::<f64>().sqrt();
+            if norm_left == 0.0 || norm_right == 0.0 {
+                return Ok(f64::INFINITY);
+            }
+            Ok(1.0 - dot / (norm_left * norm_right))
+        }
+        other => bail!("the scalar oracle does not define {other:?}"),
     }
 }
 
@@ -3751,21 +3792,7 @@ mod tests {
     /// Scalar f64 oracle over two already-reconstructed vectors, with the same
     /// raw-value meaning as the f32 kernel (rooted L2, `1 - cos`, plain dot).
     fn reconstructed_oracle(left: &[f64], right: &[f64], metric: &DistanceMetric) -> f64 {
-        let dot: f64 = left.iter().zip(right).map(|(a, b)| a * b).sum();
-        let norm_left = left.iter().map(|value| value * value).sum::<f64>().sqrt();
-        let norm_right = right.iter().map(|value| value * value).sum::<f64>().sqrt();
-        match metric {
-            DistanceMetric::Euclidean => left
-                .iter()
-                .zip(right)
-                .map(|(a, b)| (a - b).powi(2))
-                .sum::<f64>()
-                .sqrt(),
-            DistanceMetric::Cosine => 1.0 - dot / (norm_left * norm_right),
-            DistanceMetric::DotProduct => dot,
-            DistanceMetric::Manhattan => left.iter().zip(right).map(|(a, b)| (a - b).abs()).sum(),
-            other => panic!("unsupported metric in the reconstructed oracle: {other:?}"),
-        }
+        scalar_distance_f64(left, right, metric).expect("a metric the oracle defines")
     }
 
     /// `code = round(value / scale) + zero_point`, the producer convention, so a

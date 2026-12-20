@@ -52,6 +52,8 @@ use proximadb_distance_kernel::DistanceMetric;
 use proximadb_distance_kernel::engine::{
     PqDistanceTables, PqSymmetricTables, SimilarityResult, UnifiedDistanceCompute,
 };
+#[cfg(test)]
+use proximadb_distance_kernel::scalar_distance_f64;
 
 // Use internal types (Release 1 - no legacy proto compatibility)
 pub use super::types::{
@@ -717,24 +719,11 @@ impl UnifiedQuantizationEngine {
             })
     }
 
-    /// Dequantize back to approximate FP32 vector
+    /// Dequantize back to the approximate FP32 vector. PQ fetches its codebook
+    /// from the store first; every other scheme is the synchronous
+    /// [`Self::dequantize_sync`], and one neither implements is an error.
     pub async fn dequantize(&self, quantized_vector: &QuantizedVector) -> Result<Vec<f32>> {
         match &quantized_vector.quantization_level.level_type {
-            None | Some(QuantizationScheme::None(_)) => {
-                self.dequantize_fp32(&quantized_vector.data)
-            }
-
-            Some(QuantizationScheme::Scalar(s)) => {
-                self.dequantize_scalar(&quantized_vector.data, s.bits as u8, s.scale, s.offset)
-            }
-
-            Some(QuantizationScheme::Uniform(u)) => self.dequantize_uniform(
-                &quantized_vector.data,
-                u.bits as u8,
-                u.scale.unwrap_or(1.0),
-                u.offset.unwrap_or(0.0),
-            ),
-
             Some(QuantizationScheme::Pq(pq)) => {
                 let codebook_id = pq
                     .codebook_id
@@ -743,9 +732,14 @@ impl UnifiedQuantizationEngine {
                 let codebook = self.codebook(codebook_id).await?;
                 self.dequantize_pq(&quantized_vector.data, &codebook)
             }
-
+            None | Some(QuantizationScheme::None(_)) => {
+                self.dequantize_fp32(&quantized_vector.data)
+            }
+            Some(QuantizationScheme::Scalar(_)) | Some(QuantizationScheme::Uniform(_)) => {
+                self.dequantize_sync(quantized_vector)
+            }
             _ => {
-                anyhow::bail!(
+                bail!(
                     "Dequantization not implemented for {:?}",
                     quantized_vector.quantization_level
                 )
@@ -2162,26 +2156,10 @@ mod tests {
             .collect()
     }
 
-    /// Scalar f64 oracle with the kernel's raw-value meaning: rooted L2, L1,
-    /// the plain dot product, `1 − cos`.
+    /// Scalar f64 oracle with the kernel's raw-value meaning: the distance
+    /// kernel's public reference, which shares no code with the SIMD paths.
     fn pq_oracle(left: &[f64], right: &[f64], metric: &DistanceMetric) -> f64 {
-        let dot: f64 = left.iter().zip(right).map(|(a, b)| a * b).sum();
-        match metric {
-            DistanceMetric::Euclidean => left
-                .iter()
-                .zip(right)
-                .map(|(a, b)| (a - b).powi(2))
-                .sum::<f64>()
-                .sqrt(),
-            DistanceMetric::Manhattan => left.iter().zip(right).map(|(a, b)| (a - b).abs()).sum(),
-            DistanceMetric::DotProduct => dot,
-            DistanceMetric::Cosine => {
-                let norm_left = left.iter().map(|x| x * x).sum::<f64>().sqrt();
-                let norm_right = right.iter().map(|x| x * x).sum::<f64>().sqrt();
-                1.0 - dot / (norm_left * norm_right)
-            }
-            other => panic!("unsupported metric in the PQ oracle: {other:?}"),
-        }
+        scalar_distance_f64(left, right, metric).expect("a metric the oracle defines")
     }
 
     fn pq_close(actual: f32, expected: f64, what: &str) {

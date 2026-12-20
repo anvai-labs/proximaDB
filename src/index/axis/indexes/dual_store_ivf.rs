@@ -571,7 +571,7 @@ impl ProductQuantizer {
             &subspaces,
             &DistanceMetric::Euclidean,
         )?;
-        Ok(tables.distance(codes)?)
+        tables.distance(codes)
     }
 
     /// One k-means per subspace, through the foundation clustering kernel.
