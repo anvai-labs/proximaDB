@@ -740,9 +740,19 @@ impl ExecNode for ScanExec {
             }
             ScanAccess::PkLookupBatch { keys } => {
                 // Evaluate each constant key tuple, then probe in one batch.
+                // Each distinct key once: `id = 1 OR id = 4 / 100 + 1` names
+                // one key twice (and `IN (1, 1)` too), the batch concatenates
+                // its rows, and the duplicate was read — and counted — twice
+                // (`count(*) … WHERE id = 1 OR id = 1` answered 2 where
+                // PostgreSQL answers 1). Values carry no hash; their printed
+                // form identifies them.
+                let mut seen = std::collections::HashSet::new();
                 let mut key_values = Vec::with_capacity(keys.len());
                 for k in keys {
-                    key_values.push(evaluate_key(k)?);
+                    let value = evaluate_key(k)?;
+                    if seen.insert(format!("{value:?}")) {
+                        key_values.push(value);
+                    }
                 }
                 self.buffered_rows = self.reader.lookup_pk_batch(&key_values).await?;
                 self.buffer_cursor = 0;
@@ -3984,6 +3994,51 @@ mod tests {
             .collect();
         assert!(names.contains(&"alice"));
         assert!(names.contains(&"carol"));
+    }
+
+    /// A repeated key is probed once: `id = 1 OR id = 4 / 100 + 1` evaluates
+    /// to the same key twice, and `IN (1, 1)` names it twice; the batch used
+    /// to return — and count — the row twice (PostgreSQL: once).
+    #[tokio::test]
+    async fn scan_pk_lookup_batch_names_each_key_once() {
+        let same_as_one = Expr::bin(
+            BinaryOp::Plus,
+            Expr::bin(
+                BinaryOp::Div,
+                Expr::literal(ProximaValue::Int64(4)),
+                Expr::literal(ProximaValue::Int64(100)),
+            ),
+            Expr::literal(ProximaValue::Int64(1)),
+        );
+        let plan = PhysicalPlan::Scan {
+            table: TableId::new("users"),
+            output_schema: users_schema(),
+            projection: None,
+            predicate: None,
+            limit: None,
+            access: ScanAccess::PkLookupBatch {
+                keys: vec![
+                    vec![Expr::literal(ProximaValue::Int64(1))],
+                    vec![same_as_one],
+                    vec![Expr::literal(ProximaValue::Int64(1))],
+                    vec![Expr::literal(ProximaValue::Int64(3))],
+                ],
+            },
+        };
+        let f = factory_with_users();
+        let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+        exec.open().await.unwrap();
+        let rows = collect(&mut *exec).await.unwrap();
+        assert_eq!(rows.len(), 2, "two distinct keys, two rows");
+        let mut ids: Vec<i64> = rows
+            .iter()
+            .map(|r| match &r[0] {
+                ProximaValue::Int64(v) => *v,
+                other => panic!("id column: {other:?}"),
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 3]);
     }
 
     #[tokio::test]
