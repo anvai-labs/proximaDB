@@ -2,6 +2,65 @@ use super::*;
 #[cfg(feature = "abac-policy")]
 use proximadb_abac::{ReadContext, SystemReadReason};
 
+// Setup helpers shared by the tests below. They hold what most tests used to
+// re-create inline: the catalog with its `default` namespace, and the usual
+// `DmlService` shapes (over the WAL-backed store, or over a store the test
+// built itself).
+
+/// A catalog manager over a native catalog at `root`, with the `default`
+/// namespace already created.
+async fn catalog_with_default_namespace(
+    root: &std::path::Path,
+) -> (Arc<CatalogManager>, DdlService) {
+    let manager = Arc::new(CatalogManager::new());
+    manager
+        .create_native_catalog("native", root.to_string_lossy().as_ref())
+        .await
+        .expect("native catalog");
+    let ddl = DdlService::new(manager.clone());
+    ddl.execute(DdlStatement::CreateNamespace {
+        namespace: vec!["default".to_string()],
+        if_not_exists: true,
+        properties: HashMap::new(),
+    })
+    .await
+    .expect("create namespace");
+    (manager, ddl)
+}
+
+/// A DML service over `record_store`, writing tables through the planned-only
+/// executor (nothing is materialized).
+fn dml_over(
+    manager: &Arc<CatalogManager>,
+    record_store: Arc<dyn crate::services::record_store::TableRecordStore>,
+) -> DmlService {
+    use crate::query::table_write_executor::PlannedOnlyTableWriteExecutor;
+
+    DmlService::with_record_store_and_table_write_executor(
+        manager.clone(),
+        record_store,
+        Arc::new(PlannedOnlyTableWriteExecutor::new()),
+    )
+}
+
+/// A DML service over the direct WAL-backed record store at `wal_path`.
+async fn wal_dml(manager: &Arc<CatalogManager>, wal_path: &std::path::Path) -> DmlService {
+    use crate::services::record_store::DirectWalTableRecordStore;
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
+
+    dml_over(
+        manager,
+        Arc::new(DirectWalTableRecordStore::new(
+            Arc::new(MemtableRecordStorage::new()),
+            Arc::new(
+                FramedTableWalAppender::open(wal_path)
+                    .await
+                    .expect("open WAL"),
+            ),
+        )),
+    )
+}
+
 /// TD-OLAP-6: explicit `cluster_key` property wins; else the first
 /// DATE/TIMESTAMP column. (The NULLs-last order is the sort's:
 /// `materialize_stream::tests::the_sort_spills_past_its_budget_and_orders_nulls_last`.)
@@ -751,20 +810,7 @@ fn test_update_reconstructs_catalog_validated_row_shape() {
 #[tokio::test]
 async fn test_explain_table_write_returns_route_explanation() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let statement = parser
@@ -906,20 +952,7 @@ async fn test_explain_table_write_returns_route_explanation() {
 #[tokio::test]
 async fn object_store_bridge_insert_select_executes_through_datafusion_route() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for ddl_sql in [
@@ -1017,29 +1050,14 @@ async fn object_store_bridge_insert_select_executes_through_datafusion_route() {
 #[tokio::test]
 async fn explain_insert_values_returns_native_oltp_route() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE orders (id TEXT NOT NULL, amount FLOAT);")
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
     let dml = DmlService::with_record_store_and_table_write_executor(
         manager.clone(),
@@ -1075,29 +1093,14 @@ async fn explain_insert_values_returns_native_oltp_route() {
 #[tokio::test]
 async fn explain_update_and_delete_return_routes() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE accounts (id TEXT NOT NULL, balance FLOAT);")
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
     let dml = DmlService::with_record_store_and_table_write_executor(
         manager.clone(),
@@ -1135,19 +1138,7 @@ async fn explain_update_and_delete_return_routes() {
 #[tokio::test]
 async fn explain_values_insert_to_olap_table_stays_native() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -1162,10 +1153,7 @@ async fn explain_values_insert_to_olap_table_stays_native() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create olap table");
+    ddl.execute(ddl_stmt).await.expect("create olap table");
 
     let dml = DmlService::with_record_store_and_table_write_executor(
         manager.clone(),
@@ -1220,26 +1208,11 @@ async fn explain_values_insert_to_olap_table_stays_native() {
 /// then replays the WAL into a fresh memtable to verify durability.
 #[tokio::test]
 async fn direct_record_storage_insert_select_and_wal_replay() {
-    use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("dml-smoke.wal");
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let create_sql =
@@ -1261,11 +1234,7 @@ async fn direct_record_storage_insert_select_and_wal_replay() {
         record_storage.clone(),
         wal_appender.clone(),
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     // INSERT via SQL VALUES DML.
     let insert_sql = "INSERT INTO users (id, email, age) VALUES ('u1', 'alice@example.com', 30);";
@@ -1327,24 +1296,10 @@ async fn direct_record_storage_insert_select_and_wal_replay() {
 /// canonical WAL; `changes_since` filters by table + lsn and reports correct op tags.
 #[tokio::test]
 async fn cdc_change_feed_reports_ops_since_lsn() {
-    use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("cdc.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     // The default tenant and acme each own a table named `acct`; only globex
@@ -1374,11 +1329,7 @@ async fn cdc_change_feed_reports_ops_since_lsn() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     let run = |sql: &str, tenant: &str| {
         let parser = &parser;
@@ -1470,19 +1421,7 @@ async fn native_catalog_with_table(
     parser: &crate::query::sql_frontend::SqlFrontendParser,
     create_table: &str,
 ) -> Arc<CatalogManager> {
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", path.to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(path).await;
     let statement = parser
         .parse_ddl(create_table)
         .expect("parse create")
@@ -1493,10 +1432,9 @@ async fn native_catalog_with_table(
 
 #[tokio::test]
 async fn insert_rejects_duplicate_primary_key() {
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     // TD-110 Slice B: a second INSERT with the same primary key (and a duplicate within one
     // INSERT) is rejected; a distinct key still succeeds.
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
@@ -1516,11 +1454,7 @@ async fn insert_rejects_duplicate_primary_key() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     let insert = |sql: &'static str| {
         let p = &parser;
@@ -1579,19 +1513,7 @@ async fn insert_rejects_duplicate_primary_key_via_fenced_store() {
     use proximadb_cks_local::{LocalWalKeyStore, SyncPolicy};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE users (id TEXT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (id));")
@@ -1652,26 +1574,13 @@ async fn insert_rejects_duplicate_primary_key_via_fenced_store() {
 
 #[tokio::test]
 async fn insert_rejects_duplicate_unique_constraint() {
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     // TD-110: a non-PK UNIQUE column rejects a duplicate value against a
     // committed row AND within one INSERT; NULL tuples are exempt (multiple
     // NULLs allowed); distinct values still insert.
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
             .parse_ddl(
@@ -1690,11 +1599,7 @@ async fn insert_rejects_duplicate_unique_constraint() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     let insert = |sql: &'static str| parser.parse_dml(sql).expect("parse dml").expect("dml");
 
@@ -1769,28 +1674,15 @@ async fn insert_rejects_duplicate_unique_constraint() {
 
 #[tokio::test]
 async fn unique_index_frees_value_on_delete_and_update() {
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     // TD-110 Slice C: the store-layer UNIQUE index must release a value when
     // its owning row is DELETEd or UPDATEd off it, and re-claim it on the new
     // value — otherwise a duplicate would be wrongly rejected (stale index) or
     // wrongly accepted (missed update). Exercises the index maintenance path
     // (DirectWalTableRecordStore::check_unique_conflict override).
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
             .parse_ddl(
@@ -1809,11 +1701,7 @@ async fn unique_index_frees_value_on_delete_and_update() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
     let run = |sql: &'static str| parser.parse_dml(sql).expect("parse dml").expect("dml");
 
     // DELETE frees the value: insert d1=x@x.com, delete it, then d2=x@x.com inserts.
@@ -1864,26 +1752,13 @@ async fn unique_index_frees_value_on_delete_and_update() {
 
 #[tokio::test]
 async fn update_rejects_duplicate_unique_value() {
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     // TD-110: UPDATE that sets a UNIQUE column to a value owned by ANOTHER row
     // is rejected; setting it to the row's OWN current value (or a free value)
     // is allowed (the updated row is excluded from its own conflict check).
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
             .parse_ddl(
@@ -1902,11 +1777,7 @@ async fn update_rejects_duplicate_unique_value() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
     let run = |sql: &'static str| parser.parse_dml(sql).expect("parse dml").expect("dml");
 
     dml.execute(run(
@@ -1955,19 +1826,7 @@ async fn insert_enforces_foreign_key_via_fenced_store() {
     use proximadb_cks_local::{LocalWalKeyStore, SyncPolicy};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for create in [
         "CREATE TABLE customers (id TEXT NOT NULL, name TEXT, PRIMARY KEY (id));",
@@ -2039,19 +1898,7 @@ async fn delete_tombstones_pk_in_fenced_store_allowing_reinsert() {
     use proximadb_cks_local::{LocalWalKeyStore, SyncPolicy};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE users (id TEXT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (id));")
@@ -2107,26 +1954,13 @@ async fn delete_tombstones_pk_in_fenced_store_allowing_reinsert() {
 
 #[tokio::test]
 async fn insert_enforces_foreign_key_reference() {
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     // TD-110: a FOREIGN KEY referencing the parent PK is enforced on INSERT —
     // present parent ok, missing parent rejected, NULL FK exempt; an UPDATE
     // re-checks. Parent + child live in the same store (same-partition).
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for create in [
         "CREATE TABLE customers (id TEXT NOT NULL, name TEXT, PRIMARY KEY (id));",
@@ -2148,11 +1982,7 @@ async fn insert_enforces_foreign_key_reference() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
     let run = |sql: &'static str| parser.parse_dml(sql).expect("parse dml").expect("dml");
 
     // Parent row, then a child referencing it — allowed.
@@ -2209,20 +2039,7 @@ async fn direct_record_storage_update_and_delete_conformance() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("dml-ud.wal");
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let create_sql = "CREATE TABLE items (id TEXT NOT NULL, label TEXT, PRIMARY KEY (id));";
@@ -2242,11 +2059,7 @@ async fn direct_record_storage_update_and_delete_conformance() {
         record_storage.clone(),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     // INSERT two rows.
     for (id, label) in [("i1", "alpha"), ("i2", "beta")] {
@@ -2331,19 +2144,7 @@ async fn update_delete_support_or_nested_between_where() {
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("dml-tree.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -2360,11 +2161,7 @@ async fn update_delete_support_or_nested_between_where() {
                 .expect("open WAL"),
         ),
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     async fn exec(
         dml: &DmlService,
@@ -2496,19 +2293,7 @@ async fn select_where_supports_or_nested_and_pk_or_safety() {
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("dml-select-tree.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -2525,11 +2310,7 @@ async fn select_where_supports_or_nested_and_pk_or_safety() {
                 .expect("open WAL"),
         ),
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     for (id, status, qty) in [
         ("i1", "active", 5),
@@ -2702,7 +2483,6 @@ async fn select_where_supports_or_nested_and_pk_or_safety() {
 #[tokio::test]
 #[serial_test::serial]
 async fn select_where_uses_secondary_index_for_nonpk_name_and_file() {
-    use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     use proximadb_catalog::{
         CatalogColumn, CatalogIndex, CatalogIndexType, CatalogStorageSpecialization,
@@ -2769,11 +2549,7 @@ async fn select_where_uses_secondary_index_for_nonpk_name_and_file() {
                 .expect("open WAL"),
         ),
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for (oid, name, file) in [
@@ -2926,19 +2702,7 @@ async fn scan_table_relational_pushes_projection_predicate_limit() {
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("dml-scan-rel.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -2955,11 +2719,7 @@ async fn scan_table_relational_pushes_projection_predicate_limit() {
                 .expect("open WAL"),
         ),
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
     for (id, status, qty) in [
         ("i1", "active", 5),
         ("i2", "active", 15),
@@ -3105,19 +2865,7 @@ async fn materialize_table_writes_parquet_and_flips_catalog_layout() {
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("dml-materialize.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -3134,11 +2882,7 @@ async fn materialize_table_writes_parquet_and_flips_catalog_layout() {
                 .expect("open WAL"),
         ),
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
     for (id, status, qty) in [
         ("i1", "active", 5),
         ("i2", "active", 15),
@@ -3250,19 +2994,7 @@ async fn alter_table_materialize_via_ddl_flips_catalog_layout() {
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("dml-mat-ddl.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));")
@@ -3358,9 +3090,6 @@ async fn materialize_fixture(
     crate::query::sql_frontend::SqlFrontendParser,
     DmlService,
 ) {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let wal_path = temp_dir.path().join(wal_name);
     let manager = Arc::new(CatalogManager::new());
     manager
@@ -3369,19 +3098,7 @@ async fn materialize_fixture(
         .expect("native catalog");
     let ddl = DdlService::new(manager.clone());
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
     (ddl, parser, dml)
 }
 
@@ -3697,25 +3414,11 @@ fn materialized_table_is_readable_through_datafusion_reader() {
     crate::query::execution::test_runtime::run_with_timeout(30, async {
         use crate::datafusion::create_session_context;
         use crate::datafusion::engine_adapters::register_object_store_parquet_location;
-        use crate::services::record_store::DirectWalTableRecordStore;
-        use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
         use proximadb_iceberg_engine::IcebergObjectStoreBridge;
 
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let wal_path = temp_dir.path().join("dml-mat-e2e.wal");
-        let manager = Arc::new(CatalogManager::new());
-        manager
-            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-            .await
-            .expect("native catalog");
-        let ddl = DdlService::new(manager.clone());
-        ddl.execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("create namespace");
+        let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
         let parser = crate::query::sql_frontend::SqlFrontendParser::new();
         let ddl_stmt = parser
             .parse_ddl(
@@ -3724,19 +3427,7 @@ fn materialized_table_is_readable_through_datafusion_reader() {
             .expect("parse ddl")
             .expect("ddl stmt");
         ddl.execute(ddl_stmt).await.expect("create table");
-        let record_store = Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        ));
-        let dml = DmlService::with_record_store_and_table_write_executor(
-            manager.clone(),
-            record_store,
-            Arc::new(PlannedOnlyTableWriteExecutor::new()),
-        );
+        let dml = wal_dml(&manager, &wal_path).await;
         for (id, status, qty) in [
             ("i1", "active", 5),
             ("i2", "active", 15),
@@ -5009,39 +4700,13 @@ async fn dml_over_wal_table(
     create_table_sql: &str,
     wal: &str,
 ) -> (Arc<CatalogManager>, DmlService) {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", dir.to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(dir).await;
     let create = crate::query::sql_frontend::SqlFrontendParser::new()
         .parse_ddl(create_table_sql)
         .expect("parse ddl")
         .expect("ddl stmt");
     ddl.execute(create).await.expect("create table");
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&dir.join(wal))
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &dir.join(wal)).await;
     (manager, dml)
 }
 
@@ -5316,19 +4981,7 @@ async fn point_lookup_relational_returns_full_row_by_pk() {
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("dml-pklookup.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -5345,11 +4998,7 @@ async fn point_lookup_relational_returns_full_row_by_pk() {
                 .expect("open WAL"),
         ),
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
     for (id, status, qty) in [("i1", "active", 5), ("i2", "active", 15)] {
         let stmt = parser
             .parse_dml(&format!(
@@ -5390,19 +5039,7 @@ async fn update_delete_honor_non_primary_key_where_predicates() {
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("dml-nonpk.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -5420,11 +5057,7 @@ async fn update_delete_honor_non_primary_key_where_predicates() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     async fn exec(
         dml: &DmlService,
@@ -5530,20 +5163,7 @@ async fn insert_and_delete_update_catalog_row_count_statistics() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("stats-feedback.wal");
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let create_sql = "CREATE TABLE stat_rows (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));";
@@ -5562,11 +5182,7 @@ async fn insert_and_delete_update_catalog_row_count_statistics() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     // Pre-condition: row_count starts at 0 (no stats written yet).
     let (catalog_pre, table_id_pre) = manager
@@ -5634,47 +5250,18 @@ async fn insert_and_delete_update_catalog_row_count_statistics() {
 /// reflects the number of NULLs written. Null-free inserts leave null_count at 0/absent.
 #[tokio::test]
 async fn insert_null_values_update_column_null_count_statistics() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("col-stats.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE nullable_tbl (id TEXT NOT NULL, note TEXT, score FLOAT);")
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     // Row 1: note = NULL, score present.
     // Row 2: note present, score = NULL.
@@ -5724,47 +5311,18 @@ async fn insert_null_values_update_column_null_count_statistics() {
 /// `ProximaValue::Null` for those fields, and projection produces empty string for NULL values.
 #[tokio::test]
 async fn insert_nullable_values_are_scannable_and_project_null_correctly() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("scan-null.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
             .parse_ddl("CREATE TABLE scan_null_tbl (id TEXT NOT NULL, tag TEXT, rating FLOAT, PRIMARY KEY (id));")
             .expect("parse ddl")
             .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     for sql in [
         "INSERT INTO scan_null_tbl (id, tag, rating) VALUES ('x1', NULL, 9.5);",
@@ -5845,47 +5403,18 @@ async fn insert_nullable_values_are_scannable_and_project_null_correctly() {
 /// versus non-null values in `scan_table_records_with_predicates`.
 #[tokio::test]
 async fn is_null_predicate_filters_nullable_column_rows() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("predicate-null.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE null_pred_tbl (id TEXT NOT NULL, label TEXT, PRIMARY KEY (id));")
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     for sql in [
         "INSERT INTO null_pred_tbl (id, label) VALUES ('p1', NULL);",
@@ -5935,24 +5464,9 @@ async fn is_null_predicate_filters_nullable_column_rows() {
 /// column value appears in the exclusion set; IN includes only rows whose value is in the set.
 #[tokio::test]
 async fn in_and_not_in_predicates_filter_correctly() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("in-pred.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -5961,23 +5475,9 @@ async fn in_and_not_in_predicates_filter_correctly() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     for sql in [
         "INSERT INTO in_pred_tbl (id, status) VALUES ('i1', 'active');",
@@ -6041,24 +5541,9 @@ async fn in_and_not_in_predicates_filter_correctly() {
 /// T4: LIKE and NOT LIKE predicates filter rows correctly via `scan_table_records_with_predicates`.
 #[tokio::test]
 async fn like_predicate_filters_correctly() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("like-pred.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -6067,23 +5552,9 @@ async fn like_predicate_filters_correctly() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     for sql in [
         "INSERT INTO like_tbl (id, name) VALUES ('l1', 'alice_admin');",
@@ -6148,47 +5619,18 @@ async fn like_predicate_filters_correctly() {
 /// `ProximaValue::Null`; UPDATE SET col = NULL on a NOT NULL column is rejected.
 #[tokio::test]
 async fn update_nullable_column_to_null_succeeds() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("update-null.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
             .parse_ddl("CREATE TABLE upd_null_tbl (id TEXT NOT NULL, note TEXT, score FLOAT NOT NULL, PRIMARY KEY (id));")
             .expect("parse ddl")
             .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     let insert_stmt = parser
         .parse_dml("INSERT INTO upd_null_tbl (id, note, score) VALUES ('u1', 'initial', 1.5);")
@@ -6249,20 +5691,7 @@ async fn ddl_create_table_visible_in_introspection_and_resolvable_by_dml() {
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let create_sql = "CREATE TABLE meta_test (id TEXT NOT NULL, label TEXT, score DECIMAL(10,4), PRIMARY KEY (id));";
@@ -6349,29 +5778,14 @@ async fn ddl_create_table_visible_in_introspection_and_resolvable_by_dml() {
 #[tokio::test]
 async fn ddl_constraints_surface_as_route_metadata_gaps() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let customers = parser
         .parse_ddl("CREATE TABLE customers (id TEXT NOT NULL, PRIMARY KEY (id));")
         .expect("parse customers")
         .expect("customers ddl");
-    DdlService::new(manager.clone())
-        .execute(customers)
-        .await
-        .expect("create customers");
+    ddl.execute(customers).await.expect("create customers");
 
     let orders = parser
         .parse_ddl(
@@ -6388,10 +5802,7 @@ async fn ddl_constraints_surface_as_route_metadata_gaps() {
         )
         .expect("parse orders")
         .expect("orders ddl");
-    DdlService::new(manager.clone())
-        .execute(orders)
-        .await
-        .expect("create orders");
+    ddl.execute(orders).await.expect("create orders");
 
     let dml = DmlService::with_record_store_and_table_write_executor(
         manager.clone(),
@@ -6448,27 +5859,15 @@ async fn ddl_constraints_surface_as_route_metadata_gaps() {
 
 #[tokio::test]
 async fn delete_enforces_referential_actions() {
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     // TD-110: ON DELETE referential actions. Deleting a parent row triggers
     // NO ACTION (default → reject), CASCADE (delete children), or SET NULL
     // (clear the child FK) on child tables in the same namespace.
     use crate::query::table_write_executor::PlannedOnlyTableWriteExecutor;
     use crate::services::record_store::{DirectWalTableRecordStore, TableRecordGetRequest};
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for create in [
         "CREATE TABLE customers (id TEXT NOT NULL, name TEXT, PRIMARY KEY (id));",
@@ -6603,19 +6002,7 @@ async fn delete_enforces_composite_fk() {
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for create in [
         "CREATE TABLE cmpar (region TEXT NOT NULL, pid TEXT NOT NULL, name TEXT, PRIMARY KEY (region, pid));",
@@ -6853,19 +6240,7 @@ async fn delete_cascade_recurses_and_rejects_cycles_and_depth() {
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
 
     // 3-level CASCADE chain: cascade_gp -> cascade_p -> cascade_c.
@@ -7020,19 +6395,7 @@ async fn delete_cascade_recurses_and_rejects_cycles_and_depth() {
 #[tokio::test]
 async fn dml_enforces_foreign_key_rejecting_missing_parent() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, _) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for ddl in [
@@ -7074,25 +6437,10 @@ async fn dml_enforces_foreign_key_rejecting_missing_parent() {
 /// when a NOT NULL column receives `ProximaValue::Null` in a fast-lane (non-SQL) batch write.
 #[tokio::test]
 async fn fast_lane_schema_validation_rejects_null_for_not_null_column() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("fast-lane-schema.wal");
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -7101,23 +6449,9 @@ async fn fast_lane_schema_validation_rejects_null_for_not_null_column() {
             )
             .expect("parse ddl")
             .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     // Conforming record: id=text, score=float, label=null (nullable).
     let ok_record = ProximaRecord {
@@ -7180,9 +6514,6 @@ async fn fast_lane_schema_validation_rejects_null_for_not_null_column() {
 /// registered as a relational table (non-relational / vector-only collections stay open).
 #[tokio::test]
 async fn fast_lane_schema_validation_skips_non_relational_collections() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("fast-lane-skip.wal");
 
@@ -7192,18 +6523,7 @@ async fn fast_lane_schema_validation_skips_non_relational_collections() {
         .await
         .expect("native catalog");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     // "unknown_collection" is not in xCatalog — validation must silently pass.
     let any_record = ProximaRecord {
@@ -7223,24 +6543,9 @@ async fn fast_lane_schema_validation_skips_non_relational_collections() {
 /// enriched with `execution_elapsed_us` and `execution_rows_written`.
 #[tokio::test]
 async fn explain_analyze_executes_write_and_returns_execution_stats() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("explain-analyze.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -7249,23 +6554,9 @@ async fn explain_analyze_executes_write_and_returns_execution_stats() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     let stmt = parser
         .parse_dml("INSERT INTO analyze_tbl (id, val) VALUES ('a1', 42), ('a2', 99);")
@@ -7292,24 +6583,9 @@ async fn explain_analyze_executes_write_and_returns_execution_stats() {
 /// lexicographic min/max of the inserted values for String and integer columns.
 #[tokio::test]
 async fn insert_updates_column_min_max_statistics() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("minmax-stats.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -7318,23 +6594,9 @@ async fn insert_updates_column_min_max_statistics() {
             )
             .expect("parse ddl")
             .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     for sql in [
         "INSERT INTO minmax_tbl (id, name, score) VALUES ('r1', 'charlie', 30);",
@@ -7382,24 +6644,9 @@ async fn insert_updates_column_min_max_statistics() {
 
 #[tokio::test]
 async fn insert_updates_column_ndv_statistics() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("ndv-stats.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -7408,23 +6655,9 @@ async fn insert_updates_column_ndv_statistics() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     // Insert 4 rows: 3 distinct categories ('a', 'b', 'c'), 4 distinct ids.
     for sql in [
@@ -7480,24 +6713,9 @@ async fn insert_updates_column_ndv_statistics() {
 /// behavior as SQL clients.
 #[tokio::test]
 async fn dml_and_fast_lane_agree_on_not_null_constraint() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("conformance.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -7506,23 +6724,9 @@ async fn dml_and_fast_lane_agree_on_not_null_constraint() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     // -------- conforming row: both surfaces must accept --------
     let dml_ok = parser
@@ -7609,24 +6813,9 @@ async fn dml_and_fast_lane_agree_on_not_null_constraint() {
 /// regardless of the exact error wording.
 #[tokio::test]
 async fn dml_and_fast_lane_agree_on_type_mismatch() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("type-conformance.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -7635,23 +6824,9 @@ async fn dml_and_fast_lane_agree_on_type_mismatch() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     // DML SQL path: 'not-an-int' in an INTEGER column must fail at literal coercion.
     let dml_bad = parser
@@ -7711,24 +6886,9 @@ async fn dml_and_fast_lane_agree_on_type_mismatch() {
 
 #[tokio::test]
 async fn insert_marks_statistics_with_last_analyzed_timestamp() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("stale-stats.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -7737,23 +6897,9 @@ async fn insert_marks_statistics_with_last_analyzed_timestamp() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     let pre_insert_ms = DmlService::now_unix_ms();
     let stmt = parser
@@ -8578,19 +7724,7 @@ async fn exact_table_vector_search_is_bounded_projection_aware_and_uses_full_pri
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, _) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl = parser
@@ -9012,19 +8146,7 @@ async fn dml1_members_fixture(
     use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl(
@@ -9187,19 +8309,7 @@ async fn composite_pk_is_fenced_on_full_tuple() {
     use proximadb_cks_local::{LocalWalKeyStore, SyncPolicy};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl(
@@ -9799,8 +8909,9 @@ async fn on_conflict_rejections_are_typed_and_write_nothing() {
     );
 }
 
-/// TD-DML-3 review fixture: a native catalog + WAL-backed store with `ddl`
-/// applied; returns the service and the shared record store.
+/// TD-DML-3 review fixture: a native catalog with the `default` namespace and
+/// `ddl_sql` applied; returns the DML service over its WAL-backed store, the
+/// parser and the catalog manager.
 #[cfg(test)]
 async fn dml3_table_fixture(
     temp_dir: &tempfile::TempDir,
@@ -9810,42 +8921,14 @@ async fn dml3_table_fixture(
     crate::query::sql_frontend::SqlFrontendParser,
     Arc<CatalogManager>,
 ) {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl(ddl_sql)
         .expect("parse create")
         .expect("ddl");
     ddl.execute(ddl_stmt).await.expect("create table");
-    let wal_appender = Arc::new(
-        FramedTableWalAppender::open(temp_dir.path().join("dml3r.wal"))
-            .await
-            .expect("open WAL"),
-    );
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        wal_appender,
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &temp_dir.path().join("dml3r.wal")).await;
     (dml, parser, manager)
 }
 
@@ -10221,19 +9304,7 @@ async fn dml3_fenced_fixture(
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     use proximadb_cks_local::{LocalWalKeyStore, SyncPolicy};
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     ddl.execute(
         parser
@@ -10505,19 +9576,7 @@ async fn dml3_spill_counter_fixture(
     use crate::services::{FramedTableWalAppender, SpillRecordStorage};
     use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     ddl.execute(
         parser
