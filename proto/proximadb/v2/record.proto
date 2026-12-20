@@ -492,6 +492,14 @@ message TypedSearchRequest {
   // Search hints
   optional string schema_id = 30;
   map<string, string> search_hints = 31;
+
+  // Shortlist (ADR-104 D4)
+  // Each segment keeps top_k x shortlist_multiplier rows for the rerank.
+  // 0 => the collection's index_policy, else the engine's formula.
+  uint32 shortlist_multiplier = 32;
+  // Coarse cells each segment's probe reads. 0 => cost-derived. Naming a count
+  // selects the approximate cascade for this query.
+  uint32 nprobe = 33;
 }
 
 message TypedFilterCondition {

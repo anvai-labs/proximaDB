@@ -615,6 +615,7 @@ mod tests {
                     files.iter().map(|(u, s)| (u.as_str(), Some(*s), None)),
                     q,
                     TOP_K,
+                    crate::storage::engines::sst::shortlist_policy::ShortlistPolicy::LEGACY,
                 )
                 .unwrap();
                 assert_eq!(plan.len(), SEGMENTS, "every segment is usable");
@@ -692,7 +693,15 @@ mod tests {
             let url = arm.storage_url.clone();
             async move {
                 engine
-                    .centroid_directory_cells(&url, files, &query, TOP_K, metric, false)
+                    .centroid_directory_cells(
+                        &url,
+                        files,
+                        &query,
+                        TOP_K,
+                        metric,
+                        false,
+                        crate::storage::engines::sst::shortlist_policy::ShortlistPolicy::LEGACY,
+                    )
                     .await
             }
         };
@@ -719,6 +728,7 @@ mod tests {
                     TOP_K,
                     DistanceMetric::Euclidean,
                     true,
+                    crate::storage::engines::sst::shortlist_policy::ShortlistPolicy::LEGACY,
                 )
                 .await
                 .is_empty()
@@ -764,6 +774,7 @@ mod tests {
             files.iter().map(|(u, s)| (u.as_str(), Some(*s), None)),
             &rows[11],
             TOP_K,
+            crate::storage::engines::sst::shortlist_policy::ShortlistPolicy::LEGACY,
         )
         .unwrap();
         let mut holders: std::collections::HashMap<u32, usize> = Default::default();

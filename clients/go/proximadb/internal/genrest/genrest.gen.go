@@ -2125,13 +2125,22 @@ type IndexPolicyInput struct {
 	// The engine modes force the collection onto that engine/route.
 	Mode *string `json:"mode,omitempty"`
 
-	// Nprobe nprobe override for index modes. 0/omitted ⇒ cost-derived. Rejected when
+	// Nprobe Coarse cells probed. 0/omitted ⇒ cost-derived. On the SST cascade this is
+	// the number of coarse cells each segment's probe reads. Rejected when
 	// `mode = "exact"`.
 	Nprobe *int32 `json:"nprobe,omitempty"`
 
 	// Rehydrate Cold-start index warming: "auto" (default) | "eager" | "lazy" | "never".
-	// Index/auto modes only — rejected when `mode = "exact"`.
+	// Index/auto modes only — rejected when `mode = "exact"`. Reserved: it is
+	// stored and returned, and no component reads it yet.
 	Rehydrate *string `json:"rehydrate,omitempty"`
+
+	// ShortlistMultiplier Shortlist multiplier for the SST cascade (ADR-104 D4): each segment keeps
+	// `top_k × shortlist_multiplier` rows for the rerank, never fewer than
+	// `top_k` and never more than the segment (or the filter's matching rows)
+	// holds. 0/omitted ⇒ the legacy formula, `max(top_k × 100, 1% of the rows,
+	// 1000)`. Rejected when `mode = "exact"`.
+	ShortlistMultiplier *int32 `json:"shortlist_multiplier,omitempty"`
 }
 
 // IndexSpecOutput REST output for a single index config (mirrors gRPC `V2IndexSpec`).
@@ -3368,6 +3377,18 @@ type TypedSearchRequest struct {
 	//
 	// Vector data can be large, so it is excluded by default.
 	IncludeVector *bool `json:"include_vector,omitempty"`
+
+	// Nprobe Coarse cells for this query's probe to read from each segment (ADR-104 D4).
+	// Omitted or 0 ⇒ cost-derived. Naming a count selects the approximate cascade for
+	// this query: it is the typed `SearchMode::Approximate { nprobe }`.
+	Nprobe *int32 `json:"nprobe,omitempty"`
+
+	// ShortlistMultiplier Shortlist multiplier for this query (ADR-104 D4): each segment keeps
+	// `top_k × shortlist_multiplier` rows for the rerank. Omitted or 0 ⇒ the
+	// collection's `index_policy.shortlist_multiplier`, and when that names none
+	// the engine's formula. Never fewer than `top_k` rows and never more than a
+	// segment (or the filter's matching rows) holds.
+	ShortlistMultiplier *int32 `json:"shortlist_multiplier,omitempty"`
 
 	// TopK Number of results to return
 	TopK int `json:"top_k"`

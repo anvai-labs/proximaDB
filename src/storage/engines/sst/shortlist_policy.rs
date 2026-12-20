@@ -11,6 +11,10 @@
 //!   pinned pool the evaluation harness sweeps with: a pin only ever sets what neither a
 //!   request nor a collection named.
 //!
+//! The same value carries the width of the coarse probe: the cells each segment's probe
+//! reads, named on the request (`SearchMode::Approximate { nprobe }`) or on the
+//! collection (`IndexPolicy.nprobe`), else the engine's cost-derived rule.
+//!
 //! A pool is never below `k` and never above the rows it is drawn from — a segment's rows,
 //! or the rows a filter admits. A large multiplier therefore re-ranks the whole segment;
 //! it never sizes an allocation from a client's number (TD-SECSCAN-1 §5).
@@ -42,43 +46,69 @@ impl fmt::Display for ShortlistSource {
     }
 }
 
-/// How many survivors each segment keeps for the rerank.
+/// What one level — the request or the collection — names for a shortlist. A field left
+/// unset means that level leaves the choice to the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShortlistOverride {
+    /// `top_k × multiplier` survivors from each segment.
+    pub multiplier: Option<NonZeroU32>,
+    /// Coarse cells each segment's probe reads.
+    pub coarse_nprobe: Option<NonZeroU32>,
+}
+
+impl ShortlistOverride {
+    /// From wire values, where `0` means "not set".
+    pub fn new(multiplier: u32, coarse_nprobe: u32) -> Self {
+        ShortlistOverride {
+            multiplier: NonZeroU32::new(multiplier),
+            coarse_nprobe: NonZeroU32::new(coarse_nprobe),
+        }
+    }
+}
+
+/// How the shortlist is chosen: how many survivors each segment keeps for the rerank,
+/// and how many coarse cells a probe reads to find them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShortlistPolicy {
     multiplier: Option<NonZeroU32>,
     /// Valid only when `multiplier` is set.
     named_at: ShortlistSource,
+    coarse_nprobe: Option<NonZeroU32>,
 }
 
 impl ShortlistPolicy {
-    /// The legacy formula with its environment overrides: what every query got before a
-    /// multiplier could be named.
+    /// The legacy formula with its environment overrides, and a cost-derived probe: what
+    /// every query got before either could be named.
     pub const LEGACY: Self = ShortlistPolicy {
         multiplier: None,
         named_at: ShortlistSource::Formula,
+        coarse_nprobe: None,
     };
 
-    /// Resolve a query's policy. `request` and `collection` are the multipliers as they
-    /// were given, `0` meaning "not set", as on the wire.
-    pub fn resolve(request: Option<u32>, collection: Option<u32>) -> Self {
-        if let Some(multiplier) = request.and_then(NonZeroU32::new) {
-            return ShortlistPolicy {
-                multiplier: Some(multiplier),
-                named_at: ShortlistSource::Request,
-            };
+    /// Resolve a query's policy. Each field is taken from the request when the request
+    /// names it, else from the collection, else left to the engine's own rule.
+    pub fn resolve(request: ShortlistOverride, collection: ShortlistOverride) -> Self {
+        let (multiplier, named_at) = match (request.multiplier, collection.multiplier) {
+            (Some(multiplier), _) => (Some(multiplier), ShortlistSource::Request),
+            (None, Some(multiplier)) => (Some(multiplier), ShortlistSource::Collection),
+            (None, None) => (None, ShortlistSource::Formula),
+        };
+        ShortlistPolicy {
+            multiplier,
+            named_at,
+            coarse_nprobe: request.coarse_nprobe.or(collection.coarse_nprobe),
         }
-        if let Some(multiplier) = collection.and_then(NonZeroU32::new) {
-            return ShortlistPolicy {
-                multiplier: Some(multiplier),
-                named_at: ShortlistSource::Collection,
-            };
-        }
-        Self::LEGACY
     }
 
     /// The multiplier, when a request or a collection named one.
     pub fn multiplier(&self) -> Option<NonZeroU32> {
         self.multiplier
+    }
+
+    /// The coarse cells each segment's probe reads, when a request or a collection named
+    /// a count. `None` leaves it to the engine's cost-derived rule.
+    pub fn coarse_nprobe(&self) -> Option<NonZeroU32> {
+        self.coarse_nprobe
     }
 
     /// Survivors to keep for a top-`k` query from a range of `rows` — a segment's rows,
@@ -107,12 +137,47 @@ impl ShortlistPolicy {
 
 #[cfg(test)]
 mod tests {
+    use super::ShortlistOverride;
     use super::ShortlistPolicy;
     use super::ShortlistSource;
     use crate::storage::engines::sst::segment_format::pax_rabitq_pool_for_top_k;
 
+    /// A policy from the two multipliers as they were given on the wire.
     fn policy(request: Option<u32>, collection: Option<u32>) -> ShortlistPolicy {
-        ShortlistPolicy::resolve(request, collection)
+        let of = |multiplier: Option<u32>| {
+            multiplier.map_or(ShortlistOverride::default(), |m| {
+                ShortlistOverride::new(m, 0)
+            })
+        };
+        ShortlistPolicy::resolve(of(request), of(collection))
+    }
+
+    fn count(named: Option<std::num::NonZeroU32>) -> Option<u32> {
+        named.map(std::num::NonZeroU32::get)
+    }
+
+    #[test]
+    fn a_wire_zero_names_nothing() {
+        assert_eq!(ShortlistOverride::new(0, 0), ShortlistOverride::default());
+        let named = ShortlistOverride::new(20, 16);
+        assert_eq!(count(named.multiplier), Some(20));
+        assert_eq!(count(named.coarse_nprobe), Some(16));
+    }
+
+    #[test]
+    fn the_coarse_probe_count_comes_from_the_request_else_the_collection() {
+        let request =
+            ShortlistPolicy::resolve(ShortlistOverride::new(0, 16), ShortlistOverride::new(0, 8));
+        assert_eq!(count(request.coarse_nprobe()), Some(16));
+        let collection =
+            ShortlistPolicy::resolve(ShortlistOverride::default(), ShortlistOverride::new(0, 8));
+        assert_eq!(count(collection.coarse_nprobe()), Some(8));
+        assert_eq!(ShortlistPolicy::LEGACY.coarse_nprobe(), None);
+        // The two fields resolve independently of each other.
+        let mixed =
+            ShortlistPolicy::resolve(ShortlistOverride::new(0, 16), ShortlistOverride::new(20, 0));
+        assert_eq!(mixed.source_for(10), ShortlistSource::Collection);
+        assert_eq!(count(mixed.coarse_nprobe()), Some(16));
     }
 
     #[test]
@@ -135,6 +200,29 @@ mod tests {
         );
         assert_eq!(policy(Some(0), Some(0)), ShortlistPolicy::LEGACY);
         assert_eq!(policy(None, None), ShortlistPolicy::LEGACY);
+    }
+
+    #[test]
+    fn a_named_multiplier_outranks_the_pinned_pool_and_the_pin_the_formula() {
+        // ADR-104 D4: the pin an evaluation harness sweeps with only sets what neither a
+        // request nor a collection named. SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("PROXIMADB_PAX_RABITQ_POOL", "400") };
+        let pinned = ShortlistPolicy::LEGACY;
+        assert_eq!(
+            pinned.pool_for(10, 400),
+            400,
+            "the control: the pin is in force"
+        );
+        assert_eq!(pinned.source_for(10), ShortlistSource::Environment);
+        assert_eq!(
+            policy(Some(20), None).pool_for(10, 400),
+            200,
+            "a multiplier of 20 is 200 survivors under a pin of 400"
+        );
+        assert_eq!(policy(None, Some(20)).pool_for(10, 400), 200);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("PROXIMADB_PAX_RABITQ_POOL") };
+        assert_eq!(pinned.pool_for(10, 400), 1_000.min(400));
     }
 
     #[test]

@@ -212,22 +212,30 @@ message CollectionStats {
 // system decides cost-derived (exact when N*dim*4 <= storage-class byte budget,
 // else approximate). Owners with hard SLAs can override per collection.
 //
-// Validity matrix (fail-closed at create): rehydrate/nprobe are index/auto
-// concepts and are rejected when mode="exact" (exact builds no index).
+// Validity matrix (fail-closed at create): rehydrate/nprobe/shortlist_multiplier
+// are index/auto concepts and are rejected when mode="exact" (exact builds no
+// index and keeps no shortlist).
 message IndexPolicy {
   // "auto"(default) | "exact" | "ivf" | "hnsw" | "helix".
   // "auto"/"" => cost-derived. "exact" => always brute-force (no index). The
   // engine modes force the collection onto that engine/route.
   string mode = 1;
   // "auto"(default) | "eager" | "lazy" | "never". Index/auto modes only.
-  // Controls when a persisted index is warmed on cold start.
+  // Reserved: stored and returned, and read by no component yet. It is meant
+  // to control when a persisted index is warmed on cold start (ADR-104 D4).
   string rehydrate = 2;
   // Exact-scan byte budget override. 0 => cost-model default for the storage
   // class; otherwise the max bytes (N*dim*4) the auto gate will brute-force
   // before routing to the index.
   uint64 byte_budget = 3;
-  // nprobe override for index modes. 0 => cost-derived.
+  // Coarse cells probed. 0 => cost-derived. On the SST cascade this is the
+  // number of coarse cells each segment's probe reads (ADR-104 D4).
   uint32 nprobe = 4;
+  // Shortlist multiplier for the SST cascade (ADR-104 D4): each segment keeps
+  // top_k x shortlist_multiplier rows for the rerank, never fewer than top_k
+  // and never more than the segment (or the filter's matching rows) holds.
+  // 0 => the legacy formula, max(top_k x 100, 1% of the rows, 1000).
+  uint32 shortlist_multiplier = 5;
 }
 
 message Collection {

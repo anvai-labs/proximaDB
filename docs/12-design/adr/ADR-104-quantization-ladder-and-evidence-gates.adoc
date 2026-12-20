@@ -130,6 +130,22 @@ the cascade's coarse probe. The effective pool and nprobe appear in the access t
 EXPLAIN. Free-form hints are not used; pgwire's typed-intent rule stands. An adaptive policy
 (a recall-target to pool table by dimension class) may replace the formula only after gate G2.
 
+*Dated note, 2026-12-19 (link:../../10-quality/td/TD-QTIER-3-shortlist-policy.adoc[TD-QTIER-3]
+implements D4).* Four details the decision left open are now fixed:
+
+* The environment keeps a place below a named multiplier. The pinned pool an evaluation
+  harness sweeps with, and the formula's three terms, apply only when neither a request nor
+  a collection names a multiplier. The G2 evidence was measured through the pin.
+* `IndexPolicy.nprobe` is the number of coarse cells each segment's probe reads. A query
+  that names a count does not use the collection-wide directory plan, which has no
+  per-segment count to honour. On a request the count is the typed
+  `SearchMode::Approximate { nprobe }`.
+* `IndexPolicy.rehydrate` is reserved: accepted, stored, returned, and read by no component.
+* The adaptive policy is not adopted. Gate G2 found recall flat at the 1,000 floor, so a
+  recall-target table has nothing to map on SIFT. A named multiplier governs the pool and
+  not the probe's width: where the probe covers fewer rows than `top_k × multiplier`, the
+  pool is what it covered.
+
 === D5. A refinement plane is the multi-bit tier-1
 
 An optional second bit plane (sign plus magnitude, two reconstruction levels) can follow the
@@ -260,7 +276,7 @@ tracks never collide.
 | Structured rotation (link:../../10-quality/td/TD-QTIER-2-structured-hadamard-rotation.adoc[TD-QTIER-2]) | D2 | —
 | Scalar kernels and INT8 | SIMD rerank wired, real INT8 distance | —
 | SQL surface | Fixes for link:../../10-quality/td/TD-PGVEC-1-projected-vector-distance-returns-wrong-result.adoc[TD-PGVEC-1] and link:../../10-quality/td/TD-FEDVEC-1-federated-vector-search-returns-stale-rows.adoc[TD-FEDVEC-1], the TD-XMODAL-4 design record, `vector_distance` | —
-| Shortlist policy | D4 | Evidence (gate G2)
+| Shortlist policy (link:../../10-quality/td/TD-QTIER-3-shortlist-policy.adoc[TD-QTIER-3]) | D4 | Evidence (gate G2)
 | Rerank precision and the filter-column region | D7 if gate G1 is met; the Region E bake criterion for link:../../10-quality/td/TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1] | Evidence (gate G1)
 | Product quantization | D8 | Evidence, scalar kernels
 | Refinement plane | D5, TurboQuant convergence | Rotation, shortlist policy, evidence

@@ -659,6 +659,11 @@ fn vector_access_schema() -> SchemaRef {
         opt("storage_scope", DataType::Utf8),
         // Appended/nullable for mixed-read safety with pre-policy satellites.
         opt("cache_policy", DataType::Utf8),
+        // Appended/nullable (ADR-104 D4): the shortlist a query ran with. Satellites
+        // written before the pool was a per-query value carry none of the three.
+        opt("shortlist_multiplier", DataType::Int64),
+        opt("shortlist_source", DataType::Utf8),
+        opt("coarse_nprobe", DataType::Int64),
     ]))
 }
 
@@ -692,6 +697,9 @@ fn opt_str_arr(v: Vec<Option<String>>) -> ArrayRef {
     Arc::new(StringArray::from_iter(v))
 }
 fn i64_arr(v: Vec<i64>) -> ArrayRef {
+    Arc::new(Int64Array::from(v))
+}
+fn opt_i64_arr(v: Vec<Option<i64>>) -> ArrayRef {
     Arc::new(Int64Array::from(v))
 }
 
@@ -986,6 +994,9 @@ fn build_vector_access_batch(envs: &[TraceEnvelope]) -> Result<Option<RecordBatc
     let mut actual_path = Vec::new();
     let mut storage_scope = Vec::new();
     let mut cache_policy = Vec::new();
+    let mut shortlist_multiplier = Vec::new();
+    let mut shortlist_source = Vec::new();
+    let mut coarse_nprobe = Vec::new();
     for envelope in envs {
         if let TracePayload::VectorAnn(payload) = &envelope.payload {
             for (index, access) in payload.access_paths.iter().enumerate() {
@@ -1001,6 +1012,26 @@ fn build_vector_access_batch(envs: &[TraceEnvelope]) -> Result<Option<RecordBatc
                 actual_path.push(access.actual_path.as_str().to_string());
                 storage_scope.push(access.storage_scope.as_str().to_string());
                 cache_policy.push(access.cache_policy.as_str().to_string());
+                shortlist_multiplier.push(
+                    access
+                        .shortlist
+                        .as_ref()
+                        .and_then(|shortlist| shortlist.multiplier)
+                        .map(i64::from),
+                );
+                shortlist_source.push(
+                    access
+                        .shortlist
+                        .as_ref()
+                        .map(|shortlist| shortlist.source.clone()),
+                );
+                coarse_nprobe.push(
+                    access
+                        .shortlist
+                        .as_ref()
+                        .and_then(|shortlist| shortlist.coarse_nprobe)
+                        .map(i64::from),
+                );
             }
         }
     }
@@ -1020,6 +1051,9 @@ fn build_vector_access_batch(envs: &[TraceEnvelope]) -> Result<Option<RecordBatc
         str_arr(actual_path),
         str_arr(storage_scope),
         str_arr(cache_policy),
+        opt_i64_arr(shortlist_multiplier),
+        opt_str_arr(shortlist_source),
+        opt_i64_arr(coarse_nprobe),
     ];
     RecordBatch::try_new(vector_access_schema(), cols)
         .map(Some)
@@ -1194,6 +1228,7 @@ mod tests {
                     actual_path: VectorAccessPath::Exact,
                     storage_scope: VectorStorageScope::Remote,
                     cache_policy: VectorCachePolicy::Full,
+                    shortlist: None,
                 }],
                 ..Default::default()
             }),
@@ -1313,6 +1348,7 @@ mod tests {
                                 actual_path: VectorAccessPath::Exact,
                                 storage_scope: proximadb_observability_engine::io_trace::VectorStorageScope::Local,
                                 cache_policy: proximadb_observability_engine::io_trace::VectorCachePolicy::Disabled,
+                                shortlist: None,
                             },
                             VectorAccessTrace {
                                 engine: "sst".to_string(),
@@ -1323,6 +1359,7 @@ mod tests {
                                 actual_path: VectorAccessPath::Ann,
                                 storage_scope: proximadb_observability_engine::io_trace::VectorStorageScope::Remote,
                                 cache_policy: proximadb_observability_engine::io_trace::VectorCachePolicy::Full,
+                                shortlist: None,
                             },
                         ],
                         centroid_total_blocks: 64,

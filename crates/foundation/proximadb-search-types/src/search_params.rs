@@ -544,6 +544,12 @@ pub struct UnifiedSearchParams {
 
     /// Weight for vector scores in hybrid fusion (0.0-1.0, default 0.5)
     pub vector_weight: Option<f32>,
+
+    /// ADR-104 D4: rows kept from each segment for the rerank are
+    /// `top_k × shortlist_multiplier` when this is set. Otherwise the collection's
+    /// multiplier applies, and otherwise the legacy formula. A typed value, never a
+    /// free-form hint.
+    pub shortlist_multiplier: Option<u32>,
 }
 
 impl Default for UnifiedSearchParams {
@@ -576,6 +582,7 @@ impl Default for UnifiedSearchParams {
             hybrid_mode: HybridSearchMode::default(),
             vector_weight: None,
             freshness_mode: None,
+            shortlist_multiplier: None,
         }
     }
 }

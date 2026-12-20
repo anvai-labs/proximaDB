@@ -1586,6 +1586,10 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
             collection_id: req.collection_id.clone(),
             query_vector: req.query_vector.clone(),
             top_k: req.top_k,
+            // ADR-104 D4: `0` on the wire names nothing.
+            shortlist_multiplier: (req.shortlist_multiplier != 0)
+                .then_some(req.shortlist_multiplier),
+            nprobe: (req.nprobe != 0).then_some(req.nprobe),
             filters: grpc_filters_to_rich(&req.filters)?,
         };
 
@@ -1689,6 +1693,10 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
             collection_id: req.collection_id.clone(),
             query_vector: req.query_vector.clone(),
             top_k: req.top_k,
+            // ADR-104 D4: `0` on the wire names nothing.
+            shortlist_multiplier: (req.shortlist_multiplier != 0)
+                .then_some(req.shortlist_multiplier),
+            nprobe: (req.nprobe != 0).then_some(req.nprobe),
             filters: grpc_filters_to_rich(&req.filters)?,
         };
 

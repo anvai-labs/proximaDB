@@ -9670,7 +9670,7 @@ pub mod types {
     ///      ]
     ///    },
     ///    "nprobe": {
-    ///      "description": "nprobe override for index modes. 0/omitted ⇒ cost-derived. Rejected when\n`mode = \"exact\"`.",
+    ///      "description": "Coarse cells probed. 0/omitted ⇒ cost-derived. On the SST cascade this is\nthe number of coarse cells each segment's probe reads. Rejected when\n`mode = \"exact\"`.",
     ///      "type": [
     ///        "integer",
     ///        "null"
@@ -9679,11 +9679,20 @@ pub mod types {
     ///      "minimum": 0.0
     ///    },
     ///    "rehydrate": {
-    ///      "description": "Cold-start index warming: \"auto\" (default) | \"eager\" | \"lazy\" | \"never\".\nIndex/auto modes only — rejected when `mode = \"exact\"`.",
+    ///      "description": "Cold-start index warming: \"auto\" (default) | \"eager\" | \"lazy\" | \"never\".\nIndex/auto modes only — rejected when `mode = \"exact\"`. Reserved: it is\nstored and returned, and no component reads it yet.",
     ///      "type": [
     ///        "string",
     ///        "null"
     ///      ]
+    ///    },
+    ///    "shortlist_multiplier": {
+    ///      "description": "Shortlist multiplier for the SST cascade (ADR-104 D4): each segment keeps\n`top_k × shortlist_multiplier` rows for the rerank, never fewer than\n`top_k` and never more than the segment (or the filter's matching rows)\nholds. 0/omitted ⇒ the legacy formula, `max(top_k × 100, 1% of the rows,\n1000)`. Rejected when `mode = \"exact\"`.",
+    ///      "type": [
+    ///        "integer",
+    ///        "null"
+    ///      ],
+    ///      "format": "int32",
+    ///      "minimum": 0.0
     ///    }
     ///  },
     ///  "additionalProperties": false
@@ -9702,14 +9711,23 @@ pub mod types {
         /// The engine modes force the collection onto that engine/route.
         #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
         pub mode: ::std::option::Option<::std::string::String>,
-        /// nprobe override for index modes. 0/omitted ⇒ cost-derived. Rejected when
+        /// Coarse cells probed. 0/omitted ⇒ cost-derived. On the SST cascade this is
+        /// the number of coarse cells each segment's probe reads. Rejected when
         /// `mode = "exact"`.
         #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
         pub nprobe: ::std::option::Option<i32>,
         /// Cold-start index warming: "auto" (default) | "eager" | "lazy" | "never".
-        /// Index/auto modes only — rejected when `mode = "exact"`.
+        /// Index/auto modes only — rejected when `mode = "exact"`. Reserved: it is
+        /// stored and returned, and no component reads it yet.
         #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
         pub rehydrate: ::std::option::Option<::std::string::String>,
+        /// Shortlist multiplier for the SST cascade (ADR-104 D4): each segment keeps
+        /// `top_k × shortlist_multiplier` rows for the rerank, never fewer than
+        /// `top_k` and never more than the segment (or the filter's matching rows)
+        /// holds. 0/omitted ⇒ the legacy formula, `max(top_k × 100, 1% of the rows,
+        /// 1000)`. Rejected when `mode = "exact"`.
+        #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
+        pub shortlist_multiplier: ::std::option::Option<i32>,
     }
     impl ::std::default::Default for IndexPolicyInput {
         fn default() -> Self {
@@ -9718,6 +9736,7 @@ pub mod types {
                 mode: Default::default(),
                 nprobe: Default::default(),
                 rehydrate: Default::default(),
+                shortlist_multiplier: Default::default(),
             }
         }
     }
@@ -16102,6 +16121,24 @@ pub mod types {
     ///        "null"
     ///      ]
     ///    },
+    ///    "nprobe": {
+    ///      "description": "Coarse cells for this query's probe to read from each segment (ADR-104 D4).\nOmitted or 0 ⇒ cost-derived. Naming a count selects the approximate cascade for\nthis query: it is the typed `SearchMode::Approximate { nprobe }`.",
+    ///      "type": [
+    ///        "integer",
+    ///        "null"
+    ///      ],
+    ///      "format": "int32",
+    ///      "minimum": 0.0
+    ///    },
+    ///    "shortlist_multiplier": {
+    ///      "description": "Shortlist multiplier for this query (ADR-104 D4): each segment keeps\n`top_k × shortlist_multiplier` rows for the rerank. Omitted or 0 ⇒ the\ncollection's `index_policy.shortlist_multiplier`, and when that names none\nthe engine's formula. Never fewer than `top_k` rows and never more than a\nsegment (or the filter's matching rows) holds.",
+    ///      "type": [
+    ///        "integer",
+    ///        "null"
+    ///      ],
+    ///      "format": "int32",
+    ///      "minimum": 0.0
+    ///    },
     ///    "top_k": {
     ///      "description": "Number of results to return",
     ///      "type": "integer",
@@ -16142,6 +16179,18 @@ pub mod types {
         /// Vector data can be large, so it is excluded by default.
         #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
         pub include_vector: ::std::option::Option<bool>,
+        /// Coarse cells for this query's probe to read from each segment (ADR-104 D4).
+        /// Omitted or 0 ⇒ cost-derived. Naming a count selects the approximate cascade for
+        /// this query: it is the typed `SearchMode::Approximate { nprobe }`.
+        #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
+        pub nprobe: ::std::option::Option<i32>,
+        /// Shortlist multiplier for this query (ADR-104 D4): each segment keeps
+        /// `top_k × shortlist_multiplier` rows for the rerank. Omitted or 0 ⇒ the
+        /// collection's `index_policy.shortlist_multiplier`, and when that names none
+        /// the engine's formula. Never fewer than `top_k` rows and never more than a
+        /// segment (or the filter's matching rows) holds.
+        #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
+        pub shortlist_multiplier: ::std::option::Option<i32>,
         ///Number of results to return
         pub top_k: ::std::num::NonZeroU64,
         ///Query vector
@@ -28529,6 +28578,8 @@ pub mod types {
                 ::std::option::Option<::std::string::String>,
                 ::std::string::String,
             >,
+            shortlist_multiplier:
+                ::std::result::Result<::std::option::Option<i32>, ::std::string::String>,
         }
         impl ::std::default::Default for IndexPolicyInput {
             fn default() -> Self {
@@ -28537,6 +28588,7 @@ pub mod types {
                     mode: Ok(Default::default()),
                     nprobe: Ok(Default::default()),
                     rehydrate: Ok(Default::default()),
+                    shortlist_multiplier: Ok(Default::default()),
                 }
             }
         }
@@ -28581,6 +28633,16 @@ pub mod types {
                     .map_err(|e| format!("error converting supplied value for rehydrate: {e}"));
                 self
             }
+            pub fn shortlist_multiplier<T>(mut self, value: T) -> Self
+            where
+                T: ::std::convert::TryInto<::std::option::Option<i32>>,
+                T::Error: ::std::fmt::Display,
+            {
+                self.shortlist_multiplier = value.try_into().map_err(|e| {
+                    format!("error converting supplied value for shortlist_multiplier: {e}")
+                });
+                self
+            }
         }
         impl ::std::convert::TryFrom<IndexPolicyInput> for super::IndexPolicyInput {
             type Error = super::error::ConversionError;
@@ -28592,6 +28654,7 @@ pub mod types {
                     mode: value.mode?,
                     nprobe: value.nprobe?,
                     rehydrate: value.rehydrate?,
+                    shortlist_multiplier: value.shortlist_multiplier?,
                 })
             }
         }
@@ -28602,6 +28665,7 @@ pub mod types {
                     mode: Ok(value.mode),
                     nprobe: Ok(value.nprobe),
                     rehydrate: Ok(value.rehydrate),
+                    shortlist_multiplier: Ok(value.shortlist_multiplier),
                 }
             }
         }
@@ -36929,6 +36993,9 @@ pub mod types {
             include_text: ::std::result::Result<::std::option::Option<bool>, ::std::string::String>,
             include_vector:
                 ::std::result::Result<::std::option::Option<bool>, ::std::string::String>,
+            nprobe: ::std::result::Result<::std::option::Option<i32>, ::std::string::String>,
+            shortlist_multiplier:
+                ::std::result::Result<::std::option::Option<i32>, ::std::string::String>,
             top_k: ::std::result::Result<::std::num::NonZeroU64, ::std::string::String>,
             vector: ::std::result::Result<::std::vec::Vec<f32>, ::std::string::String>,
         }
@@ -36939,6 +37006,8 @@ pub mod types {
                     filters: Ok(Default::default()),
                     include_text: Ok(Default::default()),
                     include_vector: Ok(Default::default()),
+                    nprobe: Ok(Default::default()),
+                    shortlist_multiplier: Ok(Default::default()),
                     top_k: Err("no value supplied for top_k".to_string()),
                     vector: Err("no value supplied for vector".to_string()),
                 }
@@ -36987,6 +37056,26 @@ pub mod types {
                 });
                 self
             }
+            pub fn nprobe<T>(mut self, value: T) -> Self
+            where
+                T: ::std::convert::TryInto<::std::option::Option<i32>>,
+                T::Error: ::std::fmt::Display,
+            {
+                self.nprobe = value
+                    .try_into()
+                    .map_err(|e| format!("error converting supplied value for nprobe: {e}"));
+                self
+            }
+            pub fn shortlist_multiplier<T>(mut self, value: T) -> Self
+            where
+                T: ::std::convert::TryInto<::std::option::Option<i32>>,
+                T::Error: ::std::fmt::Display,
+            {
+                self.shortlist_multiplier = value.try_into().map_err(|e| {
+                    format!("error converting supplied value for shortlist_multiplier: {e}")
+                });
+                self
+            }
             pub fn top_k<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<::std::num::NonZeroU64>,
@@ -37018,6 +37107,8 @@ pub mod types {
                     filters: value.filters?,
                     include_text: value.include_text?,
                     include_vector: value.include_vector?,
+                    nprobe: value.nprobe?,
+                    shortlist_multiplier: value.shortlist_multiplier?,
                     top_k: value.top_k?,
                     vector: value.vector?,
                 })
@@ -37030,6 +37121,8 @@ pub mod types {
                     filters: Ok(value.filters),
                     include_text: Ok(value.include_text),
                     include_vector: Ok(value.include_vector),
+                    nprobe: Ok(value.nprobe),
+                    shortlist_multiplier: Ok(value.shortlist_multiplier),
                     top_k: Ok(value.top_k),
                     vector: Ok(value.vector),
                 }

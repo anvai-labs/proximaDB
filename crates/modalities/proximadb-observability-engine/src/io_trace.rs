@@ -818,6 +818,19 @@ impl VectorCachePolicy {
     }
 }
 
+/// How a query sized its shortlist (ADR-104 D4): the survivors each segment kept for
+/// the rerank, and the coarse cells its probe read to find them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VectorShortlistTrace {
+    /// The multiplier in force — `top_k × multiplier` survivors from each segment —
+    /// when a request or a collection named one.
+    pub multiplier: Option<u32>,
+    /// Where the pool came from: `request`, `collection`, `environment` or `formula`.
+    pub source: String,
+    /// Coarse cells each segment's probe read, when the query named a count.
+    pub coarse_nprobe: Option<u32>,
+}
+
 /// One successfully completed physical vector access. Exact numeric geometry
 /// is retained for offline analysis; it is not emitted as a metrics label.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -837,6 +850,11 @@ pub struct VectorAccessTrace {
     /// before this additive field remain readable and fail closed for learning.
     #[serde(default)]
     pub cache_policy: VectorCachePolicy,
+    /// ADR-104 D4: the shortlist policy the query ran with. Defaulted so traces written
+    /// before the pool was a per-query value remain readable; `None` on an engine that
+    /// does not report one.
+    #[serde(default)]
+    pub shortlist: Option<VectorShortlistTrace>,
 }
 
 impl IoTrace {
@@ -3331,6 +3349,7 @@ mod tests {
             actual_path: VectorAccessPath::Exact,
             storage_scope: VectorStorageScope::Unknown,
             cache_policy: VectorCachePolicy::Unknown,
+            shortlist: None,
         }); // outside scope: no-op
 
         let snap = scope(async {
@@ -3343,6 +3362,7 @@ mod tests {
                 actual_path: VectorAccessPath::Exact,
                 storage_scope: VectorStorageScope::Local,
                 cache_policy: VectorCachePolicy::Disabled,
+                shortlist: None,
             });
             record_vector_access(VectorAccessTrace {
                 engine: "sst".to_string(),
@@ -3353,6 +3373,7 @@ mod tests {
                 actual_path: VectorAccessPath::Ann,
                 storage_scope: VectorStorageScope::Remote,
                 cache_policy: VectorCachePolicy::Full,
+                shortlist: None,
             });
             IO_TRACE.try_with(|t| t.snapshot()).unwrap()
         })
@@ -3459,6 +3480,7 @@ mod tests {
                 actual_path: VectorAccessPath::Exact,
                 storage_scope: VectorStorageScope::Local,
                 cache_policy: VectorCachePolicy::Disabled,
+                shortlist: None,
             });
         })
         .await;

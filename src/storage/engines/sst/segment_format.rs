@@ -4965,7 +4965,12 @@ async fn coarse_probe_survivors(
         })
         .collect();
     cell_dist.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    let nprobe = coarse_probe_nprobe(k_c, path, &dir);
+    // ADR-104 D4: a count the request or the collection named is the probe's width;
+    // otherwise the cost-derived rule.
+    let nprobe = shortlist.coarse_nprobe().map_or_else(
+        || coarse_probe_nprobe(k_c, path, &dir),
+        |n| n.get() as usize,
+    );
     // TD-PAXDIR-1 D2: the collection directory already ranked this segment's
     // cells against every other segment's; probe exactly its choice (valid,
     // non-empty, distinct cells only). Filtered queries never carry a

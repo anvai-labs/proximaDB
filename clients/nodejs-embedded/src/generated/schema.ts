@@ -3034,7 +3034,8 @@ export interface components {
             mode?: string | null;
             /**
              * @description Cold-start index warming: "auto" (default) | "eager" | "lazy" | "never".
-             *     Index/auto modes only — rejected when `mode = "exact"`.
+             *     Index/auto modes only — rejected when `mode = "exact"`. Reserved: it is
+             *     stored and returned, and no component reads it yet.
              */
             rehydrate?: string | null;
             /**
@@ -3045,10 +3046,20 @@ export interface components {
             byte_budget?: number | null;
             /**
              * Format: int32
-             * @description nprobe override for index modes. 0/omitted ⇒ cost-derived. Rejected when
+             * @description Coarse cells probed. 0/omitted ⇒ cost-derived. On the SST cascade this is
+             *     the number of coarse cells each segment's probe reads. Rejected when
              *     `mode = "exact"`.
              */
             nprobe?: number | null;
+            /**
+             * Format: int32
+             * @description Shortlist multiplier for the SST cascade (ADR-104 D4): each segment keeps
+             *     `top_k × shortlist_multiplier` rows for the rerank, never fewer than
+             *     `top_k` and never more than the segment (or the filter's matching rows)
+             *     holds. 0/omitted ⇒ the legacy formula, `max(top_k × 100, 1% of the rows,
+             *     1000)`. Rejected when `mode = "exact"`.
+             */
+            shortlist_multiplier?: number | null;
         };
         /** @description REST output for a single index config (mirrors gRPC `V2IndexSpec`). */
         IndexSpecOutput: {
@@ -3759,6 +3770,22 @@ export interface components {
             vector: number[];
             /** @description Number of results to return */
             top_k: number;
+            /**
+             * Format: int32
+             * @description Shortlist multiplier for this query (ADR-104 D4): each segment keeps
+             *     `top_k × shortlist_multiplier` rows for the rerank. Omitted or 0 ⇒ the
+             *     collection's `index_policy.shortlist_multiplier`, and when that names none
+             *     the engine's formula. Never fewer than `top_k` rows and never more than a
+             *     segment (or the filter's matching rows) holds.
+             */
+            shortlist_multiplier?: number | null;
+            /**
+             * Format: int32
+             * @description Coarse cells for this query's probe to read from each segment (ADR-104 D4).
+             *     Omitted or 0 ⇒ cost-derived. Naming a count selects the approximate cascade for
+             *     this query: it is the typed `SearchMode::Approximate { nprobe }`.
+             */
+            nprobe?: number | null;
             /** @description Typed filters with operator support */
             filters?: components["schemas"]["TypedFilter"][] | null;
             /**

@@ -152,3 +152,19 @@ incremental path).
 * **Interim `indexing_config` string-map seam** (no proto change). Rejected here
   in favour of a typed, discoverable, drift-gated surface (the owner explicitly
   chose the typed field despite the SDK-regen cost).
+
+== Amendment, 2026-12-19 — the policy sizes the SST cascade's shortlist (ADR-104 D4)
+
+`IndexPolicy` gains one field, and two existing ones change status:
+
+* `uint32 shortlist_multiplier = 5;` — each segment keeps `top_k × shortlist_multiplier`
+  rows for the rerank on the SST cascade; `0` keeps the engine's formula. It is an
+  index/auto concept too, and is rejected with `mode = "exact"`.
+* `nprobe` was validated by REST and read by nothing. On the SST cascade it is now the
+  number of coarse cells each segment's probe reads.
+* `rehydrate` is reserved: accepted, stored and returned, read by no component.
+
+The same two values can be named on a request (`TypedSearchRequest`, REST v2 and gRPC
+v2), and a request's value outranks the collection's.
+link:../../10-quality/td/TD-QTIER-3-shortlist-policy.adoc[TD-QTIER-3] has the semantics,
+the precedence and the evidence.

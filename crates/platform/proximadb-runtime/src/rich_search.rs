@@ -19,6 +19,11 @@ pub struct RichSearchRequest {
     pub collection_id: String,
     pub query_vector: Vec<f32>,
     pub top_k: u32,
+    /// ADR-104 D4: a shortlist multiplier named on the request. `None` leaves the
+    /// pool to the collection's policy, then the legacy formula.
+    pub shortlist_multiplier: Option<u32>,
+    /// ADR-104 D4: coarse cells each segment's probe reads, named on the request.
+    pub nprobe: Option<u32>,
     pub filters: Vec<RichFilterCondition>,
 }
 

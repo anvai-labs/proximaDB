@@ -999,6 +999,8 @@ impl VectorOperationsService {
                 collection_id.clone(),
                 request.query_vector,
                 request.top_k as usize,
+                request.shortlist_multiplier,
+                request.nprobe,
                 false,
                 true,
                 filter,
@@ -1775,6 +1777,8 @@ impl VectorOperationsService {
             collection_id,
             query_vector,
             top_k,
+            None, // the v1 request carries neither a shortlist multiplier nor an nprobe
+            None,
             include_vectors,
             include_metadata,
             filter,
@@ -1799,6 +1803,8 @@ impl VectorOperationsService {
         collection_id: String,
         query_vector: Vec<f32>,
         top_k: usize,
+        shortlist_multiplier: Option<u32>,
+        nprobe: Option<u32>,
         include_vectors: bool,
         include_metadata: bool,
         filter: Option<FilterExpression>,
@@ -1822,8 +1828,15 @@ impl VectorOperationsService {
             include_vectors,
             include_metadata,
             scenario: None,
-            search_mode: crate::core::search::SearchMode::default(),
+            // ADR-104 D4: a count named on the request is the typed approximate mode.
+            search_mode: match nprobe {
+                Some(nprobe) => crate::core::search::SearchMode::Approximate {
+                    nprobe: Some(nprobe as usize),
+                },
+                None => crate::core::search::SearchMode::default(),
+            },
             freshness_mode: None,
+            shortlist_multiplier,
         });
 
         let results = self
@@ -3348,6 +3361,8 @@ impl VectorOperationsService {
             .as_ref()
             .map(|c| c.search_mode.clone())
             .unwrap_or_default();
+        // ADR-104 D4: a multiplier named on the request outranks the collection's.
+        let shortlist_multiplier = config.as_ref().and_then(|c| c.shortlist_multiplier);
 
         // freshness_mode was extracted above (before the cache check) so the
         // Strong-bypass gate is correct. Keep clones of query_vector + filter
@@ -3378,6 +3393,7 @@ impl VectorOperationsService {
                 k,
                 filter,
                 search_mode,
+                shortlist_multiplier,
                 distance_metric,
             )
             .await?;
@@ -3591,6 +3607,8 @@ impl VectorOperationsService {
             .as_ref()
             .map(|c| c.search_mode.clone())
             .unwrap_or_default();
+        // ADR-104 D4: a multiplier named on the request outranks the collection's.
+        let shortlist_multiplier = config.as_ref().and_then(|c| c.shortlist_multiplier);
 
         // Plan context
         let context_start = Instant::now();
@@ -3633,6 +3651,7 @@ impl VectorOperationsService {
                 k,
                 filter,
                 search_mode.clone(),
+                shortlist_multiplier,
                 distance_metric,
             )
             .await?;
@@ -4055,6 +4074,7 @@ impl VectorOperationsService {
                 top_k,
                 filter,
                 crate::core::search::SearchMode::default(), // Default to Exact for legacy paths
+                None, // no request to name a shortlist multiplier
                 distance_metric,
             )
             .await?;
@@ -4189,6 +4209,7 @@ impl VectorOperationsService {
         top_k: usize,
         filter: Option<FilterExpression>,
         search_mode: crate::core::search::SearchMode,
+        shortlist_multiplier: Option<u32>,
         distance_metric: crate::compute::distance_computation::DistanceMetric,
     ) -> Result<(
         Vec<crate::core::search::results::OptimizedSearchRecord>,
@@ -4254,6 +4275,7 @@ impl VectorOperationsService {
                             query_vector.clone(),
                             filter.clone(),
                             search_mode.clone(),
+                            shortlist_multiplier,
                             distance_metric,
                             &ann_filtering_mode,
                             ann_filtering_selectivity,
@@ -4308,6 +4330,7 @@ impl VectorOperationsService {
                             query_vector.clone(),
                             filter.clone(),
                             search_mode.clone(),
+                            shortlist_multiplier,
                             distance_metric,
                             &ann_filtering_mode,
                             ann_filtering_selectivity,
@@ -4497,6 +4520,7 @@ impl VectorOperationsService {
         query_vector: Vec<f32>,
         filter: Option<FilterExpression>,
         search_mode: crate::core::search::SearchMode,
+        shortlist_multiplier: Option<u32>,
         distance_metric: crate::compute::distance_computation::DistanceMetric,
         ann_filtering_mode: &Option<String>,
         ann_filtering_selectivity: Option<f64>,
@@ -4534,6 +4558,8 @@ impl VectorOperationsService {
             requires_ordering: Some(true),
             enable_progressive_search: Some(true),
             search_mode: search_mode.clone(), // Use passed search_mode for exact vs approximate search
+            // ADR-104 D4: the request's shortlist multiplier, when it named one.
+            shortlist_multiplier,
             ..Default::default()
         };
         let axis_search_params = search_params.clone();
