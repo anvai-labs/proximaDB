@@ -10621,6 +10621,64 @@ fn column_literals_are_range_checked_and_read_as_postgresql_reads_them() {
     );
 }
 
+/// A NUMERIC token assigned to TEXT is rendered by the numeric output
+/// function — plain decimal notation, no exponent (`1e3` is `1000`, `5e-1` is
+/// `0.5`, `0e1` is `0`), keeping the token's fractional scale (`2.50` stays
+/// `2.50`); it used to store the token verbatim. A token the function does
+/// not read (not a number, a hostile exponent) is left to the caller.
+#[test]
+fn numeric_text_into_text_is_rendered_by_the_output_function() {
+    use SqlValueLiteral as L;
+    for (token, expected) in [
+        ("1e3", "1000"),
+        ("5e-1", "0.5"),
+        ("0e1", "0"),
+        ("2.5e2", "250"),
+        ("1E2", "100"),
+        ("0.5e1", "5"),
+        (".0e5", "0"),
+        ("0e200", "0"),
+        ("2.50", "2.50"),
+        ("7.0", "7.0"),
+        ("-1e3", "-1000"),
+        ("+2.5e-1", "0.25"),
+        (".5", "0.5"),
+        ("1.", "1"),
+        ("100", "100"),
+        // Zero at the token's scale, without a sign; leading zeros unprinted.
+        ("0.0", "0.0"),
+        ("0.00", "0.00"),
+        ("-0.0", "0.0"),
+        (".00e5", "0"),
+        ("05e-3", "0.005"),
+        ("05e1", "50"),
+        ("00.50e0", "0.50"),
+        ("1.0e2", "100"),
+        ("0.10", "0.10"),
+        ("123.4500", "123.4500"),
+        ("2.50e1", "25.0"),
+    ] {
+        assert_eq!(
+            DmlService::numeric_output_text(token).as_deref(),
+            Some(expected),
+            "{token}"
+        );
+    }
+    for token in [
+        "x",
+        "1e",
+        "1e+",
+        "1e1x",
+        "1.2.3",
+        "1e999999999",
+        "",
+        "-",
+        "1e-999999999",
+    ] {
+        assert_eq!(DmlService::numeric_output_text(token), None, "{token:?}");
+    }
+}
+
 /// End to end through the DML service: INSERT, UPDATE and ON CONFLICT DO
 /// UPDATE refuse a value outside the column's type with 22003 and leave the
 /// table as it was; a WHERE that compares with NULL matches no row (it used to

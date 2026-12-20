@@ -871,10 +871,25 @@ fn eval_unary(op: UnaryOp, v: &ProximaValue) -> Result<ProximaValue, ExprError> 
     match op {
         UnaryOp::Neg => match v {
             Null => Ok(Null),
-            Int8(n) => Ok(Int8(-n)),
-            Int16(n) => Ok(Int16(-n)),
-            Int32(n) => Ok(Int32(-n)),
-            Int64(n) => Ok(Int64(-n)),
+            // Negating the minimum of a width overflows it: PostgreSQL
+            // answers 22003 (`bigint out of range`); a plain `-n` panicked
+            // the pgwire task (`-9223372036854775808::bigint`).
+            Int8(n) => n
+                .checked_neg()
+                .map(Int8)
+                .ok_or(ExprError::ArithmeticOverflow),
+            Int16(n) => n
+                .checked_neg()
+                .map(Int16)
+                .ok_or(ExprError::ArithmeticOverflow),
+            Int32(n) => n
+                .checked_neg()
+                .map(Int32)
+                .ok_or(ExprError::ArithmeticOverflow),
+            Int64(n) => n
+                .checked_neg()
+                .map(Int64)
+                .ok_or(ExprError::ArithmeticOverflow),
             Float32(f) => Ok(Float32(-f)),
             Float64(f) => Ok(Float64(-f)),
             other => Err(ExprError::UnaryOperatorNotDefined {
@@ -986,7 +1001,14 @@ fn eval_arithmetic(
                     if $b == 0 {
                         Err(ExprError::DivisionByZero)
                     } else {
-                        $a.checked_rem($b).ok_or(ExprError::ArithmeticOverflow)
+                        // `x % -1` is 0 for every x (PostgreSQL's int*mod
+                        // special-cases -1): `checked_rem` reports `MIN % -1`
+                        // as an overflow because the quotient `MIN / -1`
+                        // would be, but the remainder is exactly 0.
+                        match $a.checked_rem($b) {
+                            Some(rem) => Ok(rem),
+                            None => Ok(0),
+                        }
                     }
                 }
                 _ => unreachable!(),
@@ -1040,6 +1062,12 @@ fn eval_arithmetic(
             _ => unreachable!(),
         })),
         _ => {
+            // Two integers of different widths divide as integers, as every
+            // SQL integer division does (`4 / 100::smallint + 1` is 1): widened
+            // to f64 below it read as 0.04 + 1 and matched no row.
+            if let (Some(li), Some(ri)) = (signed_integer(l), signed_integer(r)) {
+                return int_op!(i64, li, ri).map(Int64);
+            }
             // Mixed numeric operands (TPC-H Q19: `1 - l_discount`, Int64 vs
             // Float64): widen both sides to f64 and retry — the same SQL
             // promotion `values_equal`/`compare_ord` already apply, with the
@@ -1055,6 +1083,18 @@ fn eval_arithmetic(
                 right: proxima_value_type(r).unwrap_or(ProximaType::Boolean),
             })
         }
+    }
+}
+
+/// A signed integer of any width, widened to i64 (every SQL integer type
+/// fits); `None` for anything else.
+fn signed_integer(value: &ProximaValue) -> Option<i64> {
+    match value {
+        ProximaValue::Int8(n) => Some(i64::from(*n)),
+        ProximaValue::Int16(n) => Some(i64::from(*n)),
+        ProximaValue::Int32(n) => Some(i64::from(*n)),
+        ProximaValue::Int64(n) => Some(*n),
+        _ => None,
     }
 }
 
@@ -1434,9 +1474,11 @@ pub fn cast_value(v: &ProximaValue, target: &ProximaType) -> Result<ProximaValue
                 });
             }
         },
-        // Number → string
+        // Number → string: the integer output function's text.
         (PV::Int64(n), PT::String) => PV::String(n.to_string()),
         (PV::Int32(n), PT::String) => PV::String(n.to_string()),
+        (PV::Int16(n), PT::String) => PV::String(n.to_string()),
+        (PV::Int8(n), PT::String) => PV::String(n.to_string()),
         (PV::Float64(f), PT::String) => PV::String(f.to_string()),
         (PV::Float32(f), PT::String) => PV::String(f.to_string()),
         (PV::Boolean(b), PT::String) => PV::String((if *b { "true" } else { "false" }).into()),
@@ -2128,6 +2170,20 @@ mod tests {
     fn cast_int_to_string() {
         let v = cast_value(&ProximaValue::Int64(42), &ProximaType::String).unwrap();
         assert_eq!(v, ProximaValue::String("42".into()));
+        // Every integer width renders through its output function: an Int16
+        // → String arm was missing (`CAST(5 AS smallint)` into TEXT, and an
+        // int2-typed parameter in `ON CONFLICT … SET t = $1`, were 42804).
+        for (value, text) in [
+            (ProximaValue::Int16(5), "5"),
+            (ProximaValue::Int16(i16::MIN), "-32768"),
+            (ProximaValue::Int32(-7), "-7"),
+            (ProximaValue::Int8(0), "0"),
+            (ProximaValue::Int8(i8::MIN), "-128"),
+        ] {
+            let cast = cast_value(&value, &ProximaType::String)
+                .unwrap_or_else(|e| panic!("{value:?}: {e:?}"));
+            assert_eq!(cast, ProximaValue::String(text.into()), "{value:?}");
+        }
     }
 
     #[test]
@@ -2287,6 +2343,146 @@ mod tests {
             .result_type(),
             ProximaType::Float64
         );
+    }
+
+    /// Negating the minimum of a width is an overflow error (22003 upstream,
+    /// PostgreSQL's `bigint out of range`), never a panic: `- $1` bound to
+    /// the int8 minimum killed the pgwire task (`attempt to negate with
+    /// overflow`). Every other value negates.
+    #[test]
+    fn negating_the_integer_minimum_is_an_overflow_not_a_panic() {
+        for value in [
+            ProximaValue::Int64(i64::MIN),
+            ProximaValue::Int32(i32::MIN),
+            ProximaValue::Int16(i16::MIN),
+            ProximaValue::Int8(i8::MIN),
+        ] {
+            let error = eval_unary(UnaryOp::Neg, &value).expect_err("overflow");
+            assert!(
+                matches!(error, ExprError::ArithmeticOverflow),
+                "{value:?}: {error:?}"
+            );
+        }
+        for value in [
+            ProximaValue::Int64(i64::MIN + 1),
+            ProximaValue::Int32(i32::MIN + 1),
+            ProximaValue::Int16(i16::MIN + 1),
+            ProximaValue::Int8(i8::MIN + 1),
+            ProximaValue::Int64(0),
+            ProximaValue::Int16(7),
+        ] {
+            let twice = eval_unary(UnaryOp::Neg, &value)
+                .and_then(|v| eval_unary(UnaryOp::Neg, &v))
+                .expect("in range");
+            assert_eq!(twice, value, "{value:?}");
+        }
+    }
+
+    /// Integers of different widths compute as integers: `4 / 100::smallint`
+    /// is 0 (widened to f64 it read 0.04, and `id = 4 / 100::smallint + 1`
+    /// matched no row through the pipeline); a zero divisor is 22012 and an
+    /// overflow 22003; `x % -1` is 0 for every x (int8mod special-cases -1).
+    #[test]
+    fn mixed_width_integer_arithmetic_stays_integer() {
+        for (op, l, r, want) in [
+            (
+                BinaryOp::Div,
+                ProximaValue::Int32(4),
+                ProximaValue::Int16(100),
+                0,
+            ),
+            (
+                BinaryOp::Div,
+                ProximaValue::Int32(4),
+                ProximaValue::Int64(3),
+                1,
+            ),
+            (
+                BinaryOp::Div,
+                ProximaValue::Int16(7),
+                ProximaValue::Int32(-2),
+                -3,
+            ),
+            (
+                BinaryOp::Plus,
+                ProximaValue::Int64(1),
+                ProximaValue::Int16(2),
+                3,
+            ),
+            (
+                BinaryOp::Mul,
+                ProximaValue::Int8(3),
+                ProximaValue::Int32(4),
+                12,
+            ),
+            (
+                BinaryOp::Minus,
+                ProximaValue::Int16(5),
+                ProximaValue::Int64(8),
+                -3,
+            ),
+            (
+                BinaryOp::Mod,
+                ProximaValue::Int32(-7),
+                ProximaValue::Int16(4),
+                -3,
+            ),
+            (
+                BinaryOp::Mod,
+                ProximaValue::Int64(i64::MIN),
+                ProximaValue::Int16(-1),
+                0,
+            ),
+            (
+                BinaryOp::Mod,
+                ProximaValue::Int64(i64::MIN),
+                ProximaValue::Int64(-1),
+                0,
+            ),
+        ] {
+            let got =
+                eval_binary(op, &l, &r).unwrap_or_else(|e| panic!("{op:?} {l:?} {r:?}: {e:?}"));
+            assert_eq!(got, ProximaValue::Int64(want), "{op:?} {l:?} {r:?}");
+        }
+        for (op, l, r) in [
+            (
+                BinaryOp::Div,
+                ProximaValue::Int32(4),
+                ProximaValue::Int16(0),
+            ),
+            (
+                BinaryOp::Mod,
+                ProximaValue::Int32(4),
+                ProximaValue::Int64(0),
+            ),
+        ] {
+            assert!(
+                matches!(eval_binary(op, &l, &r), Err(ExprError::DivisionByZero)),
+                "{op:?} {l:?} {r:?}"
+            );
+        }
+        for (op, l, r) in [
+            (
+                BinaryOp::Div,
+                ProximaValue::Int64(i64::MIN),
+                ProximaValue::Int16(-1),
+            ),
+            (
+                BinaryOp::Plus,
+                ProximaValue::Int64(i64::MAX),
+                ProximaValue::Int16(1),
+            ),
+            (
+                BinaryOp::Mul,
+                ProximaValue::Int64(i64::MAX),
+                ProximaValue::Int16(2),
+            ),
+        ] {
+            assert!(
+                matches!(eval_binary(op, &l, &r), Err(ExprError::ArithmeticOverflow)),
+                "{op:?} {l:?} {r:?}"
+            );
+        }
     }
 
     // --- FunctionRegistry extension -----------------------------------

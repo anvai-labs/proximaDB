@@ -7506,28 +7506,29 @@ impl DmlService {
                 )
                 .into());
             }
-            // `SET col = DEFAULT` — the column's declared default — and a bare
-            // numeric literal (`SET fl = 2.5`, `-7`, `3000000000`) are assigned
-            // as INSERT assigns them: the NUMERIC token rounds half AWAY from
-            // zero into an integer column and a value past the type is 22003.
-            // Lowered through the frontend instead, `2.5` is a double — half
-            // to even, 2 where PostgreSQL stores 3.
+            // `SET col = DEFAULT` — the column's declared default — and a
+            // constant numeric expression (`SET fl = 2.5`, `-7`,
+            // `3000000000`, `2.5::int`, `5 / 2.0`) are assigned as INSERT
+            // assigns them: the NUMERIC token rounds half AWAY from zero into
+            // an integer column, a value past the type is 22003, a float cast
+            // rounds half to even. Lowered through the frontend instead, `2.5`
+            // is a double — half to even, 2 where PostgreSQL stores 3.
             let is_default = matches!(
                 expr,
                 sqlparser::ast::Expr::Identifier(ident)
                     if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("DEFAULT")
             );
-            let literal = if is_default {
-                Some(self.effective_insert_literal(
+            let constant = if is_default {
+                Some(Ok(self.effective_insert_literal(
                     &column_name,
                     &SqlValueLiteral::Default,
                     table_schema,
-                )?)
+                )?))
             } else {
-                Self::bare_numeric_literal(expr)
+                Self::constant_dml_literal(expr)
             };
-            let lowered = match literal {
-                Some(literal) => {
+            let lowered = match constant {
+                Some(Ok(literal)) => {
                     let value = self.literal_to_proxima_value_for_column(
                         &column_name,
                         &literal,
@@ -7541,6 +7542,9 @@ impl DmlService {
                         .ok_or_else(|| anyhow!("Column '{column_name}' does not exist"))?;
                     proximadb_relational_types::Expr::Literal { value, ty }
                 }
+                // A typed error the fold produced (22012 division by zero,
+                // 22003 out of range, 22P02 bad text): PostgreSQL's own.
+                Some(Err(error)) => return Err(error),
                 None => lower(expr)?,
             };
             bound.push((column_name, lowered));
@@ -7552,37 +7556,30 @@ impl DmlService {
         })
     }
 
-    /// A bare numeric literal in a `DO UPDATE SET` expression — `2.5`, `-7`,
-    /// `+3000000000` — as INSERT reads it: an integer token exact, a wider one
-    /// its NUMERIC text. `None` for anything else, which the frontend lowers.
-    fn bare_numeric_literal(expr: &sqlparser::ast::Expr) -> Option<SqlValueLiteral> {
-        use sqlparser::ast::{Expr, UnaryOperator, Value};
-        let (negative, inner) = match expr {
-            Expr::Value(_) => (false, expr),
-            Expr::UnaryOp {
-                op: UnaryOperator::Minus,
-                expr,
-            } => (true, expr.as_ref()),
-            Expr::UnaryOp {
-                op: UnaryOperator::Plus,
-                expr,
-            } => (false, expr.as_ref()),
-            _ => return None,
-        };
-        let Expr::Value(value) = inner else {
-            return None;
-        };
-        let Value::Number(number, _) = &value.value else {
-            return None;
-        };
-        let text = if negative {
-            format!("-{number}")
-        } else {
-            number.clone()
-        };
-        match text.parse::<i64>() {
-            Ok(value) => Some(SqlValueLiteral::Integer(value)),
-            Err(_) if is_number_like(&text) => Some(SqlValueLiteral::NumericText(text)),
+    /// A constant expression in a `DO UPDATE SET` expression — `2.5`, `-7`,
+    /// `+3000000000`, `2.5::int`, `CAST(2.5 AS int)`, `5 / 2.0` — folded with
+    /// INSERT's exact NUMERIC semantics by the DML parser. `Some(Ok(..))` for
+    /// a literal the fold produced, `Some(Err(..))` for a typed fold error
+    /// (22012 / 22003 / 22P02), `None` for anything else (column references,
+    /// function calls, unsupported arithmetic), which the frontend lowers.
+    fn constant_dml_literal(expr: &sqlparser::ast::Expr) -> Option<Result<SqlValueLiteral>> {
+        let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+        match parser.convert_expr_to_dml_literal(expr) {
+            Ok(
+                literal @ (SqlValueLiteral::Integer(_)
+                | SqlValueLiteral::NumericText(_)
+                | SqlValueLiteral::Float(_)
+                | SqlValueLiteral::Float32(_)
+                | SqlValueLiteral::Boolean(_)
+                | SqlValueLiteral::String(_)
+                | SqlValueLiteral::Null
+                | SqlValueLiteral::Array(_)),
+            ) => Some(Ok(literal)),
+            // A column / function / DEFAULT / parameter is not constant here.
+            Ok(_) => None,
+            Err(error) if find_relational_constraint_violation(&error).is_some() => {
+                Some(Err(error))
+            }
             Err(_) => None,
         }
     }
@@ -10510,7 +10507,13 @@ impl DmlService {
     /// Convert SqlValueLiteral to string
     fn literal_to_string(&self, val: &SqlValueLiteral) -> Result<String> {
         match val {
-            SqlValueLiteral::String(s) | SqlValueLiteral::NumericText(s) => Ok(s.clone()),
+            // A NUMERIC token assigned to TEXT is rendered by the numeric
+            // output function (`1e3` → `1000`, `5e-1` → `0.5`, `0e1` → `0`),
+            // never verbatim; a quoted string keeps its exact text.
+            SqlValueLiteral::NumericText(s) => {
+                Ok(Self::numeric_output_text(s).unwrap_or_else(|| s.clone()))
+            }
+            SqlValueLiteral::String(s) => Ok(s.clone()),
             SqlValueLiteral::Integer(i) => Ok(i.to_string()),
             // A float value assigned to TEXT is rendered by its float output
             // function (float8out / float4out: shortest round-trip digits).
@@ -10796,7 +10799,7 @@ impl DmlService {
     /// zero, as PostgreSQL's NUMERIC → integer assignment does. `None` when
     /// the text is not that shape or the magnitude exceeds i128 (no integer
     /// column this serves can hold it).
-    fn exact_decimal_parts(text: &str) -> Option<(i128, bool)> {
+    pub(crate) fn exact_decimal_parts(text: &str) -> Option<(i128, bool)> {
         let (negative, rest) = match text.strip_prefix('-') {
             Some(rest) => (true, rest),
             None => (false, text.strip_prefix('+').unwrap_or(text)),
@@ -10866,6 +10869,96 @@ impl DmlService {
             magnitude = magnitude.checked_add(1)?;
         }
         Some((magnitude, negative))
+    }
+
+    /// The numeric output function's text of an exact NUMERIC token
+    /// (`[sign] digits[.digits][e[sign]digits]`): the value in plain decimal
+    /// notation, no exponent (`1e3` → `1000`, `5e-1` → `0.5`, `0e1` → `0`,
+    /// `2.5e2` → `250`, `.0e5` → `0`), keeping the token's fractional scale
+    /// (`2.50` stays `2.50`). `None` when the token is not that shape or the
+    /// expansion is absurdly wide (a sign of a hostile exponent).
+    pub(crate) fn numeric_output_text(text: &str) -> Option<String> {
+        let (negative, rest) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.strip_prefix('+').unwrap_or(text)),
+        };
+        let (mantissa, exponent) = match rest
+            .find(['e', 'E'])
+            .map(|at| (&rest[..at], &rest[at + 1..]))
+        {
+            Some((mantissa, exponent)) => {
+                let (negative_exponent, digits) = match exponent.strip_prefix('-') {
+                    Some(digits) => (true, digits),
+                    None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
+                };
+                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                let value: i64 = digits.parse().ok()?;
+                (mantissa, if negative_exponent { -value } else { value })
+            }
+            None => (rest, 0),
+        };
+        let (integer_part, fraction_part) = match mantissa.split_once('.') {
+            Some((integer_part, fraction_part)) => (integer_part, fraction_part),
+            None => (mantissa, ""),
+        };
+        if (integer_part.is_empty() && fraction_part.is_empty())
+            || !integer_part.bytes().all(|byte| byte.is_ascii_digit())
+            || !fraction_part.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let digits = format!("{integer_part}{fraction_part}");
+        // The output scale: the token's fraction digits less its exponent
+        // (`2.50` keeps two, `2.50e1` one, `1e3` none), never below zero.
+        let scale = i64::try_from(fraction_part.len()).ok()? - i64::from(exponent);
+        // Zero is zero whatever its exponent says (`0e200`, `.0e5` are `0`),
+        // rendered at the output scale (`0.0` is `0.0`).
+        if digits.bytes().all(|byte| byte == b'0') {
+            if scale <= 0 {
+                return Some("0".to_string());
+            }
+            let scale = usize::try_from(scale).ok()?;
+            if scale > 10_000 {
+                return None;
+            }
+            return Some(format!("0.{}", "0".repeat(scale)));
+        }
+        // The decimal point's position in `digits`: `integer_part.len()` digits
+        // before it, shifted by the exponent.
+        let point = i64::try_from(integer_part.len()).ok()? + exponent;
+        // A hostile exponent (`1e999999999`) must not build a string of that
+        // length; the caller keeps the token verbatim instead.
+        if !(-10_000..=10_000).contains(&point) {
+            return None;
+        }
+        let mut out = String::with_capacity(digits.len() + 4);
+        if negative {
+            out.push('-');
+        }
+        if point <= 0 {
+            out.push_str("0.");
+            out.extend(std::iter::repeat_n('0', usize::try_from(-point).ok()?));
+            out.push_str(&digits);
+        } else {
+            let point = usize::try_from(point).ok()?;
+            // The integer part's leading zeros are not printed (`0.5e1` is 5).
+            let integer = if point >= digits.len() {
+                let mut integer = digits.clone();
+                integer.extend(std::iter::repeat_n('0', point - digits.len()));
+                integer
+            } else {
+                digits[..point].to_string()
+            };
+            let integer = integer.trim_start_matches('0');
+            out.push_str(if integer.is_empty() { "0" } else { integer });
+            if point < digits.len() {
+                out.push('.');
+                out.push_str(&digits[point..]);
+            }
+        }
+        Some(out)
     }
 
     fn literal_to_column_integer(val: &SqlValueLiteral, ty: &ProximaType) -> Result<ProximaValue> {

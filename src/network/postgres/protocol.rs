@@ -536,7 +536,40 @@ fn execution_error_sqlstate(error: &anyhow::Error) -> &'static str {
 /// [`not_found_sqlstate`] for an error that reaches the wire as text only
 /// (the relational pipeline's message), else XX000.
 fn message_error_sqlstate(message: &str) -> &'static str {
-    not_found_sqlstate(message).unwrap_or("XX000")
+    expression_error_sqlstate(message)
+        .or_else(|| not_found_sqlstate(message))
+        .unwrap_or("XX000")
+}
+
+/// The SQLSTATE of an expression failure the relational executor reports as
+/// text — the native engine flattens its typed error into `open: expression
+/// error: …` — for the two PostgreSQL codes by class: an arithmetic overflow
+/// (`-CAST('-9223372036854775808' AS BIGINT)`, `i64::MIN / -1`) is 22003
+/// (`bigint out of range`) and a zero divisor 22012. Matched on the WHOLE
+/// message in the shape the engine writes it, so a user value inside another
+/// error never reads as one.
+fn expression_error_sqlstate(message: &str) -> Option<&'static str> {
+    static PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
+        std::sync::LazyLock::new(|| {
+            [
+                (
+                    r"^query execution error: open: expression error: arithmetic overflow$",
+                    "22003",
+                ),
+                (
+                    r"^query execution error: open: expression error: division by zero$",
+                    "22012",
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(pattern, code)| regex::Regex::new(pattern).ok().map(|re| (re, code)))
+            .collect()
+        });
+    let message = message.trim();
+    PATTERNS
+        .iter()
+        .find(|(re, _)| re.is_match(message))
+        .map(|(_, code)| *code)
 }
 
 /// Table names of a `TRUNCATE [TABLE] [ONLY] t[, ...] [RESTART IDENTITY |
@@ -9647,14 +9680,12 @@ impl PostgresProtocol {
             .zip(param_types)
             .map(|(value, ty)| matches!(value, Some(text) if plain_literal(ty, text)))
             .collect();
-        // A number parameter of a type the bare token cannot say — REAL,
-        // DOUBLE PRECISION, BIGINT — is written as a literal of that type
+        // A float-typed number parameter is written as a literal of its type
         // (`CAST('2.5' AS DOUBLE PRECISION)`), so the statement keeps what a
         // driver declared: a float rounds half to even into an integer column
         // and is rendered by its float output function into TEXT (a bare
-        // `2.5` is NUMERIC, half away, digits kept), and an int8 makes
-        // constant arithmetic int8. A row count was already rounded to an
-        // integer and stays bare.
+        // `2.5` is NUMERIC, half away, digits kept). Integer-typed parameters
+        // stay bare (Bind validated them), and a row count stays bare too.
         let casts: Vec<Option<&'static str>> = (0..rendered.len())
             .map(|index| {
                 if row_counts.contains(&(index + 1)) || !plain[index] {
@@ -10691,56 +10722,75 @@ struct InvalidIntegerText {
     text: String,
 }
 
-/// A real or double precision parameter used only as a row count (`LIMIT
-/// +$1`) is rounded at Bind as PostgreSQL rounds it when it coerces the count
-/// to bigint (`rint`: half to even, 2.5 → 2), and written as that integer.
+/// A row-count parameter (`LIMIT $n`, `OFFSET +$n`, `FETCH FIRST $n ROWS`) is
+/// written at Bind as the bare integer the reader accepts, whatever type the
+/// driver declared. An integer-typed count is validated as the integer input
+/// functions read it (white space skipped; anything else 22P02) and written in
+/// its canonical form (`+2`, `002`, ` 2 ` are `2`) — wherever else the
+/// parameter appears too, since an integer reads the same in a WHERE. A real
+/// or double precision count is rounded as PostgreSQL rounds it when it
+/// coerces the count to bigint (`rint`: half to even, 2.5 → 2) only when the
+/// parameter is used as a count alone; a fraction elsewhere keeps its value.
 /// Written as the fraction, it read as a numeric literal, which rounds half
-/// away from zero (`LIMIT 2.5` → 3). An integer row count whose text is not
-/// an integer (`'2.5'`) is refused as PostgreSQL refuses it (22P02) rather
-/// than read as that literal. Returns the parameters rounded.
+/// away from zero (`LIMIT 2.5` → 3). Returns the parameters written as bare
+/// counts, which [`bind_parameters`] keeps out of a typed `CAST`.
 fn row_counts_rounded(
     query: &str,
     rendered: &mut [Option<String>],
     param_types: &[PgType],
 ) -> std::result::Result<Vec<usize>, InvalidIntegerText> {
+    use super::param_inference::{row_count_parameter_uses, row_count_parameters};
+    let alone = row_count_parameters(query);
     let mut rounded = Vec::new();
-    for parameter in super::param_inference::row_count_parameters(query) {
+    for parameter in row_count_parameter_uses(query) {
         let Some(index) = parameter.checked_sub(1) else {
             continue;
         };
         let Some(Some(text)) = rendered.get(index) else {
             continue;
         };
-        let type_name = match param_types.get(index) {
-            Some(PgType::Float4 | PgType::Float8) => None,
-            Some(PgType::Int2) => Some("smallint"),
-            Some(PgType::Int4) => Some("integer"),
-            Some(PgType::Int8) => Some("bigint"),
-            _ => continue,
-        };
-        if let Some(type_name) = type_name {
-            let digits = text.trim();
-            let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
-            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(InvalidIntegerText {
-                    type_name,
-                    text: text.clone(),
-                });
+        match param_types.get(index) {
+            Some(PgType::Int2 | PgType::Int4 | PgType::Int8) => {
+                let type_name = match &param_types[index] {
+                    PgType::Int2 => "smallint",
+                    PgType::Int4 => "integer",
+                    _ => "bigint",
+                };
+                let digits = text.trim();
+                let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(InvalidIntegerText {
+                        type_name,
+                        text: text.clone(),
+                    });
+                }
+                // A magnitude past i64 was refused at Bind for a declared
+                // integer type; anything else is left for the engine.
+                if let Ok(value) = text.trim().parse::<i64>() {
+                    rendered[index] = Some(value.to_string());
+                }
+                rounded.push(parameter);
             }
-            continue;
+            // The count alone: a float used elsewhere keeps its value.
+            Some(PgType::Float4 | PgType::Float8) if alone.contains(&parameter) => {
+                let Ok(value) = text.trim().parse::<f64>() else {
+                    continue;
+                };
+                let whole = value.round_ties_even();
+                // Out of bigint's range (or not a number): left for the engine to
+                // refuse, as PostgreSQL refuses it (`bigint out of range`).
+                if !whole.is_finite() || whole < i64::MIN as f64 || whole >= i64::MAX as f64 {
+                    continue;
+                }
+                rendered[index] = Some(format!("{}", whole as i64));
+                rounded.push(parameter);
+            }
+            _ => {}
         }
-        let Ok(value) = text.trim().parse::<f64>() else {
-            continue;
-        };
-        let whole = value.round_ties_even();
-        // Out of bigint's range (or not a number): left for the engine to
-        // refuse, as PostgreSQL refuses it (`bigint out of range`).
-        if !whole.is_finite() || whole < i64::MIN as f64 || whole >= i64::MAX as f64 {
-            continue;
-        }
-        rendered[index] = Some(format!("{}", whole as i64));
-        rounded.push(parameter);
     }
+    // Once per use above; the callers only ask whether a parameter is in it.
+    rounded.sort_unstable();
+    rounded.dedup();
     Ok(rounded)
 }
 
@@ -10763,12 +10813,14 @@ fn plain_literal(ty: &PgType, text: &str) -> bool {
 }
 
 /// The SQL type a number parameter of type `ty` is written as a `CAST` to, so
-/// the statement keeps its declared type; `None` for a type whose bare token
-/// already reads as itself (int4, NUMERIC, boolean).
+/// the statement keeps its declared type: the float types, whose value a bare
+/// number token cannot say (it is NUMERIC: it would round half away from zero
+/// into an integer column and keep its digits in TEXT). `None` for a type
+/// whose bare token already reads as itself — int2/int4/int8 (validated at
+/// Bind with the integer input rules, then written as the integer literal
+/// develop wrote), NUMERIC, boolean.
 fn typed_literal_cast(ty: &PgType) -> Option<&'static str> {
     match ty {
-        PgType::Int2 => Some("SMALLINT"),
-        PgType::Int8 => Some("BIGINT"),
         PgType::Float4 => Some("REAL"),
         PgType::Float8 => Some("DOUBLE PRECISION"),
         _ => None,

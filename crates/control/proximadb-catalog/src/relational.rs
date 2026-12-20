@@ -60,6 +60,9 @@ pub enum RelationalConstraintKind {
     /// No operator matches the operand types — SQLSTATE `42883`
     /// (undefined_function), TD-DML-3.
     UndefinedFunction,
+    /// An operator whose operands are all unknown chooses no candidate —
+    /// SQLSTATE `42725` (ambiguous_function): `'2' - '1'`.
+    AmbiguousFunction,
     /// No cast exists between the two types — SQLSTATE `42846`
     /// (cannot_coerce), TD-DML-3.
     CannotCoerce,
@@ -86,6 +89,7 @@ impl RelationalConstraintKind {
             Self::NumericValueOutOfRange => "22003",
             Self::DatatypeMismatch => "42804",
             Self::UndefinedFunction => "42883",
+            Self::AmbiguousFunction => "42725",
             Self::CannotCoerce => "42846",
             Self::InsufficientPrivilege => "42501",
         }

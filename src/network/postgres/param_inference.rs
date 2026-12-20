@@ -130,59 +130,61 @@ pub(crate) fn plan(query: &str) -> Option<ParameterPlan> {
     })
 }
 
+/// Collects the parameters a statement's `LIMIT`, `OFFSET` and `FETCH FIRST`
+/// clauses use as their row count.
+struct RowCounts(Vec<usize>);
+impl Visitor for RowCounts {
+    type Break = ();
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        let mut counts: Vec<&Expr> = Vec::new();
+        if let Some(fetch) = &query.fetch
+            && let Some(quantity) = &fetch.quantity
+        {
+            counts.push(quantity);
+        }
+        match &query.limit_clause {
+            Some(LimitClause::LimitOffset { limit, offset, .. }) => {
+                counts.extend(limit.as_ref());
+                counts.extend(offset.as_ref().map(|offset| &offset.value));
+            }
+            Some(LimitClause::OffsetCommaLimit { offset, limit }) => {
+                counts.push(offset);
+                counts.push(limit);
+            }
+            None => {}
+        }
+        for mut count in counts {
+            while let Expr::Nested(inner)
+            | Expr::UnaryOp {
+                op: UnaryOperator::Plus,
+                expr: inner,
+            } = count
+            {
+                count = inner;
+            }
+            if let Expr::Value(value) = count
+                && let Some(parameter) = parameter_number(&value.value.to_string())
+            {
+                self.0.push(parameter);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// The parameters a statement uses only as a row count (`LIMIT $n`,
 /// `OFFSET +$n`, `FETCH FIRST $n ROWS`). PostgreSQL coerces a row count to
 /// bigint, so a double precision value there is rounded half to even
 /// (`rint`) before the statement runs, unlike a numeric literal (half away
 /// from zero): the caller rounds such a value at Bind.
 pub(crate) fn row_count_parameters(query: &str) -> Vec<usize> {
-    struct RowCounts(Vec<usize>);
-    impl Visitor for RowCounts {
-        type Break = ();
-        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
-            let mut counts: Vec<&Expr> = Vec::new();
-            if let Some(fetch) = &query.fetch
-                && let Some(quantity) = &fetch.quantity
-            {
-                counts.push(quantity);
-            }
-            match &query.limit_clause {
-                Some(LimitClause::LimitOffset { limit, offset, .. }) => {
-                    counts.extend(limit.as_ref());
-                    counts.extend(offset.as_ref().map(|offset| &offset.value));
-                }
-                Some(LimitClause::OffsetCommaLimit { offset, limit }) => {
-                    counts.push(offset);
-                    counts.push(limit);
-                }
-                None => {}
-            }
-            for mut count in counts {
-                while let Expr::Nested(inner)
-                | Expr::UnaryOp {
-                    op: UnaryOperator::Plus,
-                    expr: inner,
-                } = count
-                {
-                    count = inner;
-                }
-                if let Expr::Value(value) = count
-                    && let Some(parameter) = parameter_number(&value.value.to_string())
-                {
-                    self.0.push(parameter);
-                }
-            }
-            ControlFlow::Continue(())
-        }
-    }
     let Some(statements) = parse_statements(query) else {
         return Vec::new();
     };
     let [statement] = statements.as_slice() else {
         return Vec::new();
     };
-    let mut row_counts = RowCounts(Vec::new());
-    let _ = statement.visit(&mut row_counts);
+    let row_counts = RowCounts(row_count_parameter_uses(query));
     let mut everywhere = Vec::new();
     let _ = visit_expressions(statement, |expr: &Expr| {
         if let Expr::Value(value) = expr
@@ -200,6 +202,22 @@ pub(crate) fn row_count_parameters(query: &str) -> Vec<usize> {
         everywhere.iter().filter(|p| *p == parameter).count() == as_count
     });
     only
+}
+
+/// Every parameter a statement uses as a row count — `LIMIT $n`,
+/// `OFFSET $n`, `FETCH FIRST $n ROWS` — wherever else it may appear, once per
+/// use: the parameters Bind must keep a bare number for the reader, whatever
+/// their declared type.
+pub(crate) fn row_count_parameter_uses(query: &str) -> Vec<usize> {
+    let Some(statements) = parse_statements(query) else {
+        return Vec::new();
+    };
+    let [statement] = statements.as_slice() else {
+        return Vec::new();
+    };
+    let mut row_counts = RowCounts(Vec::new());
+    let _ = statement.visit(&mut row_counts);
+    row_counts.0
 }
 
 /// The ParameterDescription of a statement the inference does not walk: the

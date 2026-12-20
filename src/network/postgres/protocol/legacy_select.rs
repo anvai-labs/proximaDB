@@ -333,6 +333,21 @@ impl LegacySelect {
                     requires_where_ast = true;
                     ControlFlow::Continue(())
                 }
+                // A negation of anything but a number literal is the AST
+                // reader's too: `- '1'` is `- unknown` (42725) and `- -2` is 2
+                // — the text reader answered both with rows. A plain `-5`
+                // stays text.
+                Expr::UnaryOp {
+                    op: UnaryOperator::Minus,
+                    expr,
+                } if !matches!(
+                    expr.as_ref(),
+                    Expr::Value(value) if matches!(value.value, Value::Number(_, _))
+                ) =>
+                {
+                    requires_where_ast = true;
+                    ControlFlow::Continue(())
+                }
                 Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {
                     ControlFlow::Break("subqueries in WHERE")
                 }
@@ -495,6 +510,12 @@ mod tests {
             "SELECT id FROM t WHERE id = 5 | 2",
             "SELECT id FROM t WHERE id = 6 # 3",
             "SELECT id FROM t WHERE id = 1 >> 2",
+            // A negation of anything but a number literal: `- '1'` is
+            // `- unknown` (42725) and `- -2` is 2 on the AST reader.
+            "SELECT id FROM t WHERE id = - '1'",
+            "SELECT id FROM t WHERE id = - - '2'",
+            "SELECT id FROM t WHERE id = - -2",
+            "SELECT id FROM t WHERE id = - (2)",
         ] {
             assert!(LegacySelect::parse(sql)?.requires_where_ast, "{sql}");
         }
@@ -510,6 +531,7 @@ mod tests {
         }
         for sql in [
             "SELECT id FROM t WHERE fl > -5",
+            "SELECT id FROM t WHERE fl > - 2.5",
             "SELECT id FROM t WHERE id = 1 OR fl < 2",
         ] {
             assert!(!LegacySelect::parse(sql)?.requires_where_ast, "{sql}");
