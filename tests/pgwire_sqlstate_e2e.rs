@@ -6131,6 +6131,200 @@ async fn on_conflict_set_applies_the_float_range_check() {
     }
 }
 
+/// A cast to text or boolean keeps that type — `CAST(3.5 AS text)` is text
+/// (an integer column refuses it instead of storing 4), `CAST(7.0 AS text)`
+/// is `7.0`, `CAST(1e3 AS text)` is `1000`, `CAST('1' AS boolean)` is true
+/// where `CAST('2.5' AS boolean)` is 22P02 — and a negative float cast to an
+/// integer rounds half to even keeping its sign (`-2.5` is -2,
+/// `-2147483648.5` is -2147483648). PostgreSQL 19's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn casts_to_text_and_boolean_keep_the_type_and_negative_float_casts_keep_their_sign() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("cb");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, txt TEXT, b BIGINT)"
+        ))
+        .await
+        .expect("create");
+    for (expression, column, expected) in [
+        (
+            "CAST('-2.5' AS DOUBLE PRECISION)::int",
+            "txt",
+            stored(Some("-2")),
+        ),
+        (
+            "CAST('-3.5' AS DOUBLE PRECISION)::int",
+            "txt",
+            stored(Some("-4")),
+        ),
+        (
+            "CAST('-2147483648.5' AS DOUBLE PRECISION)::int",
+            "txt",
+            stored(Some("-2147483648")),
+        ),
+        ("CAST('-2.5' AS REAL)::int", "txt", stored(Some("-2"))),
+        ("CAST('7.0' AS text)", "txt", stored(Some("7.0"))),
+        ("CAST(7.0 AS text)", "txt", stored(Some("7.0"))),
+        ("CAST(1e3 AS text)", "txt", stored(Some("1000"))),
+        ("CAST('true' AS boolean)", "txt", stored(Some("true"))),
+        ("CAST(1 AS boolean)", "txt", stored(Some("true"))),
+        ("CAST(0 AS boolean)", "txt", stored(Some("false"))),
+        (
+            "CAST('2.5' AS boolean)",
+            "txt",
+            refused("22P02", "invalid input syntax for type boolean: \"2.5\""),
+        ),
+        (
+            "CAST(3.5 AS text)",
+            "b",
+            refused("22P02", "invalid input syntax for type bigint: \"3.5\""),
+        ),
+    ] {
+        let _ = simple(&client, &format!("DELETE FROM {table} WHERE id = 7")).await;
+        let sql = format!("INSERT INTO {table} (id, {column}) VALUES (7, {expression})");
+        let read = format!("{column} FROM {table} WHERE id = 7");
+        assert_eq!(
+            write_then_read(&client, &sql, &read).await,
+            expected,
+            "{sql}"
+        );
+    }
+}
+
+/// A constant float cast inside `CASE` / `COALESCE` on the `ON CONFLICT … DO
+/// UPDATE SET` path is still read by the float input function: `$1` bound to
+/// `1e-400` is 22003, never a stored 0. The `inf` / `Infinity` / `NaN`
+/// spellings are values in a float column (`'NaN'::float8` stores NaN, not
+/// 22003), and text that overflows or underflows a float is 22003. PostgreSQL
+/// 19's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_finite_float_spellings_store_and_case_coalesce_float_casts_are_range_checked() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let table = unique("nf");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, i INT, r REAL, d DOUBLE PRECISION); \
+             INSERT INTO {table} (id, i, r, d) VALUES (1, 5, 1.5, 1.5)"
+        ))
+        .await
+        .expect("create");
+    for (assignment, column) in [
+        ("CASE WHEN true THEN $1 ELSE 0 END", "i"),
+        ("COALESCE($1, 0)", "i"),
+        ("CASE WHEN true THEN $1 ELSE 0 END", "d"),
+        ("COALESCE($1, 0)", "d"),
+    ] {
+        let sql = format!(
+            "INSERT INTO {table} (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET {column} = {assignment}"
+        );
+        let answer = text_bound(
+            &mut conn,
+            &sql,
+            std::slice::from_ref(&Type::FLOAT8),
+            &[Some("1e-400")],
+        )
+        .await;
+        assert_eq!(
+            bound_write_then_read(
+                &client,
+                answer,
+                &format!("{column} FROM {table} WHERE id = 1")
+            )
+            .await,
+            refused(
+                "22003",
+                "\"1e-400\" is out of range for type double precision"
+            ),
+            "{sql}"
+        );
+    }
+    for (assignment, expected) in [
+        ("'NaN'::float8", "NaN"),
+        ("'Infinity'::float8", "Infinity"),
+        ("'-Infinity'::float8", "-Infinity"),
+        ("'NaN'::float4", "NaN"),
+        ("'Infinity'::float4", "Infinity"),
+        ("CAST('NaN' AS DOUBLE PRECISION)", "NaN"),
+    ] {
+        let sql = format!(
+            "INSERT INTO {table} (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET d = {assignment}"
+        );
+        assert_eq!(
+            write_then_read(&client, &sql, &format!("d FROM {table} WHERE id = 1")).await,
+            stored(Some(expected)),
+            "{sql}"
+        );
+    }
+    let sql = format!("INSERT INTO {table} (id, d) VALUES (2, 'NaN'::float8)");
+    assert_eq!(
+        write_then_read(&client, &sql, &format!("d FROM {table} WHERE id = 2")).await,
+        stored(Some("NaN")),
+        "{sql}"
+    );
+    let sql = format!("UPDATE {table} SET d = '-Infinity'::float8 WHERE id = 1");
+    assert_eq!(
+        write_then_read(&client, &sql, &format!("d FROM {table} WHERE id = 1")).await,
+        stored(Some("-Infinity")),
+        "{sql}"
+    );
+    for (assignment, column, message) in [
+        (
+            "'1e400'",
+            "d",
+            "\"1e400\" is out of range for type double precision",
+        ),
+        ("'1e-400'", "r", "\"1e-400\" is out of range for type real"),
+        ("'1e400'", "r", "\"1e400\" is out of range for type real"),
+    ] {
+        let sql = format!("INSERT INTO {table} (id, {column}) VALUES (3, {assignment})");
+        assert_eq!(
+            write_then_read(
+                &client,
+                &sql,
+                &format!("{column} FROM {table} WHERE id = 3")
+            )
+            .await,
+            refused("22003", message),
+            "{sql}"
+        );
+    }
+}
+
+/// A negated quoted text inside constant arithmetic is `- unknown` (42725),
+/// not an int4 -1 an integer fold could use: `- '1' + 0` and `0 - - '1'`
+/// reach the fold, where `- '1'` alone is refused before it. PostgreSQL 19's
+/// answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn negated_quoted_text_in_constant_arithmetic_is_42725() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("nq");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY); INSERT INTO {table} (id) VALUES (1)"
+        ))
+        .await
+        .expect("create");
+    for predicate in ["id = - '1' + 0", "id = 0 - - '1'"] {
+        for sql in [
+            format!("SELECT id FROM {table} WHERE {predicate}"),
+            format!("UPDATE {table} SET id = 1 WHERE {predicate}"),
+            format!("DELETE FROM {table} WHERE {predicate}"),
+        ] {
+            let (got, text) = simple_error(&client, &sql).await;
+            assert_eq!(got, "42725", "{sql}: {text}");
+            assert!(
+                text.ends_with("operator is not unique: - unknown"),
+                "{sql}: {text}"
+            );
+        }
+    }
+}
+
 /// An exponent NUMERIC literal assigned to TEXT/VARCHAR is rendered through
 /// the numeric output function — `1e3` stores `1000`, `5e-1` stores `0.5`,
 /// `0e1` stores `0` — never the verbatim token, through INSERT VALUES, a

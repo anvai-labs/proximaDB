@@ -10,7 +10,7 @@ use sqlparser::ast::{
     Select as SqlSelect, SelectItem, SetExpr, SetOperator as SqlSetOperator, SqlOption, Statement,
     TableFactor, TableWithJoins, UnaryOperator, Value, With as SqlWith,
 };
-use sqlparser::ast::{CreateIndex, IndexOption};
+use sqlparser::ast::{CreateIndex, DataType, IndexOption};
 use sqlparser::dialect::GenericDialect;
 use std::collections::HashMap;
 
@@ -1697,6 +1697,28 @@ impl SqlFrontendParser {
                         None => Ok(inner),
                     };
                 }
+                // A character cast is text, not its operand's numeric
+                // kind: assigned to an integer column it is refused rather
+                // than rounded (`CAST(3.5 AS text)` stored 4).
+                if matches!(
+                    data_type,
+                    DataType::Text
+                        | DataType::Varchar(_)
+                        | DataType::Char(_)
+                        | DataType::Character(_)
+                        | DataType::CharVarying(_)
+                        | DataType::CharacterVarying(_)
+                        | DataType::Nvarchar(_)
+                        | DataType::String(_)
+                        | DataType::Clob(_)
+                ) {
+                    return Self::literal_as_text(&inner);
+                }
+                // A boolean cast reads its operand with boolean's input
+                // function: `'true'`/`'1'`/`'off'` are values, `'2.5'` 22P02.
+                if matches!(data_type, DataType::Boolean | DataType::Bool) {
+                    return Self::boolean_literal(&inner);
+                }
                 // An integer cast is an integer value — how Bind writes an
                 // int2/int8-typed parameter — read by the type's input
                 // function, so a TEXT column receives the integer's text.
@@ -1949,13 +1971,16 @@ impl SqlFrontendParser {
                 Err(out_of_range(None))
             }
         };
-        // A float: half to even, a non-finite value out of range.
+        // A float: half to even, a non-finite value out of range. The
+        // rounded value is already signed, so its magnitude carries the
+        // sign: passing the signed value as a magnitude negated it twice
+        // (`-2.5::float8::int` stored 2 instead of -2).
         let from_float = |value: f64| -> Result<i64> {
             let rounded = value.round_ties_even();
             if !rounded.is_finite() {
                 return Err(out_of_range(None));
             }
-            checked(rounded as i128, rounded < 0.0)
+            checked(rounded.abs() as i128, rounded < 0.0)
         };
         let value = match inner {
             SqlValueLiteral::Integer(value) => checked(i128::from(*value), false)?,
@@ -1983,6 +2008,55 @@ impl SqlFrontendParser {
             other => return Ok(other.clone()),
         };
         Ok(SqlValueLiteral::Integer(value))
+    }
+
+    /// A cast to a character type: the operand's text as its type's output
+    /// function writes it (integer decimal, NUMERIC scale without an
+    /// exponent, float shortest round-trip, boolean `true`/`false`), so the
+    /// value stays text (`CAST(3.5 AS text)` into an integer column is
+    /// refused instead of rounded to 4).
+    fn literal_as_text(literal: &SqlValueLiteral) -> Result<SqlValueLiteral> {
+        let text = match literal {
+            SqlValueLiteral::String(text) => text.clone(),
+            SqlValueLiteral::Integer(value) => value.to_string(),
+            SqlValueLiteral::NumericText(text) => {
+                crate::services::dml::DmlService::numeric_output_text(text)
+                    .unwrap_or_else(|| text.clone())
+            }
+            SqlValueLiteral::Float(value) => value.to_string(),
+            SqlValueLiteral::Float32(value) => value.to_string(),
+            SqlValueLiteral::Boolean(value) => value.to_string(),
+            SqlValueLiteral::Null => return Ok(SqlValueLiteral::Null),
+            other => return Ok(other.clone()),
+        };
+        Ok(SqlValueLiteral::String(text))
+    }
+
+    /// A cast to boolean, read as PostgreSQL's boolean input function reads
+    /// text (`t`/`true`/`y`/`yes`/`on`/`1` true, `f`/`false`/`n`/`no`/`off`/
+    /// `0` false, surrounding white space skipped, anything else 22P02) and
+    /// from an integer (`0` false, anything else true). Other operands are
+    /// not constant text and stay as they were.
+    fn boolean_literal(inner: &SqlValueLiteral) -> Result<SqlValueLiteral> {
+        let parse = |text: &str| -> Result<bool> {
+            let token = crate::services::dml::pg_trim_space(text);
+            match token.to_ascii_lowercase().as_str() {
+                "t" | "true" | "y" | "yes" | "on" | "1" => Ok(true),
+                "f" | "false" | "n" | "no" | "off" | "0" => Ok(false),
+                _ => Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::InvalidTextRepresentation,
+                    format!("invalid input syntax for type boolean: \"{text}\""),
+                )
+                .into()),
+            }
+        };
+        Ok(match inner {
+            SqlValueLiteral::Boolean(value) => SqlValueLiteral::Boolean(*value),
+            SqlValueLiteral::String(text) => SqlValueLiteral::Boolean(parse(text)?),
+            SqlValueLiteral::Integer(value) => SqlValueLiteral::Boolean(*value != 0),
+            SqlValueLiteral::Null => SqlValueLiteral::Null,
+            other => other.clone(),
+        })
     }
 
     /// A cast to a float type, read as that type's input function reads its
@@ -3824,6 +3898,15 @@ mod tests {
             ("CAST('+7' AS smallint)", 7),
             ("007::bigint", 7),
             ("40000::bigint", 40000),
+            // A negative float rounded half to even keeps its sign.
+            ("CAST('-2.5' AS DOUBLE PRECISION)::int", -2),
+            ("CAST('-3.5' AS DOUBLE PRECISION)::int", -4),
+            (
+                "CAST('-2147483648.5' AS DOUBLE PRECISION)::int",
+                -2147483648,
+            ),
+            ("CAST('-2.5' AS REAL)::int", -2),
+            ("CAST('-0.5' AS DOUBLE PRECISION)::int", 0),
         ] {
             let got = value(&format!("INSERT INTO t (a) VALUES ({expression})"))
                 .unwrap_or_else(|e| panic!("{expression}: {e}"));
@@ -3877,6 +3960,61 @@ mod tests {
         }
     }
 
+    /// A cast to text or boolean keeps that type: `CAST(3.5 AS text)` is the
+    /// text `3.5` (an integer column refuses it), `CAST(7.0 AS text)` is
+    /// `7.0`, `CAST(1e3 AS text)` is `1000`, and `CAST('1' AS boolean)` is
+    /// true where `CAST('2.5' AS boolean)` is 22P02.
+    #[test]
+    fn parse_dml_text_and_boolean_casts_keep_their_type() {
+        let parser = SqlFrontendParser::new();
+        let value = |expression: &str| -> Result<SqlValueLiteral> {
+            match parser
+                .parse_dml(&format!("INSERT INTO t (a) VALUES ({expression})"))?
+                .ok_or_else(|| anyhow!("not a DML statement"))?
+            {
+                DmlStatement::Insert { values, .. } => Ok(values[0][0].clone()),
+                _ => Err(anyhow!("an INSERT")),
+            }
+        };
+        for (expression, expected) in [
+            ("CAST(7.0 AS text)", "7.0"),
+            ("CAST(7 AS text)", "7"),
+            ("CAST(1e3 AS text)", "1000"),
+            ("CAST(true AS text)", "true"),
+            ("CAST('x' AS text)", "x"),
+        ] {
+            let got = value(expression).unwrap_or_else(|e| panic!("{expression}: {e}"));
+            assert!(
+                matches!(&got, SqlValueLiteral::String(text) if text == expected),
+                "{expression}: {got:?}"
+            );
+        }
+        for (expression, expected) in [
+            ("CAST('true' AS boolean)", true),
+            ("CAST(' off ' AS boolean)", false),
+            ("CAST('1' AS boolean)", true),
+            ("CAST(2 AS boolean)", true),
+            ("CAST(0 AS boolean)", false),
+        ] {
+            let got = value(expression).unwrap_or_else(|e| panic!("{expression}: {e}"));
+            assert!(
+                matches!(&got, SqlValueLiteral::Boolean(flag) if *flag == expected),
+                "{expression}: {got:?}"
+            );
+        }
+        let error = value("CAST('2.5' AS boolean)").expect_err("refused");
+        let violation = proximadb_catalog::relational::find_relational_constraint_violation(&error)
+            .unwrap_or_else(|| panic!("CAST('2.5' AS boolean): untyped: {error}"));
+        assert_eq!(violation.sqlstate(), "22P02", "{violation:?}");
+        assert!(
+            violation
+                .message
+                .ends_with("invalid input syntax for type boolean: \"2.5\""),
+            "{}",
+            violation.message
+        );
+    }
+
     /// Constant arithmetic in VALUES folds as PostgreSQL types it: two
     /// integers stay integers (division truncates, a zero divisor is 22012,
     /// an overflow 22003), a NUMERIC operand makes an exact decimal (`5 / 2.0`
@@ -3914,6 +4052,7 @@ mod tests {
             ("5.0 / 2", "2.5"),
             ("-5.0 / 2", "-2.5"),
             ("1e3 + 1", "1001"),
+            ("5e-1 + 1", "1.5"),
             // The int8 minimum is a NUMERIC token; its remainder is exactly 0
             // (`int8mod` special-cases -1; a fold in i64 would call it overflow).
             ("-9223372036854775808 % -1", "0"),

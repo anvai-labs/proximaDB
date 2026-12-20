@@ -10521,19 +10521,35 @@ fn column_literals_are_range_checked_and_read_as_postgresql_reads_them() {
     }
 
     // DOUBLE PRECISION: a NUMERIC literal beyond the double range is 22003
-    // (`1e309`), as PostgreSQL raises; the `inf` spelling as TEXT is
-    // float8in's own and is stored.
+    // (`1e309`), as PostgreSQL raises; an explicit float value (an `inf` /
+    // `NaN` spelling cast to float8) is a value and is stored, and so is the
+    // spelling as TEXT; text that merely parses to infinity (`1e400`) is
+    // 22003, as float8in raises it.
     assert!(
         state(int_of_float(L::NumericText("1e309".into()))).starts_with("22003: "),
         "1e309 into DOUBLE PRECISION"
     );
-    assert!(
-        state(int_of_float(L::Float(f64::INFINITY))).starts_with("22003: "),
-        "an explicit infinity is refused too"
+    assert_eq!(
+        state(int_of_float(L::Float(f64::INFINITY))),
+        state(Ok(ProximaValue::Float64(f64::INFINITY))),
+        "an explicit infinity value is stored"
+    );
+    assert_eq!(
+        state(int_of_float(L::Float(f64::NAN))),
+        state(Ok(ProximaValue::Float64(f64::NAN))),
+        "an explicit NaN value is stored"
     );
     assert_eq!(
         state(int_of_float(L::String("inf".into()))),
         state(Ok(ProximaValue::Float64(f64::INFINITY)))
+    );
+    assert_eq!(
+        state(int_of_float(L::String("Infinity".into()))),
+        state(Ok(ProximaValue::Float64(f64::INFINITY)))
+    );
+    assert!(
+        state(int_of_float(L::String("1e400".into()))).starts_with("22003: "),
+        "text that overflows to infinity is 22003"
     );
 
     // REAL: a finite value it cannot hold — too large or too small to stay

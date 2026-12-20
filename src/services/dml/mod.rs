@@ -7575,13 +7575,39 @@ impl DmlService {
                 | SqlValueLiteral::Null
                 | SqlValueLiteral::Array(_)),
             ) => Some(Ok(literal)),
-            // A column / function / DEFAULT / parameter is not constant here.
-            Ok(_) => None,
+            // A column / function / DEFAULT / parameter is not constant
+            // here — but a `CASE` / `COALESCE` around a constant float cast
+            // still carries a cast the float input function reads (`$1` is
+            // `CAST('1e-400' AS DOUBLE PRECISION)` after Bind).
+            Ok(_) => Self::constant_float_cast_error(expr, &parser),
             Err(error) if find_relational_constraint_violation(&error).is_some() => {
                 Some(Err(error))
             }
-            Err(_) => None,
+            Err(_) => Self::constant_float_cast_error(expr, &parser),
         }
+    }
+
+    /// The float cast inside a `DO UPDATE SET` expression that is not
+    /// constant itself (`CASE …`, `COALESCE(…)`): every `CAST(… AS float)`
+    /// is read with the DML parser's float input function, so a token it
+    /// refuses (`1e-400` is 22003, `x` 22P02) is returned rather than
+    /// lowered to a stored 0 or Infinity by the relational frontend.
+    fn constant_float_cast_error(
+        expr: &sqlparser::ast::Expr,
+        parser: &crate::query::sql_frontend::SqlFrontendParser,
+    ) -> Option<Result<SqlValueLiteral>> {
+        let mut failure = None;
+        let _: std::ops::ControlFlow<()> = sqlparser::ast::visit_expressions(expr, |node| {
+            if matches!(node, sqlparser::ast::Expr::Cast { .. })
+                && let Err(error) = parser.convert_expr_to_dml_literal(node)
+                && find_relational_constraint_violation(&error).is_some()
+            {
+                failure = Some(error);
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        failure.map(Err)
     }
 
     /// TD-DML-3: coerce an evaluated `DO UPDATE` value to its column's type.
@@ -11140,20 +11166,33 @@ impl DmlService {
             SqlValueLiteral::Null => return Err(anyhow!("Cannot convert NULL to float")),
             _ => return Err(anyhow!("Expected numeric literal")),
         };
+        // `inf`/`infinity`/`nan` words (any case, optional sign) are the
+        // float input function's own spellings and name a value; a float
+        // value that carries one (an explicit cast) is kept in either width.
+        // A NUMERIC token (`1e309`) or text like `1e400` that parses to a
+        // non-finite value is 22003, and so is a non-zero value that
+        // underflows to zero (`1e-400`), as float8in / float4in raise it.
+        let spelled_non_finite = match val {
+            SqlValueLiteral::Float(_) | SqlValueLiteral::Float32(_) => true,
+            SqlValueLiteral::String(text) => {
+                let token = pg_trim_space(text);
+                value.is_nan()
+                    || token
+                        .trim_start_matches(['+', '-'])
+                        .eq_ignore_ascii_case("inf")
+                    || token
+                        .trim_start_matches(['+', '-'])
+                        .eq_ignore_ascii_case("infinity")
+            }
+            _ => false,
+        };
+        if !value.is_finite() && !spelled_non_finite {
+            return Err(quoted_out_of_range());
+        }
+        if value == 0.0 && text.is_some_and(|text| !Self::mantissa_is_zero(text)) {
+            return Err(quoted_out_of_range());
+        }
         if matches!(ty, ProximaType::Float64) {
-            // A NUMERIC literal or an explicit float value outside the
-            // double range is 22003 (`1e309`), as PostgreSQL's NUMERIC →
-            // float8 assignment raises; the spellings `inf`/`nan` as TEXT
-            // are float8in's own and are stored. A non-zero NUMERIC that
-            // underflows to zero is out of range too (`1e-400`), as
-            // float8in raises it.
-            let non_finite_text = matches!(val, SqlValueLiteral::String(_));
-            if !value.is_finite() && !non_finite_text {
-                return Err(quoted_out_of_range());
-            }
-            if value == 0.0 && text.is_some_and(|text| !Self::mantissa_is_zero(text)) {
-                return Err(quoted_out_of_range());
-            }
             return Ok(ProximaValue::Float64(value));
         }
         // A double narrowing to REAL: overflow and underflow are 22003 with
