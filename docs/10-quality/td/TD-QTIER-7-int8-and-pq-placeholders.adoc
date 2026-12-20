@@ -465,6 +465,23 @@ Observed on an arm64 host (the NEON kernels run) on `feat/quant-pq-completion`.
   `calculate_pq_distance` that do not exist. Left as found.
 * The AVX2 kernels were compile-checked for `x86_64-unknown-linux-gnu` only;
   see part 1's caveat.
+* **A codebook does not survive a restart (adversarial review, 2026-12-20).**
+  `load_codebook`/`codebook()` is read only lazily inside the engine's own
+  quantize/score paths, and every production engine wires
+  `InMemoryCodebookStore` (search_interface, columnar, raptor, …) — nothing
+  calls `load_codebook` at startup to repopulate a stored codebook. The
+  consequence is the mandated fail-closed behaviour: after a restart a
+  persisted PQ collection's symmetric `calculate_quantized_distance` returns
+  `f32::INFINITY` for every pair (an empty result, no error) and the async
+  path errors "Codebook … not found". This must be wired before PQ is
+  selectable — a startup `load_codebook` loop over the stored ids, or a
+  persistent store in place of `InMemoryCodebookStore`. PQ is not selectable
+  today (see `SUPPORTED_SURFACE`), so this is a follow-up, not a regression.
+* `ProductQuantizer::train` (`proximadb-vector/src/quantization/product.rs:88`)
+  indexes `self.codebook.centroids[0][0].len()` before any size check, so
+  `codebook_size == 0` panics; the new guard rejects only `codebook_size >
+  256`. Pre-existing, low reach (misconfiguration), surfaced because the file
+  was edited.
 
 == Review (2026-12-18) and what it left open
 
