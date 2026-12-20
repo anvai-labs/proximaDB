@@ -19,6 +19,7 @@
 
 #[cfg(test)]
 mod tests {
+    use super::super::cold_support::rec;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -29,15 +30,13 @@ mod tests {
     use crate::proto::proximadb_v1::{
         Collection, CollectionConfig, StorageAssignment, StorageEngine,
     };
-    use crate::storage::engines::sst::SstConfig;
-    use crate::storage::engines::sst::core::SstEngine;
+
+    use super::super::cold_support::make_engine;
     use crate::storage::engines::sst::segment_format::{read_segment_records, write_pax_segment};
-    use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
     use crate::storage::traits::StorageQueryContext;
     use proximadb_block_format::VectorQuant;
     use proximadb_distance_kernel::DistanceMetric;
-    use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
-    use proximadb_records::{EmbeddingCell, EmbeddingValues, ProximaRecord};
+    use proximadb_records::ProximaRecord;
 
     /// RaBitQ needs a non-trivial dimension to avoid degenerate random
     /// projections; 64 mirrors the coalesced-cascade unit tests.
@@ -60,31 +59,6 @@ mod tests {
         }
     }
 
-    fn rec(oid: &str, i: usize) -> ProximaRecord {
-        let ts = 1_700_000_000_000_000_000 + i as i64;
-        let mut r = ProximaRecord {
-            oid: oid.into(),
-            tenant_id: "t".into(),
-            created_at_ns: ts,
-            updated_at_ns: ts,
-            ..Default::default()
-        };
-        let vec: Vec<f32> = (0..DIM).map(|d| (i as f32 + d as f32) * 0.1).collect();
-        r.embeddings
-            .push(EmbeddingCell::new_fp32("", "dense", DIM as u32, vec));
-        r
-    }
-
-    async fn make_engine(base_path: &str) -> SstEngine {
-        let mut fs_config = FilesystemConfig::default();
-        fs_config.default_fs = Some(format!("file://{base_path}"));
-        let filesystem = Arc::new(FilesystemFactory::create(fs_config).await.unwrap());
-        let distance_compute = Arc::new(UnifiedDistanceCompute::default());
-        SstEngine::new_with_config(SstConfig::default(), filesystem, distance_compute)
-            .await
-            .unwrap()
-    }
-
     #[tokio::test]
     async fn cold_delete_is_invisible_on_rabitq_cascade() -> Result<()> {
         let n: usize = 8;
@@ -93,7 +67,7 @@ mod tests {
         let collection = collection("cold_cascade_merge", &temp_dir);
         let engine = make_engine(&base).await;
 
-        let records: Vec<ProximaRecord> = (0..n).map(|i| rec(&format!("r{i}"), i)).collect();
+        let records: Vec<ProximaRecord> = (0..n).map(|i| rec(&format!("r{i}"), i, DIM)).collect();
 
         // Unfiltered Cosine query — the cascade serves coalesced RaBitQ segments
         // for Euclidean/Cosine/DotProduct. top_k = n so every row is surfaced.
