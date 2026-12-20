@@ -56,6 +56,13 @@ Stale PRs drift: green CI on an old base is evidence about that commit, not abou
 
 A PR whose content is already on develop (zero remaining delta) is closed with a pointer, not force-pushed. `--admin` past the required-review gate only with explicit human authorization for that PR. Full directive: `CLAUDE.md` mandate 20.
 
+## Verification economics (before the first push)
+
+Run every local gate before the first push and report a gate only with its output read;
+trial-merge sibling and stacked PRs (each, every pair, the whole set); start a new
+integration test from `tests/common/in_process_server.rs`. Each of these was paid for
+once. Full directive: `CLAUDE.md` mandate 21. Commands and order: the `pr-local-verification` skill (`docs/agent-rules/skills/pr-local-verification`).
+
 
 ## 🚨 Active Development Trajectory (2026-06-04 Pivot) 🚨
 
