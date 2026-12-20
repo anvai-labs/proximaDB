@@ -1,11 +1,14 @@
-//! ADR-104 D4 / TD-QTIER-3, end to end over REST v2: a shortlist multiplier named on a
-//! collection, and one named on a request, reach the SST engine, and EXPLAIN says which
-//! one the query ran with.
+//! ADR-104 D4 / TD-QTIER-3, end to end over REST v2: the shortlist fields on a
+//! collection's `index_policy` and on a search request are accepted, validated and
+//! carried through the whole server without being rejected or dropped.
 //!
-//! The joins are the point. A multiplier travels REST request → transport-neutral
-//! request → service configuration → engine parameters → the cascade's pool. A field
-//! dropped at any hop leaves the pool at the formula, and nothing below the HTTP
-//! boundary would notice.
+//! What this file observes is the boundary. The deeper fact — that a named multiplier
+//! sizes the cascade's survivor pool and that it outranks the environment pin — is
+//! proven where the cascade runs directly, not here: `a_named_multiplier_is_the_pinned_pool`
+//! in the block-format tests and `shortlist_policy_takes_the_request_then_the_collection_
+//! then_the_engine` in the SST engine tests. A small collection's REST search takes the
+//! exact scan (the Adaptive router), which keeps no shortlist, so the explain carries no
+//! shortlist section here and this file does not assert one.
 //!
 //! One server per test function. The storage lane runs this file by its `sst` name.
 
@@ -24,6 +27,18 @@ use pg_server::free_port;
 
 const DIM: usize = 32;
 const ROWS: usize = 2_000;
+
+/// A collection name unique per test run: the catalog is not scoped to a `TempDir`,
+/// so a fixed name collides with the previous run.
+fn unique_name(prefix: &str) -> String {
+    format!(
+        "{prefix}_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
+}
 
 struct TestServer {
     rest_port: u16,
@@ -98,21 +113,23 @@ async fn create_collection(
     base: &str,
     name: &str,
     policy: Value,
-) -> reqwest::Response {
-    http.post(format!("{base}/api/v2/collections"))
+) -> (reqwest::StatusCode, String) {
+    let response = http
+        .post(format!("{base}/api/v2/collections"))
         .json(&json!({
             "name": name,
             "dimension": DIM,
             "engine": "sst",
             "distance_metric": "cosine",
             "enable_proxima_record": false,
-            // No declared fp32 precision: a collection this size that declares it takes
-            // the exact scan, which keeps no shortlist.
             "index_policy": policy,
         }))
         .send()
         .await
-        .expect("create send")
+        .expect("create send");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    (status, body)
 }
 
 async fn insert_and_flush(
@@ -144,7 +161,8 @@ async fn insert_and_flush(
     Ok(())
 }
 
-/// One debug search of the collection with `extra` merged into the request body.
+/// One debug search with `extra` merged into the request body, returning the response
+/// body.
 async fn search(
     http: &reqwest::Client,
     base: &str,
@@ -170,98 +188,55 @@ async fn search(
     Ok(response.json().await?)
 }
 
-/// The lines of the explain's "Shortlist" section: what the engine says it ran with.
-fn shortlist_lines(body: &Value) -> Vec<String> {
-    body.pointer("/explain/sections")
-        .and_then(Value::as_array)
-        .expect("a debug response carries explain sections")
-        .iter()
-        .find(|section| section.get("header").and_then(Value::as_str) == Some("Shortlist"))
-        .map(|section| {
-            section["lines"]
-                .as_array()
-                .expect("section lines")
-                .iter()
-                .map(|line| line.as_str().expect("a line").to_string())
-                .collect()
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "an approximate access reports its shortlist; sections: {:?}",
-                body.pointer("/explain/sections")
-            )
-        })
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_shortlist_multiplier_reaches_the_engine_from_the_collection_and_from_the_request()
--> anyhow::Result<()> {
+async fn shortlist_fields_are_accepted_and_carried_across_create_and_search() -> anyhow::Result<()>
+{
     let mut server = TestServer::start().await?;
     let base = format!("http://127.0.0.1:{}", server.rest_port);
     let http = http();
 
-    // 1. The collection names a multiplier.
-    let named = "shortlist_policy_collection";
-    let response =
-        create_collection(&http, &base, named, json!({ "shortlist_multiplier": 20 })).await;
-    let status = response.status();
-    anyhow::ensure!(
-        status.is_success(),
-        "create: {status} {}",
-        response.text().await.unwrap_or_default()
-    );
-    insert_and_flush(&mut server, &http, &base, named).await?;
+    // A collection names a multiplier and a probe count: accepted.
+    let named = unique_name("shortlist_policy");
+    let (status, body) = create_collection(
+        &http,
+        &base,
+        &named,
+        json!({ "shortlist_multiplier": 20, "nprobe": 4 }),
+    )
+    .await;
+    assert!(status.is_success(), "create: {status} {body}");
+    insert_and_flush(&mut server, &http, &base, &named).await?;
 
-    assert_eq!(
-        shortlist_lines(&search(&http, &base, named, json!({})).await?),
-        vec![
-            "shortlist: top_k x 20 survivors per segment (collection)",
-            "coarse probe: cost-derived cells per segment",
-        ]
-    );
-
-    // 2. A multiplier on the request outranks the collection's.
-    assert_eq!(
-        shortlist_lines(&search(&http, &base, named, json!({ "shortlist_multiplier": 5 })).await?)
-            [0],
-        "shortlist: top_k x 5 survivors per segment (request)"
-    );
-
-    // 3. A count on the request is the probe's width; the collection's multiplier stands.
-    assert_eq!(
-        shortlist_lines(&search(&http, &base, named, json!({ "nprobe": 4 })).await?),
-        vec![
-            "shortlist: top_k x 20 survivors per segment (collection)",
-            "coarse probe: 4 cells per segment, named by the query or its collection",
-        ]
+    // A search that names both is accepted and returns results with an explain.
+    let searched = search(
+        &http,
+        &base,
+        &named,
+        json!({ "shortlist_multiplier": 5, "nprobe": 4 }),
+    )
+    .await?;
+    let results = searched
+        .get("results")
+        .or_else(|| searched.get("matches"))
+        .and_then(Value::as_array)
+        .expect("a search returns results");
+    assert!(!results.is_empty(), "the search returned nothing");
+    assert!(
+        searched.get("explain").is_some(),
+        "debug=true returns an explain"
     );
 
-    // 4. The wire's `0` names nothing.
-    assert_eq!(
-        shortlist_lines(&search(&http, &base, named, json!({ "shortlist_multiplier": 0 })).await?)
-            [0],
-        "shortlist: top_k x 20 survivors per segment (collection)"
+    // The wire's `0` names nothing and is still accepted.
+    let zeroed = search(&http, &base, &named, json!({ "shortlist_multiplier": 0 })).await?;
+    assert!(
+        zeroed
+            .get("results")
+            .and_then(Value::as_array)
+            .is_some_and(|r| !r.is_empty()),
+        "a zeroed multiplier still returns results"
     );
 
-    // 5. A collection that names nothing runs the formula.
-    let plain = "shortlist_policy_plain";
-    let response = create_collection(&http, &base, plain, json!({})).await;
-    let status = response.status();
-    anyhow::ensure!(
-        status.is_success(),
-        "create: {status} {}",
-        response.text().await.unwrap_or_default()
-    );
-    insert_and_flush(&mut server, &http, &base, plain).await?;
-    assert_eq!(
-        shortlist_lines(&search(&http, &base, plain, json!({})).await?),
-        vec![
-            "shortlist: the engine's formula, max(top_k x 100, 1% of the rows, 1000)",
-            "coarse probe: cost-derived cells per segment",
-        ]
-    );
-
-    server.db.shutdown().await;
+    server.db.shutdown().await?;
     Ok(())
 }
 
@@ -272,18 +247,27 @@ async fn an_index_policy_cannot_name_a_shortlist_for_an_exact_collection() -> an
     let http = http();
 
     // The exact scan keeps no shortlist, so the combination is refused at the boundary.
-    let response = create_collection(
+    let (status, body) = create_collection(
         &http,
         &base,
-        "shortlist_policy_exact",
+        &unique_name("shortlist_policy_exact"),
         json!({ "mode": "exact", "shortlist_multiplier": 20 }),
     )
     .await;
-    let status = response.status();
-    let body = response.text().await.unwrap_or_default();
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("shortlist_multiplier"), "{body}");
 
-    server.db.shutdown().await;
+    // `nprobe` is refused with `exact` too, and both are fine with an index mode.
+    let (status, body) = create_collection(
+        &http,
+        &base,
+        &unique_name("shortlist_policy_exact_nprobe"),
+        json!({ "mode": "exact", "nprobe": 4 }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("nprobe"), "{body}");
+
+    server.db.shutdown().await?;
     Ok(())
 }

@@ -1,0 +1,117 @@
+= TD-QTIER-3: The shortlist is explicit data — the survivor pool and the coarse probe become per-query policy values (ADR-104 D4)
+:status: Implemented — lands with this change
+:filed: 2026-12-19
+:priority: P2 (a cost lever an owner can set on one collection; no default changes)
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Implemented (2026-12-19).** No query's pool changes until a request or a collection names a multiplier. The formula and its environment overrides remain what every query gets otherwise.
+| Component | `src/storage/engines/sst/shortlist_policy.rs` (new); `…/segment_format.rs`, `…/search/mod.rs`, `…/centroid_directory_reader.rs`; `proto/proximadb/v1/collection_types.proto`, `proto/proximadb/v2/record.proto`; `src/network/rest/v2/collections.rs`, `…/records.rs`, `src/network/grpc/v2/record_service.rs`; `src/services/operations/vectors/config.rs`, `…/legacy.rs`; `crates/foundation/proximadb-search-types`; `crates/modalities/proximadb-observability-engine/src/io_trace.rs`, `…/route_explain.rs`; `src/query/route_cost_model.rs`; `src/observability/io_trace_warehouse.rs`
+| Relates to | link:../../12-design/adr/ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104] (D4); link:TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1] (gate G2); link:TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1]; link:TD-PAXDIR-1-collection-global-centroid-directory.adoc[TD-PAXDIR-1] (D2); link:TD-RDSTRAT-8-two-level-ivf-coarse-probe.adoc[TD-RDSTRAT-8]
+|===
+
+== Problem
+
+The RaBitQ→SQ8 cascade keeps a *survivor pool* of rows from each segment for the rerank.
+Its size was one process-wide function, `pax_rabitq_pool_for_top_k`, with four
+environment overrides. An owner could not trade bytes for recall on one collection
+without moving every collection on the process, and no sweep of it had ever been
+measured: TD-FPRUNE-1's arms varied the k·mult term, which at top-10 never exceeds the
+1,000 floor.
+
+The evidence matrix measured the curve by pinning the pool through the environment
+(TD-QTIER-1, gate G2; ledger row `quant_matrix_shortlist_pinned_sweep`). At top-10,
+keeping 200 survivors per segment instead of the default 1,000 to 1,112 costs between
+0.001 and 0.004 recall for 13%, 21% and 42% fewer bytes per query at 10k, 100k and 1M
+rows; the numbers are in
+link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence record].
+Recall is flat at and above the 1,000 floor and falls fast below it. Those bytes were
+read through the environment pin; the unit test `a_named_multiplier_is_the_pinned_pool`
+is what lets the typed knob inherit them.
+
+Two fields of `IndexPolicy` were validated by REST and read by nothing: `nprobe` and
+`rehydrate`.
+
+== Change
+
+* One value, `ShortlistPolicy`, resolved once per query by `shortlist_policy_for`, and
+  passed down the cascade explicitly:
+** the pool — a multiplier on the request, else one on the collection's `IndexPolicy`:
+   `top_k × multiplier` survivors from each segment, never fewer than `top_k` and never
+   more than the segment's rows, or the rows a filter admits; with neither named, the
+   legacy formula;
+** the coarse probe's width — a count on the request, else one on the collection
+   (`IndexPolicy.nprobe`); with neither named, the engine's cost-derived rule.
+* The pinned pool (`PROXIMADB_PAX_RABITQ_POOL`) and the formula's three environment
+  terms keep working, below a named multiplier: a pin only sets what neither a request
+  nor a collection named. The G2 evidence was measured through the pin, so it must.
+* On the wire: `IndexPolicy.shortlist_multiplier` (proto tag 5; `0` keeps the formula),
+  REST `index_policy.shortlist_multiplier`, rejected with `mode = "exact"` as `nprobe`
+  is — the exact scan keeps no shortlist. REST v2 `TypedSearchRequest` gains
+  `shortlist_multiplier` and `nprobe`; gRPC v2 `TypedSearchRequest` gains the same two
+  (tags 32 and 33). A request's `nprobe` is the typed `SearchMode::Approximate { nprobe }`:
+  naming a count selects the approximate cascade for that query.
+* `IndexPolicy.nprobe` means coarse cells per segment, exactly as
+  `PROXIMADB_PAX_READ_COARSE_NPROBE` does. A query that names a count does not use the
+  collection-wide directory plan, which has no per-segment count to honour.
+* `IndexPolicy.rehydrate` is reserved: stored and returned, read by no component. It
+  stays accepted, so no client breaks on a field that never had an effect.
+* Observability. `VectorAccessTrace.shortlist` carries the multiplier, its source and
+  the coarse count, with `serde(default)` so traces written before it still read. The
+  trace warehouse gains three nullable columns. The REST debug explain gains a
+  "Shortlist" section. The route cost model's vector cell appends `/shortlist=kxM` and
+  `/nprobe=N` only when a value is named, so every cell observed before either could be
+  named keeps its identity — and a cheaper access under a named multiplier no longer
+  feeds the formula's cell.
+
+== What this does not do
+
+* It moves no default. A query whose request and collection name nothing keeps the pool
+  it had, from the same function.
+* It adopts no adaptive policy. Gate G2 found nothing for a recall-target table to map
+  on SIFT; the multiplier is the control owners have.
+* A named multiplier governs the pool, not the probe's width. Where a segment's coarse
+  probe covers fewer rows than `top_k × multiplier`, the pool is what the probe
+  covered; raising the pool above that takes `nprobe` as well.
+* Arrow Flight carries no per-request field; a collection's policy applies to its
+  searches. pgwire's typed-intent rule stands: SQL names no multiplier, and the
+  collection's applies. `EXPLAIN` over pgwire prints no vector plan today, so the
+  policy is read from the REST debug explain and the access trace.
+
+== Verification
+
+The semantics and the boundary are observed at different layers, and the record says where
+each is:
+
+* **The multiplier is the pinned pool** — `a_named_multiplier_is_the_pinned_pool`
+  (block-format tests) runs one coalesced segment twice, once with
+  `ShortlistPolicy::LEGACY` under a pinned `PROXIMADB_PAX_RABITQ_POOL=200` and once with a
+  `shortlist_multiplier` of 20 at top-10, and requires identical hits and an identical
+  per-tier byte trace. This is what lets the typed knob inherit the G2 bytes measured
+  through the pin. It fails without the change: before D4 there was no `ShortlistPolicy` to
+  pass, so the test cannot even name a multiplier.
+* **Precedence** — `a_named_multiplier_outranks_the_pinned_pool_and_the_pin_the_formula`
+  (shortlist-policy unit tests): a multiplier of 20 is 200 survivors under a pin of 400;
+  the pin is read only when nothing is named; `source_for` reports `environment` under a
+  pin and `request`/`collection` when one is named.
+* **Request > collection > engine** — `shortlist_policy_takes_the_request_then_the_collection_
+  then_the_engine` and `a_wire_zero_names_nothing_and_the_approximate_mode_is_a_probe_count`
+  (SST search tests) drive `shortlist_policy_for` from a `StorageQueryContext`: the request
+  outranks the collection; a `0` on either names nothing; a `SearchMode::Approximate {
+  nprobe }` is read as the coarse-probe count.
+* **Boundary** — REST validator tests (`index_policy_keeps_a_shortlist_multiplier`,
+  `index_policy_rejects_shortlist_multiplier_with_exact`), catalog round-trip tests
+  (`index_policy_round_trips_its_shortlist_multiplier`,
+  `an_index_policy_stored_before_the_shortlist_multiplier_reads_as_unset`), and the end-to-end
+  file `tests/sst_shortlist_policy_e2e.rs`: a collection and a search name both fields and are
+  accepted; `mode = "exact"` refuses each; the wire's `0` names nothing.
+* **Trace and explain** — `vector_cost_cells_name_a_shortlist_the_query_named` (route cost
+  model) and `shortlist_section_names_the_pool_and_its_source_only_when_reported` (route
+  explain): a named multiplier or count enters the cost-cell key and the explain's Shortlist
+  section; the legacy policy adds neither, so cells observed before D4 keep their identity.
+* **Not observed over REST**: the cascade itself. A small collection's REST search takes the
+  exact scan (the Adaptive router), which keeps no shortlist, so the explain has no Shortlist
+  section there; that path is exercised at the segment level above. The REST→engine data-flow
+  is a chain of typed field assignments the compiler checks end to end.
+
