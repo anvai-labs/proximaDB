@@ -63,7 +63,7 @@ DUPLICATION: 3 LRU impls (LruCache, CatalogCache scan-LRU, CollectionIdCache sca
   `QueryResultCache` are shared; one large tenant's schema churn or query volume
   evicts a small tenant's hot entries. No per-tenant budget, floor, or ceiling.
 . **No zero-copy read path.** `FileSystem` returns `Vec<u8>` (owned). `object_store`
-  hands back refcounted `Bytes`, but `aws_s3.rs:154/168` does `bytes.to_vec()` — a
+  hands back refcounted `Bytes`, but `object_store_fs.rs:190/229` does `bytes.to_vec()` — a
   copy on every read. Cache hits also `clone()` the `Vec`. Only local `mmap` is
   zero-copy.
 . **No footer/metadata cache aligned to ranged reads.** Footer-first reads now fetch

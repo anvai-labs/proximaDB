@@ -188,6 +188,11 @@ pub mod gcs_store;
 /// physical request (`PROXIMADB_TEST_FS_LATENCY_MS`).
 #[cfg(test)]
 pub(crate) mod latency;
+/// The one `FileSystem` implementation the two `object_store` back-ends
+/// (`aws_s3`, `azure_blob`) share: path schemes, tier mapping, store builder
+/// and error words are the only things that differ between them.
+#[cfg(any(feature = "aws", feature = "azure"))]
+pub mod object_store_fs;
 pub mod scheme_validation;
 /// Test-only in-memory object store for exercising a remote (`s3://`) target
 /// without a cloud backend.
@@ -1276,7 +1281,7 @@ impl FilesystemFactory {
         } else {
             // Case 3: Cloud schemes (s3://, az://, adls://, abfs://, gs://, ...).
             // The cloud backends parse the FULL url themselves to recover the
-            // container/bucket + blob key — e.g. `AzureBlobFileSystem::parse`
+            // container/bucket + blob key — e.g. the Azure back-end's `split`
             // strips the `az://` scheme and split_once('/')s the container off
             // the blob. Returning only `parsed_url.path()` here drops the host
             // (the container), so the backend rejects it: TD-FLUSH-6 root cause
@@ -2004,7 +2009,7 @@ mod inline_tests {
     }
 
     /// TD-FLUSH-6 regression: cloud-scheme URLs must be passed through VERBATIM
-    /// to the backend. The cloud backends (`AzureBlobFileSystem::parse`,
+    /// to the backend. The cloud backends (`AzureBlobFileSystem`,
     /// `AwsS3FileSystem`, ...) recover the container/bucket + blob key from the
     /// full url themselves; stripping to `Url::path()` here dropped the host
     /// (container) and made `list`/`copy`/`delete` fail with

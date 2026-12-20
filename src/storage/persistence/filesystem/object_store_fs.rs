@@ -1,0 +1,776 @@
+/*
+ * Copyright 2026 ProximaDB
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//! The one [`FileSystem`] implementation shared by the cloud back-ends built on
+//! the canonical `object_store` crate: `super::aws_s3` and `super::azure_blob`.
+//!
+//! The two used to carry the same ~400 lines each and differed only in what a
+//! back-end supplies ([`ObjectStoreBackendSpec`]): the path schemes it accepts,
+//! how it maps the canonical storage tier onto the provider's class, how its
+//! metered store is built, and the words its errors use. Every method below is
+//! that common body, so reads, ranged reads, conditional writes, the
+//! physical-read accounting and the traced `head` / `list` wrappers are the
+//! same for both back-ends. Nothing here is I/O policy of its own.
+//!
+//! GCS (`super::gcs_store`) is not built on this: it keeps its own client.
+
+use async_trait::async_trait;
+use dashmap::DashMap;
+use futures::StreamExt;
+// Extension trait providing get/get_range/put/delete/head on the object_store
+// handle. Required in scope here or the bridge calls below fail to resolve
+// (E0599) — this file is feature-gated (`aws` / `azure`) and not built by the
+// default CI lane.
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
+use object_store::path::Path as ObjPath;
+use object_store::{
+    Attribute, Attributes, PutMode, PutMultipartOptions, PutOptions, PutPayload, UpdateVersion,
+    WriteMultipart,
+};
+use proximadb_storage_filesystem_types::ObjectAccessTier;
+use std::sync::Arc;
+use tokio::io::AsyncReadExt;
+
+use super::{
+    DirEntry, FileOptions, FileSystem, FilesystemError, FilesystemFile, FsFileMetadata, FsResult,
+};
+
+/// What one cloud back-end contributes to the shared implementation.
+pub(crate) struct ObjectStoreBackendSpec {
+    /// Accepted path prefixes, e.g. `["s3://", "s3a://"]`.
+    pub schemes: &'static [&'static str],
+    /// `(article, provider, object noun)` for URL errors — `("an", "s3", "key")`
+    /// reads "not an s3 path" / "missing key in s3 path".
+    pub naming: (&'static str, &'static str, &'static str),
+    /// The provider as its errors name it: `S3`, `Azure`.
+    pub provider: &'static str,
+    /// What [`FileSystem::filesystem_type`] returns (`s3`, `adls`) and the
+    /// scheme listed entries are reported with (`s3`, `az`).
+    pub identity: (&'static str, &'static str),
+    /// Why `append` is refused on this back-end's objects.
+    pub append_error: &'static str,
+    /// `FileOptions.storage_class` as the provider spells it on the PUT
+    /// (`x-amz-storage-class`, `x-ms-access-tier`). Unset stays unset, so the
+    /// bucket / account default applies (ADR-036: the tier is the cost lever).
+    pub storage_class: fn(ObjectAccessTier) -> &'static str,
+    /// Builds the metered store for one bucket / container — ADR-100 D1: the
+    /// one metered factory. This type does the caching.
+    pub build_store: Box<dyn Fn(&str) -> FsResult<Arc<dyn ObjectStore>> + Send + Sync>,
+}
+
+/// Seals [`ObjectStoreBackend`]: a back-end is one of the two in this module
+/// tree, declared where its public type lives.
+#[doc(hidden)]
+pub mod private {
+    pub trait Sealed {}
+}
+
+/// Which cloud back-end an [`ObjectStoreFileSystem`] serves. Each back-end
+/// module declares one marker and publishes
+/// `ObjectStoreFileSystem<ItsMarker>` under its own name, so the one
+/// `FileSystem` implementation below is for a local type — a foreign trait
+/// cannot be implemented for a bare type parameter.
+pub trait ObjectStoreBackend: private::Sealed + Send + Sync + 'static {
+    /// The back-end's public type name, as `Debug` reports it.
+    const TYPE_NAME: &'static str;
+}
+
+/// The shared body: one `ObjectStore` per bucket / container behind the common
+/// `FileSystem` operations. `B` only selects the back-end.
+pub struct ObjectStoreFileSystem<B: ObjectStoreBackend> {
+    schemes: &'static [&'static str],
+    naming: (&'static str, &'static str, &'static str),
+    provider: &'static str,
+    identity: (&'static str, &'static str),
+    append_error: &'static str,
+    storage_class: fn(ObjectAccessTier) -> &'static str,
+    build_store: Box<dyn Fn(&str) -> FsResult<Arc<dyn ObjectStore>> + Send + Sync>,
+    /// One `ObjectStore` per bucket / container.
+    stores: DashMap<String, Arc<dyn ObjectStore>>,
+    /// Selects the back-end; never read.
+    backend: std::marker::PhantomData<B>,
+}
+
+impl<B: ObjectStoreBackend> std::fmt::Debug for ObjectStoreFileSystem<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(B::TYPE_NAME).finish()
+    }
+}
+
+impl<B: ObjectStoreBackend> ObjectStoreFileSystem<B> {
+    /// Assemble the shared body from a back-end's spec (each back-end's public
+    /// `new(cfg)` builds that spec from its own config).
+    pub(crate) fn from_spec(spec: ObjectStoreBackendSpec) -> Self {
+        Self {
+            schemes: spec.schemes,
+            naming: spec.naming,
+            provider: spec.provider,
+            identity: spec.identity,
+            append_error: spec.append_error,
+            storage_class: spec.storage_class,
+            build_store: spec.build_store,
+            stores: DashMap::new(),
+            backend: std::marker::PhantomData,
+        }
+    }
+
+    /// Split one of this back-end's URLs into `(bucket / container, key)`.
+    pub(crate) fn split(&self, path: &str) -> FsResult<(String, String)> {
+        let (article, provider, part) = self.naming;
+        super::split_object_url(path, self.schemes, (article, provider), part)
+    }
+
+    /// The `ObjectStore` for `container`, built on first use and cached after.
+    pub(crate) fn store_for(&self, container: &str) -> FsResult<Arc<dyn ObjectStore>> {
+        if let Some(store) = self.stores.get(container) {
+            return Ok(store.clone());
+        }
+        let store = (self.build_store)(container)?;
+        self.stores.insert(container.to_string(), store.clone());
+        Ok(store)
+    }
+
+    /// How many stores are cached — one per bucket / container touched.
+    #[cfg(test)]
+    pub(crate) fn store_count(&self) -> usize {
+        self.stores.len()
+    }
+
+    /// `FileOptions.storage_class` as PUT attributes (empty when unset).
+    fn tier_attributes(&self, options: Option<&FileOptions>) -> Attributes {
+        let mut attributes = Attributes::new();
+        if let Some(tier) = options.and_then(FileOptions::access_tier) {
+            attributes.insert(Attribute::StorageClass, (self.storage_class)(tier).into());
+        }
+        attributes
+    }
+
+    fn net(ctx: impl std::fmt::Display, e: impl std::fmt::Display) -> FilesystemError {
+        FilesystemError::Network(format!("{ctx}: {e}"))
+    }
+}
+
+#[async_trait]
+impl<B> FileSystem for ObjectStoreFileSystem<B>
+where
+    B: ObjectStoreBackend,
+{
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    async fn read(&self, path: &str) -> FsResult<Vec<u8>> {
+        let started = std::time::Instant::now();
+        let fs = self;
+        let p = fs.provider;
+        let (bucket, key) = fs.split(path)?;
+        let store = fs.store_for(&bucket)?;
+        let result = store
+            .get(&ObjPath::from(key))
+            .await
+            .map_err(|e| super::object_store_errors::object_error(&format!("{p} get"), path, e))?;
+        let bytes = result
+            .bytes()
+            .await
+            .map_err(|e| Self::net(format!("{p} body"), e))?;
+        let bytes = bytes.to_vec();
+        super::record_physical_full_read(bytes.len() as u64, started);
+        Ok(bytes)
+    }
+
+    async fn read_pinned_range(&self, request: super::PinnedRange<'_>) -> FsResult<bytes::Bytes> {
+        let fs = self;
+        let (bucket, key) = fs.split(request.pin().path())?;
+        let store = fs.store_for(&bucket)?;
+        let started = std::time::Instant::now();
+        let bytes = proximadb_object_store::conditional::get_range(
+            store.as_ref(),
+            &ObjPath::from(key),
+            request,
+        )
+        .await?;
+        super::record_physical_range_read(bytes.len() as u64, started);
+        Ok(bytes)
+    }
+
+    /// ADR-023 cold path: a TRUE ranged GET — fetches only `[offset, +length)`.
+    async fn read_range(&self, path: &str, offset: u64, length: u64) -> FsResult<Vec<u8>> {
+        let started = std::time::Instant::now();
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        let fs = self;
+        let p = fs.provider;
+        let (bucket, key) = fs.split(path)?;
+        let store = fs.store_for(&bucket)?;
+        let bytes = store
+            .get_range(&ObjPath::from(key), offset..(offset + length))
+            .await
+            .map_err(|e| {
+                super::object_store_errors::object_error(&format!("{p} get_range"), path, e)
+            })?;
+        // ADR-030 / TD-158: physical GET boundary — feed the per-query I/O accumulator
+        // (task-local; no-op outside a query scope). Always-on core counters.
+        super::record_physical_range_read(bytes.len() as u64, started);
+        Ok(bytes.to_vec())
+    }
+
+    async fn write(&self, path: &str, data: &[u8], options: Option<FileOptions>) -> FsResult<()> {
+        let fs = self;
+        let p = fs.provider;
+        let (bucket, key) = fs.split(path)?;
+        let store = fs.store_for(&bucket)?;
+        let dst = ObjPath::from(key);
+        let payload = PutPayload::from(data.to_vec());
+        match options.as_ref().and_then(FileOptions::access_tier) {
+            Some(_) => {
+                // Access tier is the object-storage cost lever (ADR-036): the
+                // canonical `FileOptions.storage_class` rides the PUT as the
+                // provider's class / tier header.
+                let opts = PutOptions {
+                    attributes: fs.tier_attributes(options.as_ref()),
+                    ..Default::default()
+                };
+                store
+                    .put_opts(&dst, payload, opts)
+                    .await
+                    .map_err(|e| super::object_store_errors::denied(&format!("{p} put_opts"), e))?;
+            }
+            None => {
+                store
+                    .put(&dst, payload)
+                    .await
+                    .map_err(|e| super::object_store_errors::denied(&format!("{p} put"), e))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn supports_bounded_local_file_write(&self) -> bool {
+        true
+    }
+
+    async fn write_local_file(
+        &self,
+        path: &str,
+        local_path: &std::path::Path,
+        options: Option<FileOptions>,
+    ) -> FsResult<u64> {
+        const CHUNK_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_IN_FLIGHT: usize = 4;
+
+        let fs = self;
+        let p = fs.provider;
+        let (bucket, key) = fs.split(path)?;
+        let store = fs.store_for(&bucket)?;
+        let attributes = fs.tier_attributes(options.as_ref());
+        let mut file = tokio::fs::File::open(local_path).await?;
+        let bytes = file.metadata().await?.len();
+        let upload = store
+            .put_multipart_opts(
+                &ObjPath::from(key),
+                PutMultipartOptions {
+                    attributes,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| Self::net(format!("{p} multipart begin"), error))?;
+        let mut multipart = WriteMultipart::new_with_chunk_size(upload, CHUNK_BYTES);
+        let mut buffer = vec![0u8; CHUNK_BYTES];
+        loop {
+            if let Err(error) = multipart.wait_for_capacity(MAX_IN_FLIGHT).await {
+                let _ = multipart.abort().await;
+                return Err(Self::net(format!("{p} multipart part"), error));
+            }
+            let read = match file.read(&mut buffer).await {
+                Ok(read) => read,
+                Err(error) => {
+                    let _ = multipart.abort().await;
+                    return Err(error.into());
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            multipart.write(&buffer[..read]);
+        }
+        multipart
+            .finish()
+            .await
+            .map_err(|error| Self::net(format!("{p} multipart complete"), error))?;
+        Ok(bytes)
+    }
+
+    async fn write_if_absent(
+        &self,
+        path: &str,
+        data: &[u8],
+        options: Option<FileOptions>,
+    ) -> FsResult<()> {
+        let fs = self;
+        let p = fs.provider;
+        let (bucket, key) = fs.split(path)?;
+        let store = fs.store_for(&bucket)?;
+        let dst = ObjPath::from(key);
+        let result = store
+            .put_opts(
+                &dst,
+                PutPayload::from(data.to_vec()),
+                PutOptions {
+                    mode: PutMode::Create,
+                    attributes: fs.tier_attributes(options.as_ref()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(object_store::Error::AlreadyExists { .. }) => {
+                Err(FilesystemError::AlreadyExists(path.to_string()))
+            }
+            Err(error) => Err(super::object_store_errors::denied(
+                &format!("{p} conditional put"),
+                error,
+            )),
+        }
+    }
+
+    /// TD-SEAM-14 S1: conditional replacement for owner marker CAS.
+    ///
+    /// Reads the current value, compares with `expected`, and if it matches,
+    /// writes `replacement` with a conditional PUT using the ETag. Also checks
+    /// `guards` (other files that must match expected values).
+    ///
+    /// Returns `Ok(true)` if the replacement was written, `Ok(false)` if the
+    /// current value didn't match or a guard failed.
+    ///
+    /// Note: This is not atomic — there's a race window between read and write.
+    /// The conditional PUT (ETag check) closes the window for the target file,
+    /// but guards are checked separately. For the owner marker use case, this
+    /// is acceptable because the owner marker is small and writes are infrequent.
+    async fn compare_exchange(
+        &self,
+        path: &str,
+        expected: Option<&[u8]>,
+        replacement: &[u8],
+        guards: &[(&str, Option<&[u8]>)],
+    ) -> FsResult<bool> {
+        let fs = self;
+        let p = fs.provider;
+        let (bucket, key) = fs.split(path)?;
+        let store = fs.store_for(&bucket)?;
+        let dst = ObjPath::from(key);
+
+        // Check guards first (fail fast if any guard doesn't match).
+        for (guard_path, guard_expected) in guards {
+            let (guard_bucket, guard_key) = fs.split(guard_path)?;
+            let guard_store = fs.store_for(&guard_bucket)?;
+            let guard_dst = ObjPath::from(guard_key);
+            let guard_current = match guard_store.get(&guard_dst).await {
+                Ok(result) => Some(result.bytes().await.map_err(|e| {
+                    super::object_store_errors::object_error(
+                        &format!("{p} guard read body"),
+                        guard_path,
+                        e,
+                    )
+                })?),
+                Err(object_store::Error::NotFound { .. }) => None,
+                Err(e) => {
+                    return Err(super::object_store_errors::denied(
+                        &format!("{p} guard read"),
+                        e,
+                    ));
+                }
+            };
+            let guard_matches = match (guard_expected, guard_current.as_deref()) {
+                (None, None) => true,
+                (Some(exp), Some(cur)) => *exp == cur,
+                _ => false,
+            };
+            if !guard_matches {
+                return Ok(false);
+            }
+        }
+
+        // Read current value and ETag.
+        let current = match store.get(&dst).await {
+            Ok(result) => {
+                let meta = result.meta.clone();
+                let bytes = result.bytes().await.map_err(|e| {
+                    super::object_store_errors::object_error(&format!("{p} get body"), path, e)
+                })?;
+                Some((bytes.to_vec(), meta.e_tag))
+            }
+            Err(object_store::Error::NotFound { .. }) => None,
+            Err(e) => {
+                return Err(super::object_store_errors::denied(&format!("{p} get"), e));
+            }
+        };
+
+        // Compare with expected.
+        let matches = match (expected, current.as_ref()) {
+            (None, None) => true,
+            (Some(exp), Some((cur, _))) => exp == cur.as_slice(),
+            _ => false,
+        };
+        if !matches {
+            return Ok(false);
+        }
+
+        // Write replacement with conditional PUT using ETag.
+        let etag = current.as_ref().and_then(|(_, etag)| etag.clone());
+        let mode = match (&current, &etag) {
+            (Some(_), Some(etag)) => PutMode::Update(UpdateVersion {
+                e_tag: Some(etag.clone()),
+                version: None,
+            }),
+            (Some(_), None) => {
+                // Object exists but has no ETag — backend didn't return one.
+                // This is an error condition, not a CAS conflict.
+                return Err(FilesystemError::Network(format!(
+                    "{p} get returned object without ETag"
+                )));
+            }
+            (None, _) => PutMode::Create,
+        };
+
+        let result = store
+            .put_opts(
+                &dst,
+                PutPayload::from(replacement.to_vec()),
+                PutOptions {
+                    mode,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        match result {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::Precondition { .. }) => {
+                // ETag mismatch — someone else wrote between our read and write.
+                Ok(false)
+            }
+            Err(object_store::Error::AlreadyExists { .. }) => {
+                // Create mode failed because file exists — someone else wrote.
+                Ok(false)
+            }
+            Err(e) => Err(super::object_store_errors::denied(
+                &format!("{p} conditional put"),
+                e,
+            )),
+        }
+    }
+
+    fn supports_conditional_replace(&self) -> bool {
+        true
+    }
+
+    async fn append(&self, _path: &str, _data: &[u8]) -> FsResult<()> {
+        Err(FilesystemError::InvalidOperation(
+            self.append_error.to_string(),
+        ))
+    }
+
+    async fn delete(&self, path: &str) -> FsResult<()> {
+        let fs = self;
+        let p = fs.provider;
+        let (bucket, key) = fs.split(path)?;
+        let store = fs.store_for(&bucket)?;
+        store.delete(&ObjPath::from(key)).await.map_err(|e| {
+            super::object_store_errors::object_error(&format!("{p} delete"), path, e)
+        })?;
+        Ok(())
+    }
+
+    async fn exists(&self, path: &str) -> FsResult<bool> {
+        let fs = self;
+        let ctx = format!("{} head", fs.provider);
+        super::traced_request(super::TracedOp::Head, async move {
+            let (bucket, key) = fs.split(path)?;
+            let store = fs.store_for(&bucket)?;
+            super::object_store_errors::exists_from_head(
+                &ctx,
+                store.head(&ObjPath::from(key)).await,
+            )
+        })
+        .await
+    }
+
+    async fn metadata(&self, path: &str) -> FsResult<FsFileMetadata> {
+        let fs = self;
+        let ctx = format!("{} head", fs.provider);
+        super::traced_request(super::TracedOp::Head, async move {
+            let (bucket, key) = fs.split(path)?;
+            let store = fs.store_for(&bucket)?;
+            let meta = store
+                .head(&ObjPath::from(key))
+                .await
+                .map_err(|e| super::object_store_errors::object_error(&ctx, path, e))?;
+            Ok(FsFileMetadata {
+                path: path.to_string(),
+                size: meta.size,
+                is_directory: false,
+                etag: meta.e_tag,
+                ..Default::default()
+            })
+        })
+        .await
+    }
+
+    async fn list(&self, path: &str) -> FsResult<Vec<DirEntry>> {
+        let fs = self;
+        let ctx = format!("{} list", fs.provider);
+        let scheme = fs.identity.1;
+        super::traced_request(super::TracedOp::List, async move {
+            let (bucket, prefix) = fs.split(path)?;
+            let store = fs.store_for(&bucket)?;
+            let mut stream = store.list(Some(&ObjPath::from(prefix)));
+            let mut entries = Vec::new();
+            while let Some(meta) = stream.next().await {
+                let meta = meta.map_err(|e| super::object_store_errors::denied(&ctx, e))?;
+                let key = meta.location.to_string();
+                let name = key.rsplit('/').next().unwrap_or(&key).to_string();
+                let url = format!("{scheme}://{bucket}/{key}");
+                entries.push(DirEntry {
+                    name,
+                    url: url.clone(),
+                    metadata: FsFileMetadata {
+                        path: url,
+                        size: meta.size,
+                        is_directory: false,
+                        etag: meta.e_tag,
+                        ..Default::default()
+                    },
+                });
+            }
+            Ok(entries)
+        })
+        .await
+    }
+
+    async fn create_dir(&self, _path: &str) -> FsResult<()> {
+        Ok(())
+    }
+
+    async fn create_dir_all(&self, _path: &str) -> FsResult<()> {
+        Ok(())
+    }
+
+    fn filesystem_type(&self) -> &'static str {
+        self.identity.0
+    }
+
+    async fn sync(&self) -> FsResult<()> {
+        Ok(())
+    }
+
+    async fn open_file(&self, _path: &str, _create: bool) -> FsResult<Box<dyn FilesystemFile>> {
+        Err(FilesystemError::InvalidOperation(format!(
+            "streaming open_file is not supported on the {} backend",
+            self.provider
+        )))
+    }
+}
+
+#[cfg(all(test, any(feature = "aws", feature = "azure")))]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    /// What a back-end promises about the spec it hands to
+    /// [`ObjectStoreFileSystem::from_spec`].
+    struct Spec {
+        /// Every path prefix the back-end accepts.
+        accepted: &'static [&'static str],
+        /// A path in another back-end's namespace.
+        rejected: &'static str,
+        /// The three words of the URL errors: "not {article} {name} path",
+        /// "missing {part} in {name} path" and "bad {name} path".
+        naming: (&'static str, &'static str, &'static str),
+        /// What `filesystem_type` returns, and the scheme `list` reports
+        /// entries under.
+        identity: (&'static str, &'static str),
+        /// The provider as `open_file` names it.
+        provider: &'static str,
+        /// Why `append` is refused.
+        append_error: &'static str,
+        /// The provider's spelling of the canonical `Archive` tier.
+        archive_class: &'static str,
+    }
+
+    /// Read a built back-end's spec back out through the code that uses each
+    /// field. Nothing is contacted: the back-end is built, not talked to, and
+    /// `list` runs against an in-memory store. A spec field wired to the
+    /// wrong constant fails here instead of at a cloud I/O boundary, which no
+    /// unit test reaches.
+    async fn assert_spec<B: ObjectStoreBackend>(
+        fs: &ObjectStoreFileSystem<B>,
+        type_name: &str,
+        s: &Spec,
+    ) {
+        assert_eq!(format!("{fs:?}"), type_name);
+        assert!(
+            fs.as_any()
+                .downcast_ref::<ObjectStoreFileSystem<B>>()
+                .is_some()
+        );
+        assert_eq!(fs.filesystem_type(), s.identity.0);
+        assert_eq!(fs.provider, s.provider);
+        assert_eq!(fs.append_error, s.append_error);
+
+        for scheme in s.accepted {
+            let path = format!("{scheme}bucket/dir/key.bin");
+            assert_eq!(
+                fs.split(&path).unwrap(),
+                ("bucket".to_string(), "dir/key.bin".to_string()),
+                "{path}"
+            );
+        }
+        assert!(fs.split(s.rejected).is_err(), "{}", s.rejected);
+        let url_error = |path: &str| match fs.split(path) {
+            Err(FilesystemError::InvalidPath(message)) => message,
+            other => panic!("{path}: expected InvalidPath, got {other:?}"),
+        };
+        let (article, name, part) = s.naming;
+        let root = s.accepted[0];
+        // The scheme `list` reports, read through `list` itself: two objects in
+        // an in-memory store, which is put into the back-end's cache for the
+        // bucket the listing asks for.
+        let store = Arc::new(InMemory::new());
+        for name in ["a.bin", "b.bin"] {
+            store
+                .put(
+                    &ObjPath::from(format!("dir/{name}")),
+                    PutPayload::from_static(b"x"),
+                )
+                .await
+                .unwrap();
+        }
+        fs.stores.insert("bucket".to_string(), store);
+        let listed = fs.list(&format!("{root}bucket/dir/")).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|entry| entry.url.as_str())
+                .collect::<Vec<_>>(),
+            [
+                format!("{}://bucket/dir/a.bin", s.identity.1),
+                format!("{}://bucket/dir/b.bin", s.identity.1),
+            ],
+            "the scheme listed entries are reported under"
+        );
+        assert_eq!(
+            url_error("relative/path"),
+            format!("not {article} {name} path: relative/path")
+        );
+        assert_eq!(
+            url_error(&format!("{root}bucket-only")),
+            format!("missing {part} in {name} path: {root}bucket-only")
+        );
+        assert_eq!(
+            url_error(&format!("{root}bucket/")),
+            format!("bad {name} path: {root}bucket/")
+        );
+        assert_eq!(
+            url_error(&format!("{root}/key")),
+            format!("bad {name} path: {root}/key")
+        );
+
+        let tier = |storage_class: &str| {
+            fs.tier_attributes(Some(&FileOptions {
+                storage_class: Some(storage_class.to_string()),
+                ..Default::default()
+            }))
+            .get(&Attribute::StorageClass)
+            .map(|value| value.as_ref().to_string())
+        };
+        assert_eq!(tier("archive"), Some(s.archive_class.to_string()));
+        assert!(fs.tier_attributes(None).is_empty());
+        let unknown = FileOptions {
+            storage_class: Some("not-a-tier".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            fs.tier_attributes(Some(&unknown)).is_empty(),
+            "an unknown class must fall back to the bucket / account default"
+        );
+
+        let key = format!("{root}bucket/key");
+        match fs.append(&key, b"x").await.err() {
+            Some(FilesystemError::InvalidOperation(message)) => assert_eq!(message, s.append_error),
+            other => panic!("append: expected InvalidOperation, got {other:?}"),
+        }
+        match fs.open_file(&key, false).await.err() {
+            Some(FilesystemError::InvalidOperation(message)) => assert_eq!(
+                message,
+                format!(
+                    "streaming open_file is not supported on the {} backend",
+                    s.provider
+                )
+            ),
+            other => panic!("open_file: expected InvalidOperation, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "aws")]
+    #[tokio::test]
+    async fn s3_spec_reaches_the_shared_impl() {
+        use super::super::aws_s3::{AwsS3Config, AwsS3FileSystem};
+
+        let fs = AwsS3FileSystem::new(AwsS3Config::default()).await.unwrap();
+        assert_spec(
+            &fs,
+            "AwsS3FileSystem",
+            &Spec {
+                accepted: &["s3://", "s3a://"],
+                rejected: "abfs://container/blob",
+                naming: ("an", "s3", "key"),
+                identity: ("s3", "s3"),
+                provider: "S3",
+                append_error: "S3 objects do not support append",
+                archive_class: "GLACIER",
+            },
+        )
+        .await;
+    }
+
+    #[cfg(feature = "azure")]
+    #[tokio::test]
+    async fn azure_spec_reaches_the_shared_impl() {
+        use super::super::azure_blob::{AzureBlobConfig, AzureBlobFileSystem};
+
+        let fs = AzureBlobFileSystem::new(AzureBlobConfig::default())
+            .await
+            .unwrap();
+        assert_spec(
+            &fs,
+            "AzureBlobFileSystem",
+            &Spec {
+                accepted: &["abfs://", "adls://", "az://", "azure://"],
+                rejected: "s3://bucket/key",
+                naming: ("an", "azure", "blob"),
+                identity: ("adls", "az"),
+                provider: "Azure",
+                append_error: "block blobs do not support append",
+                archive_class: "Archive",
+            },
+        )
+        .await;
+    }
+}

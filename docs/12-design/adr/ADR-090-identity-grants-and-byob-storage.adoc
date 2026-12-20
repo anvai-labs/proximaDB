@@ -113,7 +113,8 @@ gaps. The load-bearing findings:
   (`filesystem/mod.rs:481-535`); the factory is keyed by *scheme*
   (`filesystems: HashMap<String, _>`, `mod.rs:263`), so **two accounts of one cloud
   structurally cannot coexist**. Many buckets under one account already work
-  (`aws_s3.rs:104 store_for(bucket)`).
+  (`object_store_fs.rs:138`, `store_for`: one cached store
+  per bucket or container).
 * Per-collection location half-exists, asymmetrically: reads honor an arbitrary
   `CatalogStorageLayout.location` URI verbatim
   (`object_store_parquet_reader.rs:557-560`), while writes **strip the scheme/authority**
