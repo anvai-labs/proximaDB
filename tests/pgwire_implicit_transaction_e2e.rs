@@ -1347,3 +1347,112 @@ fn olap_route_refuses_while_the_transaction_holds_staged_writes() {
         assert_eq!(data_rows(&messages), [[Some("1".into())]]);
     });
 }
+
+/// Oracle: `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` is the
+/// default of every later transaction (reported as `default_transaction_read_only`),
+/// not a warned no-op; `READ WRITE` restores it. A `BEGIN READ WRITE` overrides it.
+#[test]
+fn set_session_characteristics_sets_the_default_of_every_later_transaction() {
+    run(async {
+        let server = TestPgServer::start().await.expect("server");
+        let mut a = connect(&server).await;
+        let t = unique("sess_a");
+        table(&mut a, &t).await;
+
+        let messages = a
+            .simple("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+            .await;
+        assert_eq!(
+            notices(&messages),
+            Vec::<(String, String)>::new(),
+            "{messages:?}"
+        );
+        assert_eq!(command_tags(&messages), ["SET"], "{messages:?}");
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.0 == b'S' && m.1.starts_with(b"default_transaction_read_only\0on\0")),
+            "ParameterStatus default_transaction_read_only=on: {messages:?}"
+        );
+        for id in [1, 2] {
+            let messages = a
+                .simple(&format!(
+                    "BEGIN; INSERT INTO {t} (id, label) VALUES ({id}, 'no')"
+                ))
+                .await;
+            assert_eq!(
+                error(&messages).as_deref(),
+                Some("25006: cannot execute INSERT in a read-only transaction"),
+                "transaction {id} must start read-only: {messages:?}"
+            );
+            assert_eq!(command_tags(&a.simple("ROLLBACK").await), ["ROLLBACK"]);
+        }
+        // An explicit BEGIN mode wins over the session default.
+        let messages = a
+            .simple(&format!(
+                "BEGIN READ WRITE; INSERT INTO {t} (id, label) VALUES (3, 'yes'); COMMIT"
+            ))
+            .await;
+        assert_eq!(error(&messages), None, "{messages:?}");
+        assert_eq!(command_tags(&messages), ["BEGIN", "INSERT 0 1", "COMMIT"]);
+
+        let messages = a
+            .simple("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+            .await;
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.0 == b'S' && m.1.starts_with(b"default_transaction_read_only\0off\0")),
+            "{messages:?}"
+        );
+        let messages = a
+            .simple(&format!(
+                "BEGIN; INSERT INTO {t} (id, label) VALUES (4, 'rw'); COMMIT"
+            ))
+            .await;
+        assert_eq!(error(&messages), None, "{messages:?}");
+        assert_eq!(
+            labeled_ids(&mut a, &t).await,
+            ["3|yes", "4|rw"],
+            "the session default persisted until it was changed"
+        );
+    });
+}
+
+/// A RETURNING list holding an expression is valid PostgreSQL this server
+/// does not evaluate yet: refused 0A000 at the statement on both protocols,
+/// never silently dropped, and nothing is written.
+#[test]
+fn a_returning_expression_is_refused_as_a_missing_feature_on_both_protocols() {
+    run(async {
+        let server = TestPgServer::start().await.expect("server");
+        let mut a = connect(&server).await;
+        let t = unique("expr_a");
+        table(&mut a, &t).await;
+
+        let messages = a
+            .simple(&format!(
+                "INSERT INTO {t} (id, label) VALUES (1, 'a') RETURNING upper(label)"
+            ))
+            .await;
+        assert_eq!(
+            error(&messages).as_deref().map(|e| e.starts_with("0A000:")),
+            Some(true),
+            "{messages:?}"
+        );
+        assert_eq!(count(&mut a, &format!("SELECT count(*) FROM {t}")).await, 0);
+
+        let messages = a
+            .round_trip(&[parse(
+                &format!("INSERT INTO {t} (id, label) VALUES ($1, $2) RETURNING id + 1"),
+                &[],
+            )])
+            .await;
+        assert_eq!(
+            error(&messages).as_deref().map(|e| e.starts_with("0A000:")),
+            Some(true),
+            "Parse refuses it: {messages:?}"
+        );
+        assert_eq!(count(&mut a, &format!("SELECT count(*) FROM {t}")).await, 0);
+    });
+}

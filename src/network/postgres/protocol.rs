@@ -294,11 +294,17 @@ pub(crate) enum TransactionControl {
     Commit,
     /// `ROLLBACK` / `ABORT`.
     Rollback,
-    /// `SET TRANSACTION [characteristics]` / `SET SESSION CHARACTERISTICS` —
-    /// carries the READ ONLY/WRITE flag (`None` = unchanged). ISOLATION LEVEL
-    /// READ COMMITTED is accepted-and-ignored (it IS the semantics P2.D
-    /// provides); other levels decline.
-    SetTransaction { read_only: Option<bool> },
+    /// `SET TRANSACTION [characteristics]` (`session` false: the current
+    /// transaction's; outside one, a WARNING and nothing else) /
+    /// `SET SESSION CHARACTERISTICS AS TRANSACTION [characteristics]`
+    /// (`session` true: the default of every later transaction of the
+    /// session). Carries the READ ONLY/WRITE flag (`None` = unchanged).
+    /// ISOLATION LEVEL READ COMMITTED is accepted-and-ignored (it IS the
+    /// semantics P2.D provides); other levels decline.
+    SetTransaction {
+        read_only: Option<bool>,
+        session: bool,
+    },
 }
 
 /// What one statement means for transaction state: real control to execute,
@@ -396,9 +402,10 @@ const TRANSACTION_MAX_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Default)]
 struct TransactionBuffer {
     read_only: bool,
-    /// SET TRANSACTION characteristics observed OUTSIDE a transaction apply
-    /// to the NEXT BEGIN (PostgreSQL session-default semantics).
-    pending_read_only: Option<bool>,
+    /// The session's default transaction characteristics (`SET SESSION
+    /// CHARACTERISTICS AS TRANSACTION READ ONLY|WRITE`): every later `BEGIN`
+    /// without its own mode starts this way, until changed again.
+    session_default_read_only: Option<bool>,
 }
 
 impl TransactionBuffer {
@@ -758,7 +765,10 @@ fn classify_transaction_statement(query: &str) -> Option<TransactionStatement> {
                 }
             };
             Some(TransactionStatement::Control(
-                TransactionControl::SetTransaction { read_only },
+                TransactionControl::SetTransaction {
+                    read_only,
+                    session: session_characteristics,
+                },
             ))
         }
         _ => None,
@@ -818,7 +828,8 @@ fn strip_leading_sql_comments(sql: &str) -> &str {
 /// Whether a classified transaction statement is allowed to end a failed
 /// (`25P02`) transaction block: PostgreSQL allows only `COMMIT` (which rolls
 /// back) and `ROLLBACK`. `BEGIN` and `SET TRANSACTION` must be rejected with
-/// `25P02` so they cannot mutate `pending_read_only` or mask the aborted state.
+/// `25P02` so they cannot mutate the transaction's characteristics or mask the
+/// aborted state.
 fn ends_failed_transaction(statement: &Option<TransactionStatement>) -> bool {
     matches!(
         statement,
@@ -3690,8 +3701,10 @@ impl PostgresProtocol {
         send_rfq: bool,
     ) -> Result<()> {
         use super::session::TransactionState;
-        // A WARNING PostgreSQL answers a harmless misuse with (NoticeResponse).
+        // A WARNING PostgreSQL answers a harmless misuse with (NoticeResponse),
+        // and a ParameterStatus it reports after a session default changed.
         let mut notice: Option<(&'static str, String)> = None;
+        let mut parameter_status: Option<(&'static str, &'static str)> = None;
         let completion: &'static str = match control {
             TransactionControl::Begin { read_only } => {
                 let state = self.session.read().await.transaction_state;
@@ -3713,15 +3726,15 @@ impl PostgresProtocol {
                     TransactionState::Failed => {}
                     TransactionState::Idle => {
                         self.session.write().await.begin_transaction();
+                        let session_default = self.transaction_buffer.session_default_read_only;
                         self.transaction_buffer.clear();
+                        self.transaction_buffer.session_default_read_only = session_default;
                         // Explicit BEGIN characteristics override the
                         // session default (PG): `BEGIN READ WRITE` after
                         // `SET SESSION CHARACTERISTICS ... READ ONLY` is a
                         // read-write transaction.
-                        self.transaction_buffer.read_only = read_only
-                            .or(self.transaction_buffer.pending_read_only)
-                            .unwrap_or(false);
-                        self.transaction_buffer.pending_read_only = None;
+                        self.transaction_buffer.read_only =
+                            read_only.or(session_default).unwrap_or(false);
                         // ADR-018 amendment 2026-12-15: an implicit unit's
                         // staged writes are this explicit transaction's now.
                         self.implicit_open = false;
@@ -3729,8 +3742,18 @@ impl PostgresProtocol {
                 }
                 "BEGIN"
             }
-            TransactionControl::SetTransaction { read_only } => {
-                if self.transaction_in_progress().await {
+            TransactionControl::SetTransaction { read_only, session } => {
+                if session {
+                    // The session default: every later transaction's, reported
+                    // to the client as PostgreSQL reports it.
+                    self.transaction_buffer.session_default_read_only = read_only;
+                    if let Some(read_only) = read_only {
+                        parameter_status = Some((
+                            "default_transaction_read_only",
+                            if read_only { "on" } else { "off" },
+                        ));
+                    }
+                } else if self.transaction_in_progress().await {
                     if let Some(read_only) = read_only {
                         self.transaction_buffer.read_only = read_only;
                     }
@@ -3815,6 +3838,9 @@ impl PostgresProtocol {
         };
         if let Some((code, message)) = &notice {
             self.send_notice(code, message).await?;
+        }
+        if let Some((name, value)) = parameter_status {
+            self.send_parameter_status(name, value).await?;
         }
         self.send_command_complete(completion).await?;
         if send_rfq {
@@ -4223,10 +4249,6 @@ impl PostgresProtocol {
         {
             let mut session = self.session.write().await;
             session.set_parameter(&name, &value);
-        }
-        if normalized_name == "client_encoding" {
-            self.send_parameter_status("client_encoding", "UTF8")
-                .await?;
         }
         // PostgreSQL reports a changed application_name to the client; the
         // server keeps it for the session and reports it the same way.
@@ -7939,8 +7961,18 @@ impl PostgresProtocol {
                 warn!("Failed to parse {}: {}", verb.as_str(), e);
                 // A WHERE whose constant arithmetic overflows or divides by
                 // zero is a typed violation (22003 / 22012), as PostgreSQL
-                // answers it; anything else here is a syntax error.
-                let code = dml_error_sqlstate(&e, "42601");
+                // answers it; a RETURNING list this server does not evaluate
+                // is a feature it lacks (0A000, the class Parse refuses it
+                // with over the extended protocol); anything else here is a
+                // syntax error.
+                let code = if e
+                    .downcast_ref::<crate::services::dml::ReturningUnsupported>()
+                    .is_some()
+                {
+                    "0A000"
+                } else {
+                    dml_error_sqlstate(&e, "42601")
+                };
                 let message = if code == "42601" {
                     format!("Parse error: {e}")
                 } else {
