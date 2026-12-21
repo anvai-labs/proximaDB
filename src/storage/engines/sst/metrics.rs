@@ -109,7 +109,7 @@ lazy_static! {
     );
     pub static ref PAX_DEFERRED_REHYDRATE_RETRIES: IntCounter = counter(
         "proximadb_pax_deferred_rehydrate_retries_agg_total",
-        "Vector searches re-run on the per-segment path because a merged winner could not be rehydrated (O1)",
+        "Vector searches re-run on the per-segment path because the deferred resolve failed: a merged winner that could not be rehydrated, or an exact final polish that could not read its rows (O1, ADR-104 D7)",
     );
     pub static ref PAX_POLISH_SEARCHES: IntCounter = counter(
         "proximadb_pax_polish_searches_agg_total",

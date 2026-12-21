@@ -134,6 +134,17 @@ gaps between coalesced candidates. Survivor ranges dominate bytes at SIFT
 * The tag applies to the collection's deferred SST cascade searches at any
   entry point. At larger `k` the merged candidate count grows with `c·k`, up to
   400 candidates for `k` = 100 and `c` = 4.
+* A query is re-run on the per-segment path when its polish cannot read what it
+  planned: when one segment's exact rows do not fit the query's read budget
+  (64 MiB, shared by its segments), or when a segment's Region C is malformed —
+  a length that is not `prefix + bitmap + rows·dim·4`, an extent outside the
+  segment body, a header and a footer that disagree. The re-run answers in the
+  SQ8 order and reads the query's segments a second time; it is counted and
+  logged as a deferred-rehydration retry. The budget is a cost policy, and it
+  prices ranges coalesced with the survivors' policy, so widely scattered
+  candidates plan bridged gaps far larger than their own rows: on a backend
+  with a large block target a polished query can exceed the budget on planning
+  alone, and pay for it with the re-run.
 
 === Verification
 
@@ -185,7 +196,8 @@ restore compared; the tests that went red are named, and no other did.
 |===
 | Mutation | Went red
 | The re-scored score is not applied to the record | the engine-level order test
-| The cascade returns `k` rows whatever the tag | the engine-level order test
+| The factor is not handed to the cascade: its scope always says 1 | the engine-level order test
+| The cascade truncates to `k` whatever the factor | the cascade's own `c·k` test and the engine-level order test
 | The merge keeps `k` rows | the engine-level order test and the merge-capacity test
 | A row's validity bit is ignored | the ranged-reader test (its cleared bit)
 |===
@@ -201,6 +213,26 @@ by position is the whole-object reader, not the input; and a query context that
 names no distance metric carries `Unspecified`: the cascade declines it, and the
 generic scan answers by cosine, under which every row built on one axis ties. A
 test names its metric.
+
+==== Review (2026-12-21)
+
+A zero-context adversarial review of the whole change returned *CLEAR*: no
+wrong-result, crash, data-loss or unbounded-cost path, and the records agree
+with the code and with each other — every cell of the cost table, the evidence
+record and both ledger rows recomputed, the harness's source anchors matched
+to the tree. It found two minor things:
+
+* Fixed — the request-reduction harness (`scripts/bench/sift1m_get_reduction.py`)
+  listed eight cascade tiers, so on a polished collection its attributed GETs
+  and bytes left out the Region C wave. It names the ninth now.
+* Recorded, not changed — a polish that cannot read its rows costs the query
+  a re-run on the per-segment path (the last bullet of "What this does not
+  do"). The counter's text now names the polish as a cause.
+
+It could not settle one row of the table above without cargo: the first return
+factor mutation sat one level above the cascade, where the cascade's own test
+does not pass. The second row is that mutation at the cascade itself; both
+tests went red (`left: 5, right: 20`), and were green again on the restored tree.
 
 == Part 2 — Three rerank-precision modes
 
@@ -278,3 +310,7 @@ Keep the writer opt-in. The paired runs preserved recall and exceeded the ratche
   enabling polish for dot-product queries. The public normalized score can stay bounded.
 * Measure polish quality when mixed segment generations leave some
   candidates without an exact row.
+* Let a polish that cannot read its rows within the budget keep the SQ8 order
+  without re-running the query, and price the polish's ranges with a tighter gap
+  than the survivors': a row is a few kilobytes and a bridged gap can be many
+  times that.

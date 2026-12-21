@@ -116,7 +116,17 @@ REQUEST_PRICES = {
 }
 
 # The SST `CacheTier` labels (src/storage/engines/sst/metrics.rs TIER_LABELS).
-PAX_TIER_LABELS = ("IdxA", "Ctl", "Meta", "ProbeA", "Surv", "OID", "FiltD", "Rehyd")
+PAX_TIER_LABELS = (
+    "IdxA",
+    "Ctl",
+    "Meta",
+    "ProbeA",
+    "Surv",
+    "OID",
+    "FiltD",
+    "Rehyd",
+    "Polsh",
+)
 # Tiers that read Region D (scalar/metadata blocks): the top-k OID resolve,
 # the filtered Stage F pass and the top-k rehydration.
 REGION_D_TIERS = ("OID", "FiltD", "Rehyd")
