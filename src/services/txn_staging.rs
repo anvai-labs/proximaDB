@@ -573,6 +573,14 @@ impl TableRecordStore for StagingTableRecordStore {
         self.base.has_change_feed(table_schema)
     }
 
+    fn staged_write_count(&self) -> usize {
+        self.state.lock().writes.len()
+    }
+
+    fn supports_atomic_commit_for(&self, table_schema: &CatalogTableSchema) -> bool {
+        self.base.supports_atomic_commit_for(table_schema)
+    }
+
     async fn capture_snapshot_lsn(
         &self,
         collection_id: &str,

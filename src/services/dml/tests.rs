@@ -7505,10 +7505,8 @@ fn statistics_delta_fold_matches_the_four_helpers_it_replaced() {
 async fn commit_atomically(dml: &Arc<DmlService>, statements: Vec<DmlStatement>) {
     let unit: Vec<_> = statements
         .into_iter()
-        .map(|statement| crate::services::atomic_txn::AtomicStatement {
-            statement,
-            tenant: None,
-            table: "cost_tbl".to_string(),
+        .map(|statement| {
+            crate::services::atomic_txn::AtomicStatement::new(statement, None, "cost_tbl")
         })
         .collect();
     crate::services::atomic_txn::execute_atomically(dml, &unit, None)
@@ -8582,11 +8580,7 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         direct.clone(),
         direct,
     ));
-    let statement = [AtomicStatement {
-        statement: insert,
-        tenant: None,
-        table: "leased".to_string(),
-    }];
+    let statement = [AtomicStatement::new(insert, None, "leased")];
     let guarded = Arc::new(
         DmlService::with_record_store(manager.clone(), router.clone())
             .with_dml_lock_service(lock_service),

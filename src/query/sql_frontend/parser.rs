@@ -17,8 +17,8 @@ use std::collections::HashMap;
 // DML types for INSERT/UPDATE/DELETE
 use crate::services::dml::{
     ComparisonOperator as DmlComparisonOperator, Condition, DmlStatement, LogicalOperator,
-    OnConflictAction as DmlOnConflictAction, OnConflictClause, OnConflictTarget, SqlValueLiteral,
-    WhereClause,
+    OnConflictAction as DmlOnConflictAction, OnConflictClause, OnConflictTarget, ReturningItem,
+    SqlValueLiteral, WhereClause,
 };
 
 use crate::query::table_write_plan::{
@@ -1289,6 +1289,43 @@ impl SqlFrontendParser {
 
         let statement = &statements[0];
         self.try_convert_dml(statement)
+    }
+
+    /// [`Self::parse_dml`] with the statement's `RETURNING` list: the DML
+    /// conversion keeps the write and drops the clause (nothing else consumes
+    /// it); the pgwire DML paths take both from here. `Ok(None)` for a SELECT.
+    pub fn parse_dml_with_returning(
+        &self,
+        sql: &str,
+    ) -> Result<Option<(DmlStatement, Vec<ReturningItem>)>> {
+        let statements = parse_admitted(sql, &self.dialect)?;
+        if statements.is_empty() {
+            return Err(anyhow!("No SQL statements found"));
+        }
+        if statements.len() > 1 {
+            return Err(anyhow!(
+                "Multiple statements not supported, found {}",
+                statements.len()
+            ));
+        }
+        let statement = &statements[0];
+        let (statement, returning): (DmlStatement, &Option<Vec<SelectItem>>) = match statement {
+            Statement::Insert(insert) => (self.convert_insert(insert)?, &insert.returning),
+            Statement::Update(update) => (
+                self.convert_update(&update.table, &update.assignments, &update.selection)?,
+                &update.returning,
+            ),
+            Statement::Delete(delete) => (self.convert_delete(delete)?, &delete.returning),
+            Statement::Query(_) => return Ok(None),
+            _ => return Err(anyhow!("Unsupported statement type for DML")),
+        };
+        let returning = match returning {
+            Some(items) if !items.is_empty() => {
+                ReturningItem::parse_list(items, statement.target_table_name())?
+            }
+            _ => Vec::new(),
+        };
+        Ok(Some((statement, returning)))
     }
 
     /// Parse a `SELECT` statement and return its `WHERE` clause as the same
