@@ -7818,7 +7818,7 @@ impl PostgresProtocol {
                                 "ERROR",
                                 "25006",
                                 &format!(
-                                    "cannot execute {} in a read-only transaction (ADR-018 P2.D)",
+                                    "cannot execute {} in a read-only transaction",
                                     verb.as_str()
                                 ),
                             )
@@ -8755,30 +8755,24 @@ impl PostgresProtocol {
     /// The result shape of a DML statement with a `RETURNING` list, or `None`
     /// for any other statement. A list this server cannot evaluate, or a
     /// column the table does not have, refuses the Parse with its own class
-    /// (0A000 / 42703), as PostgreSQL refuses it there.
+    /// (0A000 / 42703), as PostgreSQL refuses it there. Read from the parse
+    /// tree: at Parse the VALUES still hold `$n` placeholders.
     async fn describe_returning(&self, query: &str) -> Option<DescribedShape> {
-        use crate::services::dml::{DmlStatement, ReturningUnsupported};
-        let parsed = SqlFrontendParser::new().parse_dml_with_returning(query);
-        let Ok(Some((statement, items))) = parsed else {
-            return match parsed {
-                Err(error) if error.downcast_ref::<ReturningUnsupported>().is_some() => {
-                    Some(DescribedShape::AdmissionRefused("0A000", error.to_string()))
-                }
-                _ => None,
-            };
+        use crate::services::dml::ReturningUnsupported;
+        let parsed = SqlFrontendParser::new().parse_dml_returning_target(query);
+        let (table, items) = match parsed {
+            Ok(Some(target)) => target,
+            Err(error) if error.downcast_ref::<ReturningUnsupported>().is_some() => {
+                return Some(DescribedShape::AdmissionRefused(
+                    "0A000",
+                    format!("{error:#}"),
+                ));
+            }
+            _ => return None,
         };
         if items.is_empty() {
             return None;
         }
-        let table_name = match &statement {
-            DmlStatement::Insert { table_name, .. }
-            | DmlStatement::Update { table_name, .. }
-            | DmlStatement::Delete { table_name, .. }
-            | DmlStatement::Upsert { table_name, .. } => table_name,
-            DmlStatement::InsertSelect { .. } | DmlStatement::InsertOverwrite { .. } => {
-                return None;
-            }
-        };
         let Some(dml) = self.dml_service.clone() else {
             return Some(DescribedShape::Unknown);
         };
@@ -8786,7 +8780,7 @@ impl PostgresProtocol {
         let tenant_ctx = (!tenant.is_empty())
             .then(|| crate::storage::tenant::context::TenantContext::for_tenant_id(&tenant));
         let fields: Vec<(FieldDescription, PgType)> = match dml
-            .returning_shape(table_name, &items, tenant_ctx.as_ref())
+            .returning_shape(&table, &items, tenant_ctx.as_ref())
             .await
         {
             Ok(shape) => shape

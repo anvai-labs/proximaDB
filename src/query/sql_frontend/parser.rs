@@ -1309,23 +1309,64 @@ impl SqlFrontendParser {
             ));
         }
         let statement = &statements[0];
-        let (statement, returning): (DmlStatement, &Option<Vec<SelectItem>>) = match statement {
-            Statement::Insert(insert) => (self.convert_insert(insert)?, &insert.returning),
+        let Some(converted) = self.try_convert_dml(statement)? else {
+            return Ok(None);
+        };
+        let (_, returning) = self
+            .dml_returning_target(statement)?
+            .ok_or_else(|| anyhow!("Unsupported statement type for DML"))?;
+        Ok(Some((converted, returning)))
+    }
+
+    /// The target table and `RETURNING` list of an INSERT/UPDATE/DELETE, read
+    /// from the statement's parse tree alone — no value conversion, so Parse
+    /// can describe a statement whose VALUES still hold `$n` placeholders.
+    /// `Ok(None)` for any other statement; more than one statement is an error.
+    pub fn parse_dml_returning_target(
+        &self,
+        sql: &str,
+    ) -> Result<Option<(String, Vec<ReturningItem>)>> {
+        let statements = parse_admitted(sql, &self.dialect)?;
+        let [statement] = statements.as_slice() else {
+            return Ok(None);
+        };
+        self.dml_returning_target(statement)
+    }
+
+    fn dml_returning_target(
+        &self,
+        statement: &Statement,
+    ) -> Result<Option<(String, Vec<ReturningItem>)>> {
+        use sqlparser::ast::FromTable;
+        let (table, returning): (String, &Option<Vec<SelectItem>>) = match statement {
+            Statement::Insert(insert) => (
+                unquote_object_name(&insert.table.to_string()),
+                &insert.returning,
+            ),
             Statement::Update(update) => (
-                self.convert_update(&update.table, &update.assignments, &update.selection)?,
+                unquote_object_name(&update.table.to_string()),
                 &update.returning,
             ),
-            Statement::Delete(delete) => (self.convert_delete(delete)?, &delete.returning),
-            Statement::Query(_) => return Ok(None),
-            _ => return Err(anyhow!("Unsupported statement type for DML")),
+            Statement::Delete(delete) => {
+                let table = match &delete.from {
+                    FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => {
+                        match tables.first().map(|from| &from.relation) {
+                            Some(TableFactor::Table { name, .. }) => {
+                                unquote_object_name(&name.to_string())
+                            }
+                            _ => return Err(anyhow!("DELETE requires a table name")),
+                        }
+                    }
+                };
+                (table, &delete.returning)
+            }
+            _ => return Ok(None),
         };
         let returning = match returning {
-            Some(items) if !items.is_empty() => {
-                ReturningItem::parse_list(items, statement.target_table_name())?
-            }
+            Some(items) if !items.is_empty() => ReturningItem::parse_list(items, &table)?,
             _ => Vec::new(),
         };
-        Ok(Some((statement, returning)))
+        Ok(Some((table, returning)))
     }
 
     /// Parse a `SELECT` statement and return its `WHERE` clause as the same
