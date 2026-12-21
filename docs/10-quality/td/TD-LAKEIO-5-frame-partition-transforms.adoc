@@ -46,17 +46,21 @@ refuses before any object request (ADR-097 S9).
 
 == Proposed terminal table action (2026-12-21)
 
-Adopt the proposed https://github.com/anvai-labs/pgdatalake/pull/478[06k table action]
-under ADR-102 D2. The first integration is a single-node export to an
+Evaluate the proposed
+https://github.com/anvai-labs/pgdatalake/blob/4ad78460cc28dbf022ccb2eb6fee80167b1c5874/specs/lakehouse/modules/06k-arrow-table-writes.md[06k table action]
+and its
+https://github.com/anvai-labs/pgdatalake/blob/4ad78460cc28dbf022ccb2eb6fee80167b1c5874/specs/lakehouse/modules/06h-lake-io-frame.md[06h F9 extension]
+under ADR-102 D2. This reference pins the design under evaluation.
+The released adapter pin and existing adoption remain unchanged. The first integration is a single-node export to an
 explicitly writable, unpartitioned Iceberg target. No syntax or runtime
 capability is enabled by this proposal. The 8F release and authority
 gates above still apply.
 
 === Current boundaries
 
-At `de4edbe98`, `src/query/table_write_plan.rs` expresses create,
-append and overwrite intent. A routing decision alone cannot satisfy
-any of them. The frontend rejects CTAS. `src/services/dml/mod.rs`
+At `de4edbe98`, `src/query/table_write_plan.rs` expresses
+append and overwrite intent. CTAS needs a distinct staged-create intent.
+Routing alone cannot execute these operations. The frontend rejects CTAS. `src/services/dml/mod.rs`
 refuses writes to external file tables. In
 `src/query/table_write_executor.rs` the record-store source reader
 rejects a query source. The DataFusion table writer's Parquet branch
@@ -77,6 +81,33 @@ a separately authorized end-to-end route can replace each one.
                                                            |
                                                   command completion
 ....
+
+=== Durability and routing
+
+Reuse the write-intent router. Its default bulk hints are 500 rows or
+2 MiB in `crates/horizontal/proximadb-write-intent/src/write_intent.rs`.
+These guide selection inside eligible routes. Direct append also needs
+durability authority, batch-local constraint sufficiency and the parent
+delete guard. The DataFusion executor already has a `BulkAppendCommit`
+branch that writes parts via the object-store bridge without calling the
+record mutation loop. It does not establish a SQL export capability.
+
+* An Iceberg-authoritative bulk export writes immutable objects directly.
+  Preserve the existing manifest publisher and snapshot guard. Require
+  zero per-row WAL mutations and zero client data rows. A durable
+  operation marker and outcome reconciliation still apply. No global
+  switch disables WAL. For an external-only destination without direct
+  authority, refuse instead of writing a local copy.
+* Small transactional VALUES inserts normally use `WalCurrentState`.
+  Keep the same contract for managed current-state data regardless of
+  statement size. Preserve existing constraints, index and recovery
+  obligations. An estimated row count never grants authority.
+* One CTAS has one target even with multiple source tables. Freeze each
+  input binding once per operation and preserve the pins on retry.
+  Workers emit files only. Publish the target once after full coverage,
+  with zero source commits. A one-row CTAS still needs atomic creation.
+  Independent source pins give no global timestamp. Reject an unmet
+  common-snapshot requirement or a multi-target atomic operation.
 
 === Plan and ownership
 
@@ -118,6 +149,9 @@ a separately authorized end-to-end route can replace each one.
 
 === Qualification sequence
 
+. Compare 1, 2 and 100 VALUES rows, both sides of each bulk threshold
+  and an unknown-size SELECT. Count row mutations, uploads, catalog
+  commits and effects after restart. Include a two-source join CTAS.
 . Pin the present refusals. Prove an unauthorized operation makes no
   write request. Compare a typed stream against an independent Iceberg
   and Arrow oracle, including empty input, NULLs, decimals and residuals.
