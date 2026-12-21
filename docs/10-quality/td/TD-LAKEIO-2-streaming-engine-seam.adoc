@@ -36,6 +36,14 @@ a three-variant error without the engine's `Cancelled` and
 . Record the Arrow major and the Anvai revision in adapter provenance.
   Use the Arrow C Stream interface for any consumer on another major.
 
+== Transport experiment (2026-12-21)
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/DELIVERY.md[local delivery comparison]
+uses the existing native materialized Arrow output. Its Flight stream encodes
+batches on demand. The PGWire adapter coalesces complete row messages.
+Neither change replaces the execution stream or satisfies the cancellation,
+row cap or point-lookup gates below. ADR-102 D6 remains proposed.
+
 == Acceptance
 
 A query returning more rows than the result cache admits streams to the

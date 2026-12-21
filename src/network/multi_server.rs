@@ -827,6 +827,8 @@ impl MultiServer {
             let tier_header_trust = self.tier_header_trust;
             let tenant_deployment_mode = self.tenant_deployment_mode.clone();
 
+            #[cfg(feature = "native-sql-tiles")]
+            let published_host = self.published_host.clone();
             let arrow_handle = tokio::spawn(async move {
                 use crate::network::arrow_ipc::{ArrowFlightServer, service::ProximaFlightService};
 
@@ -844,6 +846,8 @@ impl MultiServer {
                     crate::security::CatalogTenantStableIdResolver::new(catalog_manager.clone()),
                 )
                     as Arc<dyn proximadb_tenant::TenantStableIdResolver>));
+                #[cfg(feature = "native-sql-tiles")]
+                let flight_service = flight_service.with_published_host(published_host);
                 match ArrowFlightServer::new(arrow_bind_target, flight_service)
                     .with_security_coordinator(security_coordinator)
                     .with_catalog_manager(Some(catalog_manager))

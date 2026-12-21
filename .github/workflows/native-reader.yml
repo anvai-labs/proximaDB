@@ -103,7 +103,7 @@ jobs:
         run: |
           cargo nextest run --locked -p proximadb --lib --features native-sql-tiles \
             --profile unit --test-threads=2 \
-            -E 'test(datafusion::native_tiles) | test(datafusion::logical_lowering) | test(network::postgres::protocol::) | test(network::postgres::relational_pipeline::tests) | test(query::execution::datafusion_engine::constant_select::tests)'
+            -E 'test(datafusion::native_tiles) | test(datafusion::logical_lowering) | test(network::postgres::protocol::) | test(network::arrow_ipc::service::native::) | test(network::postgres::relational_pipeline::tests) | test(query::execution::datafusion_engine::constant_select::tests)'
 
   qualification-host:
     name: Link PGWire to the pinned reader and test the qualification host

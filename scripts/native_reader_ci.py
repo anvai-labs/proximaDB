@@ -45,6 +45,7 @@ ROOT_PREFIXES = (
     "crates/foundation/proximadb-config/",
     "src/datafusion/",
     "src/network/postgres/",
+    "src/network/arrow_ipc/service/",
     "src/query/execution/",
     "src/services/ddl/",
     "crates/control/proximadb-catalog/",
@@ -63,6 +64,7 @@ ROOT_PREFIXES = (
 ROOT_FILES = {
     "config/tier-config.json", "src/lib.rs", "src/core/mod.rs", "src/core/config.rs",
     "src/database.rs", "src/network/multi_server.rs",
+    "src/network/arrow_ipc/service.rs",
 }
 
 

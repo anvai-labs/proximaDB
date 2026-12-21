@@ -14,7 +14,9 @@ use proximadb::{
     core::{Config, config::StorageLocation},
     database::ProximaDB,
     datafusion::native_tiles::{BoundInput, Limits, NativeQuery, Receipt},
-    query::execution::native_published::{BindingError, NativeAttemptLog, PublishedHost},
+    query::execution::native_published::{
+        BindingError, FlightRead, NativeAttemptLog, PublishedHost,
+    },
 };
 use proximadb_anvai_reader::{
     AnvaiReaderScan,
@@ -64,6 +66,7 @@ impl Grant {
 }
 
 struct Lab {
+    flight_queries: BTreeMap<String, String>,
     journal: Option<Journal>,
     inputs: BTreeMap<String, Enrollment>,
     grant: Grant,
@@ -72,6 +75,31 @@ struct Lab {
 }
 
 impl PublishedHost for Lab {
+    fn flight_read(&self, who: &OwnedPortIdentity, name: &str) -> Option<FlightRead> {
+        // Explicitly enabled local demo only. No PGWire identity is inferred.
+        if who.tenant_id.as_deref() != Some("default")
+            || who.subject.is_some()
+            || self.journal.is_some()
+            || !self.grant.live.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let sql = self.flight_queries.get(name)?.clone();
+        let live = self.grant.live.clone();
+        Some(FlightRead {
+            sql,
+            inputs: self
+                .inputs
+                .iter()
+                .map(|(name, pin)| (name.clone(), pin.source.clone()))
+                .collect(),
+            limits: Limits {
+                cancelled: Arc::new(move || !live.load(Ordering::Acquire)),
+                ..Limits::default()
+            },
+        })
+    }
+
     fn bind(
         &self,
         who: &OwnedPortIdentity,
@@ -259,6 +287,7 @@ async fn serve(
     garage: bool,
     paired: bool,
     journal: Option<Journal>,
+    flight_queries: BTreeMap<String, String>,
 ) -> Result<()> {
     let temp = tempfile::tempdir_in(".")?;
     let tmp = temp.path().canonicalize()?;
@@ -273,6 +302,7 @@ async fn serve(
         .filter(|c| c.wait_group)
         .cloned();
     let host = Arc::new(Lab {
+        flight_queries,
         inputs: if garage {
             garage_input::load(
                 pins,
@@ -383,6 +413,16 @@ async fn main() -> Result<()> {
         [flag, db, rest @ ..] if flag == "--attempts" || coverage => (Some(Path::new(db)), rest),
         _ => (None, args),
     };
+    let (flight_queries, args) = match args {
+        [flag, path, rest @ ..] if flag == "--flight-queries" => {
+            if garage || attempts.is_some() || rest.len() != 6 {
+                bail!("Flight requires local inputs without an attempt journal");
+            }
+            let queries: BTreeMap<String, String> = serde_json::from_reader(File::open(path)?)?;
+            (queries, rest)
+        }
+        _ => (BTreeMap::new(), args),
+    };
     match args {
         [mode, pins] if mode == "--plan" && !garage && attempts.is_none() => {
             explain(Path::new(pins)).await
@@ -407,11 +447,12 @@ async fn main() -> Result<()> {
                 garage,
                 paired,
                 journal,
+                flight_queries,
             )
             .await
         }
         _ => bail!(
-            "expected --plan PINS or [--garage] [--attempts DB | --scan-coverage DB] PINS RECEIPTS PG REST GRPC FLIGHT (use --garage-pair, --garage-pressure or --garage-waiters with --scan-coverage for two subjects)"
+            "expected --plan PINS or [--flight-queries FILE | [--garage] [--attempts DB | --scan-coverage DB]] PINS RECEIPTS PG REST GRPC FLIGHT (use --garage-pair, --garage-pressure or --garage-waiters with --scan-coverage for two subjects)"
         ),
     }
 }
