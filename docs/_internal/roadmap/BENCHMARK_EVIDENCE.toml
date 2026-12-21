@@ -1916,3 +1916,29 @@ artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-18"
 version = "feat/quant-evidence-matrix @ a71764bcd (its own sources, listed by blob id in the record), stacked on feat/quant-hadamard-rotation @ e3a15857d (develop base 2704b53ef); cargo test --release --features io-trace"
+
+[[claims]]
+id = "quant_matrix_exact_final_polish_d7"
+claim = "SST precision modes, top-10, 100 queries. Warm cells: SIFT 10K: recall@10 lossy/default/c=2/c=4 0.989 / 0.989 / 1.000 / 1.000, GETs/query default/c=2/c=4 1.00 / 6.07 / 6.70, MB/query default/c=2/c=4 0.737 / 1.413 / 1.824; SIFT 100K: recall@10 lossy/default/c=2/c=4 0.987 / 0.987 / 1.000 / 1.000, GETs/query default/c=2/c=4 4.25 / 19.72 / 26.17, MB/query default/c=2/c=4 3.753 / 4.197 / 4.846; SIFT 1M: recall@10 lossy/default/c=2/c=4 0.987 / 0.987 / 1.000 / 1.000, GETs/query default/c=2/c=4 101.87 / 124.42 / 136.80, MB/query default/c=2/c=4 56.309 / 56.557 / 56.984; MiniLM 299,900: recall@10 lossy/default/c=2/c=4 0.981 / 0.981 / 0.990 / 0.990, GETs/query default/c=2/c=4 108.00 / 133.10 / 150.48, MB/query default/c=2/c=4 97.025 / 97.242 / 97.555."
+metric = "SST ANN recall@10, physical GETs and bytes per query, warmed"
+status = "measured"
+asserted_in = ["docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc", "docs/10-quality/td/TD-QTIER-4-rerank-precision-exact-polish-and-region-e.adoc", "docs/10-quality/td/TD-PAXPREC-1-exact-tier-precision.adoc"]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=1000000 PROXIMADB_SIFT_QUERIES=100 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_polish_eval -- --ignored --exact --nocapture --test-threads=1 (repeat with N=10000 and N=100000; quant_matrix_polish_parquet with PROXIMADB_QUANT_MATRIX_PARQUET; lossy tests with PROXIMADB_PAX_F32_TIER=0)"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2; local filesystem on a shared development machine"
+date = "2026-12-21"
+version = "b3300738b production sources plus the harness blobs recorded in the dated evidence section"
+
+[[claims]]
+id = "sift_region_e_bake_qtier4"
+claim = "SIFT 100,000 rows, 1,000 queries, eight partitions, Region E writer off vs on. Mean Stage F bytes/query fell from 65,269,128 to 38,050 (99.94% less). First-query GETs fell from 48 to 28 and mean GETs/query fell from 37.105 to 17.105. Recall@10 was 0.9907 in both arms. The five PAX objects grew from 81,489,098 to 81,527,403 bytes, or 7,661 bytes per segment."
+metric = "Filtered recall@10, Stage F bytes, GETs and PAX segment size, paired"
+status = "measured"
+asserted_in = ["docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc", "docs/10-quality/td/TD-QTIER-4-rerank-precision-exact-polish-and-region-e.adoc", "docs/10-quality/td/TD-FPRUNE-1-filter-aware-cascade-arc.adoc"]
+bench_source = "tests/sift_pax_recall_ratchet_test.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=100000 PROXIMADB_SIFT_QUERIES=1000 cargo test --release --features io-trace -p proximadb --test sift_pax_recall_ratchet_test sift_pax_filtered_cascade_recall_ratchet_shipped_defaults -- --exact --nocapture --test-threads=1 (repeat with PROXIMADB_PAX_WRITE_FILTER_REGION=1)"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2; local filesystem on a shared development machine"
+date = "2026-12-21"
+version = "b3300738b production sources plus the harness blobs recorded in the dated evidence section"
