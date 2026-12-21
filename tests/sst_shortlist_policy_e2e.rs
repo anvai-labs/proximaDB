@@ -93,18 +93,7 @@ async fn insert_and_flush(
             .iter()
             .map(|&seed| json!({ "id": format!("r{seed}"), "vector": gen_vec(seed as u64, DIM) }))
             .collect();
-        let response = http
-            .post(format!("{base}/api/v2/collections/{name}/records/batch"))
-            .json(&json!({ "records": records }))
-            .send()
-            .await
-            .expect("insert send");
-        let status = response.status();
-        anyhow::ensure!(
-            status.is_success(),
-            "insert batch {batch}: {status} {}",
-            response.text().await.unwrap_or_default()
-        );
+        pg_server::post_record_batch(http, base, name, batch, records).await?;
     }
     sleep(Duration::from_millis(750)).await;
     server.db().force_flush_collection(name).await?;

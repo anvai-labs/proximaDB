@@ -17,6 +17,8 @@
 //!                                           the filter-column region off and on
 //!   `quant_matrix_parquet_corpus_eval`      a Parquet corpus (for example the
 //!                                           384-d Hacker News MiniLM export)
+//!   `quant_matrix_polish_eval` / `_parquet`  D7 the exact final polish of the top c·k
+//!                                           (c = 2 and 4) against the SQ8 rerank
 //!
 //! In-memory recall probes (the codec alone, against a brute-force oracle; they
 //! answer a go/no-go question and are never a performance claim):
@@ -329,6 +331,10 @@ async fn quant_matrix_pool_sweep_eval() -> Result<()> {
 #[tokio::test]
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_top_k_eval() -> Result<()> {
+    measure_default_sift(false).await
+}
+
+async fn measure_default_sift(with_polish: bool) -> Result<()> {
     let Some((_serial, top_k, corpus)) = begin_sift_leg(true)? else {
         return Ok(());
     };
@@ -336,8 +342,7 @@ async fn quant_matrix_top_k_eval() -> Result<()> {
     harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
     let dir = tempfile::TempDir::new()?;
     let flushed = flushed(&corpus, &dir, "quant_matrix_top_k").await?;
-    emit_cold_and_warm(&flushed, &corpus, top_k, EUCLIDEAN, default_arm).await?;
-    Ok(())
+    measure_precision_arms(flushed, &corpus, top_k, EUCLIDEAN, with_polish).await
 }
 
 /// Does the rerank-tier gate reach the cascade? Each tier is a separate flush,
@@ -466,6 +471,10 @@ async fn quant_matrix_selectivity_eval() -> Result<()> {
 #[tokio::test]
 #[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_parquet_corpus_eval() -> Result<()> {
+    measure_default_parquet(false).await
+}
+
+async fn measure_default_parquet(with_polish: bool) -> Result<()> {
     let _serial = harness::serial_leg();
     harness::require_survivor_cache(true)?;
     let Some(corpus) = load_parquet_corpus()? else {
@@ -485,8 +494,69 @@ async fn quant_matrix_parquet_corpus_eval() -> Result<()> {
             20_000,
         )
         .await?;
-    emit_cold_and_warm(&flushed, &corpus, top_k(), metric, default_arm).await?;
+    measure_precision_arms(flushed, &corpus, top_k(), metric, with_polish).await
+}
+
+/// ADR-104 D7, mode 3: the exact final polish through the engine, on one
+/// flush. The default cascade's SQ8 rerank first (its cold cell too), then a
+/// collection that names a polish of the top `c·k` for `c` = 2 and 4 — the
+/// in-memory probe's answers (`quant_probe_polish`). One flush serves every
+/// arm: the polish changes nothing on disk, its tag is read when the query
+/// runs, and its reads (the exact rows) are never cached, so a warmed arm pays
+/// them in full. Every arm is warmed immediately before it is measured.
+async fn measure_precision_arms(
+    mut flushed: Flushed,
+    corpus: &Corpus,
+    top_k: usize,
+    metric: DistanceMetric,
+    with_polish: bool,
+) -> Result<()> {
+    use proximadb::storage::engines::sst::segment_format::CacheTier;
+
+    emit_cold_and_warm(&flushed, corpus, top_k, metric, default_arm).await?;
+    if !with_polish {
+        return Ok(());
+    }
+    let ground_truth = corpus.ground_truth(top_k, metric)?;
+    for factor in [2u32, 4] {
+        flushed
+            .collection
+            .config
+            .as_mut()
+            .context("flushed collection needs a config")?
+            .tags
+            .push(format!("pax_rerank_polish:{factor}"));
+        let warm = harness::measure_warm(&flushed, corpus, &ground_truth, top_k, metric).await?;
+        ensure!(
+            warm.tier_bytes(CacheTier::Polish) > 0,
+            "the c={factor} arm did not read any Region C rows"
+        );
+        emit_cell(
+            CellHeader {
+                rerank_tier: format!("sq8+exact_polish_c{factor}"),
+                ..default_arm(harness::cell_header(
+                    corpus, &flushed, top_k, metric, "warm",
+                ))
+            },
+            warm,
+        )?;
+    }
     Ok(())
+}
+
+/// The polish legs on SIFT (Euclidean), with the engine's caches as shipped.
+#[tokio::test]
+#[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
+async fn quant_matrix_polish_eval() -> Result<()> {
+    measure_default_sift(true).await
+}
+
+/// The polish legs on the Parquet corpus (cosine), where the probe found `c`
+/// = 4 worth more than 2.
+#[tokio::test]
+#[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
+async fn quant_matrix_polish_parquet() -> Result<()> {
+    measure_default_parquet(true).await
 }
 
 // ---------------------------------------------------------------------------
@@ -850,6 +920,32 @@ fn true_in_top_k(ranked: &[usize], top_k: usize, is_true: &impl Fn(&usize) -> bo
     ranked.iter().take(top_k).filter(|row| is_true(row)).count()
 }
 
+/// Visit each query's RaBitQ shortlist at every requested pool size.
+fn visit_probe_shortlists(
+    corpus: &Corpus,
+    metric: DistanceMetric,
+    top_k: usize,
+    pools: &[usize],
+    mut evaluate: impl FnMut(usize, &[f32], &[usize], &HashSet<usize>),
+) -> Result<()> {
+    let coded = Coded::encode(&corpus.base, false, metric)?;
+    for query in &corpus.queries {
+        let (truth, q_rotated) = coded.prepare(corpus, query, top_k)?;
+        let scores = coded.scores(&q_rotated, coded.params.dim);
+        for (index, &pool) in pools.iter().enumerate() {
+            evaluate(index, query, &shortlist(&scores, pool), &truth);
+        }
+    }
+    Ok(())
+}
+
+fn mean_probe_samples(samples: &[Vec<Vec<f64>>]) -> Vec<Vec<f64>> {
+    samples
+        .iter()
+        .map(|per_pool| per_pool.iter().map(|values| mean(values)).collect())
+        .collect()
+}
+
 /// G1. Does reranking from a finer stored precision than SQ8 buy recall? A
 /// shortlist is chosen by the one-plane code; inside it, rows are re-ranked by
 /// metric distances computed from each stored precision, with the query kept at
@@ -858,8 +954,6 @@ fn true_in_top_k(ranked: &[usize], top_k: usize, is_true: &impl Fn(&usize) -> bo
 /// exponent bits, one mantissa bit), "top_2_bytes" (bfloat16), "exact".
 fn truncated_rerank_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()> {
     let top_k = top_k();
-    let coded = Coded::encode(&corpus.base, false, metric)?;
-    let dim = coded.params.dim;
     let distance = distance_at_precision(corpus, metric);
     let variants = [
         ("sq8", Precision::Sq8),
@@ -871,11 +965,12 @@ fn truncated_rerank_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()>
     let pools = harness::probe_shortlist_sizes(top_k, corpus.base.len());
     // One recall sample per pool per column: the shortlist, then each variant.
     let mut samples = vec![vec![Vec::new(); variants.len() + 1]; pools.len()];
-    for query in &corpus.queries {
-        let (truth, q_rotated) = coded.prepare(corpus, query, top_k)?;
-        let scores = coded.scores(&q_rotated, dim);
-        for (pool_index, pool) in pools.iter().enumerate() {
-            let candidates = shortlist(&scores, *pool);
+    visit_probe_shortlists(
+        corpus,
+        metric,
+        top_k,
+        &pools,
+        |pool_index, query, candidates, truth| {
             let is_true = |row: &usize| truth.contains(row);
             samples[pool_index][0]
                 .push(candidates.iter().filter(|row| is_true(row)).count() as f64 / top_k as f64);
@@ -892,12 +987,9 @@ fn truncated_rerank_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()>
                     .count();
                 samples[pool_index][variant + 1].push(found as f64 / top_k as f64);
             }
-        }
-    }
-    let rows: Vec<Vec<f64>> = samples
-        .iter()
-        .map(|per_pool| per_pool.iter().map(|values| mean(values)).collect())
-        .collect();
+        },
+    )?;
+    let rows = mean_probe_samples(&samples);
     let mut columns = vec!["shortlist"];
     columns.extend(variants.iter().map(|(name, _)| *name));
     eprintln!(
@@ -920,8 +1012,6 @@ const POLISH_FACTORS: [usize; 5] = [1, 2, 4, 8, 16];
 /// `POLISH_FACTORS`, then with the whole shortlist re-ranked exactly.
 fn polish_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()> {
     let top_k = top_k();
-    let coded = Coded::encode(&corpus.base, false, metric)?;
-    let dim = coded.params.dim;
     let distance = distance_at_precision(corpus, metric);
     let pools = harness::probe_shortlist_sizes(top_k, corpus.base.len());
     let mut columns = vec!["sq8".to_string()];
@@ -932,13 +1022,14 @@ fn polish_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()> {
     );
     columns.push("polish_all".to_string());
     let mut samples = vec![vec![Vec::new(); columns.len()]; pools.len()];
-    for query in &corpus.queries {
-        let (truth, q_rotated) = coded.prepare(corpus, query, top_k)?;
-        let scores = coded.scores(&q_rotated, dim);
-        for (pool_index, pool) in pools.iter().enumerate() {
-            let candidates = shortlist(&scores, *pool);
+    visit_probe_shortlists(
+        corpus,
+        metric,
+        top_k,
+        &pools,
+        |pool_index, query, candidates, truth| {
             let is_true = |row: &usize| truth.contains(row);
-            let by_sq8 = ranked_by(&candidates, |row| distance(query, row, Precision::Sq8));
+            let by_sq8 = ranked_by(candidates, |row| distance(query, row, Precision::Sq8));
             let by_exact = ranked_by(&by_sq8, |row| distance(query, row, Precision::Exact));
             samples[pool_index][0]
                 .push(true_in_top_k(&by_sq8, top_k, &is_true) as f64 / top_k as f64);
@@ -955,12 +1046,9 @@ fn polish_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()> {
             let last = columns.len() - 1;
             samples[pool_index][last]
                 .push(true_in_top_k(&by_exact, top_k, &is_true) as f64 / top_k as f64);
-        }
-    }
-    let rows: Vec<Vec<f64>> = samples
-        .iter()
-        .map(|per_pool| per_pool.iter().map(|values| mean(values)).collect())
-        .collect();
+        },
+    )?;
+    let rows = mean_probe_samples(&samples);
     eprintln!("polish probe ({metric:?}) columns: {}", columns.join(", "));
     let names: Vec<&str> = columns.iter().map(String::as_str).collect();
     emit_probe_rows("polish", corpus, top_k, &pools, &names, &rows)

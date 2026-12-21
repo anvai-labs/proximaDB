@@ -3728,31 +3728,44 @@ mod tests {
         assert_eq!((legacy.survivor_l1_hits, legacy.survivor_l1_misses), (0, 0));
     }
 
-    /// TD-FPRUNE-1 PR-A widened the tier arrays from 6 to 8. A snapshot
-    /// written before that (6 entries) must still deserialize, with the new
-    /// tiers zeroed, and a round-trip must keep all 8.
+    /// Snapshots from before TD-FPRUNE-1 and TD-QTIER-4 zero-fill the newer tiers.
     #[test]
-    fn tier_arrays_deserialize_from_six_tier_legacy_json() {
-        let mut v = serde_json::to_value(IoTraceSnapshot::default()).unwrap();
-        let obj = v.as_object_mut().unwrap();
-        obj.insert("tier_get_ops".into(), serde_json::json!([1, 2, 3, 4, 5, 6]));
-        obj.insert(
-            "tier_get_bytes".into(),
-            serde_json::json!([10, 20, 30, 40, 50, 60]),
-        );
-        let legacy: IoTraceSnapshot = serde_json::from_value(v).unwrap();
-        assert_eq!(legacy.tier_get_ops, [1, 2, 3, 4, 5, 6, 0, 0]);
-        assert_eq!(legacy.tier_get_bytes, [10, 20, 30, 40, 50, 60, 0, 0]);
+    fn tier_arrays_deserialize_from_legacy_json() {
+        let ops = [1, 2, 3, 4, 5, 6, 7, 8, 0];
+        let bytes = ops.map(|count| count * 10);
+        for legacy_len in [6, 8] {
+            let mut v = serde_json::to_value(IoTraceSnapshot::default()).unwrap();
+            let obj = v.as_object_mut().unwrap();
+            obj.insert("tier_get_ops".into(), serde_json::json!(ops[..legacy_len]));
+            obj.insert(
+                "tier_get_bytes".into(),
+                serde_json::json!(bytes[..legacy_len]),
+            );
+            let legacy: IoTraceSnapshot = serde_json::from_value(v).unwrap();
+            assert_eq!(legacy.tier_get_ops[..legacy_len], ops[..legacy_len]);
+            assert_eq!(legacy.tier_get_bytes[..legacy_len], bytes[..legacy_len]);
+            assert!(
+                legacy.tier_get_ops[legacy_len..]
+                    .iter()
+                    .all(|&count| count == 0)
+            );
+            assert!(
+                legacy.tier_get_bytes[legacy_len..]
+                    .iter()
+                    .all(|&count| count == 0)
+            );
+        }
 
         let t = IoTrace::new();
         t.record_tier_get(6, 100);
         t.record_tier_get(7, 200);
+        t.record_tier_get(8, 300);
         t.record_tier_get(PAX_TIER_COUNT, 999); // out of range: dropped
         let s = t.snapshot();
         let back: IoTraceSnapshot =
             serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert_eq!(back.tier_get_ops, [0, 0, 0, 0, 0, 0, 1, 1]);
-        assert_eq!(back.tier_get_bytes, [0, 0, 0, 0, 0, 0, 100, 200]);
+        assert_eq!(back.tier_get_ops, [0, 0, 0, 0, 0, 0, 1, 1, 1]);
+        assert_eq!(back.tier_get_bytes, [0, 0, 0, 0, 0, 0, 100, 200, 300]);
     }
 
     #[tokio::test]

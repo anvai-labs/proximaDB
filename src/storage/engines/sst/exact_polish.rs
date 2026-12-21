@@ -7,7 +7,7 @@
 //! within the top `2k` rows of the SQ8 order: re-scoring those from the exact tier keeps
 //! 0.999 (TD-QTIER-4).
 //!
-//! A collection opts in with the tag `pax_rerank_polish:<c>`. The deferred cascade then
+//! Euclidean and cosine queries opt in with the collection tag `pax_rerank_polish:<c>`. The deferred cascade then
 //! returns its best `c·k` rows per segment, the cross-segment merge keeps `c·k`, and
 //! before the winners are rehydrated those rows are re-scored from Region C — the exact
 //! tier, which the default flush already writes and no search reads — and cut to `k`.
@@ -17,11 +17,14 @@
 //! A row is re-scored only where an exact row exists: a segment without Region C, and a
 //! row whose validity bit is clear, keep the SQ8 score.
 
-use anyhow::{Result, anyhow};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Result, anyhow, ensure};
 use proximadb_distance_kernel::DistanceMetric;
 use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
 use proximadb_storage_common::pax_block::{
-    decode_exact_region_row, exact_region_header_len, exact_region_row_extent,
+    EXACT_REGION_PREFIX, decode_exact_region_prefix, decode_exact_region_row,
+    exact_region_header_len, exact_region_len, exact_region_row_extent,
     exact_region_row_is_present, exact_region_validity_offset,
 };
 use proximadb_storage_common::segment_layout::{SegmentFooterIndex, SegmentHeaderPrefix};
@@ -38,9 +41,20 @@ use crate::storage::engines::sst::segment_format::{
 /// many times `k` rows the merge keeps and the polish re-scores.
 pub(crate) const POLISH_TAG_PREFIX: &str = "pax_rerank_polish:";
 
-/// The largest `c` a collection may name. The probe found nothing to gain beyond 4
-/// (TD-QTIER-4); the bound keeps a typo from turning every query into a scan.
+/// The largest `c` a collection may name. The bound keeps a typo from turning
+/// every query into a scan.
 pub(crate) const MAX_POLISH_FACTOR: u32 = 64;
+
+/// Bound each query's exact rows and the retained physical response buffers.
+const MAX_POLISH_ROWS: usize = 4096;
+const MAX_POLISH_ROW_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_POLISH_READ_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(super) fn fits_query(k: usize, factor: u32, dimension: usize) -> bool {
+    let rows = k.saturating_mul(factor as usize);
+    rows <= MAX_POLISH_ROWS
+        && rows.saturating_mul(dimension).saturating_mul(4) <= MAX_POLISH_ROW_BYTES
+}
 
 /// The `c` a collection names with its tags, or `None` when it names none or names one
 /// this build refuses (zero, over the cap, not a number).
@@ -167,14 +181,7 @@ fn exact_tier_shape(
     if rows == 0 || dim == 0 {
         return Ok(None);
     }
-    let expected = exact_region_header_len(rows)
-        .checked_add(
-            (rows as u64)
-                .checked_mul(u64::from(dim) * 4)
-                .ok_or_else(|| {
-                    anyhow!("Region C of {rows} rows × {dim} dimensions overflows u64")
-                })?,
-        )
+    let expected = exact_region_len(rows, dim)
         .ok_or_else(|| anyhow!("Region C of {rows} rows × {dim} dimensions overflows u64"))?;
     if expected != header.c_len {
         return Err(anyhow!(
@@ -182,6 +189,17 @@ fn exact_tier_shape(
             header.c_len
         ));
     }
+    ensure!(
+        header
+            .c_off
+            .checked_add(header.c_len)
+            .is_some_and(|end| end <= header.footer_off),
+        "Region C extent is outside the segment body"
+    );
+    ensure!(
+        footer.c_len == 0 || (header.c_off, header.c_len) == (footer.c_off, footer.c_len),
+        "Region C extent disagrees with footer"
+    );
     Ok(Some((rows, dim)))
 }
 
@@ -196,6 +214,7 @@ pub(crate) async fn read_exact_rows_by_positions(
     path: &str,
     positions: &[u32],
     cache: Option<&SegmentInvariantsCache>,
+    remaining_bytes: Option<&AtomicU64>,
 ) -> Result<Vec<Option<Vec<f32>>>> {
     let mut out: Vec<Option<Vec<f32>>> = vec![None; positions.len()];
     if positions.is_empty() {
@@ -207,7 +226,6 @@ pub(crate) async fn read_exact_rows_by_positions(
     };
     let stride = usize::try_from(u64::from(dim) * 4)?;
     let payload_base = header.c_off + exact_region_header_len(n_rows);
-    let validity_base = header.c_off + 8;
 
     // (output slot, row), by row; and each distinct row once, ascending.
     let mut wanted: Vec<(usize, usize)> = positions
@@ -240,22 +258,61 @@ pub(crate) async fn read_exact_rows_by_positions(
         },
     );
     let row_fetches = plan_coalesced_row_ranges(&rows, stride, payload_base, &policy);
-    // One validity byte covers eight rows.
-    let mut validity_rows: Vec<usize> = rows.iter().map(|row| row / 8).collect();
-    validity_rows.dedup();
-    let validity_fetches = plan_coalesced_row_ranges(&validity_rows, 1, validity_base, &policy);
+    // The prefix and selected bitmap bytes share the same wave and range policy.
+    let mut control_offsets: Vec<usize> = (0..EXACT_REGION_PREFIX)
+        .chain(
+            rows.iter()
+                .filter_map(|&row| exact_region_validity_offset(n_rows, row)),
+        )
+        .collect();
+    control_offsets.dedup();
+    let validity_fetches = plan_coalesced_row_ranges(&control_offsets, 1, header.c_off, &policy);
 
     let ranges: Vec<std::ops::Range<u64>> = validity_fetches
         .iter()
         .chain(row_fetches.iter())
         .map(|fetch| fetch.start..fetch.end)
         .collect();
+    if let Some(remaining) = remaining_bytes {
+        let bytes = ranges.iter().fold(0u64, |total, range| {
+            total.saturating_add(range.end - range.start)
+        });
+        ensure!(
+            remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left
+                    .checked_sub(bytes))
+                .is_ok(),
+            "polish exact rows {path}: cross-segment byte budget exceeded"
+        );
+    }
     let buffers = read_ranges_wave_or_serial(fs, path, &ranges, "polish exact rows").await?;
+    ensure!(
+        buffers.len() == ranges.len(),
+        "polish exact rows {path}: expected {} buffers, got {}",
+        ranges.len(),
+        buffers.len()
+    );
     let trace_on = get_trace_on();
-    for len in buffers.iter().map(Vec::len) {
-        record_get_physical(path, CacheTier::Polish, len as u64, trace_on);
+    for (range, buffer) in ranges.iter().zip(&buffers) {
+        let len = buffer.len() as u64;
+        record_get_physical(path, CacheTier::Polish, len, trace_on);
+        ensure!(
+            len == range.end - range.start,
+            "polish exact rows {path}: short read at offset {}",
+            range.start
+        );
     }
     let (validity, payloads) = buffers.split_at(validity_fetches.len());
+    let mut prefix = [0; EXACT_REGION_PREFIX];
+    for (offset, byte) in prefix.iter_mut().enumerate() {
+        *byte = offset_in(&validity_fetches, header.c_off + offset as u64)
+            .and_then(|(index, within)| validity[index].get(within).copied())
+            .ok_or_else(|| anyhow!("Region C prefix byte {offset} missing"))?;
+    }
+    ensure!(
+        decode_exact_region_prefix(&prefix)? == (n_rows, dim),
+        "Region C prefix disagrees with footer"
+    );
 
     for (slot, row) in wanted {
         // Offsets within Region C are relative to its start, as `c_off` is to the file's.
@@ -318,6 +375,13 @@ mod tests {
             Some(2),
             "a refused tag leaves an earlier one standing"
         );
+    }
+
+    #[test]
+    fn exact_candidate_budget_bounds_rows_and_coordinates() {
+        assert!(fits_query(100, 4, 1536));
+        assert!(!fits_query(10_000, 64, 128));
+        assert!(!fits_query(64, 64, 4096));
     }
 
     #[test]

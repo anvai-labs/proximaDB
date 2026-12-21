@@ -125,68 +125,55 @@ impl Codes {
         }
     }
 
-    /// Append every code, `bits` bits each, LSB-first, to `out`.
-    fn pack(&mut self, rows: u64, bits: u8, out: &mut Vec<u8>) -> Result<()> {
-        let start = out.len();
-        let len = packed_len(rows, bits)
-            .ok_or_else(|| anyhow::anyhow!("filter column: code length overflows u64"))?;
-        out.resize(start + usize::try_from(len)?, 0);
+    /// Write every code, least-significant bit first, retaining at most one word.
+    fn pack(&mut self, rows: u64, bits: u8, out: &mut impl Write) -> Result<()> {
         if bits == 0 {
             return Ok(());
         }
-        let packed = &mut out[start..];
+        let mut word = 0u32;
+        let mut pending = 0;
+        let mut push = |code: u16| -> Result<()> {
+            word |= u32::from(code) << pending;
+            pending += bits;
+            while pending >= 8 {
+                out.write_all(&[word as u8])?;
+                word >>= 8;
+                pending -= 8;
+            }
+            Ok(())
+        };
         match self {
             Self::Memory(codes) => {
                 ensure!(
                     codes.len() as u64 == rows,
-                    "filter column: {} codes held, {rows} rows",
-                    codes.len()
+                    "filter column: code count differs from rows"
                 );
-                for (row, &code) in codes.iter().enumerate() {
-                    pack_code(packed, row, bits, code);
+                for &code in codes.iter() {
+                    push(code)?;
                 }
             }
-            Self::File { path, writer, .. } => {
+            Self::File { path, writer, len } => {
+                ensure!(
+                    *len == rows,
+                    "filter column: scratch code count differs from rows"
+                );
                 writer.flush()?;
                 let mut reader = BufReader::new(std::fs::File::open(&*path)?);
-                let mut read = 0u64;
                 let mut bytes = [0u8; 2];
-                loop {
-                    match reader.read_exact(&mut bytes) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                        Err(e) => return Err(e.into()),
-                    }
-                    ensure!(
-                        read < rows,
-                        "filter column: more codes on disk ({}) than rows ({rows})",
-                        read + 1
-                    );
-                    pack_code(
-                        packed,
-                        usize::try_from(read)?,
-                        bits,
-                        u16::from_le_bytes(bytes),
-                    );
-                    read += 1;
+                for _ in 0..rows {
+                    reader.read_exact(&mut bytes)?;
+                    push(u16::from_le_bytes(bytes))?;
                 }
                 ensure!(
-                    read == rows,
-                    "filter column: {read} codes on disk, {rows} rows"
+                    reader.read(&mut bytes)? == 0,
+                    "filter column: trailing scratch bytes"
                 );
             }
         }
-        Ok(())
-    }
-}
-
-/// Set `code`'s `bits` bits at row `row` of the packed codes in `packed`.
-fn pack_code(packed: &mut [u8], row: usize, bits: u8, code: u16) {
-    for bit in 0..bits as usize {
-        if code >> bit & 1 == 1 {
-            let p = row * bits as usize + bit;
-            packed[p / 8] |= 1 << (p % 8);
+        if pending != 0 {
+            out.write_all(&[word as u8])?;
         }
+        Ok(())
     }
 }
 
@@ -263,23 +250,39 @@ impl FilterRegionBuilder {
 
     /// Encode the kept columns, contiguous, as if placed at `base_off`.
     pub fn finish(self, base_off: u64) -> Result<BuiltFilterRegion> {
-        let mut out = BuiltFilterRegion::default();
+        let mut bytes = Vec::new();
+        let directory = self.write_to(base_off, &mut bytes)?;
+        Ok(BuiltFilterRegion {
+            bytes,
+            columns: directory.columns,
+        })
+    }
+
+    /// Stream the region to a buffered sink and return its directory.
+    pub(crate) fn write_to(
+        self,
+        base_off: u64,
+        sink: &mut impl Write,
+    ) -> Result<FilterRegionDirectory> {
+        let mut directory = FilterRegionDirectory {
+            e_off: base_off,
+            e_len: 0,
+            columns: Vec::new(),
+        };
         if self.rows == 0 {
-            return Ok(out);
+            return Ok(directory);
         }
         for mut col in self.columns {
             if col.dropped {
                 continue;
             }
-            let start = out.bytes.len();
-            encode_column(&mut col, self.rows, &mut out.bytes)?;
-            out.columns.push((
-                col.name,
-                base_off + start as u64,
-                (out.bytes.len() - start) as u64,
-            ));
+            let len = encode_column(&mut col, self.rows, sink)?;
+            directory
+                .columns
+                .push((col.name, base_off + directory.e_len, len));
+            directory.e_len += len;
         }
-        Ok(out)
+        Ok(directory)
     }
 }
 
@@ -319,7 +322,8 @@ fn packed_len(rows: u64, bits: u8) -> Option<u64> {
         .map(|b| b / 8)
 }
 
-fn encode_column(col: &mut ColumnBuilder, rows: u64, out: &mut Vec<u8>) -> Result<()> {
+fn encode_column(col: &mut ColumnBuilder, rows: u64, sink: &mut impl Write) -> Result<u64> {
+    let mut out = Vec::new();
     out.push(CHUNK_V1);
     out.extend_from_slice(&rows.to_le_bytes());
     out.extend_from_slice(&(col.entries.len() as u32).to_le_bytes());
@@ -341,7 +345,12 @@ fn encode_column(col: &mut ColumnBuilder, rows: u64, out: &mut Vec<u8>) -> Resul
     }
     let bits = code_bits(col.entries.len());
     out.push(bits);
-    col.codes.pack(rows, bits, out)
+    let len = packed_len(rows, bits)
+        .and_then(|bytes| bytes.checked_add(out.len() as u64))
+        .ok_or_else(|| anyhow::anyhow!("filter column: encoded length overflows u64"))?;
+    sink.write_all(&out)?;
+    col.codes.pack(rows, bits, sink)?;
+    Ok(len)
 }
 
 /// The footer's view of Region E (section 8): the region extent and, per
@@ -659,16 +668,21 @@ mod tests {
         Ok(())
     }
 
+    fn over_cap_row(index: i64) -> ProximaTree {
+        let mut tree = row("hi", Some(ProximaValue::Int64(index)));
+        tree.insert(
+            "lo".into(),
+            ProximaTreeNode::Value(ProximaValue::Int64(index % 3)),
+        );
+        tree
+    }
+
     #[test]
     fn over_cap_column_is_omitted_and_others_kept() -> Result<()> {
         let names = ["hi".to_string(), "lo".to_string()];
         let mut builder = FilterRegionBuilder::new(&names);
         for i in 0..(FILTER_REGION_MAX_DICT + 1) {
-            let mut t = row("hi", Some(ProximaValue::Int64(i as i64)));
-            t.insert(
-                "lo".into(),
-                ProximaTreeNode::Value(ProximaValue::Int64((i % 3) as i64)),
-            );
+            let t = over_cap_row(i as i64);
             builder.push_row(&t)?;
         }
         let built = builder.finish(0)?;
@@ -799,11 +813,7 @@ mod tests {
         let mut spilled = FilterRegionBuilder::spilling(&names, scratch.path())?;
         let mut memory = FilterRegionBuilder::new(&names);
         for i in 0..(FILTER_REGION_MAX_DICT as u64 + 1) {
-            let mut t = row("hi", Some(ProximaValue::Int64(i as i64)));
-            t.insert(
-                "lo".into(),
-                ProximaTreeNode::Value(ProximaValue::Int64((i % 3) as i64)),
-            );
+            let t = over_cap_row(i as i64);
             spilled.push_row(&t)?;
             memory.push_row(&t)?;
         }

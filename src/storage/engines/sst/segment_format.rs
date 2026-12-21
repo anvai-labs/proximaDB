@@ -795,6 +795,7 @@ pub(crate) fn pax_spill_compaction_writer(
     rg_layout: bool,
     target_block: Option<usize>,
     expected_rows: usize,
+    shred_spec: Vec<proximadb_block_format::ShredColumn>,
     two_level: Option<proximadb_storage_common::coarse_directory::CoarseModel>,
 ) -> Result<PaxSegmentWriter> {
     if !coalesced_rabitq_enabled() {
@@ -816,6 +817,8 @@ pub(crate) fn pax_spill_compaction_writer(
     // emits as Region C on the spill twin (f32 spool + header/copy).
     .with_f32_tier(f32_tier)
     .with_rerank_quant(rerank_quant)
+    .with_shred_columns(shred_spec)
+    .with_filter_region(filter_region_write_enabled())
     .with_lossless_clustered(lossless_clustered_enabled() && two_level.is_some())
     .with_lossless_scalar(lossless_scalar_enabled())
     // The spill path is itself default-off. Preserve canonical MVCC sequence
@@ -1615,13 +1618,8 @@ pub(crate) async fn pax_filtered_row_allow(
     // canonical-name filter with no such prop matches nothing anyway (props
     // never hold the canonical fields), so canonical pruning bought nothing.
     let resolve_field = |field: &str| -> Option<i32> { ctx.field_map.get(field).copied() };
-    let mut block_start: Vec<u64> = Vec::with_capacity(footer.blocks.len());
-    let mut acc = 0u64;
-    for b in &footer.blocks {
-        block_start.push(acc);
-        acc += b.row_count as u64;
-    }
-    let n_rows = acc as usize;
+    let (block_start, rows) = block_row_offsets(&footer);
+    let n_rows = rows as usize;
     let mut allow = RowAllow::new(n_rows);
     let mut stats = FilteredRowAllowStats {
         blocks_total: footer.blocks.len(),
@@ -2290,6 +2288,19 @@ pub(crate) async fn segment_layout(
     Ok((header, footer))
 }
 
+/// The first row ordinal in each block and the total rows accounted for.
+fn block_row_offsets(
+    footer: &proximadb_storage_common::segment_layout::SegmentFooterIndex,
+) -> (Vec<u64>, u64) {
+    let mut starts = Vec::with_capacity(footer.blocks.len());
+    let mut rows = 0;
+    for block in &footer.blocks {
+        starts.push(rows);
+        rows += u64::from(block.row_count);
+    }
+    (starts, rows)
+}
+
 /// TD-FPRUNE-1 cascade top-k rehydration: fetch FULL records — props included —
 /// for specific global row positions. The cascade path ranks from codes and
 /// returns id+score (+reconstructed vector); the exact path it replaces returns
@@ -2324,12 +2335,7 @@ pub(crate) async fn read_records_by_positions(
     // 1-2. Header prefix + footer → block table (cache-first; see `segment_layout`).
     let (_header, footer) =
         segment_layout(fs, path, cache, CacheTier::Rehydrate, "rehydrate").await?;
-    let mut block_start: Vec<u64> = Vec::with_capacity(footer.blocks.len());
-    let mut acc = 0u64;
-    for b in &footer.blocks {
-        block_start.push(acc);
-        acc += b.row_count as u64;
-    }
+    let (block_start, _) = block_row_offsets(&footer);
 
     // 3. Map positions → (block, local row). Sorted block set dedups fetches.
     let mut wanted: Vec<(usize, u32, usize)> = Vec::with_capacity(positions.len()); // (block, local, out_idx)
@@ -2765,6 +2771,18 @@ fn rehydrate_block_fetches(
     plan_coalesced_block_ranges(footer, blocks, &policy)
 }
 
+fn fits_coalesced_range(
+    current_start: u64,
+    current_end: u64,
+    start: u64,
+    end: u64,
+    policy: &crate::storage::engines::sst::readers::sst_query_engine::ObjectRangeCoalescePolicy,
+) -> bool {
+    start.saturating_sub(current_end) <= policy.max_gap_bytes
+        && (policy.max_range_bytes == 0
+            || end.saturating_sub(current_start) <= policy.max_range_bytes)
+}
+
 /// Plan coalesced ranged GETs over a set of survivor block indices using the
 /// shared `ObjectRangeCoalescePolicy` thresholds (ADR-062 D3 — the GET win is the
 /// *policy* planning merged ranges; `FileSystem::read_ranges` only executes them).
@@ -2786,21 +2804,12 @@ fn plan_coalesced_block_ranges(
         let start = b.offset;
         let end = b.offset + b.size as u64;
         let merge = match out.last_mut() {
-            Some(last) => {
-                let gap = start.saturating_sub(last.end);
-                let merged_len = end - last.start;
-                let within_gap = gap <= policy.max_gap_bytes;
-                let within_max =
-                    policy.max_range_bytes == 0 || merged_len <= policy.max_range_bytes;
-                if within_gap && within_max {
-                    last.end = last.end.max(end);
-                    last.blocks.push(bi);
-                    true
-                } else {
-                    false
-                }
+            Some(last) if fits_coalesced_range(last.start, last.end, start, end, policy) => {
+                last.end = last.end.max(end);
+                last.blocks.push(bi);
+                true
             }
-            None => false,
+            _ => false,
         };
         if !merge {
             out.push(CoalescedFetch {
@@ -2839,21 +2848,12 @@ pub(crate) fn plan_coalesced_row_ranges(
         let start = codes_base + (g as u64) * stride;
         let end = start + stride;
         let merge = match out.last_mut() {
-            Some(last) => {
-                let gap = start.saturating_sub(last.end);
-                let merged_len = end - last.start;
-                let within_gap = gap <= policy.max_gap_bytes;
-                let within_max =
-                    policy.max_range_bytes == 0 || merged_len <= policy.max_range_bytes;
-                if within_gap && within_max {
-                    last.end = last.end.max(end);
-                    last.rows.push(g);
-                    true
-                } else {
-                    false
-                }
+            Some(last) if fits_coalesced_range(last.start, last.end, start, end, policy) => {
+                last.end = last.end.max(end);
+                last.rows.push(g);
+                true
             }
-            None => false,
+            _ => false,
         };
         if !merge {
             out.push(RowFetch {
@@ -6567,12 +6567,7 @@ pub async fn rabitq_search_segment_coalesced_allowed(
     //    blocks via cumulative row counts.
     // TD-RDSTRAT-13 PR-B: fetch+decode wall attributed here (both arms).
     let region_d_started = std::time::Instant::now();
-    let mut block_start: Vec<u64> = Vec::with_capacity(footer.blocks.len());
-    let mut acc = 0u64;
-    for b in &footer.blocks {
-        block_start.push(acc);
-        acc += b.row_count as u64;
-    }
+    let (block_start, _) = block_row_offsets(&footer);
     let mut block_rows: std::collections::BTreeMap<usize, Vec<usize>> =
         std::collections::BTreeMap::new();
     for &g in &top_k_rows {

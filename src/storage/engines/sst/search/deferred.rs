@@ -61,7 +61,15 @@ pub(crate) fn maybe_new(
     query: &[f32],
     metric: DistanceMetric,
 ) -> Option<std::sync::Arc<DeferredRehydrate>> {
-    let polish_factor = exact_polish::factor_for_collection(collection);
+    // The shared result pipeline orders by normalized scores. Its dot-product
+    // normalization saturates, so unequal raw inner products can tie at the cut.
+    let polish_factor = match metric {
+        DistanceMetric::Euclidean | DistanceMetric::Cosine => {
+            exact_polish::factor_for_collection(collection)
+                .filter(|&factor| exact_polish::fits_query(k, factor, query.len()))
+        }
+        _ => None,
+    };
     let table = deferred_rehydrate_enabled().then(|| {
         std::sync::Arc::new(DeferredRehydrate {
             polish: polish_factor.map(|factor| ExactPolish::new(factor, k, query, metric)),
@@ -173,9 +181,9 @@ impl DeferredRehydrate {
         )
     }
 
-    /// The placeholder records of `records` by segment:
+    /// Group deferred cascade candidates by segment:
     /// path → (slot in `records`, row position).
-    fn placeholders(
+    fn group_candidates(
         &self,
         records: &[OptimizedSearchRecord],
         hits: &[(String, u32)],
@@ -189,7 +197,7 @@ impl DeferredRehydrate {
                 }
                 Some(Err(())) => {
                     return Err(DeferredResolveError(format!(
-                        "placeholder {:?} has no candidate",
+                        "deferred id {:?} has no candidate",
                         record.id
                     )));
                 }
@@ -198,7 +206,7 @@ impl DeferredRehydrate {
         Ok(by_path)
     }
 
-    /// Read the exact tier's rows for every placeholder in `by_path` and give
+    /// Read the exact tier's rows for each deferred candidate in `by_path` and give
     /// each record the score of its exact distance. A row without an exact
     /// vector — no Region C in its segment, or a clear validity bit — keeps
     /// the SQ8 score. Returns how many rows were re-scored.
@@ -210,6 +218,8 @@ impl DeferredRehydrate {
         directory_cells: &HashMap<String, Arc<DirectoryChoice>>,
         polish: &ExactPolish,
     ) -> Result<usize, DeferredResolveError> {
+        let remaining_bytes = AtomicU64::new(exact_polish::MAX_POLISH_READ_BYTES);
+        let remaining_bytes = &remaining_bytes;
         let reads = by_path.into_iter().map(|(path, rows)| async move {
             let fs = engine
                 .filesystem()
@@ -221,6 +231,7 @@ impl DeferredRehydrate {
                 &path,
                 &positions,
                 engine.segment_invariants_cache.as_deref(),
+                Some(remaining_bytes),
             );
             let exact = crate::storage::engines::sst::segment_format::scope_directory_cells(
                 directory_cells.get(&path).cloned(),
@@ -275,7 +286,7 @@ impl DeferredRehydrate {
         // keep the best `k` of them before anything is rehydrated.
         if let Some(polish) = &self.polish {
             crate::storage::engines::sst::metrics::PAX_POLISH_SEARCHES.inc();
-            let by_path = self.placeholders(&records, &hits)?;
+            let by_path = self.group_candidates(&records, &hits)?;
             let rescored = self
                 .rescore(engine, &mut records, by_path, directory_cells, polish)
                 .await?;
@@ -296,7 +307,7 @@ impl DeferredRehydrate {
                 "exact final polish: merged rows re-scored from the exact tier"
             );
         }
-        let by_path = self.placeholders(&records, &hits)?;
+        let by_path = self.group_candidates(&records, &hits)?;
         let winners: usize = by_path.values().map(Vec::len).sum();
         debug!(
             target: TRACE_TARGET,

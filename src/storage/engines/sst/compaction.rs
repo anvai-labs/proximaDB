@@ -3238,13 +3238,25 @@ impl Compaction {
             // spill entry from the inputs (intersection rule, port reads).
             // Resolve schema_fingerprint via catalog lookup or bounded 64-byte
             // ranged header reads (NEVER full-object read_object_bytes in spill).
-            let schema_fingerprint =
-                crate::storage::engines::sst::segment_format::resolve_compaction_schema_fingerprint_bounded(
-                    &self.filesystem_port(),
-                    &task.input_files,
-                    &collection_id,
-                )
-                .await;
+            let port = self.filesystem_port();
+            let (shred_spec, schema_fingerprint) =
+                if crate::storage::engines::sst::segment_format::filter_region_write_enabled() {
+                    Self::extract_shred_spec_and_fingerprint_from_inputs(
+                        &port,
+                        &task.input_files,
+                        &collection_id,
+                    )
+                    .await
+                } else {
+                    let fingerprint =
+                        crate::storage::engines::sst::segment_format::resolve_compaction_schema_fingerprint_bounded(
+                            &port,
+                            &task.input_files,
+                            &collection_id,
+                        )
+                        .await;
+                    (Vec::new(), fingerprint)
+                };
             let mut writer =
                 crate::storage::engines::sst::segment_format::pax_spill_compaction_writer(
                     Path::new(staged.local_path()),
@@ -3265,6 +3277,7 @@ impl Compaction {
                             "local-spill output row count exceeds usize".to_string(),
                         )
                     })?,
+                    shred_spec,
                     model,
                 )
                 .map_err(|error| {

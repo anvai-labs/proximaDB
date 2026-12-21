@@ -784,11 +784,27 @@ impl CoalescedVectorBuffer {
 /// rows zero-filled. Built from the SAME coalesced buffer as Regions A/B before
 /// its drop, so hoisting costs no extra buffering pass.
 pub fn exact_region_header_len(n_rows: usize) -> u64 {
-    8 + n_rows.div_ceil(8) as u64
+    EXACT_REGION_PREFIX as u64 + n_rows.div_ceil(8) as u64
 }
 
 /// `[n u32][dim u32]`: the bytes before Region C's validity bitmap.
-const EXACT_REGION_PREFIX: usize = 8;
+pub const EXACT_REGION_PREFIX: usize = 8;
+
+/// Read the row count and embedding dimension from the Region C prefix.
+pub fn decode_exact_region_prefix(region: &[u8]) -> Result<(usize, u32)> {
+    let Some(prefix) = region.get(..EXACT_REGION_PREFIX) else {
+        bail!("exact region truncated");
+    };
+    let rows = u32::from_le_bytes(prefix[0..4].try_into()?) as usize;
+    let dim = u32::from_le_bytes(prefix[4..8].try_into()?);
+    Ok((rows, dim))
+}
+
+/// Bytes in Region C including its prefix, bitmap and f32 payload.
+pub fn exact_region_len(rows: usize, dim: u32) -> Option<u64> {
+    let payload = u64::try_from(rows).ok()?.checked_mul(u64::from(dim) * 4)?;
+    exact_region_header_len(rows).checked_add(payload)
+}
 
 /// Offset, from the start of Region C, of the validity byte that covers `row`
 /// (one bit per row, eight rows per byte); `None` for a row out of range.
@@ -865,13 +881,11 @@ struct ExactRegion<'a> {
 
 impl<'a> ExactRegion<'a> {
     fn from_bytes(region: &'a [u8]) -> Result<Self> {
-        if region.len() < 8 {
-            bail!("exact region truncated");
-        }
-        let n = u32::from_le_bytes(region[0..4].try_into()?) as usize;
-        let dim = u32::from_le_bytes(region[4..8].try_into()?);
-        let expected = exact_region_header_len(n) as usize + n * dim as usize * 4;
-        if region.len() < expected {
+        let (n, dim) = decode_exact_region_prefix(region)?;
+        let Some(expected) = exact_region_len(n, dim) else {
+            bail!("exact region size overflows: {n} rows × {dim} dimensions");
+        };
+        if (region.len() as u64) < expected {
             bail!(
                 "exact region payload truncated: {} < {expected}",
                 region.len()
@@ -2042,7 +2056,16 @@ impl PaxSegmentWriter {
             Vec::new()
         };
         let e_off = data_offset + spill.blocks_len;
-        let (filter_region_bytes, filter_region) = self.take_filter_region(e_off)?;
+        let filter_region_path = spill.task_directory.path().join("region-e.packed");
+        let filter_region = if let Some(builder) = self.filter_region.take() {
+            let mut packed = BufWriter::new(std::fs::File::create(&filter_region_path)?);
+            let directory = builder.write_to(e_off, &mut packed)?;
+            packed.flush()?;
+            (!directory.columns.is_empty()).then_some(directory)
+        } else {
+            None
+        };
+        let filter_region_len = filter_region.as_ref().map_or(0, |region| region.e_len);
         let footer = SegmentFooterIndex {
             row_count: self.row_count,
             rabitq_off,
@@ -2101,7 +2124,7 @@ impl PaxSegmentWriter {
             block_prune_stats: self.prune_stats.take().and_then(|b| b.finish()),
         };
         let footer_body = footer.to_bytes()?;
-        let footer_off = e_off + filter_region_bytes.len() as u64;
+        let footer_off = e_off + filter_region_len;
         let footer_len = footer_body.len() as u64;
         let header = SegmentHeaderPrefix {
             layout_version,
@@ -2139,7 +2162,9 @@ impl PaxSegmentWriter {
             total = copy_counted(&mut output, path, total)?;
         }
         total = copy_counted(&mut output, &spill.blocks_path, total)?;
-        total = write_counted(&mut output, &filter_region_bytes, total)?;
+        if filter_region_len > 0 {
+            total = copy_counted(&mut output, &filter_region_path, total)?;
+        }
         total = write_counted(&mut output, &footer_body, total)?;
         total = write_counted(&mut output, &tail, total)?;
         output.flush()?;

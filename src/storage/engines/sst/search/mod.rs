@@ -5845,16 +5845,14 @@ mod tests {
             cid: &str,
             collection: &crate::proto::proximadb_v1::Collection,
             query: &[f32],
+            metric: DistanceMetric,
         ) -> (
             Vec<String>,
             [u64; crate::observability::io_trace::PAX_TIER_COUNT],
         ) {
-            // Euclidean, named: the rows are built for it, and under the
-            // default metric every row on the axis would tie.
             let mut ctx = approximate_ctx(cid, collection, query, 10, None);
-            std::sync::Arc::make_mut(&mut ctx.search_params).distance_metric =
-                Some(DistanceMetric::Euclidean);
-            ctx.metadata.distance_metric = DistanceMetric::Euclidean;
+            std::sync::Arc::make_mut(&mut ctx.search_params).distance_metric = Some(metric);
+            ctx.metadata.distance_metric = metric;
             crate::observability::io_trace::scope(async {
                 let results = engine.search_vectors_unified(&ctx).await.unwrap();
                 let trace = crate::observability::io_trace::snapshot().expect("io_trace scope");
@@ -5869,7 +5867,8 @@ mod tests {
         // The control: SQ8's order. `r0` (which ties with the decoys as SQ8
         // sees them) and the decoys, rows 3 to 12, fill the top ten; `r1`
         // never reaches it.
-        let (sq8, sq8_tiers) = top(&engine, cid, &polished, &query).await;
+        let (sq8, sq8_tiers) =
+            top(&engine, cid, &polished, &query, DistanceMetric::Euclidean).await;
         assert_eq!(sq8.len(), 10, "{sq8:?}");
         let row_of = |id: &String| id.trim_start_matches('r').parse::<usize>().ok();
         assert!(
@@ -5883,13 +5882,17 @@ mod tests {
         );
         assert_eq!(sq8_tiers[CacheTier::Polish as usize], 0);
 
+        let (dot, dot_tiers) =
+            top(&engine, cid, &polished, &query, DistanceMetric::DotProduct).await;
+        assert!(dot_tiers[CacheTier::Rehydrate as usize] > 0);
         polished
             .config
             .as_mut()
             .expect("collection config")
             .tags
             .push("pax_rerank_polish:4".to_string());
-        let (exact, exact_tiers) = top(&engine, cid, &polished, &query).await;
+        let (exact, exact_tiers) =
+            top(&engine, cid, &polished, &query, DistanceMetric::Euclidean).await;
         assert_eq!(
             exact,
             brute_force(),
@@ -5908,6 +5911,14 @@ mod tests {
             exact_tiers[CacheTier::Rehydrate as usize] > 0,
             "the winners are rehydrated: {exact_tiers:?}"
         );
+
+        let (tagged_dot, tagged_dot_tiers) =
+            top(&engine, cid, &polished, &query, DistanceMetric::DotProduct).await;
+        assert_eq!(
+            tagged_dot, dot,
+            "dot product uses the same ordering with the tag"
+        );
+        assert_eq!(tagged_dot_tiers[CacheTier::Polish as usize], 0);
     }
 
     /// ADR-030 / TD-158: the SST `ComputeMsGuard` records elapsed compute to the
