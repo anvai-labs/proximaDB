@@ -783,8 +783,52 @@ impl CoalescedVectorBuffer {
 /// order — `[n u32][dim u32][validity bitmap ceil(n/8)][n·dim·f32]`, invalid
 /// rows zero-filled. Built from the SAME coalesced buffer as Regions A/B before
 /// its drop, so hoisting costs no extra buffering pass.
-pub(crate) fn exact_region_header_len(n_rows: usize) -> u64 {
+pub fn exact_region_header_len(n_rows: usize) -> u64 {
     8 + n_rows.div_ceil(8) as u64
+}
+
+/// `[n u32][dim u32]`: the bytes before Region C's validity bitmap.
+const EXACT_REGION_PREFIX: usize = 8;
+
+/// Offset, from the start of Region C, of the validity byte that covers `row`
+/// (one bit per row, eight rows per byte); `None` for a row out of range.
+pub fn exact_region_validity_offset(n_rows: usize, row: usize) -> Option<usize> {
+    (row < n_rows).then(|| EXACT_REGION_PREFIX + row / 8)
+}
+
+/// Whether `validity_byte` — the byte [`exact_region_validity_offset`] names for
+/// `row` — marks the row's exact vector present.
+pub fn exact_region_row_is_present(validity_byte: u8, row: usize) -> bool {
+    validity_byte >> (row % 8) & 1 == 1
+}
+
+/// Byte range, from the start of Region C, of row `row`'s exact vector (`dim` f32,
+/// little-endian); `None` for a row out of range.
+pub fn exact_region_row_extent(
+    n_rows: usize,
+    dim: u32,
+    row: usize,
+) -> Option<std::ops::Range<usize>> {
+    if row >= n_rows {
+        return None;
+    }
+    let width = usize::try_from(u64::from(dim) * 4).ok()?;
+    let start = usize::try_from(exact_region_header_len(n_rows)).ok()? + row * width;
+    Some(start..start + width)
+}
+
+/// Decode one exact row from its `dim` f32 of payload; `None` when the payload
+/// is shorter.
+pub fn decode_exact_region_row(dim: u32, payload: &[u8]) -> Option<Vec<f32>> {
+    let bytes = payload.get(..usize::try_from(u64::from(dim) * 4).ok()?)?;
+    Some(
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect(),
+    )
 }
 
 fn encode_exact_region(refs: &[Option<&[f32]>], dim: usize) -> Result<Vec<u8>> {
@@ -841,27 +885,19 @@ impl<'a> ExactRegion<'a> {
     }
 
     /// Exact f32 row `i`, or `None` when the validity bitmap marks it absent.
+    /// The whole-object form of what a ranged reader addresses one row at a
+    /// time ([`exact_region_row_extent`]).
     fn decode_row(&self, row: usize) -> Option<Vec<f32>> {
-        if row >= self.n_rows {
+        let validity = self
+            .data
+            .get(exact_region_validity_offset(self.n_rows, row)?)?;
+        if !exact_region_row_is_present(*validity, row) {
             return None;
         }
-        let bitmap_base = 8usize;
-        let valid = self.data.get(bitmap_base + row / 8)? & (1 << (row % 8)) != 0;
-        if !valid {
-            return None;
-        }
-        let payload_base = bitmap_base + self.n_rows.div_ceil(8);
-        let start = payload_base + row * self.dim as usize * 4;
-        let end = start + self.dim as usize * 4;
-        let bytes = self.data.get(start..end)?;
-        Some(
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect(),
-        )
+        let payload = self
+            .data
+            .get(exact_region_row_extent(self.n_rows, self.dim, row)?)?;
+        decode_exact_region_row(self.dim, payload)
     }
 }
 
@@ -3284,6 +3320,57 @@ mod tests {
             writer.add_record(&r)?;
         }
         writer.finish()?;
+        Ok(())
+    }
+
+    /// TD-QTIER-4: the addressing a ranged reader uses for Region C — the
+    /// validity byte, the row extent and the row decoder — agrees with the
+    /// whole-object decoder for every row, present or not.
+    #[test]
+    fn exact_region_addressing_agrees_with_its_decoder() -> Result<()> {
+        let dim = 5usize;
+        let rows: Vec<Option<Vec<f32>>> = (0..70)
+            .map(|row| {
+                ((row * 7 + 3) % 11 != 0).then(|| {
+                    (0..dim)
+                        .map(|d| (row * 13 + d) as f32 * 0.25 - 3.0)
+                        .collect()
+                })
+            })
+            .collect();
+        let refs: Vec<Option<&[f32]>> = rows.iter().map(Option::as_deref).collect();
+        let bytes = encode_exact_region(&refs, dim)?;
+        let region = ExactRegion::from_bytes(&bytes)?;
+        assert_eq!(region.n_rows, rows.len());
+        assert_eq!(region.dim, dim as u32);
+        let mut present = 0;
+        for (row, vector) in rows.iter().enumerate() {
+            let validity = exact_region_validity_offset(rows.len(), row).expect("in range");
+            assert_eq!(
+                exact_region_row_is_present(bytes[validity], row),
+                vector.is_some(),
+                "row {row}"
+            );
+            let extent = exact_region_row_extent(rows.len(), dim as u32, row).expect("in range");
+            let addressed = exact_region_row_is_present(bytes[validity], row)
+                .then(|| decode_exact_region_row(dim as u32, &bytes[extent.clone()]))
+                .flatten();
+            assert_eq!(addressed, *vector, "row {row}");
+            assert_eq!(region.decode_row(row), *vector, "row {row}");
+            present += usize::from(vector.is_some());
+        }
+        assert!(
+            present > 0 && present < rows.len(),
+            "some rows present, some not"
+        );
+        for out_of_range in [rows.len(), usize::MAX / 2] {
+            assert_eq!(exact_region_validity_offset(rows.len(), out_of_range), None);
+            assert_eq!(
+                exact_region_row_extent(rows.len(), dim as u32, out_of_range),
+                None
+            );
+            assert_eq!(region.decode_row(out_of_range), None);
+        }
         Ok(())
     }
 

@@ -2002,7 +2002,7 @@ async fn segment_size_or_stat(
 /// one buffer per range, in order), falling back to serial reads if the wave
 /// fails, so a transient wave error costs latency, never a cascade-to-exact
 /// fallback. Callers record tier GETs.
-async fn read_ranges_wave_or_serial(
+pub(crate) async fn read_ranges_wave_or_serial(
     fs: &dyn proximadb_storage_filesystem_types::FileSystem,
     path: &str,
     ranges: &[std::ops::Range<u64>],
@@ -2233,6 +2233,63 @@ fn stage_f_waves(fetches: &[CoalescedFetch], max_bytes: u64) -> Vec<&[CoalescedF
     waves
 }
 
+/// A coalesced segment's header prefix and footer. Cache-first (TD-RDSTRAT-13
+/// 2b): the probe warmed the invariants cache EARLIER IN THIS QUERY, so a later
+/// reader's lookups are L1 hits — no HEAD, no header GET, no footer GET.
+/// TD-PAXDIR-1 D6: a directory-planned scan with a decode key takes the pair
+/// from the directory too (its scan never cached metadata). On a miss (cold
+/// cache) the pair is read from the segment, each GET recorded under `tier`.
+/// `what` names the reader in its error messages.
+pub(crate) async fn segment_layout(
+    fs: &dyn proximadb_storage_filesystem_types::FileSystem,
+    path: &str,
+    cache: Option<&SegmentInvariantsCache>,
+    tier: CacheTier,
+    what: &str,
+) -> Result<(
+    proximadb_storage_common::segment_layout::SegmentHeaderPrefix,
+    proximadb_storage_common::segment_layout::SegmentFooterIndex,
+)> {
+    use proximadb_storage_common::segment_layout::{SegmentFooterIndex, SegmentHeaderPrefix};
+
+    let trace_on = get_trace_on();
+    let cached = match cache {
+        Some(cache) => cache.get_or_promote(path).await.value(),
+        None => None,
+    };
+    if let Some(inv) = cached.or_else(|| directory_decoded_invariants().map(Arc::new)) {
+        return match (
+            SegmentHeaderPrefix::parse(&inv.header_bytes),
+            SegmentFooterIndex::parse(&inv.footer_bytes),
+        ) {
+            (Ok(header), Ok(footer)) => Ok((header, footer)),
+            (Err(e), _) | (_, Err(e)) => Err(anyhow::anyhow!("{what} cached layout {path}: {e}")),
+        };
+    }
+    let size = fs
+        .object_size_resident(path)
+        .await
+        .map_err(|e| anyhow::anyhow!("{what} stat {path}: {e}"))?;
+    if size < (SEG_HEADER_PREFIX_LEN as u64 + SEGMENT_MAGIC.len() as u64) {
+        anyhow::bail!("{what} {path}: not a coalesced segment");
+    }
+    let read_len = (coalesced_header_prefetch_floor() as u64).min(size);
+    let header_bytes = fs
+        .read_range_resident(path, 0, read_len)
+        .await
+        .map_err(|e| anyhow::anyhow!("{what} header {path}: {e}"))?;
+    record_get_physical(path, tier, read_len, trace_on);
+    let header = SegmentHeaderPrefix::parse(&header_bytes)
+        .map_err(|e| anyhow::anyhow!("{what} header parse {path}: {e}"))?;
+    let footer_bytes = fs
+        .read_range_resident(path, header.footer_off, header.footer_len)
+        .await
+        .map_err(|e| anyhow::anyhow!("{what} footer {path}: {e}"))?;
+    record_get_physical(path, tier, header.footer_len, trace_on);
+    let footer = SegmentFooterIndex::parse(&footer_bytes)?;
+    Ok((header, footer))
+}
+
 /// TD-FPRUNE-1 cascade top-k rehydration: fetch FULL records — props included —
 /// for specific global row positions. The cascade path ranks from codes and
 /// returns id+score (+reconstructed vector); the exact path it replaces returns
@@ -2254,7 +2311,6 @@ pub(crate) async fn read_records_by_positions(
     cache: Option<&SegmentInvariantsCache>,
 ) -> Result<Vec<Option<proximadb_records::ProximaRecord>>> {
     use proximadb_block_format::{PaxBlockReader, record::FlatRow};
-    use proximadb_storage_common::segment_layout::{SegmentFooterIndex, SegmentHeaderPrefix};
 
     // TD-RDSTRAT-13 PR-B: attribute the whole rehydration pass (metadata +
     // header/footer + block fetches + decode) — the second Region-D read.
@@ -2265,51 +2321,9 @@ pub(crate) async fn read_records_by_positions(
         return Ok(out);
     }
 
-    // 1-2. Header prefix + footer → block table. Cache-first (TD-RDSTRAT-13
-    // 2b): the probe warmed the invariants cache EARLIER IN THIS QUERY, so the
-    // rehydrate's lookups are L1 hits — no HEAD, no header GET, no footer GET.
-    // On a miss (cold cache), fall back to the exact stat+read path.
-    // TD-PAXDIR-1 D6: a directory-planned scan with a decode key takes the
-    // block table from the directory too (its scan never cached metadata).
-    let cached = match cache {
-        Some(cache) => cache.get_or_promote(path).await.value(),
-        None => None,
-    };
+    // 1-2. Header prefix + footer → block table (cache-first; see `segment_layout`).
     let (_header, footer) =
-        if let Some(inv) = cached.or_else(|| directory_decoded_invariants().map(Arc::new)) {
-            match (
-                SegmentHeaderPrefix::parse(&inv.header_bytes),
-                SegmentFooterIndex::parse(&inv.footer_bytes),
-            ) {
-                (Ok(h), Ok(f)) => (h, f),
-                (Err(e), _) | (_, Err(e)) => {
-                    anyhow::bail!("rehydrate cached layout {path}: {e}")
-                }
-            }
-        } else {
-            let size = fs
-                .object_size_resident(path)
-                .await
-                .map_err(|e| anyhow::anyhow!("rehydrate stat {path}: {e}"))?;
-            if size < (SEG_HEADER_PREFIX_LEN as u64 + SEGMENT_MAGIC.len() as u64) {
-                anyhow::bail!("rehydrate {path}: not a coalesced segment");
-            }
-            let read_len = (coalesced_header_prefetch_floor() as u64).min(size);
-            let header_bytes = fs
-                .read_range_resident(path, 0, read_len)
-                .await
-                .map_err(|e| anyhow::anyhow!("rehydrate header {path}: {e}"))?;
-            record_get_physical(path, CacheTier::Rehydrate, read_len, trace_on);
-            let header = SegmentHeaderPrefix::parse(&header_bytes)
-                .map_err(|e| anyhow::anyhow!("rehydrate header parse {path}: {e}"))?;
-            let footer_bytes = fs
-                .read_range_resident(path, header.footer_off, header.footer_len)
-                .await
-                .map_err(|e| anyhow::anyhow!("rehydrate footer {path}: {e}"))?;
-            record_get_physical(path, CacheTier::Rehydrate, header.footer_len, trace_on);
-            let footer = SegmentFooterIndex::parse(&footer_bytes)?;
-            (header, footer)
-        };
+        segment_layout(fs, path, cache, CacheTier::Rehydrate, "rehydrate").await?;
     let mut block_start: Vec<u64> = Vec::with_capacity(footer.blocks.len());
     let mut acc = 0u64;
     for b in &footer.blocks {
@@ -2504,7 +2518,7 @@ fn env_u64_or(name: &str, default: u64) -> u64 {
 /// on Azure. Selected logical slices are retained separately, so bridging a
 /// bounded gap changes only bytes transferred, never the rows passed to the
 /// ranker or recall.
-fn default_probe_range_policy(
+pub(crate) fn default_probe_range_policy(
     path: &str,
 ) -> crate::storage::engines::sst::readers::sst_query_engine::ObjectRangeCoalescePolicy {
     let target =
@@ -2521,7 +2535,7 @@ fn default_probe_range_policy(
 /// have been selected. It cannot change nprobe, survivors, ranking, or recall.
 /// Explicit diagnostic overrides retain precedence; the default-OFF chooser
 /// gate preserves the fixed policy byte-for-byte when unset.
-fn resolve_adaptive_range_policy<F>(
+pub(crate) fn resolve_adaptive_range_policy<F>(
     path: &str,
     region: &str,
     gap_env: &str,
@@ -2610,7 +2624,7 @@ where
 /// Estimate a coalesced plan without allocating its payload-bearing fetch
 /// structures. `ranges` must be ordered by start offset and contain the exact
 /// logical byte extents that the executable planner will receive.
-fn estimate_coalesced_byte_ranges<I>(
+pub(crate) fn estimate_coalesced_byte_ranges<I>(
     ranges: I,
     policy: &crate::storage::engines::sst::readers::sst_query_engine::ObjectRangeCoalescePolicy,
 ) -> crate::storage::engines::core::coalesce_strategy::RangePlanEstimate
@@ -2799,30 +2813,31 @@ fn plan_coalesced_block_ranges(
     out
 }
 
-/// One coalesced survivor byte-range into Region B (the rows it covers).
-struct RowFetch {
-    start: u64,
-    end: u64,
+/// One coalesced byte-range of fixed-stride rows (the rows it covers).
+pub(crate) struct RowFetch {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
     rows: Vec<usize>,
 }
 
-/// Plan coalesced ranged GETs over sorted, deduplicated survivor SQ8 row runs
-/// in Region B (ADR-065). Each survivor `g` maps to
-/// `[codes_base + g·dim, +dim]`; adjacent runs within `policy` merge into one
-/// GET. The caller normalizes once so adaptive candidates and the executable
-/// plan share one ordering pass.
-fn plan_coalesced_row_ranges(
+/// Plan coalesced ranged GETs over sorted, deduplicated fixed-stride row runs:
+/// by default survivor SQ8 rows in Region B (ADR-065), where each survivor `g`
+/// maps to `[codes_base + g·dim, +dim]`. A reader of wider rows passes their
+/// byte width as `row_bytes` (the exact tier's are `dim·4`). Adjacent runs
+/// within `policy` merge into one GET. The caller normalizes once so adaptive
+/// candidates and the executable plan share one ordering pass.
+pub(crate) fn plan_coalesced_row_ranges(
     survivors: &[usize],
-    dim: usize,
+    row_bytes: usize,
     codes_base: u64,
     policy: &crate::storage::engines::sst::readers::sst_query_engine::ObjectRangeCoalescePolicy,
 ) -> Vec<RowFetch> {
     debug_assert!(survivors.windows(2).all(|pair| pair[0] < pair[1]));
-    let dim64 = dim as u64;
+    let stride = row_bytes as u64;
     let mut out: Vec<RowFetch> = Vec::new();
     for &g in survivors {
-        let start = codes_base + (g as u64) * dim64;
-        let end = start + dim64;
+        let start = codes_base + (g as u64) * stride;
+        let end = start + stride;
         let merge = match out.last_mut() {
             Some(last) => {
                 let gap = start.saturating_sub(last.end);
@@ -3886,6 +3901,9 @@ pub enum CacheTier {
     /// and the blocks holding the hits, when not served from the cache or
     /// the cascade's hand-off.
     Rehydrate,
+    /// Exact final polish (ADR-104 D7, mode 3): the validity bytes and the
+    /// exact rows of the top `c·k` merged candidates, per segment per query.
+    Polish,
 }
 
 impl CacheTier {
@@ -3900,13 +3918,18 @@ impl CacheTier {
             Self::ResultPayload => "OID",
             Self::FilterRowAllow => "FiltD",
             Self::Rehydrate => "Rehyd",
+            Self::Polish => "Polsh",
         }
     }
     /// Eviction priority (lower = evict first under memory pressure). Region A is
     /// pinned (a hit saves the most); query-dependent ranges are evicted first.
     pub fn evict_priority(self) -> u8 {
         match self {
-            Self::ProbeIndex | Self::SurvivorPayload | Self::FilterRowAllow | Self::Rehydrate => 0,
+            Self::ProbeIndex
+            | Self::SurvivorPayload
+            | Self::FilterRowAllow
+            | Self::Rehydrate
+            | Self::Polish => 0,
             Self::ResultPayload => 1,
             Self::InvariantMeta => 2,
             Self::InvariantIndex | Self::SearchControl => 3,
@@ -3931,7 +3954,7 @@ fn record_get(tier: CacheTier, len: u64) {
 /// the env-gated diagnostic `record_get` push when `trace_on`. One call per
 /// physical ranged GET keeps the 1:1 recording invariant the wave code
 /// documents (batch-time recording for waved ranges).
-fn record_get_physical(path: &str, tier: CacheTier, len: u64, trace_on: bool) {
+pub(crate) fn record_get_physical(path: &str, tier: CacheTier, len: u64, trace_on: bool) {
     if crate::storage::engines::sst::query_body::get(path).is_some() {
         return;
     }
@@ -3949,7 +3972,7 @@ fn record_pax_region_read(path: &str, region_a: u64, region_b: u64) {
 }
 
 /// Whether the env-gated per-GET diagnostic trace (`record_get`) is on.
-fn get_trace_on() -> bool {
+pub(crate) fn get_trace_on() -> bool {
     std::env::var_os("PROXIMADB_TRACE_GETS").is_some()
         || std::env::var_os("PROXIMADB_TRACE_PAX_STAGES").is_some()
 }
@@ -4606,11 +4629,34 @@ tokio::task_local! {
     static TOPK_STASH: Arc<TopkBlockStash>;
 }
 
-/// Run one segment's cascade + rehydrate with a fresh [`TopkBlockStash`].
-pub(crate) async fn scope_topk_stash<F: std::future::Future>(scan: F) -> F::Output {
-    TOPK_STASH
-        .scope(Arc::new(TopkBlockStash::default()), scan)
-        .await
+tokio::task_local! {
+    /// Rows a deferred cascade returns per segment, as a multiple of `k`: 1,
+    /// or the polish factor `c` when the query's best `c·k` rows are re-scored
+    /// from the exact tier after the merge (ADR-104 D7, mode 3).
+    static RERANK_RETURN_FACTOR: u32;
+}
+
+/// Run one segment scan with its deferred cascade returning `factor·k` rows.
+pub(crate) async fn scope_rerank_return_factor<F: std::future::Future>(
+    factor: u32,
+    scan: F,
+) -> F::Output {
+    RERANK_RETURN_FACTOR.scope(factor, scan).await
+}
+
+/// The multiple of `k` a deferred cascade returns; 1 outside a polish.
+fn rerank_return_factor() -> u32 {
+    RERANK_RETURN_FACTOR.try_with(|factor| *factor).unwrap_or(1)
+}
+
+/// Run one segment's cascade + rehydrate with a fresh [`TopkBlockStash`], its
+/// deferred cascade returning `return_factor·k` rows.
+pub(crate) async fn scope_topk_stash<F: std::future::Future>(
+    return_factor: u32,
+    scan: F,
+) -> F::Output {
+    let scan = TOPK_STASH.scope(Arc::new(TopkBlockStash::default()), scan);
+    scope_rerank_return_factor(return_factor, scan).await
 }
 
 /// Where the cascade hands top-k blocks to its rehydration: the directory
@@ -6498,11 +6544,15 @@ pub async fn rabitq_search_segment_coalesced_allowed(
     drop(prefetched_b); // D5: the same-wave extents are spent
     if deferring_topk_oids() {
         // O1: positions + distances only (nearest-first, as step 7 below
-        // orders them); the caller resolves OIDs after the global merge.
+        // orders them); the caller resolves OIDs after the global merge. Under
+        // an exact final polish the caller needs the best `c·k` of every
+        // segment, not `k`: the pool is unchanged, only more of its ranking
+        // is returned.
+        let returned = k.saturating_mul(rerank_return_factor() as usize);
         return Ok(Some(
             scored
                 .iter()
-                .take(k)
+                .take(returned)
                 .map(|(g, dist)| CascadeHit {
                     oid: String::new(),
                     distance: canonical_score_from_rank_score(metric, *dist),

@@ -14,6 +14,11 @@
 //! [`DeferredResolveError`]; the caller then re-runs the search on the
 //! per-segment path, so a placeholder never reaches a caller.
 //!
+//! Under an exact final polish (ADR-104 D7, mode 3; `crate::storage::engines::sst::exact_polish`)
+//! the merge keeps `c·k` rows instead of `k`, and before the winners are rehydrated
+//! those rows are re-scored from the exact tier and cut to `k`: the cascade returns its
+//! best `c·k` per segment, and only the `k` that survive the polish are rehydrated.
+//!
 //! Debugging: `RUST_LOG=proximadb::sst::deferred=debug` logs, per query, the
 //! candidates deferred, the winners and segments resolved with timings, and
 //! every failure. The `proximadb_pax_deferred_*` counters meter the same in
@@ -28,8 +33,10 @@ use proximadb_distance_kernel::DistanceMetric;
 use tracing::debug;
 
 use crate::core::search::results::OptimizedSearchRecord;
+use crate::proto::proximadb_v1::Collection;
 use crate::storage::engines::sst::SstEngine;
 use crate::storage::engines::sst::centroid_directory_reader::DirectoryChoice;
+use crate::storage::engines::sst::exact_polish::{self, ExactPolish};
 use crate::storage::engines::sst::segment_format::CascadeHit;
 
 /// The tracing target of the deferred path.
@@ -42,21 +49,40 @@ proximadb_config::env_kill_switch! {
     pub(crate) fn deferred_rehydrate_enabled() { gate: "PROXIMADB_PAX_READ_DEFERRED_REHYDRATE", default: true }
 }
 
-/// A fresh deferred table when O1 is on (`None` otherwise), logging the
-/// query's deferral mode.
+/// A fresh deferred table when O1 is on (`None` otherwise), carrying the
+/// query's polish when the collection names one, and logging the query's
+/// deferral mode. A polish needs the deferred path — there is no merged
+/// shortlist to re-score without it — so with O1 switched off the tag names
+/// nothing.
 pub(crate) fn maybe_new(
     collection_id: &str,
     k: usize,
+    collection: &Collection,
+    query: &[f32],
+    metric: DistanceMetric,
 ) -> Option<std::sync::Arc<DeferredRehydrate>> {
-    let table = deferred_rehydrate_enabled().then(|| std::sync::Arc::new(DeferredRehydrate::new()));
+    let polish_factor = exact_polish::factor_for_collection(collection);
+    let table = deferred_rehydrate_enabled().then(|| {
+        std::sync::Arc::new(DeferredRehydrate {
+            polish: polish_factor.map(|factor| ExactPolish::new(factor, k, query, metric)),
+            ..DeferredRehydrate::new()
+        })
+    });
     tracing::debug!(
         target: TRACE_TARGET,
         collection_id,
         deferred = table.is_some(),
         k,
+        polish_factor,
         "vector search: deferred rehydrate mode"
     );
     table
+}
+
+/// Rows the cross-segment merge keeps for a query with this table (or none):
+/// `k`, or `c·k` when the merged rows are re-scored by a polish.
+pub(crate) fn merge_capacity(deferred: Option<&DeferredRehydrate>, k: usize) -> usize {
+    ExactPolish::merge_capacity(k, deferred.and_then(DeferredRehydrate::polish_factor))
 }
 
 /// Whether `error` is a resolve failure a deferred attempt may retry on.
@@ -96,6 +122,8 @@ pub(crate) struct DeferredRehydrate {
     /// entry, so a real record id is never mistaken for one.
     prefix: String,
     hits: Mutex<Vec<(String, u32)>>,
+    /// The query's exact final polish, when the collection names one.
+    polish: Option<ExactPolish>,
 }
 
 impl DeferredRehydrate {
@@ -107,7 +135,14 @@ impl DeferredRehydrate {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ),
             hits: Mutex::new(Vec::new()),
+            polish: None,
         }
+    }
+
+    /// The polish factor `c` of a query carrying a polish; its cascade returns
+    /// `c·k` rows per segment instead of `k`.
+    pub(crate) fn polish_factor(&self) -> Option<u32> {
+        self.polish.as_ref().map(ExactPolish::factor)
     }
 
     /// A placeholder record for one cascade hit: the score the per-segment
@@ -138,6 +173,88 @@ impl DeferredRehydrate {
         )
     }
 
+    /// The placeholder records of `records` by segment:
+    /// path → (slot in `records`, row position).
+    fn placeholders(
+        &self,
+        records: &[OptimizedSearchRecord],
+        hits: &[(String, u32)],
+    ) -> Result<BTreeMap<String, Vec<(usize, u32)>>, DeferredResolveError> {
+        let mut by_path: BTreeMap<String, Vec<(usize, u32)>> = BTreeMap::new();
+        for (slot, record) in records.iter().enumerate() {
+            match self.entry(&record.id, hits) {
+                None => {}
+                Some(Ok((path, position))) => {
+                    by_path.entry(path).or_default().push((slot, position));
+                }
+                Some(Err(())) => {
+                    return Err(DeferredResolveError(format!(
+                        "placeholder {:?} has no candidate",
+                        record.id
+                    )));
+                }
+            }
+        }
+        Ok(by_path)
+    }
+
+    /// Read the exact tier's rows for every placeholder in `by_path` and give
+    /// each record the score of its exact distance. A row without an exact
+    /// vector — no Region C in its segment, or a clear validity bit — keeps
+    /// the SQ8 score. Returns how many rows were re-scored.
+    async fn rescore(
+        &self,
+        engine: &SstEngine,
+        records: &mut [OptimizedSearchRecord],
+        by_path: BTreeMap<String, Vec<(usize, u32)>>,
+        directory_cells: &HashMap<String, Arc<DirectoryChoice>>,
+        polish: &ExactPolish,
+    ) -> Result<usize, DeferredResolveError> {
+        let reads = by_path.into_iter().map(|(path, rows)| async move {
+            let fs = engine
+                .filesystem()
+                .get_filesystem(&path)
+                .map_err(|e| DeferredResolveError(format!("opening {path}: {e}")))?;
+            let positions: Vec<u32> = rows.iter().map(|(_, position)| *position).collect();
+            let read = exact_polish::read_exact_rows_by_positions(
+                fs.as_ref(),
+                &path,
+                &positions,
+                engine.segment_invariants_cache.as_deref(),
+            );
+            let exact = crate::storage::engines::sst::segment_format::scope_directory_cells(
+                directory_cells.get(&path).cloned(),
+                read,
+            )
+            .await
+            .map_err(|e| DeferredResolveError(format!("polishing {path}: {e}")))?;
+            Ok::<_, DeferredResolveError>((path, rows, exact))
+        });
+        let mut rescored = 0usize;
+        for read in join_all(reads).await {
+            let (path, rows, exact) = read?;
+            if exact.len() != rows.len() {
+                return Err(DeferredResolveError(format!(
+                    "{path}: {} exact rows for {} positions",
+                    exact.len(),
+                    rows.len()
+                )));
+            }
+            for ((slot, _), row) in rows.into_iter().zip(exact) {
+                let Some(score) = row.as_deref().and_then(|row| polish.score(row)) else {
+                    continue;
+                };
+                let record = records.get_mut(slot).ok_or_else(|| {
+                    DeferredResolveError(format!("merged slot {slot} out of range"))
+                })?;
+                record.score = score;
+                record.similarity = Some(score);
+                rescored += 1;
+            }
+        }
+        Ok(rescored)
+    }
+
     /// Rehydrate the merged winners that are placeholders, in place. Records
     /// from non-cascade paths pass through unchanged. Each segment rehydrates
     /// inside its centroid-directory scope when the directory planned it, so
@@ -154,21 +271,32 @@ impl DeferredRehydrate {
         let hits = std::mem::take(&mut *self.hits.lock().unwrap_or_else(|p| p.into_inner()));
         crate::storage::engines::sst::metrics::PAX_DEFERRED_SEARCHES.inc();
         crate::storage::engines::sst::metrics::PAX_DEFERRED_CANDIDATES.inc_by(hits.len() as u64);
-        let mut by_path: BTreeMap<String, Vec<(usize, u32)>> = BTreeMap::new();
-        for (slot, record) in records.iter().enumerate() {
-            match self.entry(&record.id, &hits) {
-                None => {}
-                Some(Ok((path, position))) => {
-                    by_path.entry(path).or_default().push((slot, position))
-                }
-                Some(Err(())) => {
-                    return Err(DeferredResolveError(format!(
-                        "placeholder {:?} has no candidate",
-                        record.id
-                    )));
-                }
-            }
+        // ADR-104 D7, mode 3: re-score the merged rows from the exact tier and
+        // keep the best `k` of them before anything is rehydrated.
+        if let Some(polish) = &self.polish {
+            crate::storage::engines::sst::metrics::PAX_POLISH_SEARCHES.inc();
+            let by_path = self.placeholders(&records, &hits)?;
+            let rescored = self
+                .rescore(engine, &mut records, by_path, directory_cells, polish)
+                .await?;
+            crate::storage::engines::sst::metrics::PAX_POLISH_RESCORED.inc_by(rescored as u64);
+            records.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            records.truncate(polish.k());
+            debug!(
+                target: TRACE_TARGET,
+                factor = polish.factor(),
+                k = polish.k(),
+                merged = hits.len(),
+                rescored,
+                kept = records.len(),
+                "exact final polish: merged rows re-scored from the exact tier"
+            );
         }
+        let by_path = self.placeholders(&records, &hits)?;
         let winners: usize = by_path.values().map(Vec::len).sum();
         debug!(
             target: TRACE_TARGET,

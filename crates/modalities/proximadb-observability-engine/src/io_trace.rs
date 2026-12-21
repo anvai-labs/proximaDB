@@ -143,11 +143,12 @@ impl IoOp {
 
 /// Number of PAX cascade GET tiers in the per-tier attribution arrays
 /// ([`IoTrace::tier_get_ops`]); equals the SST `CacheTier` variant count.
-pub const PAX_TIER_COUNT: usize = 8;
+/// TD-QTIER-4 added the ninth (the exact final polish).
+pub const PAX_TIER_COUNT: usize = 9;
 
 /// Deserialize a per-tier array written by any build with `<= PAX_TIER_COUNT`
-/// tiers (snapshots before TD-FPRUNE-1 PR-A carry 6), zero-padding the tiers
-/// that build did not have. Mixed-read-safe: a fixed `[u64; N]` would reject
+/// tiers (snapshots before TD-FPRUNE-1 PR-A carry 6, before TD-QTIER-4 eight),
+/// zero-padding the tiers that build did not have. Mixed-read-safe: a fixed `[u64; N]` would reject
 /// every older snapshot. Extra entries (a newer build) fold into nothing and
 /// are dropped rather than failing the whole snapshot.
 fn de_tier_array<'de, D>(deserializer: D) -> Result<[u64; PAX_TIER_COUNT], D::Error>

@@ -743,6 +743,7 @@ const PAX_TIER_LABELS: [CacheTier; PAX_TIER_COUNT] = [
     CacheTier::ResultPayload,
     CacheTier::FilterRowAllow,
     CacheTier::Rehydrate,
+    CacheTier::Polish,
 ];
 
 impl IoCostCell {
