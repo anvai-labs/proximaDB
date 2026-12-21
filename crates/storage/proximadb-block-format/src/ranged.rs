@@ -446,7 +446,7 @@ mod tests {
         let rr = layout.column_stripe_range(col_id::RERANK_BASE).unwrap();
         let rerank = block[rr.start as usize..rr.end as usize].to_vec();
 
-        for metric in [RankMetric::L2, RankMetric::Cosine] {
+        for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
             let query: Vec<f32> = (0..64).map(|d| (d as f32 * 0.03).sin()).collect();
             // whole-block reference
             let cand_w = reader.rabitq_rank(&query, 64, metric).unwrap().unwrap();
