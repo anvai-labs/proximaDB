@@ -10656,10 +10656,51 @@ impl DmlService {
             return self.literal_to_proxima_value(val);
         };
 
+        // A boolean for a column of another type is PostgreSQL's 42804 on
+        // every write path; a string column alone takes it, as an assignment
+        // cast to text.
+        if matches!(val, SqlValueLiteral::Boolean(_))
+            && !matches!(column.data_type, ProximaType::Boolean | ProximaType::String)
+            && let Some(column_type) = pg_column_type_name(&column.data_type)
+        {
+            return Err(datatype_mismatch(column_name, column_type, "boolean"));
+        }
+
         match &column.data_type {
             ProximaType::Boolean => match val {
                 SqlValueLiteral::Boolean(value) => Ok(ProximaValue::Boolean(*value)),
                 SqlValueLiteral::Null if column.nullable => Ok(ProximaValue::Null),
+                // An untyped quoted text is read by boolean's input function
+                // (`'true'`, `'1'`, `' off '`), as PostgreSQL reads it.
+                SqlValueLiteral::String(text) => match pg_boolean_input(text) {
+                    Some(value) => Ok(ProximaValue::Boolean(value)),
+                    None => Err(RelationalConstraintViolation::new(
+                        RelationalConstraintKind::InvalidTextRepresentation,
+                        format!("invalid input syntax for type boolean: \"{text}\""),
+                    )
+                    .into()),
+                },
+                // A number for a boolean column is 42804, as PostgreSQL's is.
+                SqlValueLiteral::Integer(value) => Err(datatype_mismatch(
+                    column_name,
+                    "boolean",
+                    if i32::try_from(*value).is_ok() {
+                        "integer"
+                    } else {
+                        "bigint"
+                    },
+                )),
+                SqlValueLiteral::NumericText(_) => {
+                    Err(datatype_mismatch(column_name, "boolean", "numeric"))
+                }
+                SqlValueLiteral::Float(_) => Err(datatype_mismatch(
+                    column_name,
+                    "boolean",
+                    "double precision",
+                )),
+                SqlValueLiteral::Float32(_) => {
+                    Err(datatype_mismatch(column_name, "boolean", "real"))
+                }
                 _ => Err(anyhow!("Column '{}' expects boolean", column_name)),
             },
             ProximaType::Int8 | ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64 => {
@@ -10938,7 +10979,7 @@ impl DmlService {
         let digits = format!("{integer_part}{fraction_part}");
         // The output scale: the token's fraction digits less its exponent
         // (`2.50` keeps two, `2.50e1` one, `1e3` none), never below zero.
-        let scale = i64::try_from(fraction_part.len()).ok()? - i64::from(exponent);
+        let scale = i64::try_from(fraction_part.len()).ok()? - exponent;
         // Zero is zero whatever its exponent says (`0e200`, `.0e5` are `0`),
         // rendered at the output scale (`0.0` is `0.0`).
         if digits.bytes().all(|byte| byte == b'0') {
@@ -11439,6 +11480,134 @@ fn is_number_like(text: &str) -> bool {
 /// too, which `str::trim_ascii` keeps.
 pub(crate) fn pg_trim_space(text: &str) -> &str {
     text.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C'))
+}
+
+/// How PostgreSQL's integer input functions (`int2in`, `int4in`, `int8in`;
+/// `numutils.c`) read a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntegerInput {
+    /// The value, within bigint.
+    Value(i64),
+    /// Well-formed but beyond bigint (`99999999999999999999`,
+    /// `0x1_0000_0000_0000_0000`): out of range for every integer type.
+    OutOfRange,
+    /// Not an integer's text.
+    Invalid,
+}
+
+/// Read `text` as PostgreSQL's integer input functions do: the surrounding
+/// white space [`pg_trim_space`] skips, an optional sign, then digits —
+/// decimal, or with a `0x` / `0o` / `0b` prefix (either case) hexadecimal,
+/// octal or binary — that a single `_` may separate wherever a digit, or the
+/// prefix, precedes it and a digit follows (`1_000`, `0x1_F`, `0x_7fff` are
+/// 1000, 31 and 32767; `1_`, `_1`, `1__000`, `0x`, `1e3`, `2.5` are not
+/// integers' text). A parameter's text, and a cast operand, read this way
+/// (`'1_000'::int4` is 1000).
+pub(crate) fn pg_integer_input(text: &str) -> IntegerInput {
+    let trimmed = pg_trim_space(text);
+    let (negative, rest) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    let (base, digits): (u32, &[u8]) = match rest.as_bytes() {
+        [b'0', b'x' | b'X', rest @ ..] => (16, rest),
+        [b'0', b'o' | b'O', rest @ ..] => (8, rest),
+        [b'0', b'b' | b'B', rest @ ..] => (2, rest),
+        _ => (10, rest.as_bytes()),
+    };
+    let digit = |byte: u8| char::from(byte).to_digit(base);
+    let mut magnitude: u128 = 0;
+    let mut beyond_u64 = false;
+    let mut digits_seen = 0usize;
+    // An underscore may follow a digit — or the radix prefix, once.
+    let mut may_underscore = base != 10;
+    let mut index = 0;
+    while let Some(&byte) = digits.get(index) {
+        if byte == b'_' {
+            if !may_underscore
+                || digits
+                    .get(index + 1)
+                    .and_then(|next| digit(*next))
+                    .is_none()
+            {
+                return IntegerInput::Invalid;
+            }
+            may_underscore = false;
+            index += 1;
+            continue;
+        }
+        let Some(value) = digit(byte) else {
+            return IntegerInput::Invalid;
+        };
+        magnitude = magnitude
+            .saturating_mul(u128::from(base))
+            .saturating_add(u128::from(value));
+        beyond_u64 |= magnitude > u128::from(u64::MAX);
+        digits_seen += 1;
+        may_underscore = true;
+        index += 1;
+    }
+    if digits_seen == 0 {
+        return IntegerInput::Invalid;
+    }
+    if beyond_u64 {
+        return IntegerInput::OutOfRange;
+    }
+    // Within u64 here: a magnitude that fits, signed.
+    let Ok(magnitude) = u64::try_from(magnitude) else {
+        return IntegerInput::OutOfRange;
+    };
+    let signed = if negative {
+        -i128::from(magnitude)
+    } else {
+        i128::from(magnitude)
+    };
+    match i64::try_from(signed) {
+        Ok(value) => IntegerInput::Value(value),
+        Err(_) => IntegerInput::OutOfRange,
+    }
+}
+
+/// Read `text` as PostgreSQL's boolean input function (`boolin`) does: the
+/// surrounding white space skipped, `t`/`true`/`y`/`yes`/`on`/`1` true and
+/// `f`/`false`/`n`/`no`/`off`/`0` false in any case; `None` for anything else
+/// (22P02). An untyped quoted text assigned to a boolean column and a cast to
+/// boolean both read this way.
+pub(crate) fn pg_boolean_input(text: &str) -> Option<bool> {
+    match pg_trim_space(text).to_ascii_lowercase().as_str() {
+        "t" | "true" | "y" | "yes" | "on" | "1" => Some(true),
+        "f" | "false" | "n" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// The PostgreSQL name of a column's type as a `datatype_mismatch` message
+/// says it (`column "i" is of type integer but expression is of type boolean`);
+/// `None` for a type this does not name, whose own arm reports.
+fn pg_column_type_name(ty: &ProximaType) -> Option<&str> {
+    match ty {
+        ProximaType::Int16 => Some("smallint"),
+        ProximaType::Int32 => Some("integer"),
+        ProximaType::Int64 => Some("bigint"),
+        ProximaType::Float32 => Some("real"),
+        ProximaType::Float64 => Some("double precision"),
+        ProximaType::Boolean => Some("boolean"),
+        ProximaType::String => Some("text"),
+        ProximaType::Date => Some("date"),
+        ProximaType::Time(_) => Some("time"),
+        ProximaType::Timestamp(_) => Some("timestamp without time zone"),
+        ProximaType::TimestampTz(_) => Some("timestamp with time zone"),
+        _ => None,
+    }
+}
+
+/// PostgreSQL's 42804 for a literal of another type assigned to `column`.
+fn datatype_mismatch(column_name: &str, column_type: &str, expression: &str) -> anyhow::Error {
+    RelationalConstraintViolation::new(
+        RelationalConstraintKind::DatatypeMismatch,
+        format!("column \"{column_name}\" is of type {column_type} but expression is of type {expression}"),
+    )
+    .into()
 }
 
 #[cfg(test)]

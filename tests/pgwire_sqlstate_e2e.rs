@@ -5390,11 +5390,11 @@ async fn bitwise_and_overflowing_arithmetic_in_a_where_answer_as_postgresql() {
             "2147483647",
             Ok(vec![]),
         ),
-        // An integer-typed parameter is written as the bare literal Bind
-        // validated, so this is `2147483647 + 1` — int4 arithmetic, 22003 on
-        // PostgreSQL too. The typed parameter keeps int8 on PostgreSQL and
-        // overflows nothing (0 rows); that width is the bare literal's to lose.
-        (&[Type::INT8][..], "id = $1 + 1", "2147483647", Err("22003")),
+        // An int8 parameter under an arithmetic operator keeps its declared
+        // type — the one place a bare token, read as int4, cannot say it — so
+        // this is bigint arithmetic: no overflow, 0 rows, as PostgreSQL
+        // answers (the bare `2147483647 + 1` would be 22003).
+        (&[Type::INT8][..], "id = $1 + 1", "2147483647", Ok(vec![])),
     ] {
         let sql = format!("SELECT id FROM {table} WHERE {predicate}");
         let answer = text_bound(&mut conn, &sql, types, &[Some(value)]).await;
@@ -6131,12 +6131,13 @@ async fn on_conflict_set_applies_the_float_range_check() {
     }
 }
 
-/// A cast to text or boolean keeps that type — `CAST(3.5 AS text)` is text
-/// (an integer column refuses it instead of storing 4), `CAST(7.0 AS text)`
-/// is `7.0`, `CAST(1e3 AS text)` is `1000`, `CAST('1' AS boolean)` is true
-/// where `CAST('2.5' AS boolean)` is 22P02 — and a negative float cast to an
-/// integer rounds half to even keeping its sign (`-2.5` is -2,
-/// `-2147483648.5` is -2147483648). PostgreSQL 19's answers.
+/// A cast to text or boolean keeps that type — `CAST(7.0 AS text)` into TEXT
+/// is `7.0` (it used to be the integer 7), `CAST(1e3 AS text)` is `1000`,
+/// `CAST('1' AS boolean)` into TEXT is `true` (it used to be `1`) where
+/// `CAST('2.5' AS boolean)` is 22P02 for a TEXT and an integer column alike —
+/// and a negative float cast to an integer rounds half to even keeping its
+/// sign (`-2.5` is -2, `-2147483648.5` is -2147483648; both used to come out
+/// positive or out of range). PostgreSQL 19's answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn casts_to_text_and_boolean_keep_the_type_and_negative_float_casts_keep_their_sign() {
     let server = PgwireTestServer::start().await.expect("server start");
@@ -6177,9 +6178,9 @@ async fn casts_to_text_and_boolean_keep_the_type_and_negative_float_casts_keep_t
             refused("22P02", "invalid input syntax for type boolean: \"2.5\""),
         ),
         (
-            "CAST(3.5 AS text)",
+            "CAST('2.5' AS boolean)",
             "b",
-            refused("22P02", "invalid input syntax for type bigint: \"3.5\""),
+            refused("22P02", "invalid input syntax for type boolean: \"2.5\""),
         ),
     ] {
         let _ = simple(&client, &format!("DELETE FROM {table} WHERE id = 7")).await;
@@ -6191,6 +6192,62 @@ async fn casts_to_text_and_boolean_keep_the_type_and_negative_float_casts_keep_t
             "{sql}"
         );
     }
+    // A boolean for an integer column is 42804 on every write path, as
+    // PostgreSQL's is (it was XX000 `Expected integer literal`, and on the
+    // ON CONFLICT path round 4 had made it 22P02); a number for a boolean
+    // column is 42804 too; a quoted `'true'` for one is read by boolean's
+    // input function, as an untyped literal (it was XX000 `expects boolean`).
+    let flags = unique("cbf");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {flags} (id INT PRIMARY KEY, i INT, f BOOLEAN); \
+             INSERT INTO {flags} (id, i) VALUES (1, 1)"
+        ))
+        .await
+        .expect("create");
+    for sql in [
+        format!("INSERT INTO {flags} (id, i) VALUES (2, true)"),
+        format!("INSERT INTO {flags} (id, i) VALUES (2, CAST('true' AS boolean))"),
+        format!("UPDATE {flags} SET i = true WHERE id = 1"),
+        format!("INSERT INTO {flags} (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET i = true"),
+        format!(
+            "INSERT INTO {flags} (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET i = CAST('true' AS boolean)"
+        ),
+    ] {
+        let (code, text) = simple_error(&client, &sql).await;
+        assert_eq!(code, "42804", "{sql}: {text}");
+        assert!(
+            text.ends_with("column \"i\" is of type integer but expression is of type boolean"),
+            "{sql}: {text}"
+        );
+    }
+    let sql = format!("INSERT INTO {flags} (id, f) VALUES (2, 1)");
+    let (code, text) = simple_error(&client, &sql).await;
+    assert_eq!(code, "42804", "{sql}: {text}");
+    assert!(
+        text.ends_with("column \"f\" is of type boolean but expression is of type integer"),
+        "{sql}: {text}"
+    );
+    for (value, expected) in [
+        ("'true'", "t"),
+        ("' off '", "f"),
+        ("'1'", "t"),
+        ("true", "t"),
+    ] {
+        let _ = simple(&client, &format!("DELETE FROM {flags} WHERE id = 2")).await;
+        let sql = format!("INSERT INTO {flags} (id, f) VALUES (2, {value})");
+        assert_eq!(
+            write_then_read(&client, &sql, &format!("f FROM {flags} WHERE id = 2")).await,
+            stored(Some(expected)),
+            "{sql}"
+        );
+    }
+    let sql = format!("INSERT INTO {flags} (id, f) VALUES (2, 'x')");
+    assert_eq!(
+        write_then_read(&client, &sql, &format!("f FROM {flags} WHERE id = 2")).await,
+        refused("22P02", "invalid input syntax for type boolean: \"x\""),
+        "{sql}"
+    );
 }
 
 /// A constant float cast inside `CASE` / `COALESCE` on the `ON CONFLICT … DO
@@ -6325,6 +6382,346 @@ async fn negated_quoted_text_in_constant_arithmetic_is_42725() {
     }
 }
 
+/// An integer-typed parameter's text is read as PostgreSQL's integer input
+/// functions read it and written as that integer: `1_000`, `0x1F`, `0b101`,
+/// `0o17` and `1_0` are 1000, 31, 5, 15 and 10 into an integer column, into
+/// TEXT, as a row count and in a FROM-less SELECT (they were 22P02, where
+/// PostgreSQL stores the value); `1__000`, `_1`, `1_` and `0x` are 22P02 and
+/// `0x80000000` for an int4 parameter 22003 with the text quoted, at Bind for
+/// every statement shape; and a NUL byte in the text is 22021 before the input
+/// function reads it, as PostgreSQL converts the parameter first. PostgreSQL
+/// 19's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn integer_parameter_text_is_read_as_postgresql_reads_it() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let table = unique("ig");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, i INT, s SMALLINT, b BIGINT, txt TEXT); \
+             INSERT INTO {table} (id, i) VALUES (1, 1), (2, 2)"
+        ))
+        .await
+        .expect("create");
+    for (ty, column, value, expected) in [
+        (&Type::INT2, "i", "1_000", "1000"),
+        (&Type::INT4, "i", "0x1F", "31"),
+        (&Type::INT8, "i", "0b101", "5"),
+        (&Type::INT2, "s", "0o17", "15"),
+        (&Type::INT8, "b", "0x1_0000_0000", "4294967296"),
+        (
+            &Type::INT8,
+            "b",
+            "-0x8000000000000000",
+            "-9223372036854775808",
+        ),
+        (&Type::INT4, "txt", "1_000", "1000"),
+        (&Type::INT4, "txt", "0x1F", "31"),
+        (&Type::INT4, "txt", "1_0", "10"),
+        (&Type::INT8, "txt", " 7 ", "7"),
+    ] {
+        assert_eq!(
+            insert_one_text(&mut conn, &client, &table, column, ty, value).await,
+            stored(Some(expected)),
+            "{column} {ty:?} {value:?}"
+        );
+    }
+    // A row count read the same: ten rows asked, the three the table has (7 is
+    // the row the inserts above leave behind).
+    let sql = format!("SELECT id FROM {table} ORDER BY id LIMIT $1");
+    let answer = typed_query(&mut conn, &sql, &[Type::INT4], &[Some("1_0")]).await;
+    assert_eq!(answer.error, None, "{sql}: {}", show(&answer));
+    assert_eq!(first_column_ids(&answer.rows), [1, 2, 7], "{sql}");
+    // An untyped parameter is inferred the column's type and read the same.
+    let sql = format!("SELECT id FROM {table} WHERE i = $1");
+    let answer = typed_query(&mut conn, &sql, &[], &[Some("0x1")]).await;
+    assert_eq!(answer.error, None, "{sql}: {}", show(&answer));
+    assert_eq!(answer.rows, vec![vec![Some("1".to_string())]], "{sql}");
+    let answer = typed_query(
+        &mut conn,
+        "SELECT $1::text",
+        &[Type::INT8],
+        &[Some("1_000")],
+    )
+    .await;
+    assert_eq!(answer.error, None, "{}", show(&answer));
+    assert_eq!(
+        answer.rows,
+        vec![vec![Some("1000".to_string())]],
+        "SELECT $1::text"
+    );
+    // Refused at Bind, for every statement shape, with PostgreSQL's messages.
+    for (ty, value, message) in [
+        (
+            &Type::INT2,
+            "1__000",
+            "invalid input syntax for type smallint: \"1__000\"",
+        ),
+        (
+            &Type::INT4,
+            "_1",
+            "invalid input syntax for type integer: \"_1\"",
+        ),
+        (
+            &Type::INT8,
+            "1_",
+            "invalid input syntax for type bigint: \"1_\"",
+        ),
+        (
+            &Type::INT4,
+            "0x",
+            "invalid input syntax for type integer: \"0x\"",
+        ),
+        (
+            &Type::INT4,
+            "0x80000000",
+            "value \"0x80000000\" is out of range for type integer",
+        ),
+        (
+            &Type::INT2,
+            "0x8000",
+            "value \"0x8000\" is out of range for type smallint",
+        ),
+        (
+            &Type::INT8,
+            "0x1_0000_0000_0000_0000",
+            "value \"0x1_0000_0000_0000_0000\" is out of range for type bigint",
+        ),
+        (
+            &Type::INT4,
+            "2147483648",
+            "value \"2147483648\" is out of range for type integer",
+        ),
+    ] {
+        for sql in [
+            format!("INSERT INTO {table} (id, txt) VALUES (50, $1)"),
+            format!("SELECT id FROM {table} WHERE i = $1"),
+            "SELECT $1".to_string(),
+        ] {
+            let answer =
+                text_bound(&mut conn, &sql, std::slice::from_ref(ty), &[Some(value)]).await;
+            let code = if message.starts_with("value ") {
+                "22003"
+            } else {
+                "22P02"
+            };
+            assert_eq!(
+                answer.error,
+                Some((code.to_string(), message.to_string())),
+                "{sql} {ty:?} {value:?}: {}",
+                show(&answer)
+            );
+        }
+    }
+    // A NUL byte is 22021 before the input function reads an integer.
+    for (ty, value) in [
+        (&Type::INT8, "2.5\0"),
+        (&Type::INT4, "1\0"),
+        (&Type::INT8, "\0"),
+    ] {
+        let sql = format!("INSERT INTO {table} (id, txt) VALUES (51, $1)");
+        let answer = text_bound(&mut conn, &sql, std::slice::from_ref(ty), &[Some(value)]).await;
+        assert_eq!(
+            answer.error.as_ref().map(|(code, _)| code.as_str()),
+            Some("22021"),
+            "{sql} {ty:?} {value:?}: {}",
+            show(&answer)
+        );
+    }
+}
+
+/// An int2 or int8 parameter used where its declared width decides the answer
+/// — under an arithmetic operator, a unary minus or a cast — keeps that type,
+/// as PostgreSQL's `$1` does: `$1 + 1` with $1 = 2147483647 bigint is
+/// 2147483648 (no row, never an int4 overflow), `$1 + $1` with $1 = 32767
+/// smallint is 22003 smallint out of range, `-$1` with $1 = the bigint minimum
+/// is 22003 bigint out of range, `$1::bigint + 1` with that minimum is
+/// -9223372036854775807 and `$1::int + 1` with it is 22003 integer out of
+/// range; everywhere else the parameter stays the bare literal. Written as the
+/// bare token, the int8 parameter above was 22003 integer out of range and the
+/// smallint ones answered rows. PostgreSQL 19's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_int2_or_int8_parameter_keeps_its_width_in_arithmetic() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let table = unique("iw");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, i INT, s SMALLINT, txt TEXT); \
+             INSERT INTO {table} (id, i, s) VALUES (1, 1, 1), (2, 2147483647, 32767), (3, 0, 0)"
+        ))
+        .await
+        .expect("create");
+    let ids = |answer: &Answer| first_column_ids(&answer.rows);
+    type Expected = Result<Vec<i64>, (&'static str, &'static str)>;
+    for (ty, value, predicate, expected) in [
+        // An int8 parameter at the int4 maximum: bigint arithmetic.
+        (&Type::INT8, "2147483647", "i = $1 + 1", Ok(vec![])),
+        (&Type::INT8, "2147483647", "i = 1 + $1", Ok(vec![])),
+        (&Type::INT8, "2147483647", "i = $1 - -1", Ok(vec![])),
+        (&Type::INT8, "2147483647", "i = $1 * 2", Ok(vec![])),
+        (&Type::INT8, "2147483647", "i = ($1 + 1) - 1", Ok(vec![2])),
+        (&Type::INT8, "2147483647", "i = $1 + $1", Ok(vec![])),
+        (&Type::INT8, "2147483647", "i = $1 * $1", Ok(vec![])),
+        (
+            &Type::INT8,
+            "2147483647",
+            "i = $1 + 1 AND id = 2",
+            Ok(vec![]),
+        ),
+        (&Type::INT8, "2147483647", "i = 2147483647 + $1", Ok(vec![])),
+        (&Type::INT8, "2147483647", "i = $1 + 2147483647", Ok(vec![])),
+        (&Type::INT8, "2147483647", "i = $1 + 1::int", Ok(vec![])),
+        (
+            &Type::INT8,
+            "2147483647",
+            "i = $1 + 1::smallint",
+            Ok(vec![]),
+        ),
+        (
+            &Type::INT8,
+            "2147483647",
+            "i = 32767::smallint + $1",
+            Ok(vec![]),
+        ),
+        (&Type::INT8, "2147483647", "i = $1::bigint + 1", Ok(vec![])),
+        // The bare comparison is unchanged.
+        (&Type::INT8, "2147483647", "i = $1", Ok(vec![2])),
+        // A smallint parameter at its maximum: smallint arithmetic.
+        (
+            &Type::INT2,
+            "32767",
+            "s = $1 + $1",
+            Err(("22003", "smallint out of range")),
+        ),
+        (
+            &Type::INT2,
+            "32767",
+            "s = $1 * $1",
+            Err(("22003", "smallint out of range")),
+        ),
+        (
+            &Type::INT2,
+            "32767",
+            "s = $1 + 1::smallint",
+            Err(("22003", "smallint out of range")),
+        ),
+        (
+            &Type::INT2,
+            "32767",
+            "s = 32767::smallint + $1",
+            Err(("22003", "smallint out of range")),
+        ),
+        (&Type::INT2, "32767", "s = $1", Ok(vec![2])),
+        // The minimum: negating it overflows its own type.
+        (
+            &Type::INT8,
+            "-9223372036854775808",
+            "i = - $1",
+            Err(("22003", "bigint out of range")),
+        ),
+        (
+            &Type::INT8,
+            "-9223372036854775808",
+            "i = $1::bigint + 1",
+            Ok(vec![]),
+        ),
+        (
+            &Type::INT8,
+            "-9223372036854775808",
+            "i = $1::int + 1",
+            Err(("22003", "integer out of range")),
+        ),
+        (
+            &Type::INT2,
+            "-32768",
+            "s = - $1",
+            Err(("22003", "smallint out of range")),
+        ),
+        (&Type::INT2, "-32768", "s = $1::smallint + 1", Ok(vec![])),
+        // An int4 parameter is int4 either way.
+        (
+            &Type::INT4,
+            "2147483647",
+            "i = $1 + 1",
+            Err(("22003", "integer out of range")),
+        ),
+    ] {
+        let sql = format!("SELECT id FROM {table} WHERE {predicate}");
+        let expected: Expected = expected;
+        let answer = typed_query(&mut conn, &sql, std::slice::from_ref(ty), &[Some(value)]).await;
+        match expected {
+            Ok(expected) => {
+                assert_eq!(answer.error, None, "{sql} {value:?}: {}", show(&answer));
+                assert_eq!(ids(&answer), expected, "{sql} {value:?}");
+            }
+            Err((code, message)) => {
+                // PostgreSQL's code and message; the wire adds its own
+                // `execution failed: ` prefix to the message, as every
+                // execution error here does.
+                let (got_code, got_message) = answer.error.clone().unwrap_or_default();
+                assert_eq!(got_code, code, "{sql} {value:?}: {}", show(&answer));
+                assert!(
+                    got_message.ends_with(message),
+                    "{sql} {value:?}: {got_message}"
+                );
+            }
+        }
+    }
+    // UPDATE reads the same WHERE; a count over it too.
+    for (ty, value, sql, tag) in [
+        (
+            &Type::INT8,
+            "2147483647",
+            format!("UPDATE {table} SET txt = 'u' WHERE i = $1 + 1"),
+            "UPDATE 0",
+        ),
+        (
+            &Type::INT8,
+            "-9223372036854775808",
+            format!("UPDATE {table} SET txt = 'u' WHERE i = $1::bigint + 1"),
+            "UPDATE 0",
+        ),
+        (
+            &Type::INT2,
+            "32767",
+            format!("UPDATE {table} SET txt = 'u' WHERE s = $1 + $1"),
+            "22003 smallint out of range",
+        ),
+    ] {
+        let answer = text_bound(&mut conn, &sql, std::slice::from_ref(ty), &[Some(value)]).await;
+        if let Some(code) = tag.strip_suffix(" smallint out of range") {
+            let (got_code, got_message) = answer.error.clone().unwrap_or_default();
+            assert_eq!(got_code, code, "{sql} {value:?}: {}", show(&answer));
+            assert!(
+                got_message.ends_with("smallint out of range"),
+                "{sql} {value:?}: {got_message}"
+            );
+        } else {
+            assert_eq!(answer.error, None, "{sql} {value:?}: {}", show(&answer));
+            assert_eq!(answer.tags, [tag.to_string()], "{sql} {value:?}");
+        }
+    }
+    for (ty, value, sql) in [
+        (
+            &Type::INT8,
+            "-9223372036854775808",
+            format!("SELECT count(*) FROM {table} WHERE id = $1::bigint + 1"),
+        ),
+        (
+            &Type::INT2,
+            "-32768",
+            format!("SELECT count(*) FROM {table} WHERE id = $1::smallint + 1"),
+        ),
+    ] {
+        let answer = text_bound(&mut conn, &sql, std::slice::from_ref(ty), &[Some(value)]).await;
+        assert_eq!(answer.error, None, "{sql}: {}", show(&answer));
+        assert_eq!(answer.rows, vec![vec![Some("0".to_string())]], "{sql}");
+    }
+}
+
 /// An exponent NUMERIC literal assigned to TEXT/VARCHAR is rendered through
 /// the numeric output function — `1e3` stores `1000`, `5e-1` stores `0.5`,
 /// `0e1` stores `0` — never the verbatim token, through INSERT VALUES, a
@@ -6416,13 +6813,13 @@ async fn values_constant_division_by_zero_is_22012() {
 
 /// Negating the minimum of an integer width never kills the connection: `- $1`
 /// bound to the int8 minimum panicked the pgwire task (`attempt to negate with
-/// overflow`; the client saw a reset). An integer-typed parameter is written as
-/// the bare literal Bind validated, so the statement becomes `- -9223372036854775808`
-/// — which PostgreSQL itself reads as a numeric constant (0 rows, not an
-/// error; the typed parameter keeps its width there and is 22003). The explicit
-/// cast keeps the width on both: `-CAST('-9223372036854775808' AS BIGINT)` is
-/// 22003 `bigint out of range` — it was XX000 `internal pgwire error: attempt
-/// to negate with overflow`. Two integers of different widths divide as
+/// overflow`; the client saw a reset). An int8-typed parameter under a negation
+/// keeps its declared width (Bind writes it as the `CAST` of its type there), so
+/// every `- $1` form is 22003 as PostgreSQL's typed parameter is — the literal
+/// text `- -9223372036854775808` it would become as a bare token is a numeric
+/// constant instead — and the explicit cast is 22003 too:
+/// `-CAST('-9223372036854775808' AS BIGINT)` was XX000 `internal pgwire error:
+/// attempt to negate with overflow`. Two integers of different widths divide as
 /// integers, as every SQL integer division does: `count(*) … WHERE id = 4 / $1
 /// + 1` with an int2-typed `32767` is 1 (PostgreSQL 1; it was 0 through the
 /// pipeline, as the literal casts `4 / 100::smallint + 1` were on develop too).
@@ -6470,9 +6867,10 @@ async fn negating_the_minimum_is_22003_and_mixed_widths_divide_as_integers() {
             assert_eq!(alive.rows, vec![vec![Some("1".to_string())]], "after {sql}");
         }
     }
-    // An int8-typed parameter is the bare literal: PostgreSQL's own reading of
-    // that text is a numeric constant, so the negation cannot overflow (0 rows
-    // where the typed parameter, keeping its width, is 22003 on PostgreSQL).
+    // An int8-typed parameter under a negation keeps its width: 22003 on every
+    // path, text and binary alike, as the explicit cast is — PostgreSQL's own
+    // answer for the typed parameter (the bare text `- -9223372036854775808`
+    // it used to become is a numeric constant there, 0 rows).
     for predicate in ["- $1 = id", "id = - $1", "id = - -$1", "id = - $1 + 1"] {
         for sql in [
             format!("SELECT count(*) FROM {table} WHERE {predicate}"),
@@ -6486,16 +6884,7 @@ async fn negating_the_minimum_is_22003_and_mixed_widths_divide_as_integers() {
                 &[Some("-9223372036854775808")],
             )
             .await;
-            assert_eq!(answer.error, None, "{sql}: {}", show(&answer));
-            // No row matches: `count(*)` is 0, `sum` is NULL, `GROUP BY` nothing.
-            let expected: Vec<Vec<Option<String>>> = if sql.contains("GROUP BY") {
-                Vec::new()
-            } else if sql.contains("sum(") {
-                vec![vec![None]]
-            } else {
-                vec![vec![Some("0".to_string())]]
-            };
-            assert_eq!(answer.rows, expected, "{sql}");
+            out_of_range(&answer, &sql);
             let answer = binary_bound(
                 &mut conn,
                 &sql,
@@ -6503,7 +6892,7 @@ async fn negating_the_minimum_is_22003_and_mixed_widths_divide_as_integers() {
                 &[&(-9223372036854775808i64).to_be_bytes()],
             )
             .await;
-            assert_eq!(answer.error, None, "{sql} binary: {}", show(&answer));
+            out_of_range(&answer, &format!("{sql} binary"));
             let alive = typed_query(&mut conn, "SELECT 1", &[], &[]).await;
             assert_eq!(alive.error, None, "after {sql}: {}", show(&alive));
             assert_eq!(alive.rows, vec![vec![Some("1".to_string())]], "after {sql}");
@@ -6523,13 +6912,10 @@ async fn negating_the_minimum_is_22003_and_mixed_widths_divide_as_integers() {
             assert_eq!(answer.rows, vec![vec![Some("0".to_string())]], "{sql}");
         }
     }
-    // Within width the negation answers: -(-2) is 2, and an int2-typed
-    // `-32768`, a bare int4 literal once bound, negates to 32768 (0 rows, as
-    // develop answered; PostgreSQL keeps the smallint width and says 22003).
+    // Within width the negation answers: -(-2) is 2, -(-32767) matches no id.
     for (types, value, count) in [
         (&[Type::INT8][..], "-2", "1"),
         (&[Type::INT2][..], "-32767", "0"),
-        (&[Type::INT2][..], "-32768", "0"),
     ] {
         let sql = format!("SELECT count(*) FROM {table} WHERE id = - $1");
         let answer = typed_query(&mut conn, &sql, types, &[Some(value)]).await;
@@ -6540,6 +6926,12 @@ async fn negating_the_minimum_is_22003_and_mixed_widths_divide_as_integers() {
             "{sql} {value}"
         );
     }
+    // The smallint minimum under a negation is smallint out of range, as
+    // PostgreSQL's typed parameter is (the bare int4 literal it once became
+    // negated to 32768 and matched nothing).
+    let sql = format!("SELECT count(*) FROM {table} WHERE id = - $1");
+    let answer = typed_query(&mut conn, &sql, &[Type::INT2], &[Some("-32768")]).await;
+    out_of_range(&answer, &sql);
 
     // R8: a mixed-width division is an integer division through the pipeline.
     for (types, bound, sql, expected) in [

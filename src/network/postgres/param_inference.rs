@@ -220,6 +220,90 @@ pub(crate) fn row_count_parameter_uses(query: &str) -> Vec<usize> {
     row_counts.0
 }
 
+/// The parameters a statement uses where their declared type decides the
+/// answer: as the operand of a unary `+` / `-` / `~`, of an arithmetic operator
+/// (`+`, `-`, `*`, `/`, `%`, the bitwise operators, `^`) — through
+/// parentheses — or of a cast. An int2 or int8 parameter there cannot be
+/// written as a bare token, which reads as int4: `$1 + 1` with $1 = 2147483647
+/// bigint is 2147483648 where the bare text overflows int4, `$1 + $1` with
+/// $1 = 32767 smallint is out of range where the bare text is 65534, and
+/// `$1::bigint + 1` with $1 = the bigint minimum is not the negation of
+/// `9223372036854775808::bigint`. Bind keeps such a parameter inside the
+/// `CAST` of its declared type; every other use stays a bare literal.
+pub(crate) fn width_sensitive_parameters(query: &str) -> Vec<usize> {
+    let Some(statements) = parse_statements(query) else {
+        return Vec::new();
+    };
+    let [statement] = statements.as_slice() else {
+        return Vec::new();
+    };
+    let mut sensitive = WidthSensitive {
+        depth: 0,
+        parameters: Vec::new(),
+    };
+    let _ = statement.visit(&mut sensitive);
+    sensitive.parameters.sort_unstable();
+    sensitive.parameters.dedup();
+    sensitive.parameters
+}
+
+/// Collects the parameters under a width-deciding node.
+struct WidthSensitive {
+    depth: usize,
+    parameters: Vec<usize>,
+}
+
+impl Visitor for WidthSensitive {
+    type Break = ();
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if width_decides(expr) {
+            self.depth += 1;
+        } else if self.depth > 0
+            && let Expr::Value(value) = expr
+            && let Some(parameter) = parameter_number(&value.value.to_string())
+        {
+            self.parameters.push(parameter);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if width_decides(expr) {
+            self.depth -= 1;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Whether an expression's operands are used as their declared type: a unary
+/// sign or bitwise not, an arithmetic operator (comparisons and the boolean
+/// operators excluded — a bare token compares as the value it is), or a cast.
+fn width_decides(expr: &Expr) -> bool {
+    match expr {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot,
+            ..
+        }
+        | Expr::Cast { .. } => true,
+        Expr::BinaryOp { op, .. } => matches!(
+            op,
+            BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo
+                | BinaryOperator::PGExp
+                | BinaryOperator::BitwiseAnd
+                | BinaryOperator::BitwiseOr
+                | BinaryOperator::BitwiseXor
+                | BinaryOperator::PGBitwiseXor
+                | BinaryOperator::PGBitwiseShiftLeft
+                | BinaryOperator::PGBitwiseShiftRight
+        ),
+        _ => false,
+    }
+}
+
 /// The ParameterDescription of a statement the inference does not walk: the
 /// declared OIDs when the client declared every slot; else a refusal, since
 /// nothing deduces an open slot and a guessed type is a wrong OID a driver
@@ -4059,6 +4143,56 @@ mod tests {
         assert!(row_count_parameters("SELECT $1 LIMIT $1").is_empty());
         assert!(row_count_parameters("SELECT 1 LIMIT $1 + 1").is_empty());
         assert!(row_count_parameters("SELECT 1 LIMIT").is_empty());
+    }
+
+    /// A parameter under a unary sign, an arithmetic operator or a cast —
+    /// through parentheses, in a SELECT, an UPDATE, a DELETE or an INSERT — is
+    /// one whose declared width decides the answer; a comparison operand, a
+    /// function argument, a row count, an inserted cell and a `CASE` branch's
+    /// bare value are not.
+    #[test]
+    fn width_sensitive_parameters_are_under_an_operator_or_a_cast() {
+        use super::width_sensitive_parameters;
+        assert_eq!(width_sensitive_parameters("SELECT 1 WHERE i = $1 + 1"), [1]);
+        assert_eq!(width_sensitive_parameters("SELECT 1 WHERE i = - $1"), [1]);
+        assert_eq!(
+            width_sensitive_parameters("SELECT 1 WHERE i = $1::bigint + 1"),
+            [1]
+        );
+        assert_eq!(
+            width_sensitive_parameters("SELECT 1 WHERE i = CAST($1 AS smallint)"),
+            [1]
+        );
+        assert_eq!(
+            width_sensitive_parameters("UPDATE t SET a = 1 WHERE i = ($1 + 1) - 1"),
+            [1]
+        );
+        assert_eq!(
+            width_sensitive_parameters("DELETE FROM t WHERE i BETWEEN $1 - 1 AND $1 + 1"),
+            [1]
+        );
+        assert_eq!(
+            width_sensitive_parameters("SELECT 1 WHERE a = $1 * $2 AND b = 2"),
+            [1, 2]
+        );
+        assert_eq!(
+            width_sensitive_parameters("INSERT INTO t (a) VALUES ($1 << 2)"),
+            [1]
+        );
+        for sql in [
+            "SELECT 1 WHERE i = $1",
+            "SELECT 1 WHERE i = $1 AND j = $2",
+            "SELECT 1 WHERE i IN ($1, $2)",
+            "SELECT 1 LIMIT $1 OFFSET $2",
+            "SELECT abs($1), coalesce($1, 0)",
+            "SELECT CASE WHEN i = 1 THEN $1 ELSE 0 END",
+            "INSERT INTO t (a, b) VALUES ($1, $2), (3, $3)",
+            "UPDATE t SET a = $1 WHERE i = 2",
+            "SELECT 1",
+            "not sql",
+        ] {
+            assert!(width_sensitive_parameters(sql).is_empty(), "{sql}");
+        }
     }
 
     #[test]

@@ -1928,9 +1928,10 @@ impl SqlFrontendParser {
     }
 
     /// A cast to an integer type, as PostgreSQL reads it: text is read by
-    /// the type's input function (white space skipped, sign and digits only:
-    /// `' 7 '` and `'+7'` are 7, `'x'` 22P02, a value past the type 22003
-    /// with the value quoted); a NUMERIC token rounds half away from zero
+    /// the type's input function (white space skipped, a sign, decimal or
+    /// `0x`/`0o`/`0b` digits an `_` may separate: `' 7 '`, `'+7'`, `'1_000'`
+    /// and `'0x1F'` are 7, 7, 1000 and 31, `'x'` 22P02, a value past the type
+    /// 22003 with the value quoted); a NUMERIC token rounds half away from zero
     /// (`CAST(2.5 AS int)` is 3); a float rounds half to even
     /// (`CAST(2.5::float8 AS int)` is 2). The result is an integer literal,
     /// so a TEXT column stores the integer output function's text — never the
@@ -1993,16 +1994,17 @@ impl SqlFrontendParser {
                     None => return Err(invalid(text)),
                 }
             }
-            // Text: the input function's reading.
+            // Text: the input function's reading (`pg_integer_input`: white
+            // space skipped, a sign, decimal or `0x`/`0o`/`0b` digits an `_`
+            // may separate).
             SqlValueLiteral::String(text) => {
-                let trimmed = crate::services::dml::pg_trim_space(text);
-                let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
-                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(invalid(text));
-                }
-                match trimmed.parse::<i64>() {
-                    Ok(value) if (min..=max).contains(&value) => value,
-                    _ => return Err(out_of_range(Some(text))),
+                use crate::services::dml::{IntegerInput, pg_integer_input};
+                match pg_integer_input(text) {
+                    IntegerInput::Value(value) if (min..=max).contains(&value) => value,
+                    IntegerInput::Value(_) | IntegerInput::OutOfRange => {
+                        return Err(out_of_range(Some(text)));
+                    }
+                    IntegerInput::Invalid => return Err(invalid(text)),
                 }
             }
             other => return Ok(other.clone()),
@@ -2039,16 +2041,13 @@ impl SqlFrontendParser {
     /// not constant text and stay as they were.
     fn boolean_literal(inner: &SqlValueLiteral) -> Result<SqlValueLiteral> {
         let parse = |text: &str| -> Result<bool> {
-            let token = crate::services::dml::pg_trim_space(text);
-            match token.to_ascii_lowercase().as_str() {
-                "t" | "true" | "y" | "yes" | "on" | "1" => Ok(true),
-                "f" | "false" | "n" | "no" | "off" | "0" => Ok(false),
-                _ => Err(RelationalConstraintViolation::new(
+            crate::services::dml::pg_boolean_input(text).ok_or_else(|| {
+                RelationalConstraintViolation::new(
                     RelationalConstraintKind::InvalidTextRepresentation,
                     format!("invalid input syntax for type boolean: \"{text}\""),
                 )
-                .into()),
-            }
+                .into()
+            })
         };
         Ok(match inner {
             SqlValueLiteral::Boolean(value) => SqlValueLiteral::Boolean(*value),
@@ -2489,26 +2488,61 @@ impl SqlFrontendParser {
         };
         let (lexical, is_integral_token) = if let Some(target) = cast {
             let text = lexical.trim();
+            // An integer cast's text is read by the type's input function, as
+            // everywhere else (`1_000`, `0x1F`), and the negation of the
+            // width's minimum is that width's arithmetic overflow (22003).
             let integer = match target {
-                ExactPredicateCast::SmallInt => {
-                    Some((i64::from(text.parse::<i16>()?), i64::from(i16::MIN)))
+                ExactPredicateCast::SmallInt
+                | ExactPredicateCast::Integer
+                | ExactPredicateCast::BigInt => {
+                    let (type_name, min, max): (&str, i64, i64) = match target {
+                        ExactPredicateCast::SmallInt => {
+                            ("smallint", i64::from(i16::MIN), i64::from(i16::MAX))
+                        }
+                        ExactPredicateCast::Integer => {
+                            ("integer", i64::from(i32::MIN), i64::from(i32::MAX))
+                        }
+                        _ => ("bigint", i64::MIN, i64::MAX),
+                    };
+                    match crate::services::dml::pg_integer_input(text) {
+                        crate::services::dml::IntegerInput::Value(value)
+                            if (min..=max).contains(&value) =>
+                        {
+                            Some((value, min, type_name))
+                        }
+                        crate::services::dml::IntegerInput::Value(_)
+                        | crate::services::dml::IntegerInput::OutOfRange => {
+                            return Err(RelationalConstraintViolation::new(
+                                RelationalConstraintKind::NumericValueOutOfRange,
+                                format!("value \"{text}\" is out of range for type {type_name}"),
+                            )
+                            .into());
+                        }
+                        crate::services::dml::IntegerInput::Invalid => {
+                            return Err(RelationalConstraintViolation::new(
+                                RelationalConstraintKind::InvalidTextRepresentation,
+                                format!("invalid input syntax for type {type_name}: \"{text}\""),
+                            )
+                            .into());
+                        }
+                    }
                 }
-                ExactPredicateCast::Integer => {
-                    Some((i64::from(text.parse::<i32>()?), i64::from(i32::MIN)))
-                }
-                ExactPredicateCast::BigInt => Some((text.parse::<i64>()?, i64::MIN)),
                 ExactPredicateCast::Numeric if DecimalRef::parse(text).is_some() => None,
-                // A float cast keeps its token too: a comparison reads it as
-                // a number, and nothing rounds here.
+                // A float cast keeps its token too: a comparison reads it as a
+                // number, and nothing rounds here.
                 ExactPredicateCast::Real | ExactPredicateCast::Double => None,
                 ExactPredicateCast::Numeric => {
                     return Err(anyhow!("invalid NUMERIC predicate operand"));
                 }
             };
             match integer {
-                Some((integer, min)) => {
+                Some((integer, min, type_name)) => {
                     if contains_negation && integer == min {
-                        return Err(anyhow!("integer predicate negation out of range"));
+                        return Err(RelationalConstraintViolation::new(
+                            RelationalConstraintKind::NumericValueOutOfRange,
+                            format!("{type_name} out of range"),
+                        )
+                        .into());
                     }
                     (integer.to_string(), true)
                 }
@@ -3907,6 +3941,12 @@ mod tests {
             ),
             ("CAST('-2.5' AS REAL)::int", -2),
             ("CAST('-0.5' AS DOUBLE PRECISION)::int", 0),
+            // Text is read as the input function reads it: `_` separators and
+            // the `0x` / `0o` / `0b` radix prefixes.
+            ("CAST('1_000' AS int)", 1000),
+            ("CAST('0x1F' AS int)", 31),
+            ("CAST('0o17' AS smallint)", 15),
+            ("CAST('0b101' AS bigint)", 5),
         ] {
             let got = value(&format!("INSERT INTO t (a) VALUES ({expression})"))
                 .unwrap_or_else(|e| panic!("{expression}: {e}"));
@@ -3938,6 +3978,16 @@ mod tests {
                 "CAST('3000000000' AS int)",
                 "22003",
                 "value \"3000000000\" is out of range for type integer",
+            ),
+            (
+                "CAST('0x80000000' AS int)",
+                "22003",
+                "value \"0x80000000\" is out of range for type integer",
+            ),
+            (
+                "CAST('1__000' AS int)",
+                "22P02",
+                "invalid input syntax for type integer: \"1__000\"",
             ),
             ("CAST(40000 AS smallint)", "22003", "smallint out of range"),
             ("CAST(2147483647.5 AS int)", "22003", "integer out of range"),

@@ -9442,6 +9442,13 @@ impl PostgresProtocol {
                 continue;
             }
             let bad = match std::str::from_utf8(bytes) {
+                // A NUL byte is reported before any input function reads the
+                // text: PostgreSQL converts the parameter to the server
+                // encoding first (`pq_getmsgstring`), so `2.5\0` for an int8
+                // parameter is 22021, never the input function's 22P02.
+                Ok(text) if text.bytes().any(|byte| byte == 0) => {
+                    text.bytes().position(|byte| byte == 0)
+                }
                 // An integer-typed parameter's text is read by the parameter's
                 // input function (`int2in`/`int4in`/`int8in`) as PostgreSQL
                 // does — at Bind, whatever statement carries it: a value
@@ -9497,7 +9504,7 @@ impl PostgresProtocol {
                     }
                     None
                 }
-                Ok(text) => text.bytes().position(|b| b == 0),
+                Ok(_) => None,
                 Err(error) => Some(error.valid_up_to()),
             };
             if let Some(at) = bad {
@@ -9685,11 +9692,32 @@ impl PostgresProtocol {
         // driver declared: a float rounds half to even into an integer column
         // and is rendered by its float output function into TEXT (a bare
         // `2.5` is NUMERIC, half away, digits kept). Integer-typed parameters
-        // stay bare (Bind validated them), and a row count stays bare too.
+        // stay bare (Bind validated them), and a row count stays bare too —
+        // save an int2 / int8 parameter where its declared width decides the
+        // answer: under a unary or an arithmetic operator, or a cast, a bare
+        // token would read as int4 (`$1 + 1` with $1 = 2147483647 bigint is
+        // 2147483648, not an int4 overflow; `$1 + $1` with $1 = 32767 smallint
+        // is smallint out of range; `$1::bigint + 1` with $1 = the bigint
+        // minimum is not `- (9223372036854775808::bigint)`).
+        let width_sensitive = if param_types
+            .iter()
+            .any(|ty| matches!(ty, PgType::Int2 | PgType::Int8))
+        {
+            super::param_inference::width_sensitive_parameters(query)
+        } else {
+            Vec::new()
+        };
         let casts: Vec<Option<&'static str>> = (0..rendered.len())
             .map(|index| {
                 if row_counts.contains(&(index + 1)) || !plain[index] {
                     return None;
+                }
+                if width_sensitive.contains(&(index + 1)) {
+                    match param_types[index] {
+                        PgType::Int2 => return Some("SMALLINT"),
+                        PgType::Int8 => return Some("BIGINT"),
+                        _ => {}
+                    }
                 }
                 typed_literal_cast(&param_types[index])
             })
@@ -9796,6 +9824,21 @@ impl PostgresProtocol {
                     // literal is `true` or `false`.
                     let text = match param_types.get(i) {
                         Some(PgType::Bool) => boolean_literal(&text).map_or(text, str::to_string),
+                        _ => text,
+                    };
+                    // An integer parameter is written as the integer its input
+                    // function read (validated at Bind): the canonical decimal
+                    // of `007`, `+7`, `1_000`, `0x1F` or ` 7 `, the text
+                    // PostgreSQL's output function gives the value it stored.
+                    let text = match param_types.get(i) {
+                        Some(PgType::Int2 | PgType::Int4 | PgType::Int8) => {
+                            match crate::services::dml::pg_integer_input(&text) {
+                                crate::services::dml::IntegerInput::Value(value) => {
+                                    value.to_string()
+                                }
+                                _ => text,
+                            }
+                        }
                         _ => text,
                     };
                     rendered.push(Some(text));
@@ -10818,7 +10861,9 @@ fn plain_literal(ty: &PgType, text: &str) -> bool {
 /// into an integer column and keep its digits in TEXT). `None` for a type
 /// whose bare token already reads as itself — int2/int4/int8 (validated at
 /// Bind with the integer input rules, then written as the integer literal
-/// develop wrote), NUMERIC, boolean.
+/// develop wrote), NUMERIC, boolean. An int2 / int8 parameter under an
+/// arithmetic operator or a cast is the exception `bind_parameters` handles
+/// itself: a bare token there would read as int4.
 fn typed_literal_cast(ty: &PgType) -> Option<&'static str> {
     match ty {
         PgType::Float4 => Some("REAL"),

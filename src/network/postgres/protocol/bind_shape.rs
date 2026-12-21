@@ -43,40 +43,28 @@ fn integer_type_name(ty: &PgType) -> &'static str {
 }
 
 /// The SQLSTATE and message PostgreSQL's integer input functions raise for
-/// `text`, or `None` when it is accepted: surrounding white space skipped, an
-/// optional sign and digits only; a value outside the parameter's width is
-/// 22003, anything else 22P02.
+/// `text`, or `None` when it is accepted: the text is read as
+/// [`pg_integer_input`] reads it — white space skipped, a sign, decimal or
+/// `0x` / `0o` / `0b` digits an `_` may separate — and a value outside the
+/// parameter's width is 22003 with the text quoted, anything else 22P02.
 pub(super) fn integer_param_error(ty: &PgType, text: &str) -> Option<(String, String)> {
+    use crate::services::dml::{IntegerInput, pg_integer_input};
     let type_name = integer_type_name(ty);
-    let parsed: std::result::Result<i64, _> = text
-        .trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000B}' | '\u{000C}'))
-        .parse();
-    match parsed {
-        Ok(value) => {
-            let in_range = match ty {
-                PgType::Int2 => i16::try_from(value).is_ok(),
-                PgType::Int4 => i32::try_from(value).is_ok(),
-                _ => true,
-            };
-            if in_range {
-                None
-            } else {
-                Some(("22003".to_string(), format!("{type_name} out of range")))
-            }
-        }
-        // `int4in` reports a number it cannot hold — whatever the magnitude —
-        // as out of range, and only non-numeric text as invalid input.
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
-            ) =>
-        {
-            Some(("22003".to_string(), format!("{type_name} out of range")))
-        }
-        Err(_) => Some((
+    let (min, max): (i64, i64) = match ty {
+        PgType::Int2 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+        PgType::Int4 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        _ => (i64::MIN, i64::MAX),
+    };
+    match pg_integer_input(text) {
+        IntegerInput::Value(value) if (min..=max).contains(&value) => None,
+        // A well-formed number the type cannot hold — whatever the magnitude.
+        IntegerInput::Value(_) | IntegerInput::OutOfRange => Some((
+            "22003".to_string(),
+            format!("value \"{text}\" is out of range for type {type_name}"),
+        )),
+        IntegerInput::Invalid => Some((
             "22P02".to_string(),
-            format!("invalid input syntax for type {type_name}: \"{}\"", text),
+            format!("invalid input syntax for type {type_name}: \"{text}\""),
         )),
     }
 }
@@ -157,6 +145,98 @@ mod tests {
                 assert!(!integer_overflow(&PgType::Text, value));
             }
             assert!(!integer_overflow(&ty, &format!("{high}x")));
+        }
+    }
+
+    /// PostgreSQL's integer input functions read `1_000`, `0x1F`, `0o17` and
+    /// `0b101` as 1000, 31, 15 and 5 — an `_` between digits, or right after
+    /// the radix prefix — refuse `1_`, `_1`, `1__000`, `0x`, `2.5` as 22P02,
+    /// and report a well-formed number past the width as 22003 with the text
+    /// quoted.
+    #[test]
+    fn integer_parameter_text_is_read_as_postgresql_reads_it() {
+        use super::integer_param_error;
+        for (ty, type_name, accepted, past_width, invalid) in [
+            (
+                PgType::Int2,
+                "smallint",
+                &[
+                    "1_000",
+                    "0x7fff",
+                    "0o_77_777",
+                    "0b1_1",
+                    " +7 ",
+                    "-0x8000",
+                    "0x_7f_ff",
+                ][..],
+                &[
+                    "32768",
+                    "0x8000",
+                    "0x_8000_0000",
+                    "-32769",
+                    "99999999999999999999",
+                ][..],
+                &["_1", "1_", "1__0", "0x", "32768.0", "x", "0x_"][..],
+            ),
+            (
+                PgType::Int4,
+                "integer",
+                &[
+                    "1_000",
+                    "0x1F",
+                    "0b101",
+                    "1_0",
+                    "0x_7fff_ffff",
+                    "-0x8000_0000",
+                ][..],
+                &[
+                    "2147483648",
+                    "0x80000000",
+                    "-2147483649",
+                    "99999999999999999999",
+                ][..],
+                &["2.5", "1e3", "1__000", "-_1", "0x1p3"][..],
+            ),
+            (
+                PgType::Int8,
+                "bigint",
+                &[
+                    "9_223_372_036_854_775_807",
+                    "0x1_0000_0000",
+                    "-0x8000000000000000",
+                    "0b1111_1111",
+                ][..],
+                &[
+                    "9223372036854775808",
+                    "0xffffffffffffffff",
+                    "0x1_0000_0000_0000_0000",
+                ][..],
+                &["1_000.5", "0b1111_", "1__0", "0O1_0o"][..],
+            ),
+        ] {
+            for text in accepted {
+                assert_eq!(integer_param_error(&ty, text), None, "{ty:?} {text:?}");
+            }
+            for text in past_width {
+                let expected = format!("value \"{text}\" is out of range for type {type_name}");
+                assert_eq!(
+                    integer_param_error(&ty, text)
+                        .as_ref()
+                        .map(|(code, message)| (code.as_str(), message.as_str())),
+                    Some(("22003", expected.as_str())),
+                    "{ty:?} {text:?}"
+                );
+            }
+            for text in invalid {
+                let expected = format!("invalid input syntax for type {type_name}: \"{text}\"");
+                assert_eq!(
+                    integer_param_error(&ty, text)
+                        .as_ref()
+                        .map(|(code, message)| (code.as_str(), message.as_str())),
+                    Some(("22P02", expected.as_str())),
+                    "{ty:?} {text:?}"
+                );
+            }
         }
     }
 

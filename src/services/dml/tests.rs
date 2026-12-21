@@ -10644,7 +10644,6 @@ fn column_literals_are_range_checked_and_read_as_postgresql_reads_them() {
 /// not read (not a number, a hostile exponent) is left to the caller.
 #[test]
 fn numeric_text_into_text_is_rendered_by_the_output_function() {
-    use SqlValueLiteral as L;
     for (token, expected) in [
         ("1e3", "1000"),
         ("5e-1", "0.5"),
