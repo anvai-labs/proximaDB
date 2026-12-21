@@ -9,6 +9,9 @@
 
 mod bind_shape;
 mod legacy_select;
+mod row_batch;
+
+use row_batch::RowBatch;
 
 use legacy_select::{LegacySelect, LegacySelectUnsupported};
 
@@ -4930,13 +4933,7 @@ impl PostgresProtocol {
         self.send_row_description(&fields).await?;
         // DataRows.
         let n = result.rows.len();
-        for row in &result.rows {
-            let cells: Vec<Option<String>> = row
-                .iter()
-                .map(super::relational_pipeline::wire_text)
-                .collect();
-            self.send_data_row_nullable(&cells).await?;
-        }
+        self.send_pipeline_rows(&result.rows).await?;
         // CommandComplete.
         let done = self.send_command_complete(&format!("SELECT {n}")).await;
         crate::observability::io_trace::record_emit_ms(emit_start.elapsed().as_millis() as u64);
@@ -4995,37 +4992,49 @@ impl PostgresProtocol {
         .map(|outcome| outcome.map(|result| (result, projection)))
     }
 
-    /// Send a DataRow that supports `NULL` (length = -1) cells.
-    /// `send_data_row` exists too but takes `&[&str]` — this
-    /// variant is needed by the new pipeline to round-trip
-    /// SQL NULLs correctly.
-    async fn send_data_row_nullable(&mut self, values: &[Option<String>]) -> Result<()> {
-        // TD-PGEXT-1: encode cells the client asked for in binary.
-        let cells = self.encode_row_cells(values.iter().map(|v| v.as_deref()).collect())?;
-        let mut payload_len: usize = 4 /* msg len */ + 2 /* field count */;
-        for value in &cells {
-            payload_len += 4 + value.as_ref().map_or(0, |bytes| bytes.len());
-        }
-        self.write_buffer.put_u8(b'D');
-        self.write_buffer.put_i32(payload_len as i32);
-        self.write_buffer.put_i16(values.len() as i16);
-        for value in &cells {
-            match value {
-                None => {
-                    self.write_buffer.put_i32(-1);
+    async fn send_pipeline_rows(
+        &mut self,
+        rows: &[Vec<proximadb_data_model::ProximaValue>],
+    ) -> Result<()> {
+        self.send_nullable_rows(rows.iter().map(|row| {
+            row.iter()
+                .map(super::relational_pipeline::wire_text)
+                .collect::<Vec<_>>()
+        }))
+        .await
+    }
+
+    async fn send_nullable_rows<R: AsRef<[Option<String>]>>(
+        &mut self,
+        rows: impl Iterator<Item = R>,
+    ) -> Result<()> {
+        let mut batch = RowBatch::default();
+        for row in rows {
+            let values = row.as_ref().iter().map(Option::as_deref).collect();
+            let cells = match self.encode_row_cells(values) {
+                Ok(cells) => cells,
+                Err(error) => {
+                    // Preserve prior complete rows on a late binary conversion failure.
+                    self.write_rows(&mut batch).await?;
+                    return Err(error);
                 }
-                Some(bytes) => {
-                    self.write_buffer.put_i32(bytes.len() as i32);
-                    self.write_buffer.put_slice(bytes);
-                }
+            };
+            if batch.append(&cells) {
+                self.write_rows(&mut batch).await?;
             }
         }
-        // KOU result-egress: wire bytes = tag(1) + payload_len (which already
-        // counts the 4-byte length field + the 2-byte field count + values).
-        self.result_bytes_pending = self
-            .result_bytes_pending
-            .saturating_add(1 + payload_len as u64);
-        self.flush_write_buffer().await
+        self.write_rows(&mut batch).await
+    }
+
+    async fn write_rows(&mut self, batch: &mut RowBatch) -> Result<()> {
+        if !batch.bytes().is_empty() {
+            self.stream.write_all(batch.bytes()).await?;
+            self.result_bytes_pending = self
+                .result_bytes_pending
+                .saturating_add(batch.bytes().len() as u64);
+            batch.clear();
+        }
+        Ok(())
     }
 
     async fn send_select_explanation(
@@ -6117,18 +6126,7 @@ impl PostgresProtocol {
         self.send_row_description(&fields).await?;
 
         let rows_sent = result.rows.len();
-        for row in result.rows {
-            // Text-encode each column via the shared nullable converter: SQL NULL
-            // (ProximaValue::Null) → None → pgwire `-1` length sentinel (see
-            // send_data_row_nullable). Non-null values render identically to the
-            // legacy simple-query encoder.
-            let values = row
-                .iter()
-                .map(super::relational_pipeline::wire_text)
-                .collect::<Vec<_>>();
-            self.send_data_row_nullable(&values).await?;
-        }
-
+        self.send_pipeline_rows(&result.rows).await?;
         self.send_command_complete(&format!("SELECT {}", rows_sent))
             .await
     }
@@ -10252,10 +10250,8 @@ impl PostgresProtocol {
         };
 
         let row_count = offsets.len().saturating_sub(1);
-        for bounds in offsets.windows(2) {
-            self.send_data_row_nullable(&page[bounds[0]..bounds[1]])
-                .await?;
-        }
+        self.send_nullable_rows(offsets.windows(2).map(|bounds| &page[bounds[0]..bounds[1]]))
+            .await?;
         if finished {
             self.send_command_complete(&format!("SELECT {}", row_count))
                 .await
