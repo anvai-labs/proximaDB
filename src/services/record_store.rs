@@ -29,8 +29,7 @@ use futures::StreamExt;
 use proximadb_abac::SystemReadReason;
 use proximadb_block_format::{BlockCompression, BlockMode};
 use proximadb_catalog::{
-    CatalogPhysicalFormat, CatalogStorageLayout, CatalogStorageSpecialization, CatalogTableSchema,
-    CatalogWorkloadProfile,
+    CatalogPhysicalFormat, CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile,
 };
 use proximadb_records::chunked::{RecordChunkStream, merge_newest_wins, once_then_chunks};
 use proximadb_records::{
@@ -441,15 +440,8 @@ fn record_id(record: &ProximaRecord) -> String {
     }
 }
 
-#[allow(dead_code)] // pending wiring
-fn primary_layout(schema: &CatalogTableSchema) -> Option<&CatalogStorageLayout> {
-    schema
-        .storage_layouts
-        .iter()
-        .rev()
-        .find(|layout| layout.name == "primary")
-        .or_else(|| schema.storage_layouts.first())
-}
+#[allow(dead_code, unused_imports)] // pending wiring
+use crate::query::table_write_plan::primary_layout;
 
 #[allow(dead_code)] // pending wiring
 fn normalize_object_path_prefix(location: &str) -> String {

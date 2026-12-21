@@ -27,95 +27,29 @@
 
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use proximadb::query::route_cost_model::GLOBAL_ROUTE_COST_MODEL;
-use tempfile::TempDir;
 use tokio::time::sleep;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
+use pg_server::TestPgServer;
 
-struct PgServer {
-    pg_port: u16,
-    db: Option<ProximaDB>,
-    _tmp: TempDir,
-}
-
-impl PgServer {
-    async fn start() -> anyhow::Result<Self> {
-        // Turn on the native vectorized path AND the "favor native by operation"
-        // route BEFORE the server (and its `OnceLock`-cached gate reads) come up.
-        // nextest runs each test in its own process, so this env mutation cannot
-        // leak into other tests.
-        // SAFETY: single-threaded test setup, before any server thread starts.
-        unsafe {
-            std::env::set_var("PROXIMADB_NATIVE_VECTORIZED", "1");
-            std::env::set_var("PROXIMADB_NATIVE_ROUTE", "1");
-            // Decode row-groups in parallel too — additive, never a correctness dep.
-            std::env::set_var("PROXIMADB_NATIVE_MORSEL", "1");
-        }
-
-        let pg_port = free_port();
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let tmp = TempDir::new()?;
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.unified_mode = false;
-        config.api.pg_port = Some(pg_port);
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp.path().display());
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health = format!("http://127.0.0.1:{rest_port}/health");
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http.get(&health).send().await {
-                Ok(r) if r.status().is_success() => break,
-                _ if std::time::Instant::now() > deadline => anyhow::bail!("REST not ready"),
-                _ => sleep(Duration::from_millis(100)).await,
-            }
-        }
-        sleep(Duration::from_millis(200)).await;
-        Ok(Self {
-            pg_port,
-            db: Some(db),
-            _tmp: tmp,
-        })
+/// The shared in-process server with this file's env gate set before it boots.
+async fn start_server() -> anyhow::Result<TestPgServer> {
+    // Turn on the native vectorized path AND the "favor native by operation"
+    // route BEFORE the server (and its `OnceLock`-cached gate reads) come up.
+    // nextest runs each test in its own process, so this env mutation cannot
+    // leak into other tests.
+    // SAFETY: single-threaded test setup, before any server thread starts.
+    unsafe {
+        std::env::set_var("PROXIMADB_NATIVE_VECTORIZED", "1");
+        std::env::set_var("PROXIMADB_NATIVE_ROUTE", "1");
+        // Decode row-groups in parallel too — additive, never a correctness dep.
+        std::env::set_var("PROXIMADB_NATIVE_MORSEL", "1");
     }
-
-    fn conn_str(&self) -> String {
-        format!(
-            "host=127.0.0.1 port={} user=postgres dbname=proximadb sslmode=disable",
-            self.pg_port
-        )
-    }
-}
-
-impl Drop for PgServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+    TestPgServer::start().await
 }
 
 /// Render a tokio_postgres error including the real server-side DbError cause.
@@ -158,7 +92,7 @@ fn num(s: &str) -> f64 {
 /// module docs, plus hand-computed ANSI-correct expected values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_route_aggregates_equal_datafusion_over_pgwire() {
-    let server = PgServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let (client, conn) = tokio_postgres::connect(&server.conn_str(), tokio_postgres::NoTls)
         .await
         .expect("tokio-postgres connect");
@@ -285,7 +219,7 @@ async fn native_route_aggregates_equal_datafusion_over_pgwire() {
 ///     run is a native-eligible aggregate) and this test would fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_decline_attributes_to_datafusion_floor_not_the_declined_primary() {
-    let server = PgServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let (client, conn) = tokio_postgres::connect(&server.conn_str(), tokio_postgres::NoTls)
         .await
         .expect("tokio-postgres connect");
@@ -387,7 +321,7 @@ fn rows_match(got: &[Vec<String>], want: &[&[&str]]) -> bool {
 /// must be refused with PostgreSQL's 42809 on both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn aggregate_filter_clause_matches_postgresql_on_every_route() {
-    let server = PgServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let (client, conn) = tokio_postgres::connect(&server.conn_str(), tokio_postgres::NoTls)
         .await
         .expect("tokio-postgres connect");

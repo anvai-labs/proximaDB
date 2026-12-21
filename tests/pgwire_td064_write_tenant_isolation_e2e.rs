@@ -10,102 +10,24 @@
 
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
-use tempfile::TempDir;
-use tokio::time::sleep;
 use tokio_postgres::SimpleQueryMessage;
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
+use pg_server::TestPgServer;
 
-struct PgwireTestServer {
-    pg_port: u16,
-    rest_port: u16,
-    grpc_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
-
-impl PgwireTestServer {
-    async fn start() -> anyhow::Result<Self> {
-        let pg_port = free_port();
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.unified_mode = false;
-        config.api.pg_port = Some(pg_port);
-        config.storage.metadata_url = format!("file://{}/metadata", tmp_data.path().display());
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http_client.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!("REST server didn't become ready within 20s");
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-        sleep(Duration::from_millis(200)).await;
-
-        Ok(Self {
-            pg_port,
-            rest_port,
-            grpc_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
-    }
-
-    /// Connection string for a specific tenant (`database` = tenant/catalog).
-    fn conn_string_for(&self, database: &str) -> String {
-        format!(
-            "host=127.0.0.1 port={} user=postgres dbname={} sslmode=disable",
-            self.pg_port, database
-        )
-    }
-}
-
-impl Drop for PgwireTestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+fn conn_string_for(server: &TestPgServer, database: &str) -> String {
+    format!(
+        "host=127.0.0.1 port={} user=postgres dbname={} sslmode=disable",
+        server.pg_port, database
+    )
 }
 
 /// Connect a client scoped to `database` (= tenant).
-async fn connect(server: &PgwireTestServer, database: &str) -> tokio_postgres::Client {
+async fn connect(server: &TestPgServer, database: &str) -> tokio_postgres::Client {
     let (client, connection) =
-        tokio_postgres::connect(&server.conn_string_for(database), tokio_postgres::NoTls)
+        tokio_postgres::connect(&conn_string_for(&server, database), tokio_postgres::NoTls)
             .await
             .expect("tokio-postgres connect");
     tokio::spawn(async move {
@@ -118,8 +40,9 @@ async fn connect(server: &PgwireTestServer, database: &str) -> tokio_postgres::C
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tenant_ingress_refuses_a_relative_dot_segment() {
-    let server = PgwireTestServer::start().await.expect("server start");
-    let result = tokio_postgres::connect(&server.conn_string_for("."), tokio_postgres::NoTls).await;
+    let server = TestPgServer::start().await.expect("server start");
+    let result =
+        tokio_postgres::connect(&conn_string_for(&server, "."), tokio_postgres::NoTls).await;
     let error = result.err().expect("startup must refuse the tenant");
     assert_eq!(error.code().map(|code| code.code()), Some("28000"));
     let client = connect(&server, "sales.us").await;
@@ -191,7 +114,7 @@ fn row_count(messages: &[SimpleQueryMessage]) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pgwire_relational_writes_and_reads_are_tenant_isolated() {
-    let server = PgwireTestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let acme_tenant = format!("acmecorp_{}", server.pg_port);
     let globex_tenant = format!("globexco_{}", server.pg_port);
     let table = format!("orders_tbl_{}", server.pg_port);
@@ -309,7 +232,7 @@ async fn read_message(stream: &mut tokio::net::TcpStream) -> std::io::Result<(u8
 /// (tokio-postgres's `copy_in` goes through the extended protocol instead).
 /// Returns the CommandComplete tag, or the server's error message.
 async fn copy_csv_simple(
-    server: &PgwireTestServer,
+    server: &TestPgServer,
     database: &str,
     table: &str,
     rows: &str,
@@ -391,7 +314,7 @@ async fn copy_csv_simple(
 /// pre-existing gap recorded on TD-PGWIRE-COPY-1, not exercised here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pgwire_copy_from_stdin_ingests_vector_rows() {
-    let server = PgwireTestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let collection = format!("embeds_coll_{}", server.pg_port);
     let rest = format!("http://127.0.0.1:{}", server.rest_port);
     let http = reqwest::Client::builder()

@@ -9,102 +9,15 @@
 //! doesn't engage and for pg-specific syntax).
 
 use std::collections::BTreeSet;
-use std::net::TcpListener;
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
-use tempfile::TempDir;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::sleep;
 use tokio_postgres::SimpleQueryMessage;
 
-struct PgwireTestServer {
-    client: tokio_postgres::Client,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
+#[path = "common/pg_server.rs"]
+mod pg_server;
 
-impl PgwireTestServer {
-    async fn start() -> anyhow::Result<Self> {
-        let pg_listener = TcpListener::bind("127.0.0.1:0")?;
-        let rest_listener = TcpListener::bind("127.0.0.1:0")?;
-        let grpc_listener = TcpListener::bind("127.0.0.1:0")?;
-        let pg_port = pg_listener.local_addr()?.port();
-        let rest_port = rest_listener.local_addr()?.port();
-        let grpc_port = grpc_listener.local_addr()?.port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.unified_mode = false;
-        config.api.pg_port = Some(pg_port);
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.metadata_url = format!("file://{}/metadata", tmp_data.path().display());
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        drop((pg_listener, rest_listener, grpc_listener));
-        db.start().await?;
-
-        let connection_string =
-            format!("host=127.0.0.1 port={pg_port} user=postgres dbname=proximadb sslmode=disable");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let client = loop {
-            match timeout_at(
-                deadline,
-                tokio_postgres::connect(&connection_string, tokio_postgres::NoTls),
-            )
-            .await
-            {
-                Ok(Ok((client, connection))) => {
-                    tokio::spawn(async move {
-                        if let Err(error) = connection.await {
-                            eprintln!("pgwire connection error: {error}");
-                        }
-                    });
-                    break client;
-                }
-                Ok(Err(error)) if error.as_db_error().is_none() && Instant::now() < deadline => {
-                    sleep(Duration::from_millis(100)).await;
-                }
-                Ok(Err(error)) => {
-                    let _ = db.shutdown().await;
-                    return Err(anyhow::Error::new(error)
-                        .context(format!("connecting to pgwire on port {pg_port}")));
-                }
-                Err(error) => {
-                    let _ = db.shutdown().await;
-                    return Err(anyhow::Error::new(error)
-                        .context(format!("waiting for pgwire on port {pg_port}")));
-                }
-            }
-        };
-
-        Ok(Self {
-            client,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
-    }
-}
-
-impl Drop for PgwireTestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
+use pg_server::TestPgServer;
 
 /// First value of column `col` across the rows, as text.
 fn scalar(messages: &[SimpleQueryMessage], col: &str) -> Option<String> {
@@ -144,9 +57,10 @@ fn set(items: &[&str]) -> BTreeSet<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pgwire_relational_engine_serves_joins_and_aggregates_over_real_data() {
-    let server = PgwireTestServer::start().await.expect("server start");
-
-    let client = &server.client;
+    let server = TestPgServer::start().await.expect("server start");
+    // The shared harness waits for REST and retries the pgwire connect briefly.
+    let connected = server.connect().await.expect("pgwire connect");
+    let client = &connected;
 
     let suffix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

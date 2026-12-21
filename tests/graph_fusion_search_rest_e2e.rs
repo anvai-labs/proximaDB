@@ -19,83 +19,13 @@
 
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::time::sleep;
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
-
-struct RestServer {
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp: TempDir,
-}
-
-impl RestServer {
-    async fn start() -> anyhow::Result<Self> {
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let pg_port = free_port();
-        let tmp = TempDir::new()?;
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.unified_mode = false;
-        config.api.pg_port = Some(pg_port);
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp.path().display());
-        // TD-CONV-1: anchor the system catalog in this server's temp dir, not the
-        // shared CWD-relative `file://./metadata` default (cross-run DDL replay).
-        config.storage.metadata_url = format!("file://{}", tmp.path().join("metadata").display());
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .no_proxy()
-            .build()?;
-        let health = format!("http://127.0.0.1:{rest_port}/health");
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http.get(&health).send().await {
-                Ok(r) if r.status().is_success() => break,
-                _ if std::time::Instant::now() > deadline => anyhow::bail!("REST not ready"),
-                _ => sleep(Duration::from_millis(100)).await,
-            }
-        }
-        sleep(Duration::from_millis(200)).await;
-        Ok(Self {
-            rest_port,
-            db: Some(db),
-            _tmp: tmp,
-        })
-    }
-
-    fn base(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-}
-
-impl Drop for RestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
+use pg_server::TestPgServer;
 
 #[test]
 fn fusion_search_rest_e2e() {
@@ -148,7 +78,7 @@ fn embedding_for(nid: &str) -> Vec<f32> {
     }
 }
 
-async fn seed(server: &RestServer, http: &reqwest::Client) -> Fixture {
+async fn seed(server: &TestPgServer, http: &reqwest::Client) -> Fixture {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
@@ -159,7 +89,7 @@ async fn seed(server: &RestServer, http: &reqwest::Client) -> Fixture {
     // Vector collection (fp32 cosine, matching release_smoke_v2's isolated shape).
     let (status, text) = post_json(
         http,
-        format!("{}/api/v2/collections", server.base()),
+        format!("{}/api/v2/collections", server.rest_url()),
         json!({
             "name": collection,
             "dimension": 4,
@@ -190,7 +120,7 @@ async fn seed(server: &RestServer, http: &reqwest::Client) -> Fixture {
         http,
         format!(
             "{}/api/v2/collections/{}/records/batch",
-            server.base(),
+            server.rest_url(),
             collection
         ),
         json!({ "records": records }),
@@ -202,7 +132,7 @@ async fn seed(server: &RestServer, http: &reqwest::Client) -> Fixture {
     // prefix), an `orphan` node that has NO vector record, and the edges.
     let (status, text) = post_json(
         http,
-        format!("{}/api/v2/graphs", server.base()),
+        format!("{}/api/v2/graphs", server.rest_url()),
         json!({ "graph_id": graph_id, "name": graph_id }),
     )
     .await;
@@ -217,7 +147,7 @@ async fn seed(server: &RestServer, http: &reqwest::Client) -> Fixture {
         .collect();
     let (status, text) = post_json(
         http,
-        format!("{}/api/v2/graphs/{graph_id}/nodes/batch", server.base()),
+        format!("{}/api/v2/graphs/{graph_id}/nodes/batch", server.rest_url()),
         json!({ "nodes": nodes }),
     )
     .await;
@@ -232,7 +162,7 @@ async fn seed(server: &RestServer, http: &reqwest::Client) -> Fixture {
     ];
     let (status, text) = post_json(
         http,
-        format!("{}/api/v2/graphs/{graph_id}/edges/batch", server.base()),
+        format!("{}/api/v2/graphs/{graph_id}/edges/batch", server.rest_url()),
         json!({
             "edges": edges
                 .iter()
@@ -259,7 +189,7 @@ fn hit_by_oid<'a>(results: &'a [Value], oid: &str) -> Option<&'a Value> {
 }
 
 async fn fusion_request(
-    server: &RestServer,
+    server: &TestPgServer,
     http: &reqwest::Client,
     fx: &Fixture,
     extra: Value,
@@ -278,7 +208,7 @@ async fn fusion_request(
         http,
         format!(
             "{}/api/v2/graphs/{}/fusion-search",
-            server.base(),
+            server.rest_url(),
             fx.graph_id
         ),
         body,
@@ -287,7 +217,7 @@ async fn fusion_request(
 }
 
 async fn body() {
-    let server = RestServer::start().await.expect("server");
+    let server = TestPgServer::start().await.expect("server");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()

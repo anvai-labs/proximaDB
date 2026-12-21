@@ -19,92 +19,21 @@
 //! amendment): writes buffer until COMMIT (store-only reads), connection
 //! drop = rollback, mid-COMMIT replay failure fails the transaction.
 
-use std::time::Duration;
-
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
-use tempfile::TempDir;
-use tokio::time::sleep;
-
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
+use pg_server::TestPgServer;
 
-struct TxnTestServer {
-    pg_port: u16,
-    db: Option<ProximaDB>,
-    _tmp: TempDir,
-}
-
-impl Drop for TxnTestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
-
-impl TxnTestServer {
-    async fn start() -> anyhow::Result<Self> {
-        let pg_port = free_port();
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let tmp = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.unified_mode = false;
-        config.api.pg_port = Some(pg_port);
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health = format!("http://127.0.0.1:{rest_port}/health");
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http.get(&health).send().await {
-                Ok(r) if r.status().is_success() => break,
-                _ if std::time::Instant::now() > deadline => anyhow::bail!("REST not ready"),
-                _ => sleep(Duration::from_millis(100)).await,
-            }
-        }
-        sleep(Duration::from_millis(200)).await;
-
-        Ok(Self {
-            pg_port,
-            db: Some(db),
-            _tmp: tmp,
-        })
-    }
-
-    fn conn_str(&self) -> String {
-        // `user=anonymous` = no subject assertion ⇒ an UNGOVERNED connection:
-        // transaction control (TD-076) is session/wire semantics, orthogonal
-        // to governance, and an ungoverned session is the sanctioned way to
-        // keep bare single-table SELECTs off the TD-ABAC-10c fail-closed gate
-        // (which refuses legacy-path shapes for policy-governed subjects).
-        format!(
+async fn connect(server: &TestPgServer) -> tokio_postgres::Client {
+    let (client, conn) = tokio_postgres::connect(
+        &format!(
             "host=127.0.0.1 port={} user=anonymous dbname=proximadb sslmode=disable",
-            self.pg_port
-        )
-    }
-}
-
-async fn connect(server: &TxnTestServer) -> tokio_postgres::Client {
-    let (client, conn) = tokio_postgres::connect(&server.conn_str(), tokio_postgres::NoTls)
-        .await
-        .expect("connect");
+            server.pg_port
+        ),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .expect("connect");
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -149,7 +78,7 @@ fn pgwire_transaction_matrix() {
 }
 
 async fn pgwire_transaction_matrix_impl() {
-    let server = TxnTestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let mut client = connect(&server).await;
     // Unique-per-run table name (same pattern as the other pgwire suites).
     let t = format!(
@@ -395,7 +324,7 @@ fn pgwire_transaction_commit_forms() {
 }
 
 async fn pgwire_transaction_commit_forms_impl() {
-    let server = TxnTestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let client = connect(&server).await;
     let t = format!(
         "txn_forms_{}",
@@ -502,7 +431,7 @@ fn pgwire_transaction_begin_in_failed_stays_aborted() {
 }
 
 async fn pgwire_transaction_begin_in_failed_stays_aborted_impl() {
-    let server = TxnTestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let client = connect(&server).await;
     let t = format!(
         "txn_beginfail_{}",
@@ -604,7 +533,7 @@ fn pgwire_transaction_batch_ddl_rejected() {
         .build()
         .expect("runtime")
         .block_on(async {
-            let server = TxnTestServer::start().await.expect("server start");
+            let server = TestPgServer::start().await.expect("server start");
             let client = connect(&server).await;
             let t = format!(
                 "txn_batchddl_{}",

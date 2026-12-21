@@ -8,87 +8,13 @@
 //! not affect the other — i.e. writes route through the tenant-scoped DDL/DML seams
 //! (TD-064 partition scope), not a shared/default partition.
 
-use std::time::Duration;
-
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use proximadb::proto::proximadb_v2::V2QueryRequest;
 use proximadb::proto::proximadb_v2::proxima_record_service_client::ProximaRecordServiceClient;
-use tempfile::TempDir;
-use tokio::time::sleep;
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
-
-struct TestServer {
-    grpc_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
-
-impl TestServer {
-    async fn start() -> anyhow::Result<Self> {
-        let pg_port = free_port();
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.unified_mode = false;
-        config.api.pg_port = Some(pg_port);
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http_client.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!("REST server didn't become ready within 20s");
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-        sleep(Duration::from_millis(300)).await;
-
-        Ok(Self {
-            grpc_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
-    }
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
+use pg_server::TestPgServer;
 
 /// Run a SQL statement over gRPC `ExecuteQuery` as `tenant`; returns the response.
 async fn grpc_exec(
@@ -122,7 +48,7 @@ async fn grpc_select_count(grpc_port: u16, tenant: &str, query: &str) -> u64 {
 
 #[tokio::test]
 async fn grpc_relational_writes_are_tenant_isolated() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let g = server.grpc_port;
     let table = format!("orders_{g}");
     let ddl = format!("CREATE TABLE {table} (id TEXT NOT NULL, note TEXT, PRIMARY KEY (id))");

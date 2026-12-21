@@ -3,6 +3,15 @@ name: Branch Route Guard
 # This workflow intentionally uses pull_request_target so the workflow body is
 # loaded from the trusted default branch, not from the pull request merge commit.
 # It must remain metadata-only: never check out, download, or execute PR content.
+#
+# PREREQUISITE (a repository setting, so not in this file): GitHub blocks
+# `pull_request_target` by default in public repositories. A repository Actions
+# policy must allow that event for THIS file path, or every run is refused --
+# recorded as `startup_failure` with zero jobs, with no other check failing
+# (604 runs, 2026-12-02..2026-12-19). The policy and its symptom are recorded in
+# docs/04-operations/release/PROMOTION_PROCEDURE.adoc ("Where this lives"). The
+# `changes` job of ci.yml fails CI when the guard cannot start, and renaming
+# this file drops it from the policy.
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, edited, ready_for_review]
@@ -18,10 +27,10 @@ jobs:
   branch-route-policy:
     name: Branch Route Policy
     runs-on: ubuntu-latest
-    # NO green history: this workflow is not registered with the Actions API
-    # yet (no runs recorded), so there is nothing to measure. Cap from the
-    # work: one `pull_request_target` job that reads event metadata and runs a
-    # bash `case` -- no checkout, no token, no network. Floor applies.
+    # Measured over 1,000 green runs (2026-10-11..2026-12-02): p50 8 s, p95 32 s
+    # of wall time, queueing included. The work is one `pull_request_target` job
+    # that reads event metadata and runs a bash `case` -- no checkout, no token,
+    # no network -- so the 15-minute floor applies.
     timeout-minutes: 15
     env:
       BASE_REF: ${{ github.event.pull_request.base.ref }}

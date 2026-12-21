@@ -54,8 +54,8 @@ section keeps only what the decision rests on.
 
 . *The `FileSystem` stack.* `FilesystemFactory::get_filesystem`
   (`src/storage/persistence/filesystem/mod.rs:725`) returns a leaf backend. The S3 and Azure
-  leaves build `object_store` clients with `AmazonS3Builder` (`aws_s3.rs:105-127`) and
-  `MicrosoftAzureBuilder` (`azure_blob.rs:140-175`); GCS uses its own SDK (decision 3). The
+  leaves build `object_store` clients with `AmazonS3Builder` (`aws_s3.rs:97-129`) and
+  `MicrosoftAzureBuilder` (`azure_blob.rs:126-164`); GCS uses its own SDK (decision 3). The
   leaves record reads into the per-query trace through `record_physical_full_read`,
   `record_physical_range_read` and `traced_request` (`filesystem/mod.rs:323-371`). Nothing on
   this stack records a PUT or a DELETE for billing.
@@ -120,7 +120,7 @@ calls `with_http_connector` today (grep of `src`, `crates`, `apps`).
 . **One factory builds every cloud store.** `proximadb_object_store::provider_store(url, opts)
   -> (Arc<dyn ObjectStore>, Path)` builds the S3, Azure and GCS clients with the connector. It
   replaces `parse_url_opts` in `store_for_url` (`lib.rs:126`), the leaf builders at
-  `aws_s3.rs:105` and `azure_blob.rs:140`, and the three NOVA
+  `aws_s3.rs:97` and `azure_blob.rs:126`, and the three NOVA
   `parse_url` sites. (The `GoogleCloudStorageBuilder` at `lib.rs:1102` is inside a `#[cfg(test)]`
   fake-gcs test; the guard skips `#[cfg(test)]` code and `tests/`.) `file://` and `memory://` have no provider and get no meter (local disk is a
   volume cost inside compute, the 2026-11-28 answer 1).

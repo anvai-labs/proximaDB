@@ -134,10 +134,14 @@ pub struct BlockMetadataFilter {
     pub logic: FilterLogic,
 }
 
+/// Logical operator for combining multiple filter conditions
 #[derive(Debug, Clone)]
 pub enum FilterLogic {
+    /// All conditions must be true
     And,
+    /// At least one condition must be true
     Or,
+    /// Negate the combined conditions
     Not,
 }
 

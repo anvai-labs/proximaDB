@@ -32,121 +32,30 @@
 
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
-use tempfile::TempDir;
-use tokio::time::sleep;
-
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
+use pg_server::TestPgServer;
 
-/// In-process test server holding a `ProximaDB` instance + the ports it
-/// listens on. The `Drop` impl signals shutdown so port leaks across
-/// tests are bounded by tokio's runtime drop.
-struct NetworkTestServer {
-    rest_port: u16,
-    grpc_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
-
-impl NetworkTestServer {
-    async fn start() -> anyhow::Result<Self> {
-        // Enable WAL schema v2 BEFORE anything touches the cached
-        // EmbeddingPrecisionConfig — the v1 EmbeddingCell serializer
-        // hard-refuses non-Fp32 records (INT-2.5b step 2 Q1). Without
-        // this, REST inserts into a fp16 collection silently fail at
-        // WAL flush and the per-precision metric stays empty.
-        // SAFETY: set before any threads inspect the OnceLock-backed
-        // cache. Each `tests/*.rs` file compiles as its own binary so
-        // the env var is isolated.
-        unsafe {
-            std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-        }
-
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        // Multi-port mode keeps REST and gRPC on distinct ports for clarity.
-        config.api.unified_mode = false;
-        // Point storage_locations at the temp dir so WAL + metadata
-        // don't collide with other tests' /tmp/proximadb defaults.
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        // Poll until the REST port answers — startup is async, the
-        // `start()` call returns once listeners are bound but the
-        // routers may take a moment to come up.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match client.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!(
-                            "REST server didn't become ready on port {} within 15s",
-                            rest_port
-                        );
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-
-        Ok(Self {
-            rest_port,
-            grpc_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
+/// The shared in-process server with this file's env gate set before it boots.
+async fn start_server() -> anyhow::Result<TestPgServer> {
+    // Enable WAL schema v2 BEFORE anything touches the cached
+    // EmbeddingPrecisionConfig — the v1 EmbeddingCell serializer
+    // hard-refuses non-Fp32 records (INT-2.5b step 2 Q1). Without
+    // this, REST inserts into a fp16 collection silently fail at
+    // WAL flush and the per-precision metric stays empty.
+    // SAFETY: set before any threads inspect the OnceLock-backed
+    // cache. Each `tests/*.rs` file compiles as its own binary so
+    // the env var is isolated.
+    unsafe {
+        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
     }
-
-    fn rest_base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-
-    fn grpc_endpoint(&self) -> String {
-        format!("http://127.0.0.1:{}", self.grpc_port)
-    }
-}
-
-impl Drop for NetworkTestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            // Spawn shutdown without awaiting — tokio will drop the
-            // task when the test runtime exits. A graceful shutdown
-            // here would block in `Drop` which is awkward.
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+    TestPgServer::start().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_create_fp16_collection_round_trips_canonical_precision() {
-    let server = NetworkTestServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()
@@ -177,7 +86,7 @@ async fn rest_create_fp16_collection_round_trips_canonical_precision() {
         "canonical_embedding_precision": "fp16",
     });
 
-    let create_url = format!("{}/api/v2/collections", server.rest_base_url());
+    let create_url = format!("{}/api/v2/collections", server.rest_url());
     let resp = client
         .post(&create_url)
         .json(&create_body)
@@ -197,7 +106,7 @@ async fn rest_create_fp16_collection_round_trips_canonical_precision() {
     // sent (as a string label or the underlying integer — accept either).
     let get_url = format!(
         "{}/api/v2/collections/{}",
-        server.rest_base_url(),
+        server.rest_url(),
         collection_name
     );
     let get_resp = client
@@ -250,7 +159,7 @@ async fn rest_create_fp16_collection_round_trips_canonical_precision() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_metrics_prometheus_endpoint_serves_precision_gauge_family() {
-    let server = NetworkTestServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()
@@ -263,7 +172,7 @@ async fn rest_metrics_prometheus_endpoint_serves_precision_gauge_family() {
     // specific collection values) is the stable signal — the in-process
     // embedded test (tests/fp16_canonical_bytes_metric_e2e.rs) covers
     // the full ingest-and-assert-value loop.
-    let metrics_url = format!("{}/metrics/prometheus", server.rest_base_url());
+    let metrics_url = format!("{}/metrics/prometheus", server.rest_url());
     let resp = client
         .get(&metrics_url)
         .send()
@@ -299,7 +208,7 @@ async fn rest_metrics_prometheus_endpoint_serves_precision_gauge_family() {
 /// accumulation — no explicit flush endpoint needed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
-    let server = NetworkTestServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
@@ -323,7 +232,7 @@ async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
         "canonical_embedding_precision": "fp16",
     });
     let create_resp = client
-        .post(format!("{}/api/v2/collections", server.rest_base_url()))
+        .post(format!("{}/api/v2/collections", server.rest_url()))
         .json(&create_body)
         .send()
         .await
@@ -355,7 +264,7 @@ async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
     let insert_resp = client
         .post(format!(
             "{}/api/v2/collections/{}/records/batch",
-            server.rest_base_url(),
+            server.rest_url(),
             collection_name
         ))
         .json(&insert_body)
@@ -376,7 +285,7 @@ async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
     // 4. Scrape /metrics/prometheus and assert canonical_bytes for the
     // collection under precision="fp16".
     let metrics_resp = client
-        .get(format!("{}/metrics/prometheus", server.rest_base_url()))
+        .get(format!("{}/metrics/prometheus", server.rest_url()))
         .send()
         .await
         .expect("scrape");
@@ -414,7 +323,7 @@ async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grpc_create_fp16_collection_persists_canonical_precision() {
-    let server = NetworkTestServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
 
     let channel = tonic::transport::Channel::from_shared(server.grpc_endpoint())
         .expect("valid grpc URL")

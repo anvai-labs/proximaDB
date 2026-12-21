@@ -11,6 +11,7 @@
 
 #[cfg(test)]
 mod tests {
+    use super::super::cold_support::rec;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -22,25 +23,10 @@ mod tests {
     use crate::storage::engines::sst::segment_format::{read_segment_records, write_pax_segment};
     use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
     use proximadb_block_format::VectorQuant;
-    use proximadb_records::{EmbeddingCell, EmbeddingValues, ProximaRecord};
+    use proximadb_records::ProximaRecord;
 
     /// RaBitQ needs a non-trivial dimension; 64 mirrors the coalesced-cascade tests.
     const DIM: usize = 64;
-
-    fn rec(oid: &str, i: usize) -> ProximaRecord {
-        let ts = 1_700_000_000_000_000_000 + i as i64;
-        let mut r = ProximaRecord {
-            oid: oid.into(),
-            tenant_id: "t".into(),
-            created_at_ns: ts,
-            updated_at_ns: ts,
-            ..Default::default()
-        };
-        let vec: Vec<f32> = (0..DIM).map(|d| (i as f32 + d as f32) * 0.1).collect();
-        r.embeddings
-            .push(EmbeddingCell::new_fp32("", "dense", DIM as u32, vec));
-        r
-    }
 
     #[tokio::test]
     async fn build_deleted_oids_collects_dv_deleted_oids_only() -> Result<()> {
@@ -50,7 +36,7 @@ mod tests {
         let seg = format!("file://{pax_local}");
 
         // Write a coalesced RaBitQ segment (OID resolver embedded in the footer).
-        let records: Vec<ProximaRecord> = (0..3).map(|i| rec(&format!("r{i}"), i)).collect();
+        let records: Vec<ProximaRecord> = (0..3).map(|i| rec(&format!("r{i}"), i, DIM)).collect();
         write_pax_segment(
             Path::new(&pax_local),
             &records,

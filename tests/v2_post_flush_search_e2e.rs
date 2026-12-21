@@ -24,137 +24,60 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use serde_json::json;
-use tempfile::TempDir;
 use tokio::time::sleep;
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
-use pg_server::free_port;
+use pg_server::TestPgServer;
 
-struct TestServer {
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
+/// Drain the collection's WAL/memtable into persisted storage so the next
+/// read cannot be served from memory.
+async fn force_flush(server: &TestPgServer, collection: &str) -> anyhow::Result<()> {
+    server.db().force_flush_collection(collection).await
 }
 
-impl TestServer {
-    async fn start() -> anyhow::Result<Self> {
-        let rest_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = free_port();
-        config.api.arrow_flight_port = free_port();
-        config.api.pg_port = Some(free_port());
-        config.api.unified_mode = false;
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match http.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!("REST didn't become ready in 15s");
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
+/// Every `*.pax` file under the server's data dir, sorted.
+fn persisted_pax_files(server: &TestPgServer) -> Vec<String> {
+    fn visit(path: &std::path::Path, files: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, files);
+            } else if path.extension().is_some_and(|ext| ext == "pax") {
+                files.push(path.display().to_string());
             }
         }
-
-        Ok(Self {
-            rest_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
     }
-
-    fn base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-
-    /// Drain the collection's WAL/memtable into persisted storage so the next
-    /// read cannot be served from memory.
-    async fn force_flush(&self, collection: &str) -> anyhow::Result<()> {
-        self.db
-            .as_ref()
-            .expect("db present")
-            .force_flush_collection(collection)
-            .await
-    }
-
-    fn persisted_pax_files(&self) -> Vec<String> {
-        fn visit(path: &std::path::Path, files: &mut Vec<String>) {
-            let Ok(entries) = std::fs::read_dir(path) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    visit(&path, files);
-                } else if path.extension().is_some_and(|ext| ext == "pax") {
-                    files.push(path.display().to_string());
-                }
-            }
-        }
-
-        let mut files = Vec::new();
-        visit(self._tmp_data.path(), &mut files);
-        files.sort();
-        files
-    }
-
-    fn persisted_files(&self) -> Vec<String> {
-        fn visit(path: &std::path::Path, files: &mut Vec<String>) {
-            let Ok(entries) = std::fs::read_dir(path) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    visit(&path, files);
-                } else {
-                    files.push(path.display().to_string());
-                }
-            }
-        }
-
-        let mut files = Vec::new();
-        visit(self._tmp_data.path(), &mut files);
-        files.sort();
-        files
-    }
+    let mut files = Vec::new();
+    visit(server.data_dir(), &mut files);
+    files.sort();
+    files
 }
 
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
+/// Every file under the server's data dir, sorted.
+fn persisted_files(server: &TestPgServer) -> Vec<String> {
+    fn visit(path: &std::path::Path, files: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, files);
+            } else {
+                files.push(path.display().to_string());
+            }
         }
     }
+    let mut files = Vec::new();
+    visit(server.data_dir(), &mut files);
+    files.sort();
+    files
 }
 
 fn http_client() -> reqwest::Client {
@@ -201,9 +124,9 @@ async fn unflushed_batch_count(collection_id: &str) -> usize {
 /// return the same top-1 hit before AND after a forced flush.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_vector_search_survives_flush() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_flush_vec");
     let dim: usize = 8;
     let n: usize = 5;
@@ -303,7 +226,7 @@ async fn v2_vector_search_survives_flush() {
     );
 
     // Force the WAL→storage flush, then re-run the identical search.
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     assert_eq!(
         unflushed_batch_count(collection_id).await,
         0,
@@ -331,9 +254,9 @@ async fn v2_vector_search_survives_flush() {
 /// the same matching set before AND after a forced flush.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_filtered_scan_survives_flush() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_flush_scan");
 
     let create = http
@@ -422,17 +345,17 @@ async fn v2_filtered_scan_survives_flush() {
     );
 
     // Force the WAL→storage flush, then re-run the identical filtered scan.
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     assert_eq!(
         unflushed_batch_count(collection_id).await,
         0,
         "force-flush must retire the metadata path's published WAL epoch"
     );
-    let persisted_pax_files = server.persisted_pax_files();
+    let persisted_pax_files = persisted_pax_files(&server);
     assert!(
         !persisted_pax_files.is_empty(),
         "force-flush returned without publishing a PAX segment; physical files: {:?}",
-        server.persisted_files()
+        persisted_files(&server)
     );
 
     let expected_all: BTreeSet<String> =
@@ -459,9 +382,9 @@ async fn v2_filtered_scan_survives_flush() {
 /// the flushed live copy and the merge resurrected it (invariant #16d).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_scan_hides_a_record_deleted_after_flush() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_flush_del");
 
     let create = http
@@ -498,11 +421,11 @@ async fn v2_scan_hides_a_record_deleted_after_flush() {
     sleep(Duration::from_millis(500)).await;
 
     // Both live copies are now flushed; the delete below stays unflushed.
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     assert!(
-        !server.persisted_pax_files().is_empty(),
+        !persisted_pax_files(&server).is_empty(),
         "setup: force-flush must publish a PAX segment; physical files: {:?}",
-        server.persisted_files()
+        persisted_files(&server)
     );
 
     let delete = http
@@ -577,9 +500,9 @@ async fn v2_scan_hides_a_record_deleted_after_flush() {
 /// dead winner without consulting storage returned 404 for a live record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_get_returns_a_record_reinserted_after_delete_and_flush() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_reinsert");
     let create = http
         .post(format!("{base}/api/v2/collections"))
@@ -621,7 +544,7 @@ async fn v2_get_returns_a_record_reinserted_after_delete_and_flush() {
     sleep(Duration::from_millis(500)).await;
 
     // Flush: the re-insert goes to storage; the tombstone-only batch stays.
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
 
     let get = http
         .get(format!("{base}/api/v2/collections/{name}/records/x"))
@@ -670,9 +593,9 @@ async fn v2_get_returns_a_record_reinserted_after_delete_and_flush() {
 /// newer one. (Probe for the flushed point-lookup winner rule.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_get_returns_the_newer_of_two_flushed_versions() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_twover");
     let create = http
         .post(format!("{base}/api/v2/collections"))
@@ -699,7 +622,7 @@ async fn v2_get_returns_the_newer_of_two_flushed_versions() {
         .json()
         .await
         .expect("json");
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     let after: serde_json::Value = http
         .get(format!("{base}/api/v2/collections/{name}/records/x"))
         .send()
@@ -749,9 +672,9 @@ async fn v2_get_returns_the_newer_of_two_flushed_versions() {
 /// Values are deliberately irregular so no quantization grid can hit them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_fp32_point_read_is_byte_exact_after_flush() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_fp32_fid");
     let dim: usize = 8;
     let n: usize = 6;
@@ -835,16 +758,16 @@ async fn v2_fp32_point_read_is_byte_exact_after_flush() {
         );
     }
 
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     assert_eq!(
         unflushed_batch_count(&collection_id).await,
         0,
         "force-flush must drain the WAL so reads come from the segment"
     );
     assert!(
-        !server.persisted_pax_files().is_empty(),
+        !persisted_pax_files(&server).is_empty(),
         "flush must have produced a PAX segment: {:?}",
-        server.persisted_files()
+        persisted_files(&server)
     );
 
     for (i, want) in written.iter().enumerate() {
@@ -868,9 +791,9 @@ async fn v2_fp32_point_read_is_byte_exact_after_flush() {
 /// merges those segments into one and reports the pass it completed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v2_fp32_point_read_is_byte_exact_after_compaction() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_fp32_cmp");
     let dim: usize = 8;
     let flushes: usize = 4;
@@ -919,7 +842,7 @@ async fn v2_fp32_point_read_is_byte_exact_after_compaction() {
             insert.status(),
             insert.text().await.unwrap_or_default()
         );
-        server.force_flush(&name).await.expect("force flush");
+        force_flush(&server, &name).await.expect("force flush");
     }
 
     // This bit-exact read test needs one merged segment. Request a FULL
@@ -928,7 +851,7 @@ async fn v2_fp32_point_read_is_byte_exact_after_compaction() {
     let compact = http
         .post(format!(
             "{}/api/v2/collections/{}/compact",
-            server.base_url(),
+            server.rest_url(),
             name
         ))
         .json(&json!({"full": true, "target_segments": 1}))
@@ -954,7 +877,7 @@ async fn v2_fp32_point_read_is_byte_exact_after_compaction() {
     assert_eq!(compact["segments_after"].as_u64(), Some(1), "{compact}");
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let merged = loop {
-        let pax = server.persisted_pax_files();
+        let pax = persisted_pax_files(&server);
         if pax.len() == 1 {
             break pax[0].clone();
         }
@@ -1010,9 +933,9 @@ async fn v2_fp32_point_read_is_byte_exact_after_compaction() {
 /// off-spec, so nothing else guards it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v2_compact_full_response_reports_provenance_and_target_override() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_cmp_prov");
     let dim: usize = 8;
 
@@ -1055,7 +978,7 @@ async fn v2_compact_full_response_reports_provenance_and_target_override() {
             .await
             .expect("insert");
         assert!(insert.status().is_success());
-        server.force_flush(&name).await.expect("force flush");
+        force_flush(&server, &name).await.expect("force flush");
     }
 
     // Zero is rejected with an actionable error, not silently clamped.
@@ -1117,7 +1040,7 @@ async fn v2_compact_full_response_reports_provenance_and_target_override() {
     // milliseconds, so a sub-ms compaction legitimately reports 0.
     assert!(body["duration_ms"].is_u64(), "duration_ms reported: {body}");
     assert_eq!(
-        server.persisted_pax_files().len(),
+        persisted_pax_files(&server).len(),
         after as usize,
         "the summary matches the on-disk segment count"
     );
@@ -1137,10 +1060,10 @@ async fn v2_compact_full_response_reports_provenance_and_target_override() {
 
 /// A fresh server plus a uniquely-named SST collection with a filterable
 /// integer `cat` column.
-async fn filterable_fixture(prefix: &str) -> (TestServer, reqwest::Client, String, String) {
-    let server = TestServer::start().await.expect("server start");
+async fn filterable_fixture(prefix: &str) -> (TestPgServer, reqwest::Client, String, String) {
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name(prefix);
     let create = http
         .post(format!("{base}/api/v2/collections"))
@@ -1245,11 +1168,11 @@ async fn filtered_search_hides_a_record_deleted_after_flush() {
     put(&http, &base, &name, "keep", 0.0, 3).await;
     put(&http, &base, &name, "gone", 0.1, 3).await;
     sleep(Duration::from_millis(500)).await;
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     assert!(
-        !server.persisted_pax_files().is_empty(),
+        !persisted_pax_files(&server).is_empty(),
         "setup: flush must publish a PAX segment; files: {:?}",
-        server.persisted_files()
+        persisted_files(&server)
     );
     delete_record(&http, &base, &name, "gone").await;
     assert_filtered(
@@ -1273,7 +1196,7 @@ async fn filtered_search_hides_a_flushed_record_updated_out_of_the_predicate() {
     put(&http, &base, &name, "stay", 0.0, 3).await;
     put(&http, &base, &name, "moved", 0.1, 3).await;
     sleep(Duration::from_millis(500)).await;
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     // Unflushed newer version of `moved` with cat=5.
     put(&http, &base, &name, "moved", 0.1, 5).await;
     sleep(Duration::from_millis(300)).await;
@@ -1306,12 +1229,12 @@ async fn filtered_search_returns_a_record_reinserted_after_delete_and_flush() {
     let (server, http, base, name) = filterable_fixture("flt_reins").await;
     put(&http, &base, &name, "phoenix", 0.0, 3).await;
     sleep(Duration::from_millis(300)).await;
-    server.force_flush(&name).await.expect("flush 1");
+    force_flush(&server, &name).await.expect("flush 1");
     delete_record(&http, &base, &name, "phoenix").await;
     sleep(Duration::from_millis(300)).await;
     put(&http, &base, &name, "phoenix", 0.0, 3).await;
     sleep(Duration::from_millis(300)).await;
-    server.force_flush(&name).await.expect("flush 2");
+    force_flush(&server, &name).await.expect("flush 2");
     assert_filtered(
         &http,
         &base,
@@ -1343,8 +1266,8 @@ async fn filtered_search_after_flush_is_answered_from_region_e() {
         }
     }
     sleep(Duration::from_millis(500)).await;
-    server.force_flush(&name).await.expect("force flush");
-    let files = server.persisted_pax_files();
+    force_flush(&server, &name).await.expect("force flush");
+    let files = persisted_pax_files(&server);
     let with_region_e = files
         .iter()
         .filter_map(|f| std::fs::read(f).ok())

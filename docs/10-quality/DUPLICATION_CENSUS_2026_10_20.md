@@ -267,3 +267,115 @@ docstrings and signatures — not bodies — so its families mean "the same oper
 proof of equal bodies. `--mode structural` compares normalised bodies and finds small exact twins
 below the token floor. The CLI returns at most 200 families per call: partition with `--scope` and
 always take `--json` (the text report hard-wraps and elides members).
+
+## Round 6 (2026-12-20): one server harness, shared fixtures, one object-store `FileSystem`
+
+Measured on develop @ `a22307711` with jscpd 5.4.3: 11,438 clones, 128,413 duplicated lines, 5.889 %.
+After this round: 11,060 clones (exact 8,678, similar 2,382), 122,884 duplicated lines,
+5.643 %.
+
+**What landed**
+
+| Change | Before → after |
+|---|---|
+| Private in-process server harnesses under `tests/` | 39 → 3 (36 on `TestPgServer`; the auth fixture, the bake test and `pgwire_sqlstate_e2e.rs` keep theirs) |
+| `services/dml/tests.rs` | 11,262 → 10,321 lines: 85 setup windows on three helpers |
+| S3 / Azure object-store back-ends | 607 + 668 lines → 176 + 240, plus one shared implementation of 774 lines with its tests |
+| Exact type twins | 6 collapsed to one definition + `pub use`; redundant type names 729 → 722 |
+| Cold-path SST test scaffolding | 5 targets on `sst/tests/cold_support.rs` |
+| Compaction fixtures | 2 more targets on `tests/common/sst_compaction_fixture.rs` |
+| Embedded benchmark timing helpers | 4 scripts on `benchmarks/_harness.py` |
+
+**What re-measuring changed.** Each item below was priced from the round-5 report and then verified on
+the tree before any edit:
+
+- *Twin types.* Of the 81 names with shape-similarity ≥ 0.8, 19 have exactly identical definitions
+  (167 lines) and the other 62 are namesakes: `EdgeDirection` ×5 differs in variants and derives from
+  copy to copy. Six of the 19 were collapsed.
+- *Python adapters.* Compare methods with `ast` (docstring dropped), never with line heuristics: a
+  line-based extractor stops at the first multi-line signature — its closing paren is indented four —
+  and calls identical two-line prefixes "identical methods". `adapters/*.py` holds one 3-line twin;
+  what the census counts there are signature blocks with different bodies. The adapter-mixin item was
+  withdrawn.
+- *Graph REST DTOs* (`proximadb-api/…/canonical/graph.rs` ↔ `src/graph/canonical/mod.rs`): drifted
+  wire shapes — `BatchResults.errors` is `Vec<serde_json::Value>` on `/api/v2` and a typed `BatchError`
+  on the gRPC path. Not duplication to fold; a contract decision.
+- *Catalog back-ends.* No two share an operation body; `get_table` already goes through one wrapper.
+- *"Identical helper" means the same bytes, or the difference is written down.* Three families above
+  were the same statements with other bytes: private where the shared one is `pub`, a config built by
+  struct literal in one file and by `Default` plus a field assignment in another, a constant in one
+  file and a parameter in another. Each difference was read before it was absorbed, and a review
+  caught one description of them that was wrong (no removed copy had been `pub`). The two cold-path
+  helpers that differ in behaviour — `cold_cascade_merge`'s `collection` (dimension `DIM`, not 4) and
+  `cold_recovery_reconcile`'s `make_engine` (it installs a `ConfigFallbackResolver`) — were left.
+
+**A shared async harness boxes its start future.** `TestPgServer::start*` returns
+`ServerStart<'a, T>` (`Pin<Box<dyn Future>>`). In a debug build the state machine that boots a server
+is large, and each layer a test wraps the harness in (a per-file `start_server()`, a fixture builder)
+embedded another copy of it in the test's own future, which lives on the test thread's small stack:
+two layers overflowed 26 tests (`SIGABRT` 0.1 s in). The box is deliberately not `Send` — the boot
+awaits a queue-crate future that holds tracing fields across an await — and carries `'a` so a hook may
+borrow, as six existing callers do. One harness name in 36 files also made near-clones exact: test
+bodies that differed only by their private harness are now identical, and the per-clone gate counts
+them (below).
+
+**A moved test must read the wiring, not its inputs.** The S3 and Azure back-ends are now one
+`FileSystem` implementation over a per-back-end spec. Their old `parse_*` tests called a test-only
+helper over the same constants the spec is built from, so every one of them would have stayed green
+with the spec wired to the wrong schemes. The helper is gone; two tests build a back-end and read each
+spec field back out through the code that uses it — the schemes through `split`, the listed scheme
+through `list` itself, against an in-memory store. With a mis-wired field the test fails: the Azure
+spec pointed at the S3 schemes fails on its first `abfs://` path, the S3 spec given Azure's error
+words fails on the message, a swapped Azure type tag fails at `filesystem_type()`, and a `list` that
+reports a hard-coded scheme fails on the listed URLs.
+
+**Classifying failures needs the original files.** 27 tests failed on the first full run of the
+migrated binaries. Swapping the unmodified files back into the same worktree separated one
+pre-existing assertion failure from 26 regressions the migration had caused; a second control on two
+more files showed their three failures were pre-existing as well. Those four still fail on develop
+(`search_top_k_cap_e2e::wrong_dimension_is_a_client_error_on_every_search_route`, two in
+`fp16_network_e2e`, one in `fp16_v2_insert_search_e2e`) and are not this round's.
+
+**Left, with the reason**
+
+| Item | Why it stays |
+|---|---|
+| `auth_failclosed_e2e`, `documents_convergence_bake` harnesses | not scaffolding: an auth fixture whose `config()` two tests use standalone; a restart that times `ProximaDB::new` |
+| "realistic inventory" (`object_attribution.rs` ↔ `storage_listing.rs`) | a two-sided contract between two tests, each side in its own private types |
+| `SyncPolicy` (ledger ↔ cks-local) | no dependency edge between the crates |
+| `UuidValidator`, `QueryComplexityAnalyzer` | each copy has its own `impl` |
+| `CollectionPermissions` | its `FieldLevelPermissions` may differ per crate |
+| `OperatorErrorResponse` | an OpenAPI component; re-exporting renames a schema |
+| `FilterCondition` | in `swift/mod.rs`, which the retirement branch owns |
+| Private scalar L2 loops, `hash_string` / `hash_bytes` | not the same behaviour as the kernels (summation order, a length guard, a different hash) |
+| `now_ns` in `txn_staging`, `record_store`, `datafusion/engine_adapters`, `network/grpc/v2/ledger_service`, `sst/compaction` | saturate at `i64::MAX`; the kernel's helper truncates |
+| `query_cache::now_ns` | reads `chrono`, not `SystemTime` |
+| `DmlService::select_primary_layout` (`dml/mod.rs`) | the body of `primary_layout` a fourth time; #2738 edits that file |
+| `centroid_directory_search_test.rs`'s `collection` | dimension `DIM`, where the shared one is 4 |
+| REST authz preamble ×3 (`authorize_operator` / `require_maintain` / `require_recall_admin`) | security-bearing; drift between copies would be an authorization inconsistency — its own PR with a security review |
+
+Smaller copies noticed on the way, for a later round: about twenty inline
+`SystemTime::now() … as_nanos() as i64` closures across crates that could call
+`proximadb_kernel::time::now_unix_ns` (five in `proximadb-embedded`, which does not depend on the
+kernel yet); `connect_grpc`, the gRPC connect-and-retry helper, defined identically in
+`grpc_created_collection_e2e.rs` and `search_top_k_cap_e2e.rs` next to what is now an identical
+`start_server`; `object_store_fs.rs` and `gcs_store.rs` still share the shape of a `FileSystem` over
+an `ObjectStore`; and the eight-line back-end marker `aws_s3.rs` and `azure_blob.rs` each declare.
+
+**Per-clone gate after a removal PR.** Against the baseline on develop the gate reports 159 clone
+pairs (1,708 lines). Each was checked against develop with identifiers ignored (outside string
+literals): in 98, at least nine lines in ten of both fragments already sat in the same files —
+near-clones that are exact now, or clones whose edges moved; in 49, between half and nine in ten had
+(the lines this round edited: a setup statement became a helper call in `dml/tests.rs`, a private
+harness became the shared one); 12 have a side with fewer than half its lines on develop, in 11
+cases because the code moved into a new shared file (`object_store_fs.rs`, `cold_support.rs`) and in
+one case the back-end marker above. None is a new copy-paste.
+
+The baseline was then rewritten from this tree (`make dup-clone-baseline-prune`): 143 fingerprints
+added, 716 dropped because their clones are gone. A wholesale prune also drops the seeds of clones
+that live only on open branches, so the baseline was re-seeded from the merge result of each PR open
+at the time (#2723, #2738, #2739, #2740, #2741): 26 fingerprints, no count raised. Each merge result
+was checked out and scanned like a CI checkout. The same check on this branch alone reproduces the
+pruned baseline exactly, where an extracted archive of it does not (two fingerprints apart) — scan a
+checkout, not a tarball. `test_dup_ratchet.py`'s prune floor now follows the committed map instead of
+a fixed 8,000, which this round's 7,975 fingerprints had fallen below.

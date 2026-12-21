@@ -33,7 +33,7 @@ batch 3 and localized it precisely — and it is **not** a zero-vector bug:
   ("Found 1 collections in catalog" → engine registered), but the best-effort LIST
   fallback (`disk_manager.rs:362 list_collection_files`) gates on
   `filesystem.exists(dir_url)` for a **directory prefix** — on a flat-key object store
-  `exists()` is a HEAD on the literal key (`azure_blob.rs:277`), which is false for
+  `exists()` is a HEAD on the literal key (`object_store_fs.rs:509`), which is false for
   prefixes → early-return **0 files** while the `.bcwal` sits right there.
 * Result: "Recovered 0 vectors from 0 files". The anvaiops KV collections (API keys,
   tenant registry) are small and never flush, so they live-or-die on exactly this path.

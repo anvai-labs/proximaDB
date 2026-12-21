@@ -203,11 +203,20 @@ class CloneGateContract(unittest.TestCase):
 
     def test_refresh_with_prune_drops_fingerprints_that_left_the_tree(self):
         self._plant_unrelated_fingerprint()
+        committed = len(json.loads(CLONE_BASELINE.read_text())["fingerprints"])
         result = run_mode("update-clone-baseline", "--prune")
         self.assertEqual(result.returncode, 0, f"pruning refresh must succeed: {result.stderr}")
         kept = json.loads(CLONE_BASELINE.read_text())["fingerprints"]
         self.assertNotIn("f" * 16, kept, "--prune must drop fingerprints that are not in this tree")
-        self.assertGreater(len(kept), 8000, "pruning must keep this tree's own fingerprints")
+        # The floor follows the committed map instead of a fixed count. A prune keeps
+        # this tree's own fingerprints, and the committed map holds those plus the
+        # seeds of clones that live on other open branches — a few dozen. A prune that
+        # returns a small fraction of the committed map did not see the tree. (The
+        # fixed 8,000 this replaced went red the moment a dedup round took the tree
+        # below it: 7,979 exact fingerprints after round 6.)
+        self.assertGreater(
+            len(kept), committed * 0.75, "pruning must keep this tree's own fingerprints"
+        )
         self.assertIn("dropped", result.stdout)
 
 

@@ -18,9 +18,7 @@ use async_trait::async_trait;
 #[cfg(feature = "abac-policy")]
 use proximadb_abac::{ReadContext, SystemReadReason};
 use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
-use proximadb_catalog::{
-    CatalogPhysicalFormat, CatalogStorageLayout, CatalogTableSchema, ColumnConstraint,
-};
+use proximadb_catalog::{CatalogPhysicalFormat, CatalogTableSchema, ColumnConstraint};
 use proximadb_kernel::error::StorageError;
 use proximadb_records::ProximaRecord;
 use proximadb_storage_common::object_store_bridge::{
@@ -29,7 +27,7 @@ use proximadb_storage_common::object_store_bridge::{
 };
 
 use crate::query::table_write_plan::{
-    ComputeBackend, ExecutionGuard, ReadSource, RoutedExecutionPlan, WriteMode,
+    ComputeBackend, ExecutionGuard, ReadSource, RoutedExecutionPlan, WriteMode, primary_layout,
 };
 use crate::services::WriteLane;
 use crate::services::record_store::{
@@ -648,15 +646,6 @@ fn validate_datafusion_write_lane(
         routed_plan.plan.write_mode,
         routed_plan.write_lane_decision.lane
     ))
-}
-
-fn primary_layout(schema: &CatalogTableSchema) -> Option<&CatalogStorageLayout> {
-    schema
-        .storage_layouts
-        .iter()
-        .rev()
-        .find(|layout| layout.name == "primary")
-        .or_else(|| schema.storage_layouts.first())
 }
 
 fn object_write_base_path(schema: &CatalogTableSchema, tenant: Option<&str>) -> String {

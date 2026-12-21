@@ -263,6 +263,10 @@ pub use proximadb_sst_engine::deletion_vector_store; // extracted TD-DECOMP-82; 
 #[cfg(all(test, feature = "cold-deletion-vectors"))]
 #[path = "tests/cold_delete_dv_test.rs"]
 mod cold_delete_dv_test;
+// Scaffolding shared by the cold_*_test targets (collection, record, engine).
+#[cfg(all(test, feature = "cold-deletion-vectors"))]
+#[path = "tests/cold_support.rs"]
+mod cold_support;
 // TD-DELVEC-1 WI-4 (slice 1): merge-on-read integration test — a cold delete is
 // invisible on the exact `.pax` scan path (`search_pax_file_exact`). In-crate
 // (#[path], like cold_delete_dv_test) to read the pub(crate) DV store + discovery.

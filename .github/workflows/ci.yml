@@ -964,6 +964,19 @@ jobs:
           name: ci-tree-proof-${{ steps.reuse.outputs.tree }}
           path: ${{ runner.temp }}/ci-tree-proof/proof.json
           retention-days: 14
+      # The trusted branch-route guard (branch-route-guard.yml) is the only
+      # `pull_request_target` workflow and runs outside this file. GitHub
+      # refuses that event by default in public repositories, so while no
+      # repository Actions policy allows it the guard never creates a job: every
+      # run is recorded as `startup_failure` and nothing else goes red (604
+      # runs, 2026-12-02..2026-12-19). This job already holds `actions: read`
+      # and its failure already fails `CI Success`, so the check costs no job
+      # and no permission. Fail-closed by design; the policy it points at is
+      # recorded in PROMOTION_PROCEDURE.adoc ("Where this lives").
+      - name: Branch-route guard is alive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_guard_workflow_health.py
 
   # NOTE (2026-07-13): the former `gpu-feature-check` (macOS) job was REMOVED.
   # It was pinned to `runs-on: macos-13` — the last free x86_64 macOS image,
@@ -1070,6 +1083,8 @@ jobs:
         run: python3 -m unittest discover -s tests/scripts -p 'test_cloud_emulator_harness.py'
       - name: Test trusted branch-route workflow contract
         run: python3 -m unittest discover -s tests/scripts -p 'test_branch_promotion_policy.py'
+      - name: Test branch-route guard health tripwire
+        run: python3 -m unittest discover -s tests/scripts -p 'test_guard_workflow_health.py'
       - name: Test duplication ratchet contract
         run: python3 -m unittest discover -s tests/scripts -p 'test_dup_ratchet.py'
       - uses: actions/setup-python@v7

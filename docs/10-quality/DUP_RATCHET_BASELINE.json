@@ -1,7 +1,7 @@
 {
-  "percentage": 5.8888,
-  "clones": 11438,
-  "duplicated_lines": 128414,
-  "recorded_at_commit": "e67131377",
+  "percentage": 5.6427,
+  "clones": 11060,
+  "duplicated_lines": 122884,
+  "recorded_at_commit": "403669445",
   "note": "Refresh with `make dup-ratchet-baseline` only alongside a justification for the increase (see docs/10-quality/DUPLICATION_CENSUS_2026_10_20.md for methodology)."
 }

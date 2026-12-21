@@ -1,10 +1,10 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared fixtures for the `tests/sst_compaction_*_test.rs` targets: the record and
-//! collection builders, the flush driver with its quiescence wait, and the segment
-//! and live-row inspectors. The three targets carried byte-identical copies of these
-//! nine helpers; this is the single copy. Include it per test target with:
+//! Shared fixtures for the compaction test targets: the record and collection
+//! builders, the flush driver with its quiescence wait, and the segment and
+//! live-row inspectors. Each target used to carry its own copy of these helpers;
+//! this is the single copy. Include it per test target with:
 //!
 //! ```ignore
 //! #[path = "common/sst_compaction_fixture.rs"]
@@ -12,7 +12,12 @@
 //! ```
 //!
 //! and import what the test uses: `fixture::{BATCH, DIM, ROUNDS, TOP_K, collection,
-//! flush_batch, live_row_total, pax_segments, quiesce, record, search_ids, vector_for}`.
+//! compaction_ran, flush_batch, live_row_total, pax_segments, quiesce, record,
+//! search_ids, vector_for}`.
+//!
+//! Record ids are `v{row:05}` (so row 17 is `v00017`); [`record`] and
+//! [`collection`] are one shape — a different record or tag set is a different
+//! fixture, not a parameter of this one.
 
 #![allow(dead_code, unused_imports)]
 
@@ -21,7 +26,7 @@ use proximadb::compute::distance_computation::DistanceMetric;
 use proximadb::core::search::{BlockPruneConfig, BlockPruneMode, SearchParams};
 use proximadb::storage::engines::sst::SstEngine;
 use proximadb::storage::traits::{
-    FlushParameters, StorageQueryContext, StorageQueryMetadata, UnifiedStorageEngine,
+    FlushParameters, FlushResult, StorageQueryContext, StorageQueryMetadata, UnifiedStorageEngine,
 };
 use proximadb_proto::v1::{Collection, CollectionConfig, StorageAssignment, StorageEngine};
 use proximadb_records::{EmbeddingCell, ProximaRecord};
@@ -86,11 +91,13 @@ pub fn collection(name: &str, base_location: &str) -> Collection {
     }
 }
 
+/// Flush `rows` (as [`record`]s) and return the engine's flush result, so a
+/// caller can assert on it (`success`, `compaction_ran`, `compaction_error`).
 pub async fn flush_batch(
     engine: &SstEngine,
     coll: &Collection,
     rows: std::ops::Range<usize>,
-) -> Result<()> {
+) -> Result<FlushResult> {
     let params = FlushParameters {
         collection_id: Some(coll.id.clone()),
         vector_records: rows.map(record).collect(),
@@ -99,8 +106,18 @@ pub async fn flush_batch(
         collection_config: Some(coll.clone()),
         ..Default::default()
     };
-    engine.do_flush(&params).await?;
-    Ok(())
+    engine.do_flush(&params).await
+}
+
+/// Whether the flush's engine metrics report that compaction executed. A
+/// flush can set `compaction_triggered` without running anything, so this —
+/// not the flag — is what "compaction ran inline" means (TD-WLP-7).
+pub fn compaction_ran(result: &FlushResult) -> bool {
+    result
+        .engine_metrics
+        .get("compaction_ran")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 pub async fn quiesce(engine: &SstEngine) {
