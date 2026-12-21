@@ -72,10 +72,10 @@ The cascade used the shipped caches and its unpinned shortlist.
 [cols="2,1,1,1,1",options="header"]
 |===
 | Corpus | SQ8 recall@10 | Polish c=2 / c=4 recall@10 | GETs/query SQ8 / c=2 / c=4 | MB/query SQ8 / c=2 / c=4
-| SIFT 10K | 0.989 | 1.000 / 1.000 | 1.00 / 6.07 / 6.70 | 0.737 / 1.413 / 1.824
-| SIFT 100K | 0.987 | 1.000 / 1.000 | 4.25 / 19.72 / 26.17 | 3.753 / 4.197 / 4.846
-| SIFT 1M | 0.987 | 1.000 / 1.000 | 101.87 / 124.42 / 136.80 | 56.309 / 56.557 / 56.984
-| MiniLM 299,900 | 0.981 | 0.990 / 0.990 | 108.00 / 133.10 / 150.48 | 97.025 / 97.242 / 97.555
+| SIFT 10K | 0.989 | 1.000 / 1.000 | 1.00 / 6.07 / 6.70 | 0.737 / 1.414 / 1.824
+| SIFT 100K | 0.987 | 1.000 / 1.000 | 4.25 / 19.72 / 26.17 | 3.753 / 4.201 / 4.849
+| SIFT 1M | 0.987 | 1.000 / 1.000 | 101.87 / 124.42 / 136.80 | 56.309 / 56.595 / 57.021
+| MiniLM 299,900 | 0.981 | 0.990 / 0.990 | 108.00 / 133.10 / 150.48 | 97.025 / 97.252 / 97.564
 |===
 
 The c=2 and c=4 arms tied on recall in all four runs. On MiniLM c=4 added
@@ -96,10 +96,14 @@ gaps between coalesced candidates. Survivor ranges dominate bytes at SIFT
   re-scored from Region C and cut to `k` (`DeferredRehydrate::rescore`). Only
   the `k` that survive are rehydrated, as before.
 * *A ranged reader for Region C* (`exact_polish::read_exact_rows_by_positions`):
-  the validity bytes and the rows' payloads, each coalesced by the backend's
+  the prefix, selected validity bytes and row payloads, coalesced by the backend's
   range policy, in one wave per segment. Region C had no ranged reader; the
   whole-object decoder and ranged reader share the validity and payload
-  address calculations.
+  address calculations. The ranged reader checks the stored shape and any
+  mirrored extent before using the payload.
+* A query with more than 4,096 merged candidates or 32 MiB of exact coordinates
+  uses ordinary SQ8. The exact wave also has a cumulative 64 MiB range budget,
+  including coalesced gaps. Exceeding it uses the existing per-segment retry.
 * *The reads have their own tier*, `CacheTier::Polish` (`Polsh`), the ninth;
   the per-tier arrays widen from eight and still read snapshots of six or eight.
 * A row is re-scored only where an exact row exists: a segment without Region C
@@ -167,7 +171,10 @@ All under nextest, one process per test, on the change that files this record.
   winning, whitespace tolerated, and a refused tag (zero, not a number, over the
   cap) names nothing; the merge keeps `c·k` under a polish and `k` without; an
   exact distance is the canonical one a cascade hit carries (rooted for
-  Euclidean, `1 − cos` for cosine, the inner product for dot).
+  Euclidean and `1 − cos` for cosine). The cosine control checks that an exact
+  zero vector scores zero. The merge control checks that exact distance breaks
+  rounded public-score ties at the cutoff. A tagged dot-product control checks
+  the ordinary SQ8 path.
 
 ==== Negative controls
 
@@ -220,19 +227,22 @@ vectors — already goes to scratch files; the codes did not.
 
 Now they do. `FilterRegionBuilder::spilling` gives each column a scratch file
 under the writer's task directory (`filter-region-<column>.codes`, `u16`
-little-endian). Each row's code is appended as it arrives and read back once, in
+little-endian). Codes are appended in 4 KiB batches and read back once, in
 order, when the column is encoded, so what a spilled builder holds does not
-grow with the rows. A column dropped while rows arrive (over the dictionary
+grow with the rows. Each append closes its file descriptor. Spill finalization streams the packed column bytes to
+`region-e.packed` and copies them into the segment. Spill compaction recovers
+the shred specification from its input footers when the Region E writer is
+enabled. A column dropped while rows arrive (over the dictionary
 cap, or a literal that does not round-trip) is omitted as before and its file
 is never read back. A writer that does not spill keeps the codes in memory, as
 before: it holds the whole segment in memory anyway.
 
-Verification, under nextest (storage-common):
+Verification under nextest:
 
 * `spilled_codes_live_on_scratch_and_encode_like_memory_codes` feeds the same
   5,000 rows to a spilling builder and an in-memory one. Halfway through, the
-  spilling builder holds no code and the in-memory one holds one per column for
-  every row so far. The bytes and the column directory the two encode are
+  spilling builder has flushed one 4 KiB buffer per column and retains at most
+  one such buffer. The in-memory builder holds a code per column for every row. The bytes and the column directory the two encode are
   equal, and each scratch file holds one `u16` per row.
 * `a_dropped_spilled_column_is_omitted_like_a_dropped_in_memory_one`: a column
   over the cap is omitted by both builders, with equal bytes.
@@ -240,6 +250,9 @@ Verification, under nextest (storage-common):
   parity test) now also observes that, with the segment still open, the spill
   twin has a code file per filterable column in its task directory — and still
   writes the byte-identical segment.
+* `forced_local_spill_compacts_real_pax_with_mvcc_and_reclaims_scratch` runs
+  the compaction executor, inspects its published Region E, and checks every
+  filter code against the surviving record's ordinal.
 * Negative control: with the spill twin building its codes in memory again, the
   twins test goes red on that observation (`left: []`); restored, green.
 
@@ -251,7 +264,7 @@ footer stats off. Both arms declared `partition` filterable and checked
 recall, result count, filter adherence and metadata rehydration. The off arm
 recorded no Region E calls and the on arm recorded 5,000.
 
-Mean Stage F bytes/query fell from 65,269,128 to 38,050 (99.94% less). First-query GETs fell from 48 to 28 and mean GETs/query fell from 37.105 to 17.105. Recall@10 was 0.9907 in both arms. The five PAX objects grew from 81,489,098 to 81,527,403 bytes, or 7,661 bytes per segment.
+Mean Stage F bytes/query fell from 65,269,128 to 38,050 (99.94% less). First-query GETs fell from 48 to 28 and mean GETs/query fell from 37.109 to 17.109. Recall@10 was 0.9907 in both arms. The five PAX objects grew from 81,489,098 to 81,527,403 bytes, or 7,661 bytes per segment.
 
 Keep the writer opt-in. The paired runs preserved recall and exceeded the ratchet's configured 0.90 floor. The observed 0.9907 at this scale is below the 0.996 bake target. TD-FPRUNE-1 originally reported 0.996 as an observed result at 10K rows and 100 queries.
 

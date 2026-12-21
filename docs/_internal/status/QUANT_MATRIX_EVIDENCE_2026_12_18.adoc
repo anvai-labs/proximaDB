@@ -467,11 +467,11 @@ G4, the filter-column region (through the engine)::
 
 == Exact final polish and Region E bake (2026-12-21)
 
-The release build used the production code at `b3300738b` and the harness
-blobs `f1ae1575fa78252ca41b8efeef5f3752244d2ff6` (`tests/quant_matrix_eval.rs`)
-and `53d95aa289c06ea623773dfc3376e754b69b88bd`
-(`tests/sift_pax_recall_ratchet_test.rs`). It built both test targets using
-`cargo test --release --features io-trace -p proximadb --no-run`. Hardware was
+The release build used commit `27aa677e86173b49e257f135cc361e2f1e867b5a`. The harness blobs were
+`17c04b54b7b7867c409f76ac29eed1558d7afb91` (`tests/quant_matrix_eval.rs`) and
+`53d95aa289c06ea623773dfc3376e754b69b88bd` (`tests/sift_pax_recall_ratchet_test.rs`). The build used
+`cargo test --release --features io-trace -p proximadb --no-run` for both targets.
+Hardware was
 Apple M1 Max, 64 GB, macOS 26.2; local filesystem on a shared development machine. Latency is an observation from this local run.
 
 === Precision modes through the engine
@@ -497,30 +497,30 @@ decimal MB. Ledger row `quant_matrix_exact_final_polish_d7`.
 [cols="2,2,1,1,1,1,2,3",options="header"]
 |===
 | Corpus | Mode | Cache | Recall@10 | GETs/query | MB/query | p50/p95 ms | Survivor / rehydrate / polish MB/query
-| SIFT 10K | Lossy only | cold | 1.0000 | 3.00 | 1.962 | 4.12 / 4.12 | 1.224 / 0.737 / 0.000
-| SIFT 10K | Lossy only | warm | 0.9890 | 1.00 | 0.737 | 2.00 / 2.12 | 0.000 / 0.737 / 0.000
-| SIFT 10K | Cold exact tier | cold | 1.0000 | 3.00 | 1.962 | 5.77 / 5.77 | 1.224 / 0.737 / 0.000
-| SIFT 10K | Cold exact tier | warm | 0.9890 | 1.00 | 0.737 | 2.05 / 2.18 | 0.000 / 0.737 / 0.000
-| SIFT 10K | Polish c=2 | warm | 1.0000 | 6.07 | 1.413 | 2.08 / 2.19 | 0.000 / 0.737 / 0.676
-| SIFT 10K | Polish c=4 | warm | 1.0000 | 6.70 | 1.824 | 2.07 / 2.22 | 0.000 / 0.737 / 1.086
-| SIFT 100K | Lossy only | cold | 1.0000 | 20.00 | 16.862 | 44.51 / 44.51 | 11.528 / 5.334 / 0.000
-| SIFT 100K | Lossy only | warm | 0.9870 | 4.25 | 3.753 | 13.09 / 17.86 | 0.000 / 3.753 / 0.000
-| SIFT 100K | Cold exact tier | cold | 1.0000 | 20.00 | 16.862 | 40.62 / 40.62 | 11.528 / 5.334 / 0.000
-| SIFT 100K | Cold exact tier | warm | 0.9870 | 4.25 | 3.753 | 12.32 / 16.14 | 0.000 / 3.753 / 0.000
-| SIFT 100K | Polish c=2 | warm | 1.0000 | 19.72 | 4.197 | 12.85 / 16.18 | 0.000 / 3.764 / 0.434
-| SIFT 100K | Polish c=4 | warm | 1.0000 | 26.17 | 4.846 | 13.21 / 17.12 | 0.000 / 3.764 / 1.082
-| SIFT 1M | Lossy only | cold | 1.0000 | 142.00 | 68.718 | 152.48 / 152.48 | 59.039 / 9.679 / 0.000
-| SIFT 1M | Lossy only | warm | 0.9870 | 102.11 | 56.309 | 52.11 / 60.48 | 48.616 / 7.693 / 0.000
-| SIFT 1M | Cold exact tier | cold | 1.0000 | 142.00 | 68.718 | 197.18 / 197.18 | 59.039 / 9.679 / 0.000
-| SIFT 1M | Cold exact tier | warm | 0.9870 | 101.87 | 56.309 | 51.03 / 59.25 | 48.616 / 7.693 / 0.000
-| SIFT 1M | Polish c=2 | warm | 1.0000 | 124.42 | 56.557 | 53.68 / 60.65 | 48.616 / 7.693 / 0.248
-| SIFT 1M | Polish c=4 | warm | 1.0000 | 136.80 | 56.984 | 46.09 / 52.71 | 48.616 / 7.693 / 0.675
-| MiniLM 299,900 | Lossy only | cold | 1.0000 | 145.00 | 83.177 | 157.66 / 157.66 | 76.634 / 6.542 / 0.000
-| MiniLM 299,900 | Lossy only | warm | 0.9810 | 108.19 | 97.025 | 43.42 / 50.57 | 89.915 / 7.111 / 0.000
-| MiniLM 299,900 | Cold exact tier | cold | 1.0000 | 145.00 | 83.177 | 157.05 / 157.05 | 76.634 / 6.542 / 0.000
-| MiniLM 299,900 | Cold exact tier | warm | 0.9810 | 108.00 | 97.025 | 40.19 / 45.55 | 89.915 / 7.111 / 0.000
-| MiniLM 299,900 | Polish c=2 | warm | 0.9900 | 133.10 | 97.242 | 43.42 / 50.12 | 89.915 / 7.139 / 0.188
-| MiniLM 299,900 | Polish c=4 | warm | 0.9900 | 150.48 | 97.555 | 44.07 / 50.11 | 89.915 / 7.139 / 0.501
+| SIFT 10K | Lossy only | cold | 1.0000 | 3.00 | 1.962 | 3.92 / 3.92 | 1.224 / 0.737 / 0.000
+| SIFT 10K | Lossy only | warm | 0.9890 | 1.00 | 0.737 | 2.00 / 2.16 | 0.000 / 0.737 / 0.000
+| SIFT 10K | Cold exact tier | cold | 1.0000 | 3.00 | 1.962 | 6.40 / 6.40 | 1.224 / 0.737 / 0.000
+| SIFT 10K | Cold exact tier | warm | 0.9890 | 1.00 | 0.737 | 1.99 / 2.10 | 0.000 / 0.737 / 0.000
+| SIFT 10K | Polish c=2 | warm | 1.0000 | 6.07 | 1.414 | 2.05 / 2.19 | 0.000 / 0.737 / 0.676
+| SIFT 10K | Polish c=4 | warm | 1.0000 | 6.70 | 1.824 | 2.04 / 2.19 | 0.000 / 0.737 / 1.086
+| SIFT 100K | Lossy only | cold | 1.0000 | 20.00 | 16.862 | 37.16 / 37.16 | 11.528 / 5.334 / 0.000
+| SIFT 100K | Lossy only | warm | 0.9870 | 4.25 | 3.753 | 11.96 / 15.86 | 0.000 / 3.753 / 0.000
+| SIFT 100K | Cold exact tier | cold | 1.0000 | 20.00 | 16.862 | 39.52 / 39.52 | 11.528 / 5.334 / 0.000
+| SIFT 100K | Cold exact tier | warm | 0.9870 | 4.25 | 3.753 | 11.95 / 15.60 | 0.000 / 3.753 / 0.000
+| SIFT 100K | Polish c=2 | warm | 1.0000 | 19.72 | 4.201 | 12.16 / 15.53 | 0.000 / 3.764 / 0.437
+| SIFT 100K | Polish c=4 | warm | 1.0000 | 26.17 | 4.849 | 12.32 / 15.48 | 0.000 / 3.764 / 1.085
+| SIFT 1M | Lossy only | cold | 1.0000 | 142.00 | 68.718 | 163.16 / 163.16 | 59.039 / 9.679 / 0.000
+| SIFT 1M | Lossy only | warm | 0.9870 | 102.06 | 56.309 | 42.88 / 48.08 | 48.616 / 7.693 / 0.000
+| SIFT 1M | Cold exact tier | cold | 1.0000 | 142.00 | 68.718 | 159.22 / 159.22 | 59.039 / 9.679 / 0.000
+| SIFT 1M | Cold exact tier | warm | 0.9870 | 101.87 | 56.309 | 42.81 / 48.06 | 48.616 / 7.693 / 0.000
+| SIFT 1M | Polish c=2 | warm | 1.0000 | 124.42 | 56.595 | 42.96 / 48.63 | 48.616 / 7.693 / 0.286
+| SIFT 1M | Polish c=4 | warm | 1.0000 | 136.80 | 57.021 | 43.06 / 48.53 | 48.616 / 7.693 / 0.711
+| MiniLM 299,900 | Lossy only | cold | 1.0000 | 145.00 | 83.177 | 163.93 / 163.93 | 76.634 / 6.542 / 0.000
+| MiniLM 299,900 | Lossy only | warm | 0.9810 | 108.07 | 97.025 | 40.06 / 45.51 | 89.915 / 7.111 / 0.000
+| MiniLM 299,900 | Cold exact tier | cold | 1.0000 | 145.00 | 83.177 | 164.31 / 164.31 | 76.634 / 6.542 / 0.000
+| MiniLM 299,900 | Cold exact tier | warm | 0.9810 | 108.00 | 97.025 | 40.21 / 45.55 | 89.915 / 7.111 / 0.000
+| MiniLM 299,900 | Polish c=2 | warm | 0.9900 | 133.10 | 97.252 | 40.19 / 46.10 | 89.915 / 7.139 / 0.198
+| MiniLM 299,900 | Polish c=4 | warm | 0.9900 | 150.48 | 97.564 | 39.91 / 45.45 | 89.915 / 7.139 / 0.510
 |===
 
 === Region E bake at 12.5% selectivity
@@ -540,8 +540,8 @@ tier. Ledger row `sift_region_e_bake_qtier4`.
 [cols="1,1,1,1,1,1",options="header"]
 |===
 | Writer | Recall@10 | First GETs | Total GETs | Total Stage F bytes | Region E calls
-| Off | 0.9907 | 48 | 37,105 | 65,269,128,000 | 0
-| On | 0.9907 | 28 | 17,105 | 38,050,000 | 5,000
+| Off | 0.9907 | 48 | 37,109 | 65,269,128,000 | 0
+| On | 0.9907 | 28 | 17,109 | 38,050,000 | 5,000
 |===
 
 At rest, sorted segment sizes were 16274042, 16301265, 16301265, 16306263, 16306263 bytes
