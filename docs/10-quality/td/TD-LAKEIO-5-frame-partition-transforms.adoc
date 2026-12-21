@@ -43,3 +43,98 @@ artifacts once the Writer has its own release receipts; until both hold,
 the Frame declines `write` (06h Group 8F). On a table with a row policy or
 mask, the policy applies before any callback sees a batch, or the Frame
 refuses before any object request (ADR-097 S9).
+
+== Proposed terminal table action (2026-12-21)
+
+Adopt the proposed https://github.com/anvai-labs/pgdatalake/pull/478[06k table action]
+under ADR-102 D2. The first integration is a single-node export to an
+explicitly writable, unpartitioned Iceberg target. No syntax or runtime
+capability is enabled by this proposal. The 8F release and authority
+gates above still apply.
+
+=== Current boundaries
+
+At `de4edbe98`, `src/query/table_write_plan.rs` expresses create,
+append and overwrite intent. A routing decision alone cannot satisfy
+any of them. The frontend rejects CTAS. `src/services/dml/mod.rs`
+refuses writes to external file tables. In
+`src/query/table_write_executor.rs` the record-store source reader
+rejects a query source. The DataFusion table writer's Parquet branch
+awaits each write of a batch of records. Preserve these refusals until
+a separately authorized end-to-end route can replace each one.
+
+....
+ SQL or DataFrame -> one logical plan -> admitted physical operators
+                                               |
+                                    Arrow output partitions
+                                     /                    \
+                        client requested rows         table action
+                         PGWire / Flight             bounded writers
+                                                           |
+                                                   complete receipts
+                                                           |
+                                               single publisher + fence
+                                                           |
+                                                  command completion
+....
+
+=== Plan and ownership
+
+. Extend existing table-write planning and routing with a terminal
+  consumer for typed physical output. Reuse the same bound source
+  plan and the streaming seam of TD-LAKEIO-2. No SQL text replanning
+  inside the writer. No Arrow to record to Arrow conversion. No result
+  client or result-cache round trip. Reject unsupported RETURNING and
+  transaction shapes before opening sources.
+. Keep pinned external bindings read-only. A distinct export capability
+  must identify the target catalog, namespace, permitted location,
+  operation, schema and expected head or create intent. Check tenant,
+  row policies, masks, source permissions and destination privileges
+  independently. Deny aliasing by UUID and storage overlap. Recheck
+  revocation before publication. Never infer write permission from a
+  catalog-cache hit, Flight ticket or user-supplied object URI.
+. Push only proven filters and projections into the governed scan.
+  Preserve residuals and required hidden columns. Feed the terminal
+  partition stream after any global operator. Borrow compatible Arrow
+  arrays with retained charges. Budget copies, output codecs, queues,
+  receipts and in-flight uploads against TD-LAKEIO-4. The host allocates
+  worker slots across all partitions. Keep the shared 05d layout policy.
+  Never create a file per RecordBatch. A blocked writer must stop its
+  producer without preventing funded writers from draining.
+. For external exports, the released F9 adapter may prepare immutable
+  files only. Route validated receipts through the authorized Iceberg
+  publisher under ADR-097 D3. No parallel metadata logs. A destination
+  the publisher cannot conditionally commit is unsupported. Managed
+  tables keep S1–S4, WAL, system columns and ParquetWritePolicy. Any
+  vectorized managed ingestion needs its own ADR-097 decision.
+. Commit once after validating every expected output unit and its
+  attempt fence. CTAS needs an atomic staged create. Append checks
+  target identity and head. Full overwrite requires exact live-file
+  replacement at the pinned head. Reject deletes and partition overwrite
+  initially. Keep old pins readable. Never implement overwrite as two
+  visible transactions. Reconcile an ambiguous reply by durable operation
+  identity before retrying or deleting output. Return affected rows only
+  after the operation is known committed.
+
+=== Qualification sequence
+
+. Pin the present refusals. Prove an unauthorized operation makes no
+  write request. Compare a typed stream against an independent Iceberg
+  and Arrow oracle, including empty input, NULLs, decimals and residuals.
+. Start with one writer on filtered append. Require first upload before
+  source EOF on forced rollover. Show zero client result rows, bounded
+  bytes as input grows and one committed snapshot. Count actual source
+  files, row groups, data requests and bytes with pruning on and off.
+. Compare one, two and four writer slots with the same source pins,
+  output policy and total CPU and memory. Record time to first upload,
+  overlap, finalization, request cost, file size distribution and peak
+  charged bytes. Separate catalog time from file I/O. A Python prototype
+  is only a feasibility control. It cannot qualify this native route.
+. Then gate CTAS and full overwrite on failed lanes, stale heads, lost
+  replies, restart, cancellation and reads at both pins. Confirm that
+  a missing or duplicate unit cannot publish. Empty overwrite clears
+  the target. Empty CTAS creates the typed table.
+. Keep source-file reuse disabled. Even an identity projection can
+  become unreadable after source expiration. Require the complete
+  ownership, retention, delete and layout proofs in 06k before a future
+  metadata-only path. Report data bytes and metadata traffic separately.

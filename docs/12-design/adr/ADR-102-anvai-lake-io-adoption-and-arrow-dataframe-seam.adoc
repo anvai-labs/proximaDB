@@ -137,3 +137,11 @@ for the same reasons.
 | link:../../10-quality/td/TD-LAKEIO-4-admission-byte-budget.adoc[TD-LAKEIO-4] | Admission and runtime ports over existing budgets | 06h Groups 3 and 4
 | link:../../10-quality/td/TD-LAKEIO-5-frame-partition-transforms.adoc[TD-LAKEIO-5] | Frame transforms in ProximaDB and the Python DataFrame | 06h Group 6, TD-LAKEIO-1 (row-policy and mask parity), TD-LAKEIO-4, ADR-101 acceptance
 |===
+
+== D2 qualification refinement (2026-12-21)
+
+The link:../../10-quality/td/TD-LAKEIO-5-frame-partition-transforms.adoc[TD-LAKEIO-5 terminal table action]
+separates result delivery from server-side export. Parallel data-file
+writers return receipts to one publication authority. The proposed
+CTAS, append and overwrite gates preserve the managed-table restriction
+and release prerequisites above.
