@@ -10856,17 +10856,8 @@ impl DmlService {
         }
     }
 
-    /// Assign a literal to an integer column as PostgreSQL does: a value
-    /// outside the column's type is 22003 (never wrapped into range), a
-    /// fractional number rounds half away from zero (`2.5` → 3, as a NUMERIC
-    /// literal does), and text is read as `int4in` reads it — surrounding
-    /// whitespace ignored, anything else that is not an integer 22P02.
-    /// The exact parts of a NUMERIC literal token — `[sign] digits[.digits]
-    /// [e[sign]digits]` — with the fraction already rounded half away from
-    /// zero, as PostgreSQL's NUMERIC → integer assignment does. `None` when
-    /// the text is not that shape or the magnitude exceeds i128 (no integer
-    /// column this serves can hold it).
-    pub(crate) fn exact_decimal_parts(text: &str) -> Option<(i128, bool)> {
+    /// Shared lexical validation for arithmetic, integer assignment and text output.
+    pub(crate) fn decimal_token(text: &str) -> Option<(bool, &str, &str, i64)> {
         let (negative, rest) = match text.strip_prefix('-') {
             Some(rest) => (true, rest),
             None => (false, text.strip_prefix('+').unwrap_or(text)),
@@ -10898,9 +10889,26 @@ impl DmlService {
         {
             return None;
         }
+        Some((negative, integer_part, fraction_part, exponent))
+    }
+
+    /// Assign a literal to an integer column as PostgreSQL does: a value
+    /// outside the column's type is 22003 (never wrapped into range), a
+    /// fractional number rounds half away from zero (`2.5` → 3, as a NUMERIC
+    /// literal does), and text is read as `int4in` reads it — surrounding
+    /// whitespace ignored, anything else that is not an integer 22P02.
+    /// The exact parts of a NUMERIC literal token — `[sign] digits[.digits]
+    /// [e[sign]digits]` — with the fraction already rounded half away from
+    /// zero, as PostgreSQL's NUMERIC → integer assignment does. `None` when
+    /// the text is not that shape or the magnitude exceeds i128 (no integer
+    /// column this serves can hold it).
+    pub(crate) fn exact_decimal_parts(text: &str) -> Option<(i128, bool)> {
+        let (negative, integer_part, fraction_part, exponent) = Self::decimal_token(text)?;
         // Shift the decimal point by the exponent: a positive exponent
         // appends zeros, a negative one moves digits into the fraction.
-        let shift = i64::try_from(fraction_part.len()).ok()? - exponent;
+        let shift = i64::try_from(fraction_part.len())
+            .ok()?
+            .checked_sub(exponent)?;
         let mut digits = format!("{integer_part}{fraction_part}");
         // Zero is zero whatever its exponent says (`0e200`): no shift of it
         // can leave i128, and it rounds to 0.
@@ -10945,41 +10953,13 @@ impl DmlService {
     /// (`2.50` stays `2.50`). `None` when the token is not that shape or the
     /// expansion is absurdly wide (a sign of a hostile exponent).
     pub(crate) fn numeric_output_text(text: &str) -> Option<String> {
-        let (negative, rest) = match text.strip_prefix('-') {
-            Some(rest) => (true, rest),
-            None => (false, text.strip_prefix('+').unwrap_or(text)),
-        };
-        let (mantissa, exponent) = match rest
-            .find(['e', 'E'])
-            .map(|at| (&rest[..at], &rest[at + 1..]))
-        {
-            Some((mantissa, exponent)) => {
-                let (negative_exponent, digits) = match exponent.strip_prefix('-') {
-                    Some(digits) => (true, digits),
-                    None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
-                };
-                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return None;
-                }
-                let value: i64 = digits.parse().ok()?;
-                (mantissa, if negative_exponent { -value } else { value })
-            }
-            None => (rest, 0),
-        };
-        let (integer_part, fraction_part) = match mantissa.split_once('.') {
-            Some((integer_part, fraction_part)) => (integer_part, fraction_part),
-            None => (mantissa, ""),
-        };
-        if (integer_part.is_empty() && fraction_part.is_empty())
-            || !integer_part.bytes().all(|byte| byte.is_ascii_digit())
-            || !fraction_part.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            return None;
-        }
+        let (negative, integer_part, fraction_part, exponent) = Self::decimal_token(text)?;
         let digits = format!("{integer_part}{fraction_part}");
         // The output scale: the token's fraction digits less its exponent
         // (`2.50` keeps two, `2.50e1` one, `1e3` none), never below zero.
-        let scale = i64::try_from(fraction_part.len()).ok()? - exponent;
+        let scale = i64::try_from(fraction_part.len())
+            .ok()?
+            .checked_sub(exponent)?;
         // Zero is zero whatever its exponent says (`0e200`, `.0e5` are `0`),
         // rendered at the output scale (`0.0` is `0.0`).
         if digits.bytes().all(|byte| byte == b'0') {

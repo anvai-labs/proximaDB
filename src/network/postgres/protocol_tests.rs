@@ -558,6 +558,8 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
         &rendered,
         &[],
         &plain,
+        &[],
+        &[],
     )
     .unwrap();
     assert_eq!(
@@ -573,6 +575,8 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
         &[Some("-5".to_string()), Some("999".to_string())],
         &[],
         &[true, true],
+        &[],
+        &[],
     )
     .unwrap();
     assert!(!out.contains("--"), "{out}");
@@ -582,12 +586,21 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
         &[Some("-5".to_string())],
         &[],
         &[true],
+        &[],
+        &[],
     )
     .unwrap();
     assert!(!out.contains("--"), "{out}");
     // With a cast the quoted form stays: the cast needs a string.
-    let out = substitute_placeholders_with("SELECT $1", &rendered[..1], &[Some("BOOLEAN")], &plain)
-        .unwrap();
+    let out = substitute_placeholders_with(
+        "SELECT $1",
+        &rendered[..1],
+        &[Some("BOOLEAN")],
+        &plain,
+        &[],
+        &[],
+    )
+    .unwrap();
     assert_eq!(out, "SELECT CAST('true' AS BOOLEAN)");
     // A number a client spells with a leading plus carries no sign to write:
     // `+1` is `1`. Written as `+1`, the write path refused it (42601) where
@@ -601,6 +614,8 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
         ],
         &[],
         &[true, true, true],
+        &[],
+        &[],
     )
     .unwrap();
     assert_eq!(out, "INSERT INTO t (a, b, c) VALUES (1, 5, false)");
@@ -609,6 +624,8 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
         &[Some("+5".to_string())],
         &[],
         &[true],
+        &[],
+        &[],
     )
     .unwrap();
     assert_eq!(out, "SELECT 1+5, 2 +5, 1-5");
@@ -617,6 +634,8 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
         &[Some("+1.5e1".to_string())],
         &[],
         &[true],
+        &[],
+        &[],
     )
     .unwrap();
     assert_eq!(out, "INSERT INTO t (a) VALUES (1.5e1)");

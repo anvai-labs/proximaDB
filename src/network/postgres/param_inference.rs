@@ -132,7 +132,11 @@ pub(crate) fn plan(query: &str) -> Option<ParameterPlan> {
 
 /// Collects the parameters a statement's `LIMIT`, `OFFSET` and `FETCH FIRST`
 /// clauses use as their row count.
-struct RowCounts(Vec<usize>);
+#[derive(Default)]
+struct RowCounts {
+    parameters: Vec<usize>,
+    locations: Vec<sqlparser::tokenizer::Location>,
+}
 impl Visitor for RowCounts {
     type Break = ();
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
@@ -165,7 +169,8 @@ impl Visitor for RowCounts {
             if let Expr::Value(value) = count
                 && let Some(parameter) = parameter_number(&value.value.to_string())
             {
-                self.0.push(parameter);
+                self.parameters.push(parameter);
+                self.locations.push(value.span.start);
             }
         }
         ControlFlow::Continue(())
@@ -184,7 +189,7 @@ pub(crate) fn row_count_parameters(query: &str) -> Vec<usize> {
     let [statement] = statements.as_slice() else {
         return Vec::new();
     };
-    let row_counts = RowCounts(row_count_parameter_uses(query));
+    let row_counts = RowCounts::collect(statement);
     let mut everywhere = Vec::new();
     let _ = visit_expressions(statement, |expr: &Expr| {
         if let Expr::Value(value) = expr
@@ -194,11 +199,15 @@ pub(crate) fn row_count_parameters(query: &str) -> Vec<usize> {
         }
         ControlFlow::<()>::Continue(())
     });
-    let mut only = row_counts.0.clone();
+    let mut only = row_counts.parameters.clone();
     only.sort_unstable();
     only.dedup();
     only.retain(|parameter| {
-        let as_count = row_counts.0.iter().filter(|p| *p == parameter).count();
+        let as_count = row_counts
+            .parameters
+            .iter()
+            .filter(|p| *p == parameter)
+            .count();
         everywhere.iter().filter(|p| *p == parameter).count() == as_count
     });
     only
@@ -210,14 +219,20 @@ pub(crate) fn row_count_parameters(query: &str) -> Vec<usize> {
 /// their declared type.
 pub(crate) fn row_count_parameter_uses(query: &str) -> Vec<usize> {
     let Some(statements) = parse_statements(query) else {
-        return Vec::new();
+        return vec![];
     };
-    let [statement] = statements.as_slice() else {
-        return Vec::new();
-    };
-    let mut row_counts = RowCounts(Vec::new());
-    let _ = statement.visit(&mut row_counts);
-    row_counts.0
+    match statements.as_slice() {
+        [statement] => RowCounts::collect(statement).parameters,
+        _ => vec![],
+    }
+}
+
+impl RowCounts {
+    fn collect(statement: &Statement) -> Self {
+        let mut counts = Self::default();
+        let _ = statement.visit(&mut counts);
+        counts
+    }
 }
 
 /// The parameters a statement uses where their declared type decides the
@@ -230,7 +245,7 @@ pub(crate) fn row_count_parameter_uses(query: &str) -> Vec<usize> {
 /// `$1::bigint + 1` with $1 = the bigint minimum is not the negation of
 /// `9223372036854775808::bigint`. Bind keeps such a parameter inside the
 /// `CAST` of its declared type; every other use stays a bare literal.
-pub(crate) fn width_sensitive_parameters(query: &str) -> Vec<usize> {
+pub(crate) fn width_sensitive_locations(query: &str) -> Vec<sqlparser::tokenizer::Location> {
     let Some(statements) = parse_statements(query) else {
         return Vec::new();
     };
@@ -242,15 +257,19 @@ pub(crate) fn width_sensitive_parameters(query: &str) -> Vec<usize> {
         parameters: Vec::new(),
     };
     let _ = statement.visit(&mut sensitive);
+    let mut counts = RowCounts::collect(statement);
+    counts.locations.sort_unstable();
+    sensitive
+        .parameters
+        .retain(|loc| counts.locations.binary_search(loc).is_err());
     sensitive.parameters.sort_unstable();
-    sensitive.parameters.dedup();
     sensitive.parameters
 }
 
 /// Collects the parameters under a width-deciding node.
 struct WidthSensitive {
     depth: usize,
-    parameters: Vec<usize>,
+    parameters: Vec<sqlparser::tokenizer::Location>,
 }
 
 impl Visitor for WidthSensitive {
@@ -260,9 +279,9 @@ impl Visitor for WidthSensitive {
             self.depth += 1;
         } else if self.depth > 0
             && let Expr::Value(value) = expr
-            && let Some(parameter) = parameter_number(&value.value.to_string())
+            && parameter_number(&value.value.to_string()).is_some()
         {
-            self.parameters.push(parameter);
+            self.parameters.push(value.span.start);
         }
         ControlFlow::Continue(())
     }
@@ -4152,7 +4171,25 @@ mod tests {
     /// bare value are not.
     #[test]
     fn width_sensitive_parameters_are_under_an_operator_or_a_cast() {
-        use super::width_sensitive_parameters;
+        fn width_sensitive_parameters(query: &str) -> Vec<usize> {
+            let sites = super::width_sensitive_locations(query);
+            let mut params = Vec::new();
+            for tok in sqlparser::tokenizer::Tokenizer::new(&GenericDialect {}, query)
+                .tokenize_with_location()
+                .unwrap()
+            {
+                if sites.contains(&tok.span.start) {
+                    params.push(super::parameter_number(&tok.token.to_string()).unwrap());
+                }
+            }
+            params.sort_unstable();
+            params.dedup();
+            params
+        }
+        assert_eq!(
+            super::width_sensitive_locations("SELECT $1 + $1 LIMIT +$1").len(),
+            2
+        );
         assert_eq!(width_sensitive_parameters("SELECT 1 WHERE i = $1 + 1"), [1]);
         assert_eq!(width_sensitive_parameters("SELECT 1 WHERE i = - $1"), [1]);
         assert_eq!(

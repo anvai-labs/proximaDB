@@ -1066,7 +1066,13 @@ fn eval_arithmetic(
             // SQL integer division does (`4 / 100::smallint + 1` is 1): widened
             // to f64 below it read as 0.04 + 1 and matched no row.
             if let (Some(li), Some(ri)) = (signed_integer(l), signed_integer(r)) {
-                return int_op!(i64, li, ri).map(Int64);
+                if matches!(l, Int64(_)) || matches!(r, Int64(_)) {
+                    return int_op!(i64, li, ri).map(Int64);
+                }
+                if matches!(l, Int32(_)) || matches!(r, Int32(_)) {
+                    return int_op!(i32, (li as i32), ri as i32).map(Int32);
+                }
+                return int_op!(i16, (li as i16), ri as i16).map(Int16);
             }
             // Mixed numeric operands (TPC-H Q19: `1 - l_discount`, Int64 vs
             // Float64): widen both sides to f64 and retry — the same SQL
@@ -2384,6 +2390,14 @@ mod tests {
     /// overflow 22003; `x % -1` is 0 for every x (int8mod special-cases -1).
     #[test]
     fn mixed_width_integer_arithmetic_stays_integer() {
+        assert!(matches!(
+            eval_binary(
+                BinaryOp::Plus,
+                &ProximaValue::Int32(i32::MAX),
+                &ProximaValue::Int16(1)
+            ),
+            Err(ExprError::ArithmeticOverflow)
+        ));
         for (op, l, r, want) in [
             (
                 BinaryOp::Div,
@@ -2442,7 +2456,7 @@ mod tests {
         ] {
             let got =
                 eval_binary(op, &l, &r).unwrap_or_else(|e| panic!("{op:?} {l:?} {r:?}: {e:?}"));
-            assert_eq!(got, ProximaValue::Int64(want), "{op:?} {l:?} {r:?}");
+            assert_eq!(signed_integer(&got), Some(want), "{op:?} {l:?} {r:?}");
         }
         for (op, l, r) in [
             (

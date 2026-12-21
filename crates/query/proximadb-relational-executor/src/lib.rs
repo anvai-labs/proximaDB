@@ -3966,41 +3966,8 @@ mod tests {
 
     #[tokio::test]
     async fn scan_pk_lookup_batch_returns_matching_rows() {
-        let plan = PhysicalPlan::Scan {
-            table: TableId::new("users"),
-            output_schema: users_schema(),
-            projection: None,
-            predicate: None,
-            limit: None,
-            access: ScanAccess::PkLookupBatch {
-                keys: vec![
-                    vec![Expr::literal(ProximaValue::Int64(1))],
-                    vec![Expr::literal(ProximaValue::Int64(3))],
-                    vec![Expr::literal(ProximaValue::Int64(999))], // miss
-                ],
-            },
-        };
-        let f = factory_with_users();
-        let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
-        exec.open().await.unwrap();
-        let rows = collect(&mut *exec).await.unwrap();
-        assert_eq!(rows.len(), 2, "two hits, miss omitted");
-        let names: Vec<&str> = rows
-            .iter()
-            .map(|r| match &r[1] {
-                ProximaValue::String(s) => s.as_str(),
-                _ => unreachable!(),
-            })
-            .collect();
-        assert!(names.contains(&"alice"));
-        assert!(names.contains(&"carol"));
-    }
-
-    /// A repeated key is probed once: `id = 1 OR id = 4 / 100 + 1` evaluates
-    /// to the same key twice, and `IN (1, 1)` names it twice; the batch used
-    /// to return — and count — the row twice (PostgreSQL: once).
-    #[tokio::test]
-    async fn scan_pk_lookup_batch_names_each_key_once() {
+        // A duplicate literal and a distinct expression returning the same
+        // key must each leave the two matching rows unchanged.
         let same_as_one = Expr::bin(
             BinaryOp::Plus,
             Expr::bin(
@@ -4019,9 +3986,10 @@ mod tests {
             access: ScanAccess::PkLookupBatch {
                 keys: vec![
                     vec![Expr::literal(ProximaValue::Int64(1))],
+                    vec![Expr::literal(ProximaValue::Int64(3))],
                     vec![same_as_one],
                     vec![Expr::literal(ProximaValue::Int64(1))],
-                    vec![Expr::literal(ProximaValue::Int64(3))],
+                    vec![Expr::literal(ProximaValue::Int64(999))], // miss
                 ],
             },
         };
@@ -4029,16 +3997,16 @@ mod tests {
         let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
         exec.open().await.unwrap();
         let rows = collect(&mut *exec).await.unwrap();
-        assert_eq!(rows.len(), 2, "two distinct keys, two rows");
-        let mut ids: Vec<i64> = rows
+        assert_eq!(rows.len(), 2, "two hits, miss omitted");
+        let names: Vec<&str> = rows
             .iter()
-            .map(|r| match &r[0] {
-                ProximaValue::Int64(v) => *v,
-                other => panic!("id column: {other:?}"),
+            .map(|r| match &r[1] {
+                ProximaValue::String(s) => s.as_str(),
+                _ => unreachable!(),
             })
             .collect();
-        ids.sort_unstable();
-        assert_eq!(ids, vec![1, 3]);
+        assert!(names.contains(&"alice"));
+        assert!(names.contains(&"carol"));
     }
 
     #[tokio::test]

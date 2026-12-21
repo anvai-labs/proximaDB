@@ -502,11 +502,7 @@ fn not_found_sqlstate(message: &str) -> Option<&'static str> {
             .filter_map(|(pattern, code)| regex::Regex::new(&pattern).ok().map(|re| (re, code)))
             .collect()
         });
-    let message = message.trim();
-    PATTERNS
-        .iter()
-        .find(|(re, _)| re.is_match(message))
-        .map(|(_, code)| *code)
+    match_sqlstate(message, &PATTERNS)
 }
 
 /// The SQLSTATE of an execution error: the first cause in its chain that is
@@ -565,11 +561,17 @@ fn expression_error_sqlstate(message: &str) -> Option<&'static str> {
             .filter_map(|(pattern, code)| regex::Regex::new(pattern).ok().map(|re| (re, code)))
             .collect()
         });
+    match_sqlstate(message, &PATTERNS)
+}
+
+fn match_sqlstate(
+    message: &str,
+    patterns: &[(regex::Regex, &'static str)],
+) -> Option<&'static str> {
     let message = message.trim();
-    PATTERNS
+    patterns
         .iter()
-        .find(|(re, _)| re.is_match(message))
-        .map(|(_, code)| *code)
+        .find_map(|(re, code)| re.is_match(message).then_some(*code))
 }
 
 /// Table names of a `TRUNCATE [TABLE] [ONLY] t[, ...] [RESTART IDENTITY |
@@ -9703,7 +9705,7 @@ impl PostgresProtocol {
             .iter()
             .any(|ty| matches!(ty, PgType::Int2 | PgType::Int8))
         {
-            super::param_inference::width_sensitive_parameters(query)
+            super::param_inference::width_sensitive_locations(query)
         } else {
             Vec::new()
         };
@@ -9712,18 +9714,16 @@ impl PostgresProtocol {
                 if row_counts.contains(&(index + 1)) || !plain[index] {
                     return None;
                 }
-                if width_sensitive.contains(&(index + 1)) {
-                    match param_types[index] {
-                        PgType::Int2 => return Some("SMALLINT"),
-                        PgType::Int8 => return Some("BIGINT"),
-                        _ => {}
-                    }
-                }
                 typed_literal_cast(&param_types[index])
             })
             .collect();
         Ok(substitute_placeholders_with(
-            query, &rendered, &casts, &plain,
+            query,
+            &rendered,
+            &casts,
+            &plain,
+            param_types,
+            &width_sensitive,
         )?)
     }
 
@@ -10753,7 +10753,7 @@ fn substitute_placeholders(
     rendered: &[Option<String>],
     casts: &[Option<&str>],
 ) -> std::result::Result<String, SqlAdmissionError> {
-    substitute_placeholders_with(query, rendered, casts, &[])
+    substitute_placeholders_with(query, rendered, casts, &[], &[], &[])
 }
 
 /// A bound text value its parameter's integer type does not read
@@ -10931,6 +10931,8 @@ fn substitute_placeholders_with(
     rendered: &[Option<String>],
     casts: &[Option<&str>],
     plain: &[bool],
+    param_types: &[PgType],
+    width_sensitive: &[sqlparser::tokenizer::Location],
 ) -> std::result::Result<String, SqlAdmissionError> {
     use sqlparser::tokenizer::Token;
 
@@ -10964,7 +10966,19 @@ fn substitute_placeholders_with(
         }
         // Account for the copied prefix, doubled quotes, and CAST wrapper
         // before expanding a value. A parameter can occur many times.
-        let cast = casts.get(num - 1).copied().flatten();
+        // A single slot may serve both arithmetic and LIMIT. Only wrap the
+        // occurrence whose operator needs the declared integer width.
+        let cast = if plain.get(num - 1) == Some(&true)
+            && width_sensitive.binary_search(&tok.span.start).is_ok()
+        {
+            match param_types.get(num - 1) {
+                Some(PgType::Int2) => Some("SMALLINT"),
+                Some(PgType::Int8) => Some("BIGINT"),
+                _ => casts.get(num - 1).copied().flatten(),
+            }
+        } else {
+            casts.get(num - 1).copied().flatten()
+        };
         let plain = cast.is_none() && plain.get(num - 1).copied().unwrap_or(false);
         // A signed bare number is set apart from the text before it: after a
         // minus, `-5` would otherwise read as `--5`, a comment to the end of

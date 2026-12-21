@@ -4633,6 +4633,24 @@ async fn null_predicates_follow_three_valued_logic() {
     }
 }
 
+async fn assert_connection_alive(conn: &mut RawConn, sql: &str) {
+    let alive = typed_query(conn, "SELECT 1", &[], &[]).await;
+    assert_eq!(alive.error, None, "after {sql}: {}", show(&alive));
+    assert_eq!(alive.rows, vec![vec![Some("1".to_string())]], "after {sql}");
+}
+
+async fn assert_matching_ids(
+    client: &tokio_postgres::Client,
+    table: &str,
+    predicate: &str,
+    expected: &[i64],
+) {
+    let sql = format!("SELECT id FROM {table} WHERE {predicate}");
+    let answer = simple(client, &sql).await;
+    assert_eq!(answer.error, None, "{sql}: {}", show(&answer));
+    assert_eq!(first_column_ids(&answer.rows), expected, "{sql}");
+}
+
 /// The ids of the first column of `rows`, as i64.
 fn first_column_ids(rows: &[Vec<Option<String>>]) -> Vec<i64> {
     rows.iter()
@@ -4819,19 +4837,10 @@ async fn exact_numerics_float_rounding_and_typed_integer_parameters() {
     assert_eq!(answer.error, None, "{}", show(&answer));
 
     // B3: a .5 fraction above 2^53 rounds half away from zero, exactly.
-    for (sql, stored) in [
-        (
-            format!("INSERT INTO {table} (id, b) VALUES (3, 4611686018427387904.5)"),
-            "4611686018427387905",
-        ),
-        (
-            format!("INSERT INTO {table} (id, b) VALUES (4, -4611686018427387904.5)"),
-            "-4611686018427387905",
-        ),
-        (
-            format!("INSERT INTO {table} (id, b) VALUES (5, 9007199254740992.5)"),
-            "9007199254740993",
-        ),
+    for sql in [
+        format!("INSERT INTO {table} (id, b) VALUES (3, 4611686018427387904.5)"),
+        format!("INSERT INTO {table} (id, b) VALUES (4, -4611686018427387904.5)"),
+        format!("INSERT INTO {table} (id, b) VALUES (5, 9007199254740992.5)"),
     ] {
         simple_answer(&client, &sql).await;
     }
@@ -5435,10 +5444,7 @@ async fn bitwise_and_overflowing_arithmetic_in_a_where_answer_as_postgresql() {
         ("id = -9223372036854775808 % -1", vec![]),
         ("id = -2147483648 % -1", vec![]),
     ] {
-        let sql = format!("SELECT id FROM {table} WHERE {predicate}");
-        let answer = simple(&client, &sql).await;
-        assert_eq!(answer.error, None, "{sql}: {}", show(&answer));
-        assert_eq!(first_column_ids(&answer.rows), expected, "{sql}");
+        assert_matching_ids(&client, &table, predicate, &expected).await;
     }
 }
 
@@ -5757,6 +5763,11 @@ async fn row_count_parameters_reach_the_reader_whatever_their_type() {
     let answer = typed_query(&mut conn, &sql, &[Type::INT8], &[Some("2")]).await;
     assert_eq!(answer.error, None, "{sql}: {}", show(&answer));
     assert_eq!(answer.rows.len(), 2, "{sql}");
+    // Only the count occurrence is bare. Arithmetic retains the declared width.
+    let sql = format!("SELECT id FROM {table} WHERE id = $1 + 1 - $1 LIMIT $1");
+    let answer = typed_query(&mut conn, &sql, &[Type::INT8], &[Some("2147483647")]).await;
+    assert_eq!(answer.error, None, "{sql}: {}", show(&answer));
+    assert_eq!(ids(&answer), vec![1], "{sql}");
     // A parameter used both as the count and in the WHERE serves both.
     let sql = format!("SELECT id FROM {table} WHERE id < $1 ORDER BY id LIMIT $1");
     let answer = typed_query(&mut conn, &sql, &[Type::INT8], &[Some("2")]).await;
@@ -6862,9 +6873,7 @@ async fn negating_the_minimum_is_22003_and_mixed_widths_divide_as_integers() {
             let answer = text_bound(&mut conn, &sql, &[], &[]).await;
             out_of_range(&answer, &format!("{sql} extended"));
             // The connection is still there: a panic killed it before.
-            let alive = typed_query(&mut conn, "SELECT 1", &[], &[]).await;
-            assert_eq!(alive.error, None, "after {sql}: {}", show(&alive));
-            assert_eq!(alive.rows, vec![vec![Some("1".to_string())]], "after {sql}");
+            assert_connection_alive(&mut conn, &sql).await;
         }
     }
     // An int8-typed parameter under a negation keeps its width: 22003 on every
@@ -6893,9 +6902,7 @@ async fn negating_the_minimum_is_22003_and_mixed_widths_divide_as_integers() {
             )
             .await;
             out_of_range(&answer, &format!("{sql} binary"));
-            let alive = typed_query(&mut conn, "SELECT 1", &[], &[]).await;
-            assert_eq!(alive.error, None, "after {sql}: {}", show(&alive));
-            assert_eq!(alive.rows, vec![vec![Some("1".to_string())]], "after {sql}");
+            assert_connection_alive(&mut conn, &sql).await;
         }
     }
     for sql in [
@@ -6999,10 +7006,7 @@ async fn negating_the_minimum_is_22003_and_mixed_widths_divide_as_integers() {
         ("id = 1 OR id = 1", vec![1]),
         ("id IN (1, 1)", vec![1]),
     ] {
-        let sql = format!("SELECT id FROM {table} WHERE {predicate}");
-        let answer = simple(&client, &sql).await;
-        assert_eq!(answer.error, None, "{sql}: {}", show(&answer));
-        assert_eq!(first_column_ids(&answer.rows), ids, "{sql}");
+        assert_matching_ids(&client, &table, predicate, &ids).await;
         let sql = format!("SELECT count(*) FROM {table} WHERE {predicate}");
         let answer = simple(&client, &sql).await;
         assert_eq!(answer.error, None, "{sql}: {}", show(&answer));
