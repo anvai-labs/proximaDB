@@ -370,10 +370,11 @@ checkout used by Cargo. It runs the metered catalog adapter on a disposable
 loopback fixture with a 1 MiB memory budget and no spill. Two independent
 warm scans must each validate both Parquet data files with one conditional
 byte apiece. The denied attempt must make zero storage requests. It then
-opens the same fixture once per read-window growth mode without a cache
-owner: the unset scan must read like `off`, every mode must return the same
-rows, and the origin meter and the served GET bodies must both show a growth
-mode reading differently from `off`.
+opens a separate multi-group fixture once per read-window growth mode
+without a cache owner. All modes must agree on rows and sum. The unset
+scan must match `budgeted` and use fewer range requests than `off` in both
+the reader meter and the served GET log. The first file distinguishes
+`bulk` from the inherited policy.
 
 Run `python3 tests/cache_identity.py /path/to/pgdatalake` to check identity
 isolation across 32 operators using the same owners. Two synthetic S3
@@ -420,12 +421,10 @@ invalidations. Request counts must match the fixture log. The byte
 limit accounts for retained output buffers. Cache occupancy, read
 windows and transport abort latency need separate measurements.
 
-For a local Budgeted control, make an isolated copy and apply
-`with_read_window_growth(ReadWindowGrowth::Budgeted)` to the existing
-read options immediately after `with_integer_pruning` in `NativeRun::begin`.
-Keep the reader revision and lock identical. Use separate, fresh
-`CARGO_TARGET_DIR` paths for the two builds. The small fixture checks
-lifecycle behavior under both settings. It cannot prove growth occurred.
+For a local comparison use the multi-group loopback test above. It runs
+the same binary with the preference omitted, then with each explicit
+policy. The shared admission fixture checks lifecycle and byte limits.
+It cannot prove that windows grew.
 
 ### Full catalog cache profile
 

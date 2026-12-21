@@ -266,12 +266,14 @@ fn read_window_growth_reaches_the_embedded_reader() {
         reads_of(Some(ReadWindowGrowth::default())),
         "unset growth must inherit the pinned reader policy"
     );
-    // One projected chunk per file: on this fixture On, Auto and Budgeted
-    // find nothing to coalesce and read like Off. Bulk also coalesces touching
-    // pairs on the first file, so the two old.parquet ranges become one GET.
+    let inherited = reads_of(None);
+    assert!(
+        inherited[3] < off[3],
+        "continued row groups must distinguish inherited growth from Off"
+    );
     assert_ne!(
         reads_of(Some(ReadWindowGrowth::Bulk)),
-        off,
-        "Bulk must change the physical reads: the override never reached the reader"
+        inherited,
+        "Bulk should coalesce the first file too"
     );
 }
