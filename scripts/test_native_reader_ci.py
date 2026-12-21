@@ -47,6 +47,10 @@ class NativeReaderCITest(unittest.TestCase):
             {ROOT, HOST, READER},
         )
 
+    def test_native_flight_needs_both_builds(self):
+        for path in ("src/network/arrow_ipc/service.rs", "src/network/arrow_ipc/service/native.rs"):
+            self.assertEqual(select_lanes([path]), {ROOT, HOST})
+
     def test_workflow_and_cargo_inputs_require_all_checks(self):
         for path in (".github/workflows/native-reader.yml", "scripts/native_reader_ci.py", "Cargo.lock"):
             with self.subTest(path=path):

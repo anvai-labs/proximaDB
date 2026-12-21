@@ -225,8 +225,9 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
   DataFusion/Volcano); DDL (CREATE/ALTER/DROP) and DML (INSERT/UPDATE/DELETE) route through the
   *same* tenant-scoped `DdlService`/`DmlService` seams — all scoped to the `x-tenant-id` tenant
   (TD-064). *Out of scope on gRPC:* multi-statement transactions — the RPC is single-statement.
-  It is *not* deprecated. For large
-  columnar result sets prefer Arrow Flight.
+  It is *not* deprecated. Arrow Flight supports specific columnar operations.
+  The link:../integrations/anvai-reader/qualification/native-sql/DELIVERY.md[named native read experiment]
+  is local qualification only. There is no deployed Flight SQL endpoint for arbitrary SQL.
 * A `SELECT` without a `FROM` (`SELECT 1`, `SELECT 1 + 1 AS two`, `SELECT now()`, `(SELECT 1)
   UNION SELECT 2`) is *evaluated*, never echoed back as text, on every SQL surface — pgwire, REST
   `POST /api/v2/sql`, gRPC `ExecuteQuery` and the unified query port MCP uses. The relational

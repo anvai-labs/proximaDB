@@ -11,6 +11,9 @@
 //! Note: This uses tonic 0.13 (via arrow-flight), which is different from
 //! the main codebase's tonic 0.10. Types are carefully managed to avoid conflicts.
 
+#[cfg(feature = "native-sql-tiles")]
+mod native;
+
 use anyhow::{Context, Result};
 use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
@@ -213,6 +216,8 @@ fn graph_flight_err(e: anyhow::Error) -> FlightError {
 /// - **.arrow**: Arrow IPC files (from SST, HELIX engines)
 /// - **.parquet**: Parquet files (from Nova)
 pub struct ProximaFlightService {
+    #[cfg(feature = "native-sql-tiles")]
+    native_reads: Option<native::NativeReads>,
     // TD-104 S3 / TD-FLIGHT-1: the Flight service depends on ports + the
     // concrete services it actually uses, not a monolithic handler. Canonical
     // v2 vector search goes through `RecordSearchPort`, record-batch ingest
@@ -319,6 +324,15 @@ fn check_flight_primary_pod_gate(
 }
 
 impl ProximaFlightService {
+    #[cfg(feature = "native-sql-tiles")]
+    pub(crate) fn with_published_host(
+        mut self,
+        host: Option<crate::query::execution::native_published::Host>,
+    ) -> Self {
+        self.native_reads = host.map(native::NativeReads::new);
+        self
+    }
+
     /// Create a new Arrow Flight service from injected ports + concrete services.
     ///
     /// TD-104 S3-c: the Flight service no longer depends on the concrete root
@@ -339,6 +353,8 @@ impl ProximaFlightService {
             record_search_port,
             vector_operations_service,
             collection_service,
+            #[cfg(feature = "native-sql-tiles")]
+            native_reads: None,
             security_coordinator: None,
             tenant_header_trust: proximadb_tenant::HeaderTrustPolicy::default(),
             tier_header_trust: proximadb_tenant::HeaderTrustPolicy::default(),
@@ -1621,6 +1637,20 @@ impl FlightService for ProximaFlightService {
         let auth_context = self
             .authenticated_flight_context(request.metadata(), request.peer_certs())
             .await?;
+        #[cfg(feature = "native-sql-tiles")]
+        if let Some(name) = request.get_ref().ticket.strip_prefix(native::PREFIX) {
+            if !request
+                .remote_addr()
+                .is_some_and(|addr| addr.ip().is_loopback())
+            {
+                return Err(TonicStatus::permission_denied("native read unavailable"));
+            }
+            let reads = self
+                .native_reads
+                .as_ref()
+                .ok_or_else(|| TonicStatus::permission_denied("native read unavailable"))?;
+            return reads.read(name, &auth_context, edge).await;
+        }
         let ticket = request.into_inner();
 
         // Check if this is an arrow file export ticket

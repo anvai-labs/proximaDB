@@ -1,20 +1,14 @@
 = Central execution tracker
-// status-as-of: 2026-12-16
-// full-review: 2026-12-14 6cf0f1f11
+// status-as-of: 2026-12-21
+// full-review: 2026-12-21 641affe07
 :toc:
 :toclevels: 2
 
-Queue reconciled against `origin/develop` at `6cf0f1f11` and open PRs on 2026-12-14.
-Targeted NE-0 update on 2026-12-15 includes
-https://github.com/anvai-labs/proximaDB/pull/2674[#2674] and
-https://github.com/anvai-labs/proximaDB/pull/2677[#2677] and
-https://github.com/anvai-labs/proximaDB/pull/2678[#2678], plus the merged
-Garage, window and admission controls (#2679, #2684 and #2686).
-The full review date is unchanged.
-The SQL admission, tenant validation and relational WAL candidates are recorded
-below as a targeted update on 2026-12-15.
-A targeted update on 2026-12-19 adds TD-PGWIRE-COPY-2 (COPY into a relational
-table stores nothing under a success tag) to the PgWire execution row.
+Queue reconciled against `origin/develop` at `641affe07` and open PRs on 2026-12-21.
+The changes since the https://github.com/anvai-labs/proximaDB/compare/6cf0f1f11...641affe07[previous review]
+include native reader admission, transport fixes and the local replay controls.
+Unmerged work, including lazy document scans (#2723), SQL parity (#2738),
+quantization (#2739–2741) and verification guidance (#2748), retains its PR gates.
 See the link:README.adoc#_weekly_tracker_review[weekly review procedure].
 Scope is repository state. Recheck ownership and PR heads at pickup.
 An unassigned residual does not imply a failed test or a release decision.
@@ -35,6 +29,8 @@ implemented behind default-OFF gates, not a completed rollout.
 | Recorded scan admission / TD-OLAP-4 | Opt-in for REST and direct S3 | link:../../integrations/anvai-reader/README.md#binding-an-s3-publication-to-the-original-files[Separate enrollment from proof recovery]. The adapter checks missing and oversized evidence on cold and warm attempts. The Garage fixture bounds acquisition. The link:../../integrations/anvai-reader/README.md#recovering-a-recorded-s3-validator-sidecar[sidecar adapter] accepts a trusted winning digest and bounds the read before scan submission. The link:../../integrations/anvai-reader/README.md#sharing-reader-capacity-and-observing-completion[optional process owner] bounds recorded streams and retained Arrow across directory, REST and S3 scans. Deployed store recovery, concurrent validator memory and cross-process scheduling remain open.
 | Native reader windows / NE-0, TD-NPLAN-1 C | link:../../integrations/anvai-reader/qualification/native-sql/READ_WINDOWS.md[Five policies through native PGWire] with shared admission, paired Budgeted revocation and fixture cancellation. The adapter inherits the pinned reader's Budgeted policy unless overridden. Explicit Off remains available. Earlier link:../../bench_results/native_windows_20261215/README.md[window and manifest controls] remain historical. | Align the upstream default and requalify the pin with Python, FDW and fork. Measure pressure, early-stop bytes, wider projections and per-task peaks before rollout. The link:../../integrations/anvai-reader/qualification/native-sql/README.md#compare-selective-reads-across-manifest-layouts[selective manifest sweep] isolates admission reads. Compare rewrite cost and peak cache use before recommending a publishing width. Do not infer provider cost or reopen the SQL reference ledger.
 | Native published SQL / NE-0 and TD-OLAP-4 | Experimental, default off | link:../../bench_results/native_sql_20261214/README.md[Local SF1 then SF10] recorded 448 native completions with matching PGWire descriptions. Alternate SQL and independent arithmetic agree on both SF10 statements that timed out in PostgreSQL. The strict gate remains at three of four blocks. All 448 output hashes matched between readers `3a4f80a17` and `06df1ddb8`. Newer pins require separate evidence.
+| Arrow delivery / NE-0, TD-LAKEIO-2 | Local qualification, branch `perf/pgwire-delivery` | link:../../integrations/anvai-reader/qualification/native-sql/DELIVERY.md[Check named native Flight reads against PGWire]. Preserve the materialized boundary pending ADR-102 D6. Verify dropped clients, caps, transaction and portal semantics separately before any engine stream change.
+| Distributed qualification / TD-DIST-1 | ADR-103 proposed, unassigned | The link:../../crates/storage/proximadb-iceberg-engine/examples/parquet_summary_worker.md[local replay control] does not establish multi-machine scaling. Fix the workload, budget and one-node thresholds before measuring fan-out.
 | Native scalar reduction / NE-0, TD-NPLAN-1 C | link:../12-design/ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc#bigint-batch[Checked BIGINT subtotal] for direct scalar SUM and link:../../integrations/anvai-reader/qualification/native-sql/BATCH_ROWS.md[SF1/SF10 decode experiment] with 144 matched results | Keep 1,024 by default. Trace cold ranges and per-file time (2,069 SF10 range requests across all targets). The fixed-width fixture covers byte refusal, revocation, cancellation and early close. Measure interruption latency at larger targets and range amplification on short first groups before rollout.
 | Native inventory / TD-OLAP-4 | Opt-in for published REST and direct S3 | link:../../integrations/anvai-reader/README.md#optional-published-inventory-and-range-reuse[Anvai Lake I/O inventory policy] supplies retention defaults and bypass. The Garage host bounds retention per owner. link:../../bench_results/native_sql_20261214/garage/README.md[Garage qualification] measured 80 native answers and 96 independent scan meters. Packing and warm ranges cut SF10 full-scan GETs from 1,343 to 126 on the original files. Inventory alone saved no requests. The link:../../integrations/anvai-reader/qualification/native-sql/README.md#compare-cold-manifest-windows-on-garage[paired cold manifest trial] checks all eight layouts at fixed request counts. Keep serial cold reads by default pending contention, memory and tail measurements. Qualify multi-tenant policy enforcement and hosted cost separately.
 | Published object identity / TD-OLAP-4 | Embedded reader, opt-in for recorded S3 | The link:../../bench_results/native_sql_20261214/garage/validators/README.md[conditional read trial] preserved 80 native results and request counts. The reader checks distinct live URIs before pruning. The link:../../integrations/anvai-reader/PHYSICAL_READS.md[conditional filesystem and Parquet tests] cover Garage, Azurite and fake-gcs-server. Next, qualify the portable reader adapter with one range owner, live grant checks and native PGWire receipts before enabling any additional provider.
@@ -65,9 +61,10 @@ implemented behind default-OFF gates, not a completed rollout.
 | Platform release gates | Open/needs per-TD pickup | Published-image install/restart and driver proof, surface parity, workspace residuals and security/CI lanes: platform plan. No inference of completion from old plans.
 | SQL admission and PgWire execution / TD-PGWIRE-PARITY-2, TD-PGWIRE-PARITY-3, TD-PGWIRE-COPY-2, TD-PGEXT-1, ADR-018/095 | Bounded ingress in https://github.com/anvai-labs/proximaDB/pull/2680[#2680] | Qualify the bounded ingress and affected transports. Keep implicit transaction wiring gated on connection-owned staging, lease lifetime, read visibility and durable outcomes. Legacy reader containment and typed expression support have separate acceptance. COPY into a relational table stores nothing under a success tag (TD-PGWIRE-COPY-2, filed 2026-12-19).
 | OLTP writer authority / TD-PGOLTP-2, ADR-095 D2/D3 | Canonical WAL and direct record apply checks merged in https://github.com/anvai-labs/proximaDB/pull/2698[#2698]. Retained generation validation in qualification. | Verify the acquired owner, resource and generation under the WAL append lock. Keep staged batch identity and implicit PgWire activation separate until qualified. Retain epoch stamping and storage-enforced publication under S3 before qualifying multi-attach takeover.
-| Tenant segment validation / TD-TENANTID-1 | https://github.com/anvai-labs/proximaDB/pull/2681[#2681] | Check recovered accounts and namespace owners at startup. Reconcile legacy dot-only IDs offline before restarting. Local transport coverage includes PgWire, REST and gRPC.
+| Tenant segment validation / TD-TENANTID-1 | https://github.com/anvai-labs/proximaDB/pull/2681[#2681] | Retain the startup checks for recovered accounts and namespace owners. Reconcile legacy dot-only IDs offline before restarting. Local transport coverage includes PgWire, REST and gRPC.
 | Relational WAL durability / TD-RELWAL-1, TD-WAL-2 | https://github.com/anvai-labs/proximaDB/pull/2683[#2683] | Verify the link:../10-quality/td/TD-RELWAL-1-relational-wal-stays-local-under-serverless-mode.adoc[stage 1 preset and Helm upgrade] on the original persistent volume before rollout. Shared relational WAL and recovery after local storage replacement remain open.
-| Tenant collection names / TD-COLLNAME-1 | Scoped catalog resolver #2636 merged. | link:../10-quality/td/TD-COLLNAME-1-collection-names-are-global-across-tenants.adoc[Audit remaining name and cache lookups], then complete the cross-surface two-tenant matrix.
+| Tenant collection names / TD-COLLNAME-1 | Resolver #2636 and caller scoping #2728 merged. | link:../10-quality/td/TD-COLLNAME-1-collection-names-are-global-across-tenants.adoc[Qualify a tenant-scoped hot-cache source]. Retain deployment-specific AXIS and MCP checks.
+| Restart and REST inputs / TD-SST-1, TD-RESTV2-1 | Filed in #2747, unassigned | Check tombstone replay with restart search and verify typed float bounds on the REST record path.
 | Governance residuals | Partial implementation; per-TD GLM pickup | TD-SC-1/2/4 have existing implementations; track their actual tenant/coherence/signup/write-guard residuals, not new implementations from zero. Per-TD acceptance still governs completion.
 |===
 

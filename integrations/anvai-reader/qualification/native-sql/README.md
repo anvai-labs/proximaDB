@@ -6,6 +6,9 @@ normalized SQL digest and the captured output. The host runs on loopback with
 a disposable catalog and an in-process test grant. Keep it on a trusted
 development machine. It has no production identity service.
 
+The [native delivery comparison](DELIVERY.md) exercises PGWire and the optional
+loopback Flight reader separately from the corpus.
+
 The fixed workload is derived from TPC-DS and TPC-H. Its results cannot be
 compared with published TPC-DS or TPC-H benchmark results.
 

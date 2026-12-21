@@ -19,11 +19,28 @@ use proximadb_catalog::CatalogTableSchema;
 use proximadb_runtime::OwnedPortIdentity;
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
+/// One authorized, named Flight read. The trusted host supplies the SQL,
+/// every permitted input and live limits together for this request only.
+pub struct FlightRead {
+    /// Server-controlled statement, never ticket text.
+    pub sql: String,
+    /// Inputs authorized for this named statement.
+    pub inputs: Vec<(String, Arc<dyn BoundInput>)>,
+    /// Live quota and revocation checks.
+    pub limits: Limits,
+}
+
 /// A deployment supplies a resolver for *already enrolled* Iceberg tables.
 /// A SQL-supplied location is never credentials, enrollment or authorization.
 /// Reject an unknown principal, storage root, identity, policy or generation.
 /// The scan must also retain its own live checks and provider meter.
 pub trait PublishedHost: Send + Sync {
+    /// Opt in to loopback, named Arrow results. Resolve the caller and all
+    /// grants afresh. None denies access without exposing enrollment.
+    fn flight_read(&self, _identity: &OwnedPortIdentity, _name: &str) -> Option<FlightRead> {
+        None
+    }
+
     /// Resolve one table for this principal and statement, checking the
     /// enrolled root, version, schema and authorization generation.
     fn bind(

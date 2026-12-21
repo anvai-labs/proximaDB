@@ -226,6 +226,7 @@ fn already_captured_limits_observe_peer_revocation_independently() {
     };
     let peer = Arc::new(AtomicBool::new(true));
     let host = Lab {
+        flight_queries: Default::default(),
         journal: None,
         inputs: Default::default(),
         grant: Grant {
@@ -274,4 +275,44 @@ fn read_settings_are_independent_and_fail_closed() {
         assert!(ReadSettings::parse(None, Some(invalid)).is_err());
     }
     assert!(ReadSettings::parse(Some("1"), Some("off")).is_err());
+}
+
+#[test]
+fn local_flight_requires_a_named_read_and_keeps_the_live_grant() {
+    use super::{Grant, Lab, OwnedPortIdentity, PublishedHost};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let mut host = Lab {
+        flight_queries: Default::default(),
+        journal: None,
+        inputs: Default::default(),
+        grant: Grant {
+            live: Arc::new(AtomicBool::new(true)),
+            peer: None,
+        },
+        report: Mutex::new(tempfile::tempfile().unwrap()),
+        report_failed: AtomicBool::new(false),
+    };
+    let mut caller = OwnedPortIdentity {
+        tenant_id: Some("default".into()),
+        ..Default::default()
+    };
+    assert!(host.flight_read(&caller, "rows").is_none());
+    host.flight_queries
+        .insert("rows".into(), "SELECT id FROM sample".into());
+    let read = host.flight_read(&caller, "rows").unwrap();
+    assert_eq!(read.sql, "SELECT id FROM sample");
+    assert!(!(read.limits.cancelled)());
+    caller.subject = Some("postgres".into());
+    assert!(host.flight_read(&caller, "rows").is_none());
+    caller.subject = None;
+    caller.tenant_id = Some("other".into());
+    assert!(host.flight_read(&caller, "rows").is_none());
+    caller.tenant_id = Some("default".into());
+    host.grant.live.store(false, Ordering::Release);
+    assert!((read.limits.cancelled)());
+    assert!(host.flight_read(&caller, "rows").is_none());
 }
