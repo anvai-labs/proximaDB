@@ -27,6 +27,48 @@ pub(super) fn integer_overflow(ty: &PgType, value: &str) -> bool {
         .all(|b| b.is_ascii_digit())
 }
 
+/// Whether `ty` is one of the integer parameter types whose text is read by
+/// an `*in` function that accepts nothing but a (white-space-trimmed)
+/// integer.
+pub(super) fn integer_param_type(ty: &PgType) -> bool {
+    matches!(ty, PgType::Int2 | PgType::Int4 | PgType::Int8)
+}
+
+fn integer_type_name(ty: &PgType) -> &'static str {
+    match ty {
+        PgType::Int2 => "smallint",
+        PgType::Int4 => "integer",
+        _ => "bigint",
+    }
+}
+
+/// The SQLSTATE and message PostgreSQL's integer input functions raise for
+/// `text`, or `None` when it is accepted: the text is read as
+/// [`pg_integer_input`] reads it — white space skipped, a sign, decimal or
+/// `0x` / `0o` / `0b` digits an `_` may separate — and a value outside the
+/// parameter's width is 22003 with the text quoted, anything else 22P02.
+pub(super) fn integer_param_error(ty: &PgType, text: &str) -> Option<(String, String)> {
+    use crate::services::dml::{IntegerInput, pg_integer_input};
+    let type_name = integer_type_name(ty);
+    let (min, max): (i64, i64) = match ty {
+        PgType::Int2 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+        PgType::Int4 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        _ => (i64::MIN, i64::MAX),
+    };
+    match pg_integer_input(text) {
+        IntegerInput::Value(value) if (min..=max).contains(&value) => None,
+        // A well-formed number the type cannot hold — whatever the magnitude.
+        IntegerInput::Value(_) | IntegerInput::OutOfRange => Some((
+            "22003".to_string(),
+            format!("value \"{text}\" is out of range for type {type_name}"),
+        )),
+        IntegerInput::Invalid => Some((
+            "22P02".to_string(),
+            format!("invalid input syntax for type {type_name}: \"{text}\""),
+        )),
+    }
+}
+
 /// A PostgreSQL receive function that could not consume its fixed-width
 /// value reports a protocol violation. Leftover bytes after a valid value
 /// are an invalid binary representation. Variable-length types have their
@@ -103,6 +145,98 @@ mod tests {
                 assert!(!integer_overflow(&PgType::Text, value));
             }
             assert!(!integer_overflow(&ty, &format!("{high}x")));
+        }
+    }
+
+    /// PostgreSQL's integer input functions read `1_000`, `0x1F`, `0o17` and
+    /// `0b101` as 1000, 31, 15 and 5 — an `_` between digits, or right after
+    /// the radix prefix — refuse `1_`, `_1`, `1__000`, `0x`, `2.5` as 22P02,
+    /// and report a well-formed number past the width as 22003 with the text
+    /// quoted.
+    #[test]
+    fn integer_parameter_text_is_read_as_postgresql_reads_it() {
+        use super::integer_param_error;
+        for (ty, type_name, accepted, past_width, invalid) in [
+            (
+                PgType::Int2,
+                "smallint",
+                &[
+                    "1_000",
+                    "0x7fff",
+                    "0o_77_777",
+                    "0b1_1",
+                    " +7 ",
+                    "-0x8000",
+                    "0x_7f_ff",
+                ][..],
+                &[
+                    "32768",
+                    "0x8000",
+                    "0x_8000_0000",
+                    "-32769",
+                    "99999999999999999999",
+                ][..],
+                &["_1", "1_", "1__0", "0x", "32768.0", "x", "0x_"][..],
+            ),
+            (
+                PgType::Int4,
+                "integer",
+                &[
+                    "1_000",
+                    "0x1F",
+                    "0b101",
+                    "1_0",
+                    "0x_7fff_ffff",
+                    "-0x8000_0000",
+                ][..],
+                &[
+                    "2147483648",
+                    "0x80000000",
+                    "-2147483649",
+                    "99999999999999999999",
+                ][..],
+                &["2.5", "1e3", "1__000", "-_1", "0x1p3"][..],
+            ),
+            (
+                PgType::Int8,
+                "bigint",
+                &[
+                    "9_223_372_036_854_775_807",
+                    "0x1_0000_0000",
+                    "-0x8000000000000000",
+                    "0b1111_1111",
+                ][..],
+                &[
+                    "9223372036854775808",
+                    "0xffffffffffffffff",
+                    "0x1_0000_0000_0000_0000",
+                ][..],
+                &["1_000.5", "0b1111_", "1__0", "0O1_0o"][..],
+            ),
+        ] {
+            for text in accepted {
+                assert_eq!(integer_param_error(&ty, text), None, "{ty:?} {text:?}");
+            }
+            for text in past_width {
+                let expected = format!("value \"{text}\" is out of range for type {type_name}");
+                assert_eq!(
+                    integer_param_error(&ty, text)
+                        .as_ref()
+                        .map(|(code, message)| (code.as_str(), message.as_str())),
+                    Some(("22003", expected.as_str())),
+                    "{ty:?} {text:?}"
+                );
+            }
+            for text in invalid {
+                let expected = format!("invalid input syntax for type {type_name}: \"{text}\"");
+                assert_eq!(
+                    integer_param_error(&ty, text)
+                        .as_ref()
+                        .map(|(code, message)| (code.as_str(), message.as_str())),
+                    Some(("22P02", expected.as_str())),
+                    "{ty:?} {text:?}"
+                );
+            }
         }
     }
 

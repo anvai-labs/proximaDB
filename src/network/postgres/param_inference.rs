@@ -130,59 +130,66 @@ pub(crate) fn plan(query: &str) -> Option<ParameterPlan> {
     })
 }
 
+/// Collects the parameters a statement's `LIMIT`, `OFFSET` and `FETCH FIRST`
+/// clauses use as their row count.
+#[derive(Default)]
+struct RowCounts {
+    parameters: Vec<usize>,
+    locations: Vec<sqlparser::tokenizer::Location>,
+}
+impl Visitor for RowCounts {
+    type Break = ();
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        let mut counts: Vec<&Expr> = Vec::new();
+        if let Some(fetch) = &query.fetch
+            && let Some(quantity) = &fetch.quantity
+        {
+            counts.push(quantity);
+        }
+        match &query.limit_clause {
+            Some(LimitClause::LimitOffset { limit, offset, .. }) => {
+                counts.extend(limit.as_ref());
+                counts.extend(offset.as_ref().map(|offset| &offset.value));
+            }
+            Some(LimitClause::OffsetCommaLimit { offset, limit }) => {
+                counts.push(offset);
+                counts.push(limit);
+            }
+            None => {}
+        }
+        for mut count in counts {
+            while let Expr::Nested(inner)
+            | Expr::UnaryOp {
+                op: UnaryOperator::Plus,
+                expr: inner,
+            } = count
+            {
+                count = inner;
+            }
+            if let Expr::Value(value) = count
+                && let Some(parameter) = parameter_number(&value.value.to_string())
+            {
+                self.parameters.push(parameter);
+                self.locations.push(value.span.start);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// The parameters a statement uses only as a row count (`LIMIT $n`,
 /// `OFFSET +$n`, `FETCH FIRST $n ROWS`). PostgreSQL coerces a row count to
 /// bigint, so a double precision value there is rounded half to even
 /// (`rint`) before the statement runs, unlike a numeric literal (half away
 /// from zero): the caller rounds such a value at Bind.
 pub(crate) fn row_count_parameters(query: &str) -> Vec<usize> {
-    struct RowCounts(Vec<usize>);
-    impl Visitor for RowCounts {
-        type Break = ();
-        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
-            let mut counts: Vec<&Expr> = Vec::new();
-            if let Some(fetch) = &query.fetch
-                && let Some(quantity) = &fetch.quantity
-            {
-                counts.push(quantity);
-            }
-            match &query.limit_clause {
-                Some(LimitClause::LimitOffset { limit, offset, .. }) => {
-                    counts.extend(limit.as_ref());
-                    counts.extend(offset.as_ref().map(|offset| &offset.value));
-                }
-                Some(LimitClause::OffsetCommaLimit { offset, limit }) => {
-                    counts.push(offset);
-                    counts.push(limit);
-                }
-                None => {}
-            }
-            for mut count in counts {
-                while let Expr::Nested(inner)
-                | Expr::UnaryOp {
-                    op: UnaryOperator::Plus,
-                    expr: inner,
-                } = count
-                {
-                    count = inner;
-                }
-                if let Expr::Value(value) = count
-                    && let Some(parameter) = parameter_number(&value.value.to_string())
-                {
-                    self.0.push(parameter);
-                }
-            }
-            ControlFlow::Continue(())
-        }
-    }
     let Some(statements) = parse_statements(query) else {
         return Vec::new();
     };
     let [statement] = statements.as_slice() else {
         return Vec::new();
     };
-    let mut row_counts = RowCounts(Vec::new());
-    let _ = statement.visit(&mut row_counts);
+    let row_counts = RowCounts::collect(statement);
     let mut everywhere = Vec::new();
     let _ = visit_expressions(statement, |expr: &Expr| {
         if let Expr::Value(value) = expr
@@ -192,14 +199,128 @@ pub(crate) fn row_count_parameters(query: &str) -> Vec<usize> {
         }
         ControlFlow::<()>::Continue(())
     });
-    let mut only = row_counts.0.clone();
+    let mut only = row_counts.parameters.clone();
     only.sort_unstable();
     only.dedup();
     only.retain(|parameter| {
-        let as_count = row_counts.0.iter().filter(|p| *p == parameter).count();
+        let as_count = row_counts
+            .parameters
+            .iter()
+            .filter(|p| *p == parameter)
+            .count();
         everywhere.iter().filter(|p| *p == parameter).count() == as_count
     });
     only
+}
+
+/// Every parameter a statement uses as a row count — `LIMIT $n`,
+/// `OFFSET $n`, `FETCH FIRST $n ROWS` — wherever else it may appear, once per
+/// use: the parameters Bind must keep a bare number for the reader, whatever
+/// their declared type.
+pub(crate) fn row_count_parameter_uses(query: &str) -> Vec<usize> {
+    let Some(statements) = parse_statements(query) else {
+        return vec![];
+    };
+    match statements.as_slice() {
+        [statement] => RowCounts::collect(statement).parameters,
+        _ => vec![],
+    }
+}
+
+impl RowCounts {
+    fn collect(statement: &Statement) -> Self {
+        let mut counts = Self::default();
+        let _ = statement.visit(&mut counts);
+        counts
+    }
+}
+
+/// The parameters a statement uses where their declared type decides the
+/// answer: as the operand of a unary `+` / `-` / `~`, of an arithmetic operator
+/// (`+`, `-`, `*`, `/`, `%`, the bitwise operators, `^`) — through
+/// parentheses — or of a cast. An int2 or int8 parameter there cannot be
+/// written as a bare token, which reads as int4: `$1 + 1` with $1 = 2147483647
+/// bigint is 2147483648 where the bare text overflows int4, `$1 + $1` with
+/// $1 = 32767 smallint is out of range where the bare text is 65534, and
+/// `$1::bigint + 1` with $1 = the bigint minimum is not the negation of
+/// `9223372036854775808::bigint`. Bind keeps such a parameter inside the
+/// `CAST` of its declared type; every other use stays a bare literal.
+pub(crate) fn width_sensitive_locations(query: &str) -> Vec<sqlparser::tokenizer::Location> {
+    let Some(statements) = parse_statements(query) else {
+        return Vec::new();
+    };
+    let [statement] = statements.as_slice() else {
+        return Vec::new();
+    };
+    let mut sensitive = WidthSensitive {
+        depth: 0,
+        parameters: Vec::new(),
+    };
+    let _ = statement.visit(&mut sensitive);
+    let mut counts = RowCounts::collect(statement);
+    counts.locations.sort_unstable();
+    sensitive
+        .parameters
+        .retain(|loc| counts.locations.binary_search(loc).is_err());
+    sensitive.parameters.sort_unstable();
+    sensitive.parameters
+}
+
+/// Collects the parameters under a width-deciding node.
+struct WidthSensitive {
+    depth: usize,
+    parameters: Vec<sqlparser::tokenizer::Location>,
+}
+
+impl Visitor for WidthSensitive {
+    type Break = ();
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if width_decides(expr) {
+            self.depth += 1;
+        } else if self.depth > 0
+            && let Expr::Value(value) = expr
+            && parameter_number(&value.value.to_string()).is_some()
+        {
+            self.parameters.push(value.span.start);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if width_decides(expr) {
+            self.depth -= 1;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Whether an expression's operands are used as their declared type: a unary
+/// sign or bitwise not, an arithmetic operator (comparisons and the boolean
+/// operators excluded — a bare token compares as the value it is), or a cast.
+fn width_decides(expr: &Expr) -> bool {
+    match expr {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot,
+            ..
+        }
+        | Expr::Cast { .. } => true,
+        Expr::BinaryOp { op, .. } => matches!(
+            op,
+            BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo
+                | BinaryOperator::PGExp
+                | BinaryOperator::BitwiseAnd
+                | BinaryOperator::BitwiseOr
+                | BinaryOperator::BitwiseXor
+                | BinaryOperator::PGBitwiseXor
+                | BinaryOperator::PGBitwiseShiftLeft
+                | BinaryOperator::PGBitwiseShiftRight
+        ),
+        _ => false,
+    }
 }
 
 /// The ParameterDescription of a statement the inference does not walk: the
@@ -4041,6 +4162,74 @@ mod tests {
         assert!(row_count_parameters("SELECT $1 LIMIT $1").is_empty());
         assert!(row_count_parameters("SELECT 1 LIMIT $1 + 1").is_empty());
         assert!(row_count_parameters("SELECT 1 LIMIT").is_empty());
+    }
+
+    /// A parameter under a unary sign, an arithmetic operator or a cast —
+    /// through parentheses, in a SELECT, an UPDATE, a DELETE or an INSERT — is
+    /// one whose declared width decides the answer; a comparison operand, a
+    /// function argument, a row count, an inserted cell and a `CASE` branch's
+    /// bare value are not.
+    #[test]
+    fn width_sensitive_parameters_are_under_an_operator_or_a_cast() {
+        fn width_sensitive_parameters(query: &str) -> Vec<usize> {
+            let sites = super::width_sensitive_locations(query);
+            let mut params = Vec::new();
+            for tok in sqlparser::tokenizer::Tokenizer::new(&GenericDialect {}, query)
+                .tokenize_with_location()
+                .unwrap()
+            {
+                if sites.contains(&tok.span.start) {
+                    params.push(super::parameter_number(&tok.token.to_string()).unwrap());
+                }
+            }
+            params.sort_unstable();
+            params.dedup();
+            params
+        }
+        assert_eq!(
+            super::width_sensitive_locations("SELECT $1 + $1 LIMIT +$1").len(),
+            2
+        );
+        assert_eq!(width_sensitive_parameters("SELECT 1 WHERE i = $1 + 1"), [1]);
+        assert_eq!(width_sensitive_parameters("SELECT 1 WHERE i = - $1"), [1]);
+        assert_eq!(
+            width_sensitive_parameters("SELECT 1 WHERE i = $1::bigint + 1"),
+            [1]
+        );
+        assert_eq!(
+            width_sensitive_parameters("SELECT 1 WHERE i = CAST($1 AS smallint)"),
+            [1]
+        );
+        assert_eq!(
+            width_sensitive_parameters("UPDATE t SET a = 1 WHERE i = ($1 + 1) - 1"),
+            [1]
+        );
+        assert_eq!(
+            width_sensitive_parameters("DELETE FROM t WHERE i BETWEEN $1 - 1 AND $1 + 1"),
+            [1]
+        );
+        assert_eq!(
+            width_sensitive_parameters("SELECT 1 WHERE a = $1 * $2 AND b = 2"),
+            [1, 2]
+        );
+        assert_eq!(
+            width_sensitive_parameters("INSERT INTO t (a) VALUES ($1 << 2)"),
+            [1]
+        );
+        for sql in [
+            "SELECT 1 WHERE i = $1",
+            "SELECT 1 WHERE i = $1 AND j = $2",
+            "SELECT 1 WHERE i IN ($1, $2)",
+            "SELECT 1 LIMIT $1 OFFSET $2",
+            "SELECT abs($1), coalesce($1, 0)",
+            "SELECT CASE WHEN i = 1 THEN $1 ELSE 0 END",
+            "INSERT INTO t (a, b) VALUES ($1, $2), (3, $3)",
+            "UPDATE t SET a = $1 WHERE i = 2",
+            "SELECT 1",
+            "not sql",
+        ] {
+            assert!(width_sensitive_parameters(sql).is_empty(), "{sql}");
+        }
     }
 
     #[test]

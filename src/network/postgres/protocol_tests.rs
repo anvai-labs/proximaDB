@@ -558,6 +558,8 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
         &rendered,
         &[],
         &plain,
+        &[],
+        &[],
     )
     .unwrap();
     assert_eq!(
@@ -573,6 +575,8 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
         &[Some("-5".to_string()), Some("999".to_string())],
         &[],
         &[true, true],
+        &[],
+        &[],
     )
     .unwrap();
     assert!(!out.contains("--"), "{out}");
@@ -582,12 +586,21 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
         &[Some("-5".to_string())],
         &[],
         &[true],
+        &[],
+        &[],
     )
     .unwrap();
     assert!(!out.contains("--"), "{out}");
     // With a cast the quoted form stays: the cast needs a string.
-    let out = substitute_placeholders_with("SELECT $1", &rendered[..1], &[Some("BOOLEAN")], &plain)
-        .unwrap();
+    let out = substitute_placeholders_with(
+        "SELECT $1",
+        &rendered[..1],
+        &[Some("BOOLEAN")],
+        &plain,
+        &[],
+        &[],
+    )
+    .unwrap();
     assert_eq!(out, "SELECT CAST('true' AS BOOLEAN)");
     // A number a client spells with a leading plus carries no sign to write:
     // `+1` is `1`. Written as `+1`, the write path refused it (42601) where
@@ -601,6 +614,8 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
         ],
         &[],
         &[true, true, true],
+        &[],
+        &[],
     )
     .unwrap();
     assert_eq!(out, "INSERT INTO t (a, b, c) VALUES (1, 5, false)");
@@ -609,6 +624,8 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
         &[Some("+5".to_string())],
         &[],
         &[true],
+        &[],
+        &[],
     )
     .unwrap();
     assert_eq!(out, "SELECT 1+5, 2 +5, 1-5");
@@ -617,6 +634,8 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
         &[Some("+1.5e1".to_string())],
         &[],
         &[true],
+        &[],
+        &[],
     )
     .unwrap();
     assert_eq!(out, "INSERT INTO t (a) VALUES (1.5e1)");
@@ -628,53 +647,86 @@ fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
 /// type, or used anywhere else, is left as sent.
 #[test]
 fn a_double_precision_row_count_is_rounded_half_to_even_at_bind() {
-    let rounded = |sql: &str, ty: PgType, value: &str| {
+    let rounded = |sql: &str, ty: &PgType, value: &str| {
         let mut rendered = vec![Some(value.to_string())];
-        let which = row_counts_rounded(sql, &mut rendered, &[ty]).expect("a row count");
+        let which =
+            row_counts_rounded(sql, &mut rendered, std::slice::from_ref(ty)).expect("a row count");
         (rendered[0].clone().unwrap_or_default(), which)
     };
     let limit = "SELECT id FROM t ORDER BY id LIMIT +$1";
-    assert_eq!(rounded(limit, PgType::Float8, "2.5"), ("2".into(), vec![1]));
-    assert_eq!(rounded(limit, PgType::Float8, "3.5"), ("4".into(), vec![1]));
-    assert_eq!(rounded(limit, PgType::Float8, "0.5"), ("0".into(), vec![1]));
-    assert_eq!(rounded(limit, PgType::Float4, "1.5"), ("2".into(), vec![1]));
-    assert_eq!(rounded(limit, PgType::Float8, "2"), ("2".into(), vec![1]));
+    assert_eq!(
+        rounded(limit, &PgType::Float8, "2.5"),
+        ("2".into(), vec![1])
+    );
+    assert_eq!(
+        rounded(limit, &PgType::Float8, "3.5"),
+        ("4".into(), vec![1])
+    );
+    assert_eq!(
+        rounded(limit, &PgType::Float8, "0.5"),
+        ("0".into(), vec![1])
+    );
+    assert_eq!(
+        rounded(limit, &PgType::Float4, "1.5"),
+        ("2".into(), vec![1])
+    );
+    assert_eq!(rounded(limit, &PgType::Float8, "2"), ("2".into(), vec![1]));
     // Out of range or not a number: left for the engine to refuse.
     assert_eq!(
-        rounded(limit, PgType::Float8, "1e30"),
+        rounded(limit, &PgType::Float8, "1e30"),
         ("1e30".into(), vec![])
     );
     assert_eq!(
-        rounded(limit, PgType::Float8, "NaN"),
+        rounded(limit, &PgType::Float8, "NaN"),
         ("NaN".into(), vec![])
     );
     // Another type, or the parameter used elsewhere too.
     assert_eq!(
-        rounded(limit, PgType::Numeric, "2.5"),
+        rounded(limit, &PgType::Numeric, "2.5"),
         ("2.5".into(), vec![])
     );
-    assert_eq!(rounded(limit, PgType::Int8, "2"), ("2".into(), vec![]));
+    // An integer-typed count is written as the bare canonical integer the
+    // reader accepts, whatever its text: `+2`, `002`, ` 2 ` are `2` (it used
+    // to keep its text, and a typed `CAST` around it was refused by the
+    // reader as `this LIMIT expression`).
+    for (ty, text, canonical) in [
+        (&PgType::Int8, "2", "2"),
+        (&PgType::Int8, "+2", "2"),
+        (&PgType::Int8, "002", "2"),
+        (&PgType::Int8, " 2 ", "2"),
+        (&PgType::Int8, " -3 ", "-3"),
+        (&PgType::Int2, "2", "2"),
+        (&PgType::Int4, "2", "2"),
+    ] {
+        assert_eq!(
+            rounded(limit, ty, text),
+            (canonical.into(), vec![1]),
+            "{ty:?} {text:?}"
+        );
+    }
+    // Used as a count and in a WHERE too, an integer count is still written bare.
     assert_eq!(
-        rounded(limit, PgType::Int8, " -3 "),
-        (" -3 ".into(), vec![])
+        rounded("SELECT 1 WHERE $1 > 0 LIMIT $1", &PgType::Int8, "+2"),
+        ("2".into(), vec![1])
     );
     // An integer row count whose text is not an integer is refused (22P02),
     // never read as the fraction it spells.
     for (ty, text, name) in [
-        (PgType::Int8, "2.5", "bigint"),
-        (PgType::Int4, "1e3", "integer"),
-        (PgType::Int2, "", "smallint"),
+        (&PgType::Int8, "2.5", "bigint"),
+        (&PgType::Int4, "1e3", "integer"),
+        (&PgType::Int2, "", "smallint"),
     ] {
         let mut rendered = vec![Some(text.to_string())];
         let refused =
-            row_counts_rounded("SELECT 1 LIMIT $1", &mut rendered, &[ty]).expect_err("refused");
+            row_counts_rounded("SELECT 1 LIMIT $1", &mut rendered, std::slice::from_ref(ty))
+                .expect_err("refused");
         assert_eq!(
             refused.to_string(),
             format!("invalid input syntax for type {name}: \"{text}\"")
         );
     }
     assert_eq!(
-        rounded("SELECT $1 LIMIT $1", PgType::Float8, "2.5"),
+        rounded("SELECT $1 LIMIT $1", &PgType::Float8, "2.5"),
         ("2.5".into(), vec![])
     );
 }
@@ -2264,6 +2316,29 @@ fn missing_column_and_table_errors_map_to_their_sqlstates() {
         "cannot parse 'column not found: x' as INT",
         "table 'x' not found in schema",
         "Table 'a b' does not exist",
+    ] {
+        assert_eq!(message_error_sqlstate(message), "XX000", "{message}");
+    }
+    // An expression failure the relational executor reports as text carries
+    // PostgreSQL's class — an arithmetic overflow 22003, a zero divisor 22012 —
+    // matched on the engine's whole message; anything looser stays XX000.
+    for (message, code) in [
+        (
+            "query execution error: open: expression error: arithmetic overflow",
+            "22003",
+        ),
+        (
+            "query execution error: open: expression error: division by zero",
+            "22012",
+        ),
+    ] {
+        assert_eq!(message_error_sqlstate(message), code, "{message}");
+    }
+    for message in [
+        "query execution error: open: expression error: operator - is not defined for operand types String and String",
+        "query execution error: open: expression error: arithmetic overflow in 'x'",
+        "invalid input 'query execution error: open: expression error: arithmetic overflow'",
+        "division by zero",
     ] {
         assert_eq!(message_error_sqlstate(message), "XX000", "{message}");
     }

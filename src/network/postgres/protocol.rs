@@ -502,11 +502,7 @@ fn not_found_sqlstate(message: &str) -> Option<&'static str> {
             .filter_map(|(pattern, code)| regex::Regex::new(&pattern).ok().map(|re| (re, code)))
             .collect()
         });
-    let message = message.trim();
-    PATTERNS
-        .iter()
-        .find(|(re, _)| re.is_match(message))
-        .map(|(_, code)| *code)
+    match_sqlstate(message, &PATTERNS)
 }
 
 /// The SQLSTATE of an execution error: the first cause in its chain that is
@@ -516,6 +512,13 @@ fn not_found_sqlstate(message: &str) -> Option<&'static str> {
 fn execution_error_sqlstate(error: &anyhow::Error) -> &'static str {
     if error.is::<LegacySelectUnsupported>() {
         return "0A000";
+    }
+    // A typed violation (a WHERE whose constant arithmetic overflows: 22003;
+    // a zero divisor: 22012) carries its PostgreSQL class.
+    if let Some(violation) =
+        proximadb_catalog::relational::find_relational_constraint_violation(error)
+    {
+        return violation.sqlstate();
     }
     if let Some(admission) = error.downcast_ref::<SqlAdmissionError>() {
         return admission.sqlstate();
@@ -529,7 +532,46 @@ fn execution_error_sqlstate(error: &anyhow::Error) -> &'static str {
 /// [`not_found_sqlstate`] for an error that reaches the wire as text only
 /// (the relational pipeline's message), else XX000.
 fn message_error_sqlstate(message: &str) -> &'static str {
-    not_found_sqlstate(message).unwrap_or("XX000")
+    expression_error_sqlstate(message)
+        .or_else(|| not_found_sqlstate(message))
+        .unwrap_or("XX000")
+}
+
+/// The SQLSTATE of an expression failure the relational executor reports as
+/// text — the native engine flattens its typed error into `open: expression
+/// error: …` — for the two PostgreSQL codes by class: an arithmetic overflow
+/// (`-CAST('-9223372036854775808' AS BIGINT)`, `i64::MIN / -1`) is 22003
+/// (`bigint out of range`) and a zero divisor 22012. Matched on the WHOLE
+/// message in the shape the engine writes it, so a user value inside another
+/// error never reads as one.
+fn expression_error_sqlstate(message: &str) -> Option<&'static str> {
+    static PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
+        std::sync::LazyLock::new(|| {
+            [
+                (
+                    r"^query execution error: open: expression error: arithmetic overflow$",
+                    "22003",
+                ),
+                (
+                    r"^query execution error: open: expression error: division by zero$",
+                    "22012",
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(pattern, code)| regex::Regex::new(pattern).ok().map(|re| (re, code)))
+            .collect()
+        });
+    match_sqlstate(message, &PATTERNS)
+}
+
+fn match_sqlstate(
+    message: &str,
+    patterns: &[(regex::Regex, &'static str)],
+) -> Option<&'static str> {
+    let message = message.trim();
+    patterns
+        .iter()
+        .find_map(|(re, code)| re.is_match(message).then_some(*code))
 }
 
 /// Table names of a `TRUNCATE [TABLE] [ONLY] t[, ...] [RESTART IDENTITY |
@@ -6160,8 +6202,15 @@ impl PostgresProtocol {
                     )
                     .await?
             }
-            Err(_) if legacy.requires_where_ast => {
-                return Err(LegacySelectUnsupported("this typed WHERE predicate").into());
+            Err(error) if legacy.requires_where_ast => {
+                // Constant arithmetic that overflows or divides by zero is
+                // PostgreSQL's 22003 / 22012, not an unsupported predicate.
+                if proximadb_catalog::relational::find_relational_constraint_violation(&error)
+                    .is_some()
+                {
+                    return Err(error);
+                }
+                return Err(LegacySelectUnsupported("this WHERE predicate").into());
             }
             Err(_) => {
                 if !legacy.quoted_predicate_columns.is_empty() {
@@ -7668,8 +7717,16 @@ impl PostgresProtocol {
             }
             Err(e) => {
                 warn!("Failed to parse {}: {}", verb.as_str(), e);
-                self.send_error("ERROR", "42601", &format!("Parse error: {}", e))
-                    .await
+                // A WHERE whose constant arithmetic overflows or divides by
+                // zero is a typed violation (22003 / 22012), as PostgreSQL
+                // answers it; anything else here is a syntax error.
+                let code = dml_error_sqlstate(&e, "42601");
+                let message = if code == "42601" {
+                    format!("Parse error: {e}")
+                } else {
+                    e.to_string()
+                };
+                self.send_error("ERROR", code, &message).await
             }
         }
     }
@@ -9221,8 +9278,16 @@ impl PostgresProtocol {
                 self.send_parse_complete().await?;
             }
             Err(e) => {
-                self.send_error("ERROR", "42601", &format!("Parse error: {}", e))
-                    .await?;
+                // A typed violation (a WHERE whose constant arithmetic
+                // overflows or divides by zero: 22003 / 22012) keeps its
+                // PostgreSQL class; anything else here is a syntax error.
+                let code = dml_error_sqlstate(&e, "42601");
+                let message = if code == "42601" {
+                    format!("Parse error: {e}")
+                } else {
+                    e.to_string()
+                };
+                self.send_error("ERROR", code, &message).await?;
             }
         }
 
@@ -9379,6 +9444,34 @@ impl PostgresProtocol {
                 continue;
             }
             let bad = match std::str::from_utf8(bytes) {
+                // A NUL byte is reported before any input function reads the
+                // text: PostgreSQL converts the parameter to the server
+                // encoding first (`pq_getmsgstring`), so `2.5\0` for an int8
+                // parameter is 22021, never the input function's 22P02.
+                Ok(text) if text.bytes().any(|byte| byte == 0) => {
+                    text.bytes().position(|byte| byte == 0)
+                }
+                // An integer-typed parameter's text is read by the parameter's
+                // input function (`int2in`/`int4in`/`int8in`) as PostgreSQL
+                // does — at Bind, whatever statement carries it: a value
+                // outside the width is 22003, text that is not an integer
+                // ("2.5" into an int4 parameter) is 22P02, never a silent
+                // fraction.
+                Ok(text)
+                    if *format == 0
+                        && matches!(
+                            stmt_param_types.get(i),
+                            Some(ty) if bind_shape::integer_param_type(ty)
+                        ) =>
+                {
+                    if let Some((code, reason)) =
+                        bind_shape::integer_param_error(&stmt_param_types[i], text)
+                    {
+                        let reason: String = reason;
+                        return self.send_error("ERROR", &code, &reason).await;
+                    }
+                    None
+                }
                 Ok(text)
                     if *format == 0
                         && published
@@ -9413,7 +9506,7 @@ impl PostgresProtocol {
                     }
                     None
                 }
-                Ok(text) => text.bytes().position(|b| b == 0),
+                Ok(_) => None,
                 Err(error) => Some(error.valid_up_to()),
             };
             if let Some(at) = bad {
@@ -9588,7 +9681,7 @@ impl PostgresProtocol {
         param_types: &[PgType],
     ) -> Result<String> {
         let mut rendered = self.render_parameters(param_values, param_formats, param_types)?;
-        row_counts_rounded(query, &mut rendered, param_types)?;
+        let row_counts = row_counts_rounded(query, &mut rendered, param_types)?;
         // A boolean or number whose text is its literal is written as that
         // literal: the write path reads `'true'` as a string, not a boolean.
         let plain: Vec<bool> = rendered
@@ -9596,7 +9689,42 @@ impl PostgresProtocol {
             .zip(param_types)
             .map(|(value, ty)| matches!(value, Some(text) if plain_literal(ty, text)))
             .collect();
-        Ok(substitute_placeholders_with(query, &rendered, &[], &plain)?)
+        // A float-typed number parameter is written as a literal of its type
+        // (`CAST('2.5' AS DOUBLE PRECISION)`), so the statement keeps what a
+        // driver declared: a float rounds half to even into an integer column
+        // and is rendered by its float output function into TEXT (a bare
+        // `2.5` is NUMERIC, half away, digits kept). Integer-typed parameters
+        // stay bare (Bind validated them), and a row count stays bare too —
+        // save an int2 / int8 parameter where its declared width decides the
+        // answer: under a unary or an arithmetic operator, or a cast, a bare
+        // token would read as int4 (`$1 + 1` with $1 = 2147483647 bigint is
+        // 2147483648, not an int4 overflow; `$1 + $1` with $1 = 32767 smallint
+        // is smallint out of range; `$1::bigint + 1` with $1 = the bigint
+        // minimum is not `- (9223372036854775808::bigint)`).
+        let width_sensitive = if param_types
+            .iter()
+            .any(|ty| matches!(ty, PgType::Int2 | PgType::Int8))
+        {
+            super::param_inference::width_sensitive_locations(query)
+        } else {
+            Vec::new()
+        };
+        let casts: Vec<Option<&'static str>> = (0..rendered.len())
+            .map(|index| {
+                if row_counts.contains(&(index + 1)) || !plain[index] {
+                    return None;
+                }
+                typed_literal_cast(&param_types[index])
+            })
+            .collect();
+        Ok(substitute_placeholders_with(
+            query,
+            &rendered,
+            &casts,
+            &plain,
+            param_types,
+            &width_sensitive,
+        )?)
     }
 
     /// [`Self::bind_parameters`] for a FROM-less SELECT: each parameter is a
@@ -9696,6 +9824,21 @@ impl PostgresProtocol {
                     // literal is `true` or `false`.
                     let text = match param_types.get(i) {
                         Some(PgType::Bool) => boolean_literal(&text).map_or(text, str::to_string),
+                        _ => text,
+                    };
+                    // An integer parameter is written as the integer its input
+                    // function read (validated at Bind): the canonical decimal
+                    // of `007`, `+7`, `1_000`, `0x1F` or ` 7 `, the text
+                    // PostgreSQL's output function gives the value it stored.
+                    let text = match param_types.get(i) {
+                        Some(PgType::Int2 | PgType::Int4 | PgType::Int8) => {
+                            match crate::services::dml::pg_integer_input(&text) {
+                                crate::services::dml::IntegerInput::Value(value) => {
+                                    value.to_string()
+                                }
+                                _ => text,
+                            }
+                        }
                         _ => text,
                     };
                     rendered.push(Some(text));
@@ -10610,7 +10753,7 @@ fn substitute_placeholders(
     rendered: &[Option<String>],
     casts: &[Option<&str>],
 ) -> std::result::Result<String, SqlAdmissionError> {
-    substitute_placeholders_with(query, rendered, casts, &[])
+    substitute_placeholders_with(query, rendered, casts, &[], &[], &[])
 }
 
 /// A bound text value its parameter's integer type does not read
@@ -10622,63 +10765,83 @@ struct InvalidIntegerText {
     text: String,
 }
 
-/// A real or double precision parameter used only as a row count (`LIMIT
-/// +$1`) is rounded at Bind as PostgreSQL rounds it when it coerces the count
-/// to bigint (`rint`: half to even, 2.5 → 2), and written as that integer.
+/// A row-count parameter (`LIMIT $n`, `OFFSET +$n`, `FETCH FIRST $n ROWS`) is
+/// written at Bind as the bare integer the reader accepts, whatever type the
+/// driver declared. An integer-typed count is validated as the integer input
+/// functions read it (white space skipped; anything else 22P02) and written in
+/// its canonical form (`+2`, `002`, ` 2 ` are `2`) — wherever else the
+/// parameter appears too, since an integer reads the same in a WHERE. A real
+/// or double precision count is rounded as PostgreSQL rounds it when it
+/// coerces the count to bigint (`rint`: half to even, 2.5 → 2) only when the
+/// parameter is used as a count alone; a fraction elsewhere keeps its value.
 /// Written as the fraction, it read as a numeric literal, which rounds half
-/// away from zero (`LIMIT 2.5` → 3). An integer row count whose text is not
-/// an integer (`'2.5'`) is refused as PostgreSQL refuses it (22P02) rather
-/// than read as that literal. Returns the parameters rounded.
+/// away from zero (`LIMIT 2.5` → 3). Returns the parameters written as bare
+/// counts, which [`bind_parameters`] keeps out of a typed `CAST`.
 fn row_counts_rounded(
     query: &str,
     rendered: &mut [Option<String>],
     param_types: &[PgType],
 ) -> std::result::Result<Vec<usize>, InvalidIntegerText> {
+    use super::param_inference::{row_count_parameter_uses, row_count_parameters};
+    let alone = row_count_parameters(query);
     let mut rounded = Vec::new();
-    for parameter in super::param_inference::row_count_parameters(query) {
+    for parameter in row_count_parameter_uses(query) {
         let Some(index) = parameter.checked_sub(1) else {
             continue;
         };
         let Some(Some(text)) = rendered.get(index) else {
             continue;
         };
-        let type_name = match param_types.get(index) {
-            Some(PgType::Float4 | PgType::Float8) => None,
-            Some(PgType::Int2) => Some("smallint"),
-            Some(PgType::Int4) => Some("integer"),
-            Some(PgType::Int8) => Some("bigint"),
-            _ => continue,
-        };
-        if let Some(type_name) = type_name {
-            let digits = text.trim();
-            let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
-            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(InvalidIntegerText {
-                    type_name,
-                    text: text.clone(),
-                });
+        match param_types.get(index) {
+            Some(PgType::Int2 | PgType::Int4 | PgType::Int8) => {
+                let type_name = match &param_types[index] {
+                    PgType::Int2 => "smallint",
+                    PgType::Int4 => "integer",
+                    _ => "bigint",
+                };
+                let digits = text.trim();
+                let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(InvalidIntegerText {
+                        type_name,
+                        text: text.clone(),
+                    });
+                }
+                // A magnitude past i64 was refused at Bind for a declared
+                // integer type; anything else is left for the engine.
+                if let Ok(value) = text.trim().parse::<i64>() {
+                    rendered[index] = Some(value.to_string());
+                }
+                rounded.push(parameter);
             }
-            continue;
+            // The count alone: a float used elsewhere keeps its value.
+            Some(PgType::Float4 | PgType::Float8) if alone.contains(&parameter) => {
+                let Ok(value) = text.trim().parse::<f64>() else {
+                    continue;
+                };
+                let whole = value.round_ties_even();
+                // Out of bigint's range (or not a number): left for the engine to
+                // refuse, as PostgreSQL refuses it (`bigint out of range`).
+                if !whole.is_finite() || whole < i64::MIN as f64 || whole >= i64::MAX as f64 {
+                    continue;
+                }
+                rendered[index] = Some(format!("{}", whole as i64));
+                rounded.push(parameter);
+            }
+            _ => {}
         }
-        let Ok(value) = text.trim().parse::<f64>() else {
-            continue;
-        };
-        let whole = value.round_ties_even();
-        // Out of bigint's range (or not a number): left for the engine to
-        // refuse, as PostgreSQL refuses it (`bigint out of range`).
-        if !whole.is_finite() || whole < i64::MIN as f64 || whole >= i64::MAX as f64 {
-            continue;
-        }
-        rendered[index] = Some(format!("{}", whole as i64));
-        rounded.push(parameter);
     }
+    // Once per use above; the callers only ask whether a parameter is in it.
+    rounded.sort_unstable();
+    rounded.dedup();
     Ok(rounded)
 }
 
 /// A bound value the SQL layer reads as a literal of its own type, written
 /// without quotes: a boolean (`true`, `false`) or a number (a sign, digits,
-/// a fraction, an exponent; a leading `+` is dropped when written). Nothing
-/// else a client sends is ever written raw.
+/// a fraction, an exponent; a leading `+` is dropped when written) — a
+/// number of a type [`typed_literal_cast`] names is then written inside its
+/// `CAST`. Nothing else a client sends is ever written raw.
 fn plain_literal(ty: &PgType, text: &str) -> bool {
     match ty {
         PgType::Bool => matches!(text, "true" | "false"),
@@ -10689,6 +10852,23 @@ fn plain_literal(ty: &PgType, text: &str) -> bool {
         | PgType::Float8
         | PgType::Numeric => is_number_literal(text),
         _ => false,
+    }
+}
+
+/// The SQL type a number parameter of type `ty` is written as a `CAST` to, so
+/// the statement keeps its declared type: the float types, whose value a bare
+/// number token cannot say (it is NUMERIC: it would round half away from zero
+/// into an integer column and keep its digits in TEXT). `None` for a type
+/// whose bare token already reads as itself — int2/int4/int8 (validated at
+/// Bind with the integer input rules, then written as the integer literal
+/// develop wrote), NUMERIC, boolean. An int2 / int8 parameter under an
+/// arithmetic operator or a cast is the exception `bind_parameters` handles
+/// itself: a bare token there would read as int4.
+fn typed_literal_cast(ty: &PgType) -> Option<&'static str> {
+    match ty {
+        PgType::Float4 => Some("REAL"),
+        PgType::Float8 => Some("DOUBLE PRECISION"),
+        _ => None,
     }
 }
 
@@ -10751,6 +10931,8 @@ fn substitute_placeholders_with(
     rendered: &[Option<String>],
     casts: &[Option<&str>],
     plain: &[bool],
+    param_types: &[PgType],
+    width_sensitive: &[sqlparser::tokenizer::Location],
 ) -> std::result::Result<String, SqlAdmissionError> {
     use sqlparser::tokenizer::Token;
 
@@ -10784,7 +10966,19 @@ fn substitute_placeholders_with(
         }
         // Account for the copied prefix, doubled quotes, and CAST wrapper
         // before expanding a value. A parameter can occur many times.
-        let cast = casts.get(num - 1).copied().flatten();
+        // A single slot may serve both arithmetic and LIMIT. Only wrap the
+        // occurrence whose operator needs the declared integer width.
+        let cast = if plain.get(num - 1) == Some(&true)
+            && width_sensitive.binary_search(&tok.span.start).is_ok()
+        {
+            match param_types.get(num - 1) {
+                Some(PgType::Int2) => Some("SMALLINT"),
+                Some(PgType::Int8) => Some("BIGINT"),
+                _ => casts.get(num - 1).copied().flatten(),
+            }
+        } else {
+            casts.get(num - 1).copied().flatten()
+        };
         let plain = cast.is_none() && plain.get(num - 1).copied().unwrap_or(false);
         // A signed bare number is set apart from the text before it: after a
         // minus, `-5` would otherwise read as `--5`, a comment to the end of

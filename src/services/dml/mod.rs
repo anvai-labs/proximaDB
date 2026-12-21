@@ -47,7 +47,7 @@ use proximadb_catalog::{
     relational::{
         CatalogRow, RelationalConstraintKind, RelationalConstraintViolation,
         RelationalMutationKind, RelationalRecordOptions, RelationalWriteProfile,
-        encode_primary_key_tuple, split_primary_key_tuple,
+        encode_primary_key_tuple, find_relational_constraint_violation, split_primary_key_tuple,
     },
 };
 use proximadb_data_model::ProximaType;
@@ -428,7 +428,6 @@ enum RelationalPredicateTree {
     Leaf(RelationalSelectPredicate),
     And(Vec<RelationalPredicateTree>),
     Or(Vec<RelationalPredicateTree>),
-    Not(Box<RelationalPredicateTree>),
 }
 
 impl RelationalPredicateTree {
@@ -439,7 +438,6 @@ impl RelationalPredicateTree {
         match self {
             Self::Leaf(_) => 1,
             Self::And(children) | Self::Or(children) => children.iter().map(Self::leaf_count).sum(),
-            Self::Not(child) => child.leaf_count(),
         }
     }
 }
@@ -542,8 +540,6 @@ fn predicate_tree_to_filter_expression(
                 .collect();
             parts.map(Fx::Or)
         }
-        // Negation cannot be soundly pruned by a min/max zone map.
-        RelationalPredicateTree::Not(_) => None,
     }
 }
 
@@ -725,8 +721,18 @@ pub struct OnConflictClause {
 /// to the canonical relational [`proximadb_relational_types::Expr`] over the
 /// row `existing ++ proposed` (see `lower_on_conflict_expr`).
 struct BoundOnConflictUpdate {
-    assignments: Vec<(String, proximadb_relational_types::Expr)>,
+    assignments: Vec<(String, BoundAssignment)>,
     selection: Option<proximadb_relational_types::Expr>,
+}
+
+// The relational evaluator represents fractional SQL literals as doubles.
+// Keep a NUMERIC operand exact until the integer side has evaluated.
+enum BoundAssignment {
+    Scalar(proximadb_relational_types::Expr),
+    Decimal {
+        expression: Box<sqlparser::ast::Expr>,
+        ordinals: Vec<usize>,
+    },
 }
 
 /// TD-DML-3: an existing row read for UPDATE / DO UPDATE / arbitration.
@@ -766,6 +772,10 @@ pub enum SqlValueLiteral {
     Integer(i64),
     /// Float literal
     Float(f64),
+    /// Float literal of REAL width (a `CAST(… AS REAL)`, how Bind writes a
+    /// float4-typed parameter): rendered by the float4 output function and
+    /// already a REAL, where a double of the same text would double-round.
+    Float32(f32),
     /// Exact numeric token, kept until a predicate's column type is known.
     NumericText(String),
     /// String literal
@@ -795,7 +805,7 @@ impl SqlValueLiteral {
     fn is_numeric(&self) -> bool {
         matches!(
             self,
-            Self::Integer(_) | Self::Float(_) | Self::NumericText(_)
+            Self::Integer(_) | Self::Float(_) | Self::Float32(_) | Self::NumericText(_)
         )
     }
 }
@@ -852,8 +862,9 @@ pub enum Condition {
     Like {
         /// Column name to test.
         column: String,
-        /// SQL LIKE pattern (supports `%` and `_` wildcards).
-        pattern: String,
+        /// SQL LIKE pattern (supports `%` and `_` wildcards); `None` for a
+        /// NULL pattern, which makes LIKE and NOT LIKE unknown.
+        pattern: Option<String>,
         /// When `true`, the condition is `NOT LIKE`.
         negated: bool,
     },
@@ -5505,29 +5516,47 @@ impl DmlService {
         predicate: &RelationalSelectPredicate,
         primary_key: Option<&str>,
     ) -> bool {
+        // A NULL column value is `None`: unknown, which no comparison, IN or
+        // LIKE answers true — negated or not — and which `IS NULL` names.
         let value = Self::record_column_value_for_predicate(record, &predicate.column, primary_key);
         match &predicate.condition {
-            RelationalSelectPredicateCondition::Comparison { operator, literal } => {
-                Self::compare_catalog_value(&value, literal, *operator, &predicate.column.data_type)
+            RelationalSelectPredicateCondition::IsNull { negated } => {
+                let matches = value.is_none();
+                if *negated { !matches } else { matches }
             }
-            RelationalSelectPredicateCondition::In { literals, negated } => {
-                let matches = literals.iter().any(|literal| {
+            RelationalSelectPredicateCondition::Comparison { operator, literal } => {
+                value.as_deref().is_some_and(|value| {
                     Self::compare_catalog_value(
-                        &value,
+                        value,
                         literal,
-                        RelationalSelectPredicateOperator::Equal,
+                        *operator,
                         &predicate.column.data_type,
                     )
-                });
-                if *negated { !matches } else { matches }
+                })
             }
+            // `x IN (…, NULL)` is true only through its other values, and
+            // `x NOT IN (…, NULL)` is never true: both are settled where the
+            // predicate tree is built, so a leaf's list holds values only.
+            RelationalSelectPredicateCondition::In { literals, negated } => {
+                value.as_deref().is_some_and(|value| {
+                    let matches = literals.iter().any(|literal| {
+                        Self::compare_catalog_value(
+                            value,
+                            literal,
+                            RelationalSelectPredicateOperator::Equal,
+                            &predicate.column.data_type,
+                        )
+                    });
+                    if *negated { !matches } else { matches }
+                })
+            }
+            // A NULL pattern never reaches a leaf (the tree lowers it to an
+            // empty OR); a NULL column value makes LIKE and NOT LIKE unknown.
             RelationalSelectPredicateCondition::Like { pattern, negated } => {
-                let matches = Self::sql_like_matches(&value, pattern);
-                if *negated { !matches } else { matches }
-            }
-            RelationalSelectPredicateCondition::IsNull { negated } => {
-                let matches = value.is_empty();
-                if *negated { !matches } else { matches }
+                value.as_deref().is_some_and(|value| {
+                    let matches = Self::sql_like_matches(value, pattern);
+                    if *negated { !matches } else { matches }
+                })
             }
         }
     }
@@ -5548,9 +5577,6 @@ impl DmlService {
             RelationalPredicateTree::Or(children) => children
                 .iter()
                 .any(|child| Self::eval_predicate_tree(record, child, primary_key)),
-            RelationalPredicateTree::Not(child) => {
-                !Self::eval_predicate_tree(record, child, primary_key)
-            }
         }
     }
 
@@ -5569,25 +5595,32 @@ impl DmlService {
         ))
     }
 
+    /// A record's cell as a predicate reads it: the text a comparison uses, or
+    /// `None` for a NULL — an absent column or a NULL value — which no scalar
+    /// predicate answers true and `IS NULL` names. The empty string is a
+    /// value like any other, never the NULL marker (an earlier guard read it
+    /// as one, and every `''` row vanished from a negated predicate).
+    /// Vector-typed columns are not meaningfully comparable via SQL scalar
+    /// predicates; emitting a CSV stringification per row (potentially
+    /// KB-sized) is wasted work and the comparison can never succeed
+    /// semantically, so they read as NULL too.
     fn record_column_value_for_predicate(
         record: &ProximaRecord,
         column: &proximadb_catalog::CatalogColumn,
         primary_key: Option<&str>,
-    ) -> String {
+    ) -> Option<String> {
         if let Some(proximadb_records::ProximaTreeNode::Value(value)) =
             record.props.get(&column.name)
         {
-            return Self::proxima_value_to_predicate_text(value);
+            return match value {
+                ProximaValue::Null => None,
+                value => Some(Self::proxima_value_to_predicate_text(value)),
+            };
         }
         if primary_key.is_some_and(|primary_key| column.name == primary_key) {
-            return record.oid.clone();
+            return Some(record.oid.clone());
         }
-        // Vector-typed columns are not meaningfully comparable via SQL scalar
-        // predicates; emitting a CSV stringification per row (potentially KB-sized)
-        // is wasted work and the comparison can never succeed semantically. Return
-        // empty so IsNull behaves correctly and all ordered/equality predicates
-        // evaluate to false.
-        String::new()
+        None
     }
 
     fn proxima_value_to_predicate_text(value: &ProximaValue) -> String {
@@ -5605,6 +5638,12 @@ impl DmlService {
     ) -> bool {
         use std::cmp::Ordering;
 
+        // Three-valued logic: a NULL on either side makes every comparison —
+        // including `<>` — unknown, which no row satisfies. The caller keeps
+        // a NULL column value from reaching here (it holds no text), and a
+        // NULL literal never becomes a leaf (the predicate tree lowers the
+        // comparison to an empty OR) — so an empty string here is the value
+        // `''`, compared like any other.
         let ordering = match data_type {
             ProximaType::Boolean => Some(
                 Self::normalize_bool_literal(value).cmp(&Self::normalize_bool_literal(literal)),
@@ -5899,12 +5938,21 @@ impl DmlService {
         where_clause: Option<WhereClause>,
         tenant_context: Option<&TenantContext>,
     ) -> Result<DmlResult> {
-        let (catalog, table_id) = self
-            .resolve_existing_table(table_name, tenant_context)
+        let (catalog, table_id, table_schema) = self
+            .resolve_writable_table(table_name, tenant_context)
             .await?;
-
-        let table_schema = catalog.get_table(&table_id).await?;
-        Self::ensure_writable_layout(&table_schema)?;
+        // PostgreSQL validates the SET expressions at plan time, before the
+        // WHERE is known to match anything: a value outside the column's type
+        // is 22003 even when no row would change. NULL keeps its own
+        // nullability check below (per row); a column reference is value-ized
+        // per row as well.
+        for (column, value) in &assignments {
+            if matches!(value, SqlValueLiteral::Null | SqlValueLiteral::Column(_)) {
+                continue;
+            }
+            let value = self.effective_insert_literal(column, value, &table_schema)?;
+            self.literal_to_proxima_value_for_column(column, &value, &table_schema)?;
+        }
         let dml_lock_guard = self
             .acquire_table_dml_lock(&table_id, tenant_context, LockIntent::Write)
             .await?;
@@ -6050,6 +6098,27 @@ impl DmlService {
         self.finish_dml_guards(dml_lock_guard.into_iter().chain(child_dml_locks))
             .await;
         Ok(result)
+    }
+
+    /// Resolve `table_name` in the caller's tenant scope, load its schema and
+    /// refuse a layout that cannot be written: the prologue UPDATE and DELETE
+    /// share.
+    async fn resolve_writable_table(
+        &self,
+        table_name: &str,
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<(
+        Arc<dyn proximadb_catalog::Catalog>,
+        TableIdentifier,
+        CatalogTableSchema,
+    )> {
+        let (catalog, table_id) = self
+            .resolve_existing_table(table_name, tenant_context)
+            .await?;
+
+        let table_schema = catalog.get_table(&table_id).await?;
+        Self::ensure_writable_layout(&table_schema)?;
+        Ok((catalog, table_id, table_schema))
     }
 
     /// Execute DELETE statement
@@ -6766,12 +6835,9 @@ impl DmlService {
         all_rows: bool,
         tenant_context: Option<&TenantContext>,
     ) -> Result<DmlResult> {
-        let (catalog, table_id) = self
-            .resolve_existing_table(table_name, tenant_context)
+        let (catalog, table_id, table_schema) = self
+            .resolve_writable_table(table_name, tenant_context)
             .await?;
-
-        let table_schema = catalog.get_table(&table_id).await?;
-        Self::ensure_writable_layout(&table_schema)?;
         let dml_lock_guard = self
             .acquire_table_dml_lock(&table_id, tenant_context, LockIntent::Write)
             .await?;
@@ -7125,11 +7191,29 @@ impl DmlService {
             )?;
             let mut assigned = Vec::with_capacity(update.assignments.len());
             let mut assigned_timestamp_ns = None;
-            for (column_name, expr) in &update.assignments {
-                let value = expr.eval(&eval_row, funcs).map_err(|e| {
-                    Self::expr_error(&format!("ON CONFLICT DO UPDATE SET {column_name}"), e)
-                })?;
-                let value = self.coerce_assigned_value(column_name, value, &table_schema)?;
+            for (column_name, assignment) in &update.assignments {
+                let eval = |expr: &proximadb_relational_types::Expr| {
+                    expr.eval(&eval_row, funcs).map_err(|e| {
+                        Self::expr_error(&format!("ON CONFLICT DO UPDATE SET {column_name}"), e)
+                    })
+                };
+                let value = match assignment {
+                    BoundAssignment::Scalar(expr) => {
+                        self.coerce_assigned_value(column_name, eval(expr)?, &table_schema)?
+                    }
+                    BoundAssignment::Decimal {
+                        expression,
+                        ordinals,
+                    } => {
+                        let result =
+                            Self::evaluate_decimal_assignment(expression, ordinals, &eval_row)?;
+                        self.literal_to_proxima_value_for_column(
+                            column_name,
+                            &result,
+                            &table_schema,
+                        )?
+                    }
+                };
                 if column_name == "timestamp" {
                     assigned_timestamp_ns = match &value {
                         ProximaValue::Timestamp(
@@ -7450,29 +7534,49 @@ impl DmlService {
                 )
                 .into());
             }
-            // `SET col = DEFAULT` — the column's declared default, typed as for INSERT.
+            // `SET col = DEFAULT` — the column's declared default — and a
+            // constant numeric expression (`SET fl = 2.5`, `-7`,
+            // `3000000000`, `2.5::int`, `5 / 2.0`) are assigned as INSERT
+            // assigns them: the NUMERIC token rounds half AWAY from zero into
+            // an integer column, a value past the type is 22003, a float cast
+            // rounds half to even. Lowered through the frontend instead, `2.5`
+            // is a double — half to even, 2 where PostgreSQL stores 3.
             let is_default = matches!(
                 expr,
                 sqlparser::ast::Expr::Identifier(ident)
                     if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("DEFAULT")
             );
-            let lowered = if is_default {
-                let literal = self.effective_insert_literal(
+            let constant = if is_default {
+                Some(Ok(self.effective_insert_literal(
                     &column_name,
                     &SqlValueLiteral::Default,
                     table_schema,
-                )?;
-                let value =
-                    self.literal_to_proxima_value_for_column(&column_name, &literal, table_schema)?;
-                let ty = table_schema
-                    .columns
-                    .iter()
-                    .find(|column| column.name == column_name)
-                    .map(|column| column.data_type.clone())
-                    .ok_or_else(|| anyhow!("Column '{column_name}' does not exist"))?;
-                proximadb_relational_types::Expr::Literal { value, ty }
+                )?))
             } else {
-                lower(expr)?
+                Self::constant_dml_literal(expr)
+            };
+            let lowered = match constant {
+                Some(Ok(literal)) => {
+                    let value = self.literal_to_proxima_value_for_column(
+                        &column_name,
+                        &literal,
+                        table_schema,
+                    )?;
+                    let ty = table_schema
+                        .columns
+                        .iter()
+                        .find(|column| column.name == column_name)
+                        .map(|column| column.data_type.clone())
+                        .ok_or_else(|| anyhow!("Column '{column_name}' does not exist"))?;
+                    BoundAssignment::Scalar(proximadb_relational_types::Expr::Literal { value, ty })
+                }
+                // A typed error the fold produced (22012 division by zero,
+                // 22003 out of range, 22P02 bad text): PostgreSQL's own.
+                Some(Err(error)) => return Err(error),
+                None => {
+                    let folded = Self::fold_assignment_casts(expr)?;
+                    Self::bind_assignment_arithmetic(folded, &lower)?
+                }
             };
             bound.push((column_name, lowered));
         }
@@ -7481,6 +7585,176 @@ impl DmlService {
             assignments: bound,
             selection,
         })
+    }
+
+    // Retain the cast's type, but replace a constant input with its already
+    // rounded integer. This works inside CASE and column-dependent expressions.
+    fn fold_assignment_casts(expr: &sqlparser::ast::Expr) -> Result<sqlparser::ast::Expr> {
+        use sqlparser::ast::{Expr, Value};
+        use std::ops::ControlFlow;
+        let mut folded = expr.clone();
+        let result = sqlparser::ast::visit_expressions_mut(&mut folded, |node| {
+            if matches!(node, Expr::Cast { .. }) {
+                match Self::constant_dml_literal(node) {
+                    Some(Err(e)) => return ControlFlow::Break(e),
+                    Some(Ok(SqlValueLiteral::Integer(n))) => {
+                        if let Expr::Cast { expr, .. } = node {
+                            **expr = Expr::Value(Value::Number(n.to_string(), false).into());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        match result {
+            ControlFlow::Break(error) => Err(error),
+            ControlFlow::Continue(()) => Ok(folded),
+        }
+    }
+
+    // Resolve references with the same frontend as scalar assignments. Only
+    // integer-column arithmetic with a fractional token needs deferred folding.
+    fn bind_assignment_arithmetic(
+        sql: sqlparser::ast::Expr,
+        lower: &impl Fn(&sqlparser::ast::Expr) -> Result<proximadb_relational_types::Expr>,
+    ) -> Result<BoundAssignment> {
+        use sqlparser::ast::{BinaryOperator as Op, Expr, Value};
+        use std::ops::ControlFlow;
+        let lowered = lower(&sql)?;
+        let mut ordinals = Vec::new();
+        let mut decimal = false;
+        let eligible = sqlparser::ast::visit_expressions(&sql, |node| {
+            match node {
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                    let Ok(proximadb_relational_types::Expr::Column(col)) = lower(node) else {
+                        return ControlFlow::Break(());
+                    };
+                    if !matches!(
+                        col.ty,
+                        ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64
+                    ) {
+                        return ControlFlow::Break(());
+                    }
+                    ordinals.push(col.ordinal);
+                }
+                Expr::Value(v) => {
+                    if let Value::Number(text, _) = &v.value {
+                        decimal |= text.contains(['.', 'e', 'E']);
+                    }
+                }
+                Expr::Nested(_)
+                | Expr::UnaryOp { .. }
+                | Expr::Cast { .. }
+                | Expr::BinaryOp {
+                    op: Op::Plus | Op::Minus | Op::Multiply | Op::Divide | Op::Modulo,
+                    ..
+                } => {}
+                _ => return ControlFlow::Break(()),
+            }
+            ControlFlow::Continue(())
+        });
+        if eligible.is_continue() && decimal && !ordinals.is_empty() {
+            Ok(BoundAssignment::Decimal {
+                expression: Box::new(sql),
+                ordinals,
+            })
+        } else {
+            Ok(BoundAssignment::Scalar(lowered))
+        }
+    }
+
+    // Substitute typed AST values, never SQL strings. Both visitors enumerate
+    // the same leaves in order. Fail closed if a bound column is unavailable.
+    fn evaluate_decimal_assignment(
+        sql: &sqlparser::ast::Expr,
+        ordinals: &[usize],
+        row: &[ProximaValue],
+    ) -> Result<SqlValueLiteral> {
+        use sqlparser::ast::{CastKind, DataType, Expr, Value};
+        use std::ops::ControlFlow;
+        let mut expression = sql.clone();
+        let mut positions = ordinals.iter();
+        let result = sqlparser::ast::visit_expressions_mut(&mut expression, |node| {
+            if matches!(node, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                let (value, data_type) = match positions.next().and_then(|i| row.get(*i)) {
+                    Some(ProximaValue::Null) => {
+                        *node = Expr::Value(Value::Null.into());
+                        return ControlFlow::Continue(());
+                    }
+                    Some(ProximaValue::Int16(v)) => (v.to_string(), DataType::SmallInt(None)),
+                    Some(ProximaValue::Int32(v)) => (v.to_string(), DataType::Integer(None)),
+                    Some(ProximaValue::Int64(v)) => (v.to_string(), DataType::BigInt(None)),
+                    _ => return ControlFlow::Break(()),
+                };
+                *node = Expr::Cast {
+                    kind: CastKind::Cast,
+                    data_type,
+                    format: None,
+                    expr: Box::new(Expr::Value(Value::Number(value, false).into())),
+                };
+            }
+            ControlFlow::Continue(())
+        });
+        if result.is_break() || positions.next().is_some() {
+            return Err(anyhow!("invalid integer binding in ON CONFLICT assignment"));
+        }
+        crate::query::sql_frontend::SqlFrontendParser::new()
+            .convert_expr_to_dml_literal(&expression)
+    }
+
+    /// A constant expression in a `DO UPDATE SET` expression — `2.5`, `-7`,
+    /// `+3000000000`, `2.5::int`, `CAST(2.5 AS int)`, `5 / 2.0` — folded with
+    /// INSERT's exact NUMERIC semantics by the DML parser. `Some(Ok(..))` for
+    /// a literal the fold produced, `Some(Err(..))` for a typed fold error
+    /// (22012 / 22003 / 22P02), `None` for anything else (column references,
+    /// function calls, unsupported arithmetic), which the frontend lowers.
+    fn constant_dml_literal(expr: &sqlparser::ast::Expr) -> Option<Result<SqlValueLiteral>> {
+        let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+        match parser.convert_expr_to_dml_literal(expr) {
+            Ok(
+                literal @ (SqlValueLiteral::Integer(_)
+                | SqlValueLiteral::NumericText(_)
+                | SqlValueLiteral::Float(_)
+                | SqlValueLiteral::Float32(_)
+                | SqlValueLiteral::Boolean(_)
+                | SqlValueLiteral::String(_)
+                | SqlValueLiteral::Null
+                | SqlValueLiteral::Array(_)),
+            ) => Some(Ok(literal)),
+            // A column / function / DEFAULT / parameter is not constant
+            // here — but a `CASE` / `COALESCE` around a constant float cast
+            // still carries a cast the float input function reads (`$1` is
+            // `CAST('1e-400' AS DOUBLE PRECISION)` after Bind).
+            Ok(_) => Self::constant_float_cast_error(expr, &parser),
+            Err(error) if find_relational_constraint_violation(&error).is_some() => {
+                Some(Err(error))
+            }
+            Err(_) => Self::constant_float_cast_error(expr, &parser),
+        }
+    }
+
+    /// The float cast inside a `DO UPDATE SET` expression that is not
+    /// constant itself (`CASE …`, `COALESCE(…)`): every `CAST(… AS float)`
+    /// is read with the DML parser's float input function, so a token it
+    /// refuses (`1e-400` is 22003, `x` 22P02) is returned rather than
+    /// lowered to a stored 0 or Infinity by the relational frontend.
+    fn constant_float_cast_error(
+        expr: &sqlparser::ast::Expr,
+        parser: &crate::query::sql_frontend::SqlFrontendParser,
+    ) -> Option<Result<SqlValueLiteral>> {
+        let mut failure = None;
+        let _: std::ops::ControlFlow<()> = sqlparser::ast::visit_expressions(expr, |node| {
+            if matches!(node, sqlparser::ast::Expr::Cast { .. })
+                && let Err(error) = parser.convert_expr_to_dml_literal(node)
+                && find_relational_constraint_violation(&error).is_some()
+            {
+                failure = Some(error);
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        failure.map(Err)
     }
 
     /// TD-DML-3: coerce an evaluated `DO UPDATE` value to its column's type.
@@ -7520,6 +7794,11 @@ impl DmlService {
                     table_schema,
                 )
                 .map_err(|e| {
+                    // Text read as its column's type keeps the SQLSTATE that
+                    // reading gave it (22003 for a number out of range).
+                    if find_relational_constraint_violation(&e).is_some() {
+                        return e;
+                    }
                     RelationalConstraintViolation::new(
                         RelationalConstraintKind::InvalidTextRepresentation,
                         format!(
@@ -7535,6 +7814,28 @@ impl DmlService {
             // text for the column type stays 22P02.
             other => proximadb_relational_types::cast_value(&other, &column.data_type).map_err(
                 |e| {
+                    // A value outside the column's type is 22003, as PostgreSQL
+                    // raises it ("integer out of range"), not a type mismatch.
+                    if matches!(e, proximadb_relational_types::ExprError::ArithmeticOverflow) {
+                        let message = match column.data_type {
+                            ProximaType::Int8 => "tinyint out of range".to_string(),
+                            ProximaType::Int16 => "smallint out of range".to_string(),
+                            ProximaType::Int32 => "integer out of range".to_string(),
+                            ProximaType::Int64 => "bigint out of range".to_string(),
+                            // PostgreSQL quotes the value for REAL:
+                            // `"1e300" is out of range for type real`.
+                            ProximaType::Float32 => format!(
+                                "\"{}\" is out of range for type real",
+                                Self::display_proxima_value(&other)
+                            ),
+                            _ => "value out of range".to_string(),
+                        };
+                        return RelationalConstraintViolation::new(
+                            RelationalConstraintKind::NumericValueOutOfRange,
+                            message,
+                        )
+                        .into();
+                    }
                     let message = format!(
                         "ON CONFLICT DO UPDATE: column '{column_name}' is of type {:?} but the expression is {other:?}: {e}",
                         column.data_type
@@ -10107,7 +10408,17 @@ impl DmlService {
                     .expect("one input → one predicate"),
             ))
         };
+        // A comparison with NULL is NULL, which no row satisfies. The WHERE
+        // grammar here has no NOT above a comparison (NOT BETWEEN is expanded
+        // below), so "never true" is that answer: an empty OR.
+        let never = || RelationalPredicateTree::Or(Vec::new());
+        let is_null = |literal: &SqlValueLiteral| matches!(literal, SqlValueLiteral::Null);
         match condition {
+            Condition::Comparison { column, value, .. } if is_null(value) => {
+                // Resolve the column anyway: a missing one is still an error.
+                Self::resolve_select_column(table_schema, column)?;
+                Ok(never())
+            }
             Condition::Comparison {
                 column,
                 operator,
@@ -10124,8 +10435,15 @@ impl DmlService {
                 values,
                 negated,
             } => {
+                // `x IN (…, NULL)` is true only through its other values, and
+                // `x NOT IN (…, NULL)` is never true.
+                if values.iter().any(is_null) && (*negated || values.iter().all(is_null)) {
+                    Self::resolve_select_column(table_schema, column)?;
+                    return Ok(never());
+                }
                 let literals = values
                     .iter()
+                    .filter(|value| !is_null(value))
                     .map(|value| literal_text(column, value))
                     .collect::<Result<Vec<_>>>()?;
                 leaf(
@@ -10140,17 +10458,54 @@ impl DmlService {
                 column,
                 pattern,
                 negated,
-            } => leaf(
-                column,
-                RelationalSelectPredicateCondition::Like {
-                    pattern: pattern.clone(),
-                    negated: *negated,
-                },
-            ),
+            } => match pattern {
+                // A NULL pattern makes LIKE and NOT LIKE unknown.
+                None => {
+                    Self::resolve_select_column(table_schema, column)?;
+                    Ok(never())
+                }
+                Some(pattern) => leaf(
+                    column,
+                    RelationalSelectPredicateCondition::Like {
+                        pattern: pattern.clone(),
+                        negated: *negated,
+                    },
+                ),
+            },
             Condition::IsNull { column, negated } => leaf(
                 column,
                 RelationalSelectPredicateCondition::IsNull { negated: *negated },
             ),
+            Condition::Between {
+                column,
+                low,
+                high,
+                negated,
+            } if is_null(low) || is_null(high) => {
+                // A NULL bound: `BETWEEN` is never true, and `NOT BETWEEN`
+                // (`col < low OR col > high`) is true only through its
+                // non-NULL bound.
+                Self::resolve_select_column(table_schema, column)?;
+                if !*negated {
+                    return Ok(never());
+                }
+                let mut sides = Vec::new();
+                for (bound, operator) in [
+                    (low, RelationalSelectPredicateOperator::LessThan),
+                    (high, RelationalSelectPredicateOperator::GreaterThan),
+                ] {
+                    if !is_null(bound) {
+                        sides.push(leaf(
+                            column,
+                            RelationalSelectPredicateCondition::Comparison {
+                                operator,
+                                literal: literal_text(column, bound)?,
+                            },
+                        )?);
+                    }
+                }
+                Ok(RelationalPredicateTree::Or(sides))
+            }
             Condition::Between {
                 column,
                 low,
@@ -10172,11 +10527,29 @@ impl DmlService {
                         literal: literal_text(column, high)?,
                     },
                 )?;
-                let between = RelationalPredicateTree::And(vec![ge, le]);
+                // NOT BETWEEN expands to its two sides directly (col < low OR
+                // col > high), NOT `Not(between)`: inverting the AND would
+                // make a NULL column value — false through both bounds —
+                // evaluate true, where `NOT BETWEEN` is NULL, never true.
                 Ok(if *negated {
-                    RelationalPredicateTree::Not(Box::new(between))
+                    RelationalPredicateTree::Or(vec![
+                        leaf(
+                            column,
+                            RelationalSelectPredicateCondition::Comparison {
+                                operator: RelationalSelectPredicateOperator::LessThan,
+                                literal: literal_text(column, low)?,
+                            },
+                        )?,
+                        leaf(
+                            column,
+                            RelationalSelectPredicateCondition::Comparison {
+                                operator: RelationalSelectPredicateOperator::GreaterThan,
+                                literal: literal_text(column, high)?,
+                            },
+                        )?,
+                    ])
                 } else {
-                    between
+                    RelationalPredicateTree::And(vec![ge, le])
                 })
             }
             Condition::Nested {
@@ -10269,8 +10642,9 @@ impl DmlService {
         if let Ok(value) = trimmed.parse::<i64>() {
             return Ok(SqlValueLiteral::Integer(value));
         }
-        if let Ok(value) = trimmed.parse::<f64>() {
-            return Ok(SqlValueLiteral::Float(value));
+        // A wider number keeps its exact text (see `convert_value_to_dml_literal`).
+        if is_number_like(trimmed) {
+            return Ok(SqlValueLiteral::NumericText(trimmed.to_string()));
         }
         if (trimmed.starts_with('{') || trimmed.starts_with('['))
             && let Ok(json) = serde_json::from_str(trimmed)
@@ -10306,9 +10680,18 @@ impl DmlService {
     /// Convert SqlValueLiteral to string
     fn literal_to_string(&self, val: &SqlValueLiteral) -> Result<String> {
         match val {
-            SqlValueLiteral::String(s) | SqlValueLiteral::NumericText(s) => Ok(s.clone()),
+            // A NUMERIC token assigned to TEXT is rendered by the numeric
+            // output function (`1e3` → `1000`, `5e-1` → `0.5`, `0e1` → `0`),
+            // never verbatim; a quoted string keeps its exact text.
+            SqlValueLiteral::NumericText(s) => {
+                Ok(Self::numeric_output_text(s).unwrap_or_else(|| s.clone()))
+            }
+            SqlValueLiteral::String(s) => Ok(s.clone()),
             SqlValueLiteral::Integer(i) => Ok(i.to_string()),
+            // A float value assigned to TEXT is rendered by its float output
+            // function (float8out / float4out: shortest round-trip digits).
             SqlValueLiteral::Float(f) => Ok(f.to_string()),
+            SqlValueLiteral::Float32(f) => Ok(f.to_string()),
             SqlValueLiteral::Boolean(b) => Ok(b.to_string()),
             SqlValueLiteral::Null => Err(anyhow!("Cannot convert NULL to string")),
             _ => Err(anyhow!("Unsupported value type for string conversion")),
@@ -10335,6 +10718,7 @@ impl DmlService {
                 arr.iter()
                     .map(|v| match v {
                         SqlValueLiteral::Float(f) => ensure_finite(*f as f32),
+                        SqlValueLiteral::Float32(f) => ensure_finite(*f),
                         SqlValueLiteral::Integer(i) => ensure_finite(*i as f32),
                         _ => Err(anyhow!("Vector elements must be numeric")),
                     })
@@ -10419,51 +10803,64 @@ impl DmlService {
             return self.literal_to_proxima_value(val);
         };
 
+        // A boolean for a column of another type is PostgreSQL's 42804 on
+        // every write path; a string column alone takes it, as an assignment
+        // cast to text.
+        if matches!(val, SqlValueLiteral::Boolean(_))
+            && !matches!(column.data_type, ProximaType::Boolean | ProximaType::String)
+            && let Some(column_type) = pg_column_type_name(&column.data_type)
+        {
+            return Err(datatype_mismatch(column_name, column_type, "boolean"));
+        }
+
         match &column.data_type {
             ProximaType::Boolean => match val {
                 SqlValueLiteral::Boolean(value) => Ok(ProximaValue::Boolean(*value)),
                 SqlValueLiteral::Null if column.nullable => Ok(ProximaValue::Null),
+                // An untyped quoted text is read by boolean's input function
+                // (`'true'`, `'1'`, `' off '`), as PostgreSQL reads it.
+                SqlValueLiteral::String(text) => match pg_boolean_input(text) {
+                    Some(value) => Ok(ProximaValue::Boolean(value)),
+                    None => Err(RelationalConstraintViolation::new(
+                        RelationalConstraintKind::InvalidTextRepresentation,
+                        format!("invalid input syntax for type boolean: \"{text}\""),
+                    )
+                    .into()),
+                },
+                // A number for a boolean column is 42804, as PostgreSQL's is.
+                SqlValueLiteral::Integer(value) => Err(datatype_mismatch(
+                    column_name,
+                    "boolean",
+                    if i32::try_from(*value).is_ok() {
+                        "integer"
+                    } else {
+                        "bigint"
+                    },
+                )),
+                SqlValueLiteral::NumericText(_) => {
+                    Err(datatype_mismatch(column_name, "boolean", "numeric"))
+                }
+                SqlValueLiteral::Float(_) => Err(datatype_mismatch(
+                    column_name,
+                    "boolean",
+                    "double precision",
+                )),
+                SqlValueLiteral::Float32(_) => {
+                    Err(datatype_mismatch(column_name, "boolean", "real"))
+                }
                 _ => Err(anyhow!("Column '{}' expects boolean", column_name)),
             },
-            ProximaType::Int8 => {
+            ProximaType::Int8 | ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64 => {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
                     return Ok(ProximaValue::Null);
                 }
-                self.literal_to_i64(val)
-                    .map(|v| ProximaValue::Int8(v as i8))
+                Self::literal_to_column_integer(val, &column.data_type)
             }
-            ProximaType::Int16 => {
+            ProximaType::Float32 | ProximaType::Float64 => {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
                     return Ok(ProximaValue::Null);
                 }
-                self.literal_to_i64(val)
-                    .map(|v| ProximaValue::Int16(v as i16))
-            }
-            ProximaType::Int32 => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
-                self.literal_to_i64(val)
-                    .map(|v| ProximaValue::Int32(v as i32))
-            }
-            ProximaType::Int64 => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
-                self.literal_to_i64(val).map(ProximaValue::Int64)
-            }
-            ProximaType::Float32 => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
-                self.literal_to_f64(val)
-                    .map(|v| ProximaValue::Float32(v as f32))
-            }
-            ProximaType::Float64 => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
-                self.literal_to_f64(val).map(ProximaValue::Float64)
+                Self::literal_to_column_float(val, &column.data_type)
             }
             ProximaType::String | ProximaType::Uuid => {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
@@ -10576,6 +10973,7 @@ impl DmlService {
             SqlValueLiteral::Boolean(value) => Ok(ProximaValue::Boolean(*value)),
             SqlValueLiteral::Integer(value) => Ok(ProximaValue::Int64(*value)),
             SqlValueLiteral::Float(value) => Ok(ProximaValue::Float64(*value)),
+            SqlValueLiteral::Float32(value) => Ok(ProximaValue::Float32(*value)),
             SqlValueLiteral::NumericText(value) => Ok(ProximaValue::Decimal(value.clone())),
             SqlValueLiteral::String(value) => Ok(ProximaValue::String(value.clone())),
             SqlValueLiteral::Binary(value) => Ok(ProximaValue::Binary(value.clone())),
@@ -10605,9 +11003,429 @@ impl DmlService {
         }
     }
 
+    /// Shared lexical validation for arithmetic, integer assignment and text output.
+    pub(crate) fn decimal_token(text: &str) -> Option<(bool, &str, &str, i64)> {
+        let (negative, rest) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.strip_prefix('+').unwrap_or(text)),
+        };
+        let (mantissa, exponent) = match rest
+            .find(['e', 'E'])
+            .map(|at| (&rest[..at], &rest[at + 1..]))
+        {
+            Some((mantissa, exponent)) => {
+                let (negative_exponent, digits) = match exponent.strip_prefix('-') {
+                    Some(digits) => (true, digits),
+                    None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
+                };
+                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                let value: i64 = digits.parse().ok()?;
+                (mantissa, if negative_exponent { -value } else { value })
+            }
+            None => (rest, 0),
+        };
+        let (integer_part, fraction_part) = match mantissa.split_once('.') {
+            Some((integer_part, fraction_part)) => (integer_part, fraction_part),
+            None => (mantissa, ""),
+        };
+        if (integer_part.is_empty() && fraction_part.is_empty())
+            || !integer_part.bytes().all(|byte| byte.is_ascii_digit())
+            || !fraction_part.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        Some((negative, integer_part, fraction_part, exponent))
+    }
+
+    /// Assign a literal to an integer column as PostgreSQL does: a value
+    /// outside the column's type is 22003 (never wrapped into range), a
+    /// fractional number rounds half away from zero (`2.5` → 3, as a NUMERIC
+    /// literal does), and text is read as `int4in` reads it — surrounding
+    /// whitespace ignored, anything else that is not an integer 22P02.
+    /// The exact parts of a NUMERIC literal token — `[sign] digits[.digits]
+    /// [e[sign]digits]` — with the fraction already rounded half away from
+    /// zero, as PostgreSQL's NUMERIC → integer assignment does. `None` when
+    /// the text is not that shape or the magnitude exceeds i128 (no integer
+    /// column this serves can hold it).
+    pub(crate) fn exact_decimal_parts(text: &str) -> Option<(i128, bool)> {
+        let (negative, integer_part, fraction_part, exponent) = Self::decimal_token(text)?;
+        // Shift the decimal point by the exponent: a positive exponent
+        // appends zeros, a negative one moves digits into the fraction.
+        let shift = i64::try_from(fraction_part.len())
+            .ok()?
+            .checked_sub(exponent)?;
+        let mut digits = format!("{integer_part}{fraction_part}");
+        // Zero is zero whatever its exponent says (`0e200`): no shift of it
+        // can leave i128, and it rounds to 0.
+        if digits.bytes().all(|byte| byte == b'0') {
+            return Some((0, negative));
+        }
+        let (integer_text, fraction_text) = if shift <= 0 {
+            if shift < -100 {
+                return None;
+            }
+            digits.push_str(&"0".repeat(usize::try_from(-shift).ok()?));
+            (digits.as_str(), "")
+        } else if let Some(at) = usize::try_from(shift).ok().and_then(|shift| {
+            if shift <= digits.len() {
+                Some(digits.len() - shift)
+            } else {
+                None
+            }
+        }) {
+            let (integer_text, fraction_text) = digits.split_at(at);
+            (integer_text, fraction_text)
+        } else {
+            // Every digit is fraction: the value rounds from below 1.
+            ("0", digits.as_str())
+        };
+        let integer_text = if integer_text.is_empty() {
+            "0"
+        } else {
+            integer_text
+        };
+        let mut magnitude: i128 = integer_text.parse().ok()?;
+        if !fraction_text.is_empty() && fraction_text.as_bytes()[0] >= b'5' {
+            magnitude = magnitude.checked_add(1)?;
+        }
+        Some((magnitude, negative))
+    }
+
+    /// The numeric output function's text of an exact NUMERIC token
+    /// (`[sign] digits[.digits][e[sign]digits]`): the value in plain decimal
+    /// notation, no exponent (`1e3` → `1000`, `5e-1` → `0.5`, `0e1` → `0`,
+    /// `2.5e2` → `250`, `.0e5` → `0`), keeping the token's fractional scale
+    /// (`2.50` stays `2.50`). `None` when the token is not that shape or the
+    /// expansion is absurdly wide (a sign of a hostile exponent).
+    pub(crate) fn numeric_output_text(text: &str) -> Option<String> {
+        let (negative, integer_part, fraction_part, exponent) = Self::decimal_token(text)?;
+        let digits = format!("{integer_part}{fraction_part}");
+        // The output scale: the token's fraction digits less its exponent
+        // (`2.50` keeps two, `2.50e1` one, `1e3` none), never below zero.
+        let scale = i64::try_from(fraction_part.len())
+            .ok()?
+            .checked_sub(exponent)?;
+        // Zero is zero whatever its exponent says (`0e200`, `.0e5` are `0`),
+        // rendered at the output scale (`0.0` is `0.0`).
+        if digits.bytes().all(|byte| byte == b'0') {
+            if scale <= 0 {
+                return Some("0".to_string());
+            }
+            let scale = usize::try_from(scale).ok()?;
+            if scale > 10_000 {
+                return None;
+            }
+            return Some(format!("0.{}", "0".repeat(scale)));
+        }
+        // The decimal point's position in `digits`: `integer_part.len()` digits
+        // before it, shifted by the exponent.
+        let point = i64::try_from(integer_part.len()).ok()? + exponent;
+        // A hostile exponent (`1e999999999`) must not build a string of that
+        // length; the caller keeps the token verbatim instead.
+        if !(-10_000..=10_000).contains(&point) {
+            return None;
+        }
+        let mut out = String::with_capacity(digits.len() + 4);
+        if negative {
+            out.push('-');
+        }
+        if point <= 0 {
+            out.push_str("0.");
+            out.extend(std::iter::repeat_n('0', usize::try_from(-point).ok()?));
+            out.push_str(&digits);
+        } else {
+            let point = usize::try_from(point).ok()?;
+            // The integer part's leading zeros are not printed (`0.5e1` is 5).
+            let integer = if point >= digits.len() {
+                let mut integer = digits.clone();
+                integer.extend(std::iter::repeat_n('0', point - digits.len()));
+                integer
+            } else {
+                digits[..point].to_string()
+            };
+            let integer = integer.trim_start_matches('0');
+            out.push_str(if integer.is_empty() { "0" } else { integer });
+            if point < digits.len() {
+                out.push('.');
+                out.push_str(&digits[point..]);
+            }
+        }
+        Some(out)
+    }
+
+    fn literal_to_column_integer(val: &SqlValueLiteral, ty: &ProximaType) -> Result<ProximaValue> {
+        let (type_name, min, max) = match ty {
+            ProximaType::Int8 => ("tinyint", i64::from(i8::MIN), i64::from(i8::MAX)),
+            ProximaType::Int16 => ("smallint", i64::from(i16::MIN), i64::from(i16::MAX)),
+            ProximaType::Int32 => ("integer", i64::from(i32::MIN), i64::from(i32::MAX)),
+            ProximaType::Int64 => ("bigint", i64::MIN, i64::MAX),
+            other => return Err(anyhow!("{other:?} is not an integer type")),
+        };
+        let out_of_range = |message: String| -> anyhow::Error {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::NumericValueOutOfRange,
+                message,
+            )
+            .into()
+        };
+        let type_out_of_range = || out_of_range(format!("{type_name} out of range"));
+        let from_float = |number: f64| -> Result<i64> {
+            // A float4/float8 value assigned to an integer column rounds
+            // half to EVEN (PostgreSQL's float→int assignment is `rint`):
+            // 2.5 → 2, 3.5 → 4, 0.5 → 0. A NUMERIC literal never reaches
+            // this arm — it is the exact text below, which rounds half away
+            // from zero as NUMERIC does.
+            let rounded = number.round_ties_even();
+            if rounded.is_finite()
+                && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&rounded)
+            {
+                // In range, checked above: the cast is exact.
+                Ok(rounded as i64)
+            } else {
+                Err(type_out_of_range())
+            }
+        };
+        let value = match val {
+            SqlValueLiteral::Integer(value) => *value,
+            SqlValueLiteral::Float(value) => from_float(*value)?,
+            SqlValueLiteral::Float32(value) => from_float(f64::from(*value))?,
+            SqlValueLiteral::NumericText(text) => {
+                // The exact NUMERIC token (the parser keeps it as text
+                // precisely because an f64 parse wrapped -9223372036854775809
+                // into i64::MIN and lost the .5 of 4611686018427387904.5).
+                // PostgreSQL reads it as NUMERIC and rounds half away from
+                // zero; a magnitude beyond i128 cannot fit any integer type
+                // here and is refused.
+                let (magnitude, negative) =
+                    Self::exact_decimal_parts(text.trim()).ok_or_else(type_out_of_range)?;
+                let signed = if negative { -magnitude } else { magnitude };
+                let value = i64::try_from(signed).map_err(|_| type_out_of_range())?;
+                if value < min || value > max {
+                    return Err(type_out_of_range());
+                }
+                value
+            }
+            SqlValueLiteral::String(text) => {
+                let text_out_of_range = || {
+                    out_of_range(format!(
+                        "value \"{text}\" is out of range for type {type_name}"
+                    ))
+                };
+                let value = match pg_trim_space(text).parse::<i64>() {
+                    Ok(value) => value,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::num::IntErrorKind::PosOverflow
+                                | std::num::IntErrorKind::NegOverflow
+                        ) =>
+                    {
+                        return Err(text_out_of_range());
+                    }
+                    Err(_) => {
+                        return Err(RelationalConstraintViolation::new(
+                            RelationalConstraintKind::InvalidTextRepresentation,
+                            format!("invalid input syntax for type {type_name}: \"{text}\""),
+                        )
+                        .into());
+                    }
+                };
+                if value < min || value > max {
+                    return Err(text_out_of_range());
+                }
+                value
+            }
+            SqlValueLiteral::Null => return Err(anyhow!("Cannot convert NULL to integer")),
+            _ => return Err(anyhow!("Expected integer literal")),
+        };
+        Ok(match ty {
+            ProximaType::Int8 => {
+                ProximaValue::Int8(i8::try_from(value).map_err(|_| type_out_of_range())?)
+            }
+            ProximaType::Int16 => {
+                ProximaValue::Int16(i16::try_from(value).map_err(|_| type_out_of_range())?)
+            }
+            ProximaType::Int32 => {
+                ProximaValue::Int32(i32::try_from(value).map_err(|_| type_out_of_range())?)
+            }
+            _ => ProximaValue::Int64(value),
+        })
+    }
+
+    /// Whether a numeric token's mantissa is all zeros (`0e200`, `0.0e10`,
+    /// `-0e-400`): such a value is zero whatever its exponent says, so it is
+    /// never an underflow and no shift of it can leave i128.
+    fn mantissa_is_zero(text: &str) -> bool {
+        let mantissa = text.split(['e', 'E']).next().unwrap_or(text);
+        mantissa
+            .bytes()
+            .all(|byte| !byte.is_ascii_digit() || byte == b'0')
+    }
+
+    /// Assign a literal to a REAL / DOUBLE PRECISION column as PostgreSQL
+    /// does: text is read with surrounding whitespace ignored (22P02 when it
+    /// is not a number), and a finite value the type cannot hold — one that
+    /// would become infinity or, being non-zero, zero — is 22003, never stored
+    /// rounded to `inf` or `0`. A NUMERIC token is quoted in the message
+    /// (float4in / float8in); a float value — a `CAST(… AS float8)` — gets
+    /// float84's own `value out of range: overflow|underflow`.
+    fn literal_to_column_float(val: &SqlValueLiteral, ty: &ProximaType) -> Result<ProximaValue> {
+        let type_name = match ty {
+            ProximaType::Float32 => "real",
+            ProximaType::Float64 => "double precision",
+            other => return Err(anyhow!("{other:?} is not a floating-point type")),
+        };
+        let invalid = |text: &str| -> anyhow::Error {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::InvalidTextRepresentation,
+                format!("invalid input syntax for type {type_name}: \"{text}\""),
+            )
+            .into()
+        };
+        let parse = |text: &str| -> Result<f64> {
+            pg_trim_space(text)
+                .parse::<f64>()
+                .map_err(|_| invalid(text))
+        };
+        let out_of_range = |message: String| -> anyhow::Error {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::NumericValueOutOfRange,
+                message,
+            )
+            .into()
+        };
+        let quoted_out_of_range = || {
+            out_of_range(format!(
+                "\"{}\" is out of range for type {type_name}",
+                Self::literal_display(val)
+            ))
+        };
+        // A REAL literal is parsed as f32 straight from the text: an f64
+        // first parse double-rounds values within 1 ulp of the f32 overflow
+        // threshold (`3.4028235677973366e38`, which PostgreSQL stores as
+        // FLT_MAX, became infinity here).
+        if matches!(ty, ProximaType::Float32)
+            && let SqlValueLiteral::NumericText(text) = val
+        {
+            let real = text.trim().parse::<f32>().map_err(|_| invalid(text))?;
+            if real.is_infinite() || (real == 0.0 && !Self::mantissa_is_zero(text)) {
+                return Err(quoted_out_of_range());
+            }
+            return Ok(ProximaValue::Float32(real));
+        }
+        // A REAL-width float is already one.
+        if matches!(ty, ProximaType::Float32)
+            && let SqlValueLiteral::Float32(real) = val
+        {
+            return Ok(ProximaValue::Float32(*real));
+        }
+        let text = match val {
+            SqlValueLiteral::NumericText(text) | SqlValueLiteral::String(text) => Some(text),
+            _ => None,
+        };
+        let value = match val {
+            SqlValueLiteral::Float(value) => *value,
+            // PostgreSQL rounds int8 → float the same way.
+            SqlValueLiteral::Integer(value) => *value as f64,
+            SqlValueLiteral::Float32(value) => f64::from(*value),
+            SqlValueLiteral::NumericText(text) | SqlValueLiteral::String(text) => parse(text)?,
+            SqlValueLiteral::Null => return Err(anyhow!("Cannot convert NULL to float")),
+            _ => return Err(anyhow!("Expected numeric literal")),
+        };
+        // `inf`/`infinity`/`nan` words (any case, optional sign) are the
+        // float input function's own spellings and name a value; a float
+        // value that carries one (an explicit cast) is kept in either width.
+        // A NUMERIC token (`1e309`) or text like `1e400` that parses to a
+        // non-finite value is 22003, and so is a non-zero value that
+        // underflows to zero (`1e-400`), as float8in / float4in raise it.
+        let spelled_non_finite = match val {
+            SqlValueLiteral::Float(_) | SqlValueLiteral::Float32(_) => true,
+            SqlValueLiteral::String(text) => {
+                let token = pg_trim_space(text);
+                value.is_nan()
+                    || token
+                        .trim_start_matches(['+', '-'])
+                        .eq_ignore_ascii_case("inf")
+                    || token
+                        .trim_start_matches(['+', '-'])
+                        .eq_ignore_ascii_case("infinity")
+            }
+            _ => false,
+        };
+        if !value.is_finite() && !spelled_non_finite {
+            return Err(quoted_out_of_range());
+        }
+        if value == 0.0 && text.is_some_and(|text| !Self::mantissa_is_zero(text)) {
+            return Err(quoted_out_of_range());
+        }
+        if matches!(ty, ProximaType::Float64) {
+            return Ok(ProximaValue::Float64(value));
+        }
+        // A double narrowing to REAL: overflow and underflow are 22003 with
+        // float84's message; a NUMERIC text (parsed as f64 above only when
+        // it is a String) is quoted instead.
+        let real = value as f32;
+        if (value.is_finite() && real.is_infinite()) || (value != 0.0 && real == 0.0) {
+            return Err(match val {
+                SqlValueLiteral::Float(_)
+                | SqlValueLiteral::Float32(_)
+                | SqlValueLiteral::Integer(_) => out_of_range(if real.is_infinite() {
+                    "value out of range: overflow".to_string()
+                } else {
+                    "value out of range: underflow".to_string()
+                }),
+                _ => quoted_out_of_range(),
+            });
+        }
+        Ok(ProximaValue::Float32(real))
+    }
+
+    /// The text of a `ProximaValue`, as an error message quotes it.
+    fn display_proxima_value(value: &ProximaValue) -> String {
+        match value {
+            ProximaValue::Int8(value) => value.to_string(),
+            ProximaValue::Int16(value) => value.to_string(),
+            ProximaValue::Int32(value) => value.to_string(),
+            ProximaValue::Int64(value) => value.to_string(),
+            ProximaValue::Float32(value) => value.to_string(),
+            ProximaValue::Float64(value) => value.to_string(),
+            ProximaValue::String(value) => value.clone(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// The text of a numeric literal, as an error message quotes it.
+    fn literal_display(val: &SqlValueLiteral) -> String {
+        match val {
+            SqlValueLiteral::Integer(value) => value.to_string(),
+            SqlValueLiteral::Float(value) => value.to_string(),
+            SqlValueLiteral::Float32(value) => value.to_string(),
+            SqlValueLiteral::NumericText(text) | SqlValueLiteral::String(text) => text.clone(),
+            other => format!("{other:?}"),
+        }
+    }
+
     fn literal_to_i64(&self, val: &SqlValueLiteral) -> Result<i64> {
         match val {
             SqlValueLiteral::Integer(value) => Ok(*value),
+            SqlValueLiteral::NumericText(text) => {
+                let (magnitude, negative) = Self::exact_decimal_parts(text).ok_or_else(|| {
+                    RelationalConstraintViolation::new(
+                        RelationalConstraintKind::NumericValueOutOfRange,
+                        "bigint out of range".to_string(),
+                    )
+                })?;
+                let signed = if negative { -magnitude } else { magnitude };
+                i64::try_from(signed).map_err(|_| {
+                    RelationalConstraintViolation::new(
+                        RelationalConstraintKind::NumericValueOutOfRange,
+                        "bigint out of range".to_string(),
+                    )
+                    .into()
+                })
+            }
             SqlValueLiteral::String(value) => value
                 .parse()
                 .map_err(|e| anyhow!("Invalid integer literal '{}': {}", value, e)),
@@ -10624,7 +11442,13 @@ impl DmlService {
     /// against `DATE '...'` predicates.
     fn literal_to_date_days(&self, val: &SqlValueLiteral) -> Result<i32> {
         match val {
-            SqlValueLiteral::Integer(value) => Ok(*value as i32),
+            SqlValueLiteral::Integer(value) => i32::try_from(*value).map_err(|_| {
+                RelationalConstraintViolation::new(
+                    RelationalConstraintKind::NumericValueOutOfRange,
+                    format!("date day count {value} out of range"),
+                )
+                .into()
+            }),
             SqlValueLiteral::String(value) => {
                 let date = chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
                     .map_err(|e| anyhow!("Invalid DATE literal '{}': {}", value, e))?;
@@ -10639,18 +11463,6 @@ impl DmlService {
         }
     }
 
-    fn literal_to_f64(&self, val: &SqlValueLiteral) -> Result<f64> {
-        match val {
-            SqlValueLiteral::Float(value) => Ok(*value),
-            SqlValueLiteral::Integer(value) => Ok(*value as f64),
-            SqlValueLiteral::String(value) => value
-                .parse()
-                .map_err(|e| anyhow!("Invalid float literal '{}': {}", value, e)),
-            SqlValueLiteral::Null => Err(anyhow!("Cannot convert NULL to float")),
-            _ => Err(anyhow!("Expected numeric literal")),
-        }
-    }
-
     /// Convert SqlValueLiteral to JSON value
     fn literal_to_json(&self, val: &SqlValueLiteral) -> Result<serde_json::Value> {
         // Allow recursive calls - this is intentional for array processing
@@ -10662,7 +11474,19 @@ impl DmlService {
             SqlValueLiteral::Float(f) => serde_json::Number::from_f64(*f)
                 .map(serde_json::Value::Number)
                 .ok_or_else(|| anyhow!("Invalid float value")),
+            SqlValueLiteral::Float32(f) => serde_json::Number::from_f64(f64::from(*f))
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| anyhow!("Invalid float value")),
             SqlValueLiteral::String(s) => Ok(serde_json::Value::String(s.clone())),
+            // A NUMERIC token too wide for i64: parse exactly (an f64 parse
+            // would lose `4611686018427387904.5` to `…904`).
+            SqlValueLiteral::NumericText(text) => {
+                let number = text
+                    .trim()
+                    .parse::<serde_json::Number>()
+                    .map_err(|e| anyhow!("Invalid number '{text}' for JSON: {e}"))?;
+                Ok(serde_json::Value::Number(number))
+            }
             SqlValueLiteral::Json(j) => Ok(j.clone()),
             SqlValueLiteral::Array(arr) => {
                 let json_arr: Result<Vec<_>> =
@@ -10749,6 +11573,168 @@ pub(crate) fn kernel_distance_metric(
         Catalog::InnerProduct => Kernel::DotProduct,
         Catalog::L1 => Kernel::Manhattan,
     }
+}
+
+/// Whether `text` has the shape of a numeric literal (`12`, `-12.5`, `1e3`),
+/// for column DEFAULTs: a wider number keeps its exact text instead of going
+/// through an f64.
+fn is_number_like(text: &str) -> bool {
+    let rest = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let mantissa = match rest.find(['e', 'E']) {
+        Some(at) => {
+            let exponent = rest[at + 1..]
+                .strip_prefix(['+', '-'])
+                .unwrap_or(&rest[at + 1..]);
+            if exponent.is_empty() || !exponent.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+            &rest[..at]
+        }
+        None => rest,
+    };
+    let (integer_part, fraction_part) = match mantissa.split_once('.') {
+        Some((integer_part, fraction_part)) => (integer_part, fraction_part),
+        None => (mantissa, ""),
+    };
+    let any_digit = !integer_part.is_empty() || !fraction_part.is_empty();
+    any_digit
+        && integer_part.bytes().all(|byte| byte.is_ascii_digit())
+        && fraction_part.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// `text` without the surrounding white space PostgreSQL's numeric input
+/// functions (`int4in`, `float8in`, …) skip: C `isspace`, so the vertical tab
+/// too, which `str::trim_ascii` keeps.
+pub(crate) fn pg_trim_space(text: &str) -> &str {
+    text.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C'))
+}
+
+/// How PostgreSQL's integer input functions (`int2in`, `int4in`, `int8in`;
+/// `numutils.c`) read a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntegerInput {
+    /// The value, within bigint.
+    Value(i64),
+    /// Well-formed but beyond bigint (`99999999999999999999`,
+    /// `0x1_0000_0000_0000_0000`): out of range for every integer type.
+    OutOfRange,
+    /// Not an integer's text.
+    Invalid,
+}
+
+/// Read `text` as PostgreSQL's integer input functions do: the surrounding
+/// white space [`pg_trim_space`] skips, an optional sign, then digits —
+/// decimal, or with a `0x` / `0o` / `0b` prefix (either case) hexadecimal,
+/// octal or binary — that a single `_` may separate wherever a digit, or the
+/// prefix, precedes it and a digit follows (`1_000`, `0x1_F`, `0x_7fff` are
+/// 1000, 31 and 32767; `1_`, `_1`, `1__000`, `0x`, `1e3`, `2.5` are not
+/// integers' text). A parameter's text, and a cast operand, read this way
+/// (`'1_000'::int4` is 1000).
+pub(crate) fn pg_integer_input(text: &str) -> IntegerInput {
+    let trimmed = pg_trim_space(text);
+    let (negative, rest) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    let (base, digits): (u32, &[u8]) = match rest.as_bytes() {
+        [b'0', b'x' | b'X', rest @ ..] => (16, rest),
+        [b'0', b'o' | b'O', rest @ ..] => (8, rest),
+        [b'0', b'b' | b'B', rest @ ..] => (2, rest),
+        _ => (10, rest.as_bytes()),
+    };
+    let digit = |byte: u8| char::from(byte).to_digit(base);
+    let mut magnitude: u128 = 0;
+    let mut beyond_u64 = false;
+    let mut digits_seen = 0usize;
+    // An underscore may follow a digit — or the radix prefix, once.
+    let mut may_underscore = base != 10;
+    let mut index = 0;
+    while let Some(&byte) = digits.get(index) {
+        if byte == b'_' {
+            if !may_underscore
+                || digits
+                    .get(index + 1)
+                    .and_then(|next| digit(*next))
+                    .is_none()
+            {
+                return IntegerInput::Invalid;
+            }
+            may_underscore = false;
+            index += 1;
+            continue;
+        }
+        let Some(value) = digit(byte) else {
+            return IntegerInput::Invalid;
+        };
+        magnitude = magnitude
+            .saturating_mul(u128::from(base))
+            .saturating_add(u128::from(value));
+        beyond_u64 |= magnitude > u128::from(u64::MAX);
+        digits_seen += 1;
+        may_underscore = true;
+        index += 1;
+    }
+    if digits_seen == 0 {
+        return IntegerInput::Invalid;
+    }
+    if beyond_u64 {
+        return IntegerInput::OutOfRange;
+    }
+    // Within u64 here: a magnitude that fits, signed.
+    let Ok(magnitude) = u64::try_from(magnitude) else {
+        return IntegerInput::OutOfRange;
+    };
+    let signed = if negative {
+        -i128::from(magnitude)
+    } else {
+        i128::from(magnitude)
+    };
+    match i64::try_from(signed) {
+        Ok(value) => IntegerInput::Value(value),
+        Err(_) => IntegerInput::OutOfRange,
+    }
+}
+
+/// Read `text` as PostgreSQL's boolean input function (`boolin`) does: the
+/// surrounding white space skipped, `t`/`true`/`y`/`yes`/`on`/`1` true and
+/// `f`/`false`/`n`/`no`/`off`/`0` false in any case; `None` for anything else
+/// (22P02). An untyped quoted text assigned to a boolean column and a cast to
+/// boolean both read this way.
+pub(crate) fn pg_boolean_input(text: &str) -> Option<bool> {
+    match pg_trim_space(text).to_ascii_lowercase().as_str() {
+        "t" | "true" | "y" | "yes" | "on" | "1" => Some(true),
+        "f" | "false" | "n" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// The PostgreSQL name of a column's type as a `datatype_mismatch` message
+/// says it (`column "i" is of type integer but expression is of type boolean`);
+/// `None` for a type this does not name, whose own arm reports.
+fn pg_column_type_name(ty: &ProximaType) -> Option<&str> {
+    match ty {
+        ProximaType::Int16 => Some("smallint"),
+        ProximaType::Int32 => Some("integer"),
+        ProximaType::Int64 => Some("bigint"),
+        ProximaType::Float32 => Some("real"),
+        ProximaType::Float64 => Some("double precision"),
+        ProximaType::Boolean => Some("boolean"),
+        ProximaType::String => Some("text"),
+        ProximaType::Date => Some("date"),
+        ProximaType::Time(_) => Some("time"),
+        ProximaType::Timestamp(_) => Some("timestamp without time zone"),
+        ProximaType::TimestampTz(_) => Some("timestamp with time zone"),
+        _ => None,
+    }
+}
+
+/// PostgreSQL's 42804 for a literal of another type assigned to `column`.
+fn datatype_mismatch(column_name: &str, column_type: &str, expression: &str) -> anyhow::Error {
+    RelationalConstraintViolation::new(
+        RelationalConstraintKind::DatatypeMismatch,
+        format!("column \"{column_name}\" is of type {column_type} but expression is of type {expression}"),
+    )
+    .into()
 }
 
 #[cfg(test)]

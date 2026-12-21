@@ -740,9 +740,19 @@ impl ExecNode for ScanExec {
             }
             ScanAccess::PkLookupBatch { keys } => {
                 // Evaluate each constant key tuple, then probe in one batch.
+                // Each distinct key once: `id = 1 OR id = 4 / 100 + 1` names
+                // one key twice (and `IN (1, 1)` too), the batch concatenates
+                // its rows, and the duplicate was read — and counted — twice
+                // (`count(*) … WHERE id = 1 OR id = 1` answered 2 where
+                // PostgreSQL answers 1). Join keys normalize integer widths
+                // and signed zero before comparing the tuple.
+                let mut seen = std::collections::HashSet::new();
                 let mut key_values = Vec::with_capacity(keys.len());
                 for k in keys {
-                    key_values.push(evaluate_key(k)?);
+                    let value = evaluate_key(k)?;
+                    if seen.insert(GroupKey::from_join_values(&value)?) {
+                        key_values.push(value);
+                    }
                 }
                 self.buffered_rows = self.reader.lookup_pk_batch(&key_values).await?;
                 self.buffer_cursor = 0;
@@ -3956,6 +3966,17 @@ mod tests {
 
     #[tokio::test]
     async fn scan_pk_lookup_batch_returns_matching_rows() {
+        // A duplicate literal and a distinct expression returning the same
+        // key must each leave the two matching rows unchanged.
+        let same_as_one = Expr::bin(
+            BinaryOp::Plus,
+            Expr::bin(
+                BinaryOp::Div,
+                Expr::literal(ProximaValue::Int64(4)),
+                Expr::literal(ProximaValue::Int64(100)),
+            ),
+            Expr::literal(ProximaValue::Int64(1)),
+        );
         let plan = PhysicalPlan::Scan {
             table: TableId::new("users"),
             output_schema: users_schema(),
@@ -3964,8 +3985,12 @@ mod tests {
             limit: None,
             access: ScanAccess::PkLookupBatch {
                 keys: vec![
+                    vec![Expr::literal(ProximaValue::Int16(1))],
                     vec![Expr::literal(ProximaValue::Int64(1))],
+                    vec![Expr::literal(ProximaValue::UInt32(3))],
                     vec![Expr::literal(ProximaValue::Int64(3))],
+                    vec![same_as_one],
+                    vec![Expr::literal(ProximaValue::Int64(1))],
                     vec![Expr::literal(ProximaValue::Int64(999))], // miss
                 ],
             },

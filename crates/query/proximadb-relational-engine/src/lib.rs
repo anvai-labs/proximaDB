@@ -460,26 +460,7 @@ impl VecRowScan {
         &self,
         key: &[ProximaValue],
     ) -> Result<Option<RelationalRow>, ReaderError> {
-        if self.pk_columns.is_empty() {
-            return Err(ReaderError::PkLookupUnsupported);
-        }
-        if key.len() != self.pk_columns.len() {
-            return Err(ReaderError::PkArityMismatch {
-                expected: self.pk_columns.len(),
-                actual: key.len(),
-            });
-        }
-        for row in &self.rows {
-            let matches = self
-                .pk_columns
-                .iter()
-                .zip(key.iter())
-                .all(|(&idx, expected)| &row[idx] == expected);
-            if matches {
-                return Ok(Some(row.clone()));
-            }
-        }
-        Ok(None)
+        proximadb_relational_reader::lookup_pk_in_rows(&self.rows, &self.pk_columns, key)
     }
 
     pub(crate) fn close(&mut self) {
