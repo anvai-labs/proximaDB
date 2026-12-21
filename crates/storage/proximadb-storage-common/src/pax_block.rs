@@ -2089,37 +2089,7 @@ impl PaxSegmentWriter {
             opr_len,
             c_off,
             c_len,
-            // TD-FPRUNE-1 P2: self-describe the shredded user columns so a
-            // filtered read resolves a user-tag field name → col-id with no
-            // catalog lookup. Gated with the footer stats (useless without them).
-            // TD-FPRUNE-1 P5 slice 3: the segment footer map carries the
-            // FULL typed column (v2 section when any entry is typed) and is
-            // emitted whenever a shred spec exists — compaction needs the
-            // types to preserve residual outputs on rewrite, so gating the
-            // map with the (default-OFF) footer-stats env would silently
-            // undo P5 at every compaction.
-            //
-            // MIXED-READ (review MAJOR-1, corrected): develop-era readers
-            // BAIL on a v2 section version (they know the tag since P2 and
-            // reject unknown versions) — they do NOT skip it. A typed map is
-            // therefore only written when the residual gate is ON:
-            // `PROXIMADB_PAX_RESIDUAL_TAIL=0` strips the types (all-untyped
-            // ⇒ byte-identical v1 section) making the kill-switch a TRUE
-            // byte-level revert — safe for mixed-binary windows (rolling
-            // restart, rollback, replica skew over shared object storage).
-            // A develop-era binary that meets a v2 footer (only possible if
-            // a newer binary wrote it) fails CLOSED at the footer parse; it
-            // never returns wrong results from the section itself.
-            shred_field_map: if self.shred_spec.is_empty() {
-                Vec::new()
-            } else if proximadb_block_format::residual_tail_enabled() {
-                self.shred_spec.clone()
-            } else {
-                self.shred_spec
-                    .iter()
-                    .map(|c| proximadb_block_format::ShredColumn::untyped(&c.key, c.column_id))
-                    .collect()
-            },
+            shred_field_map: self.shred_field_map(),
             filter_region,
             block_prune_stats: self.prune_stats.take().and_then(|b| b.finish()),
         };
@@ -2640,36 +2610,7 @@ impl PaxSegmentWriter {
             opr_len,
             c_off,
             c_len,
-            // TD-FPRUNE-1 P2: self-describe shredded user columns (see the other
-            // footer builder). Gated with the footer stats.
-            // TD-FPRUNE-1 P5 slice 3: the segment footer map carries the
-            // FULL typed column (v2 section when any entry is typed) and is
-            // emitted whenever a shred spec exists — compaction needs the
-            // types to preserve residual outputs on rewrite, so gating the
-            // map with the (default-OFF) footer-stats env would silently
-            // undo P5 at every compaction.
-            //
-            // MIXED-READ (review MAJOR-1, corrected): develop-era readers
-            // BAIL on a v2 section version (they know the tag since P2 and
-            // reject unknown versions) — they do NOT skip it. A typed map is
-            // therefore only written when the residual gate is ON:
-            // `PROXIMADB_PAX_RESIDUAL_TAIL=0` strips the types (all-untyped
-            // ⇒ byte-identical v1 section) making the kill-switch a TRUE
-            // byte-level revert — safe for mixed-binary windows (rolling
-            // restart, rollback, replica skew over shared object storage).
-            // A develop-era binary that meets a v2 footer (only possible if
-            // a newer binary wrote it) fails CLOSED at the footer parse; it
-            // never returns wrong results from the section itself.
-            shred_field_map: if self.shred_spec.is_empty() {
-                Vec::new()
-            } else if proximadb_block_format::residual_tail_enabled() {
-                self.shred_spec.clone()
-            } else {
-                self.shred_spec
-                    .iter()
-                    .map(|c| proximadb_block_format::ShredColumn::untyped(&c.key, c.column_id))
-                    .collect()
-            },
+            shred_field_map: self.shred_field_map(),
             filter_region,
             block_prune_stats: self.prune_stats.take().and_then(|b| b.finish()),
         };
@@ -2740,6 +2681,41 @@ impl PaxSegmentWriter {
             sq8_len,
         };
         Ok(PaxSegmentWrite { meta, cache_seed })
+    }
+
+    /// The footer's self-describing map from a user field to its column id.
+    // TD-FPRUNE-1 P2: self-describe the shredded user columns so a
+    // filtered read resolves a user-tag field name → col-id with no
+    // catalog lookup. Gated with the footer stats (useless without them).
+    // TD-FPRUNE-1 P5 slice 3: the segment footer map carries the
+    // FULL typed column (v2 section when any entry is typed) and is
+    // emitted whenever a shred spec exists — compaction needs the
+    // types to preserve residual outputs on rewrite, so gating the
+    // map with the (default-OFF) footer-stats env would silently
+    // undo P5 at every compaction.
+    //
+    // MIXED-READ (review MAJOR-1, corrected): develop-era readers
+    // BAIL on a v2 section version (they know the tag since P2 and
+    // reject unknown versions) — they do NOT skip it. A typed map is
+    // therefore only written when the residual gate is ON:
+    // `PROXIMADB_PAX_RESIDUAL_TAIL=0` strips the types (all-untyped
+    // ⇒ byte-identical v1 section) making the kill-switch a TRUE
+    // byte-level revert — safe for mixed-binary windows (rolling
+    // restart, rollback, replica skew over shared object storage).
+    // A develop-era binary that meets a v2 footer (only possible if
+    // a newer binary wrote it) fails CLOSED at the footer parse; it
+    // never returns wrong results from the section itself.
+    fn shred_field_map(&self) -> Vec<proximadb_block_format::ShredColumn> {
+        if self.shred_spec.is_empty() {
+            Vec::new()
+        } else if proximadb_block_format::residual_tail_enabled() {
+            self.shred_spec.clone()
+        } else {
+            self.shred_spec
+                .iter()
+                .map(|c| proximadb_block_format::ShredColumn::untyped(&c.key, c.column_id))
+                .collect()
+        }
     }
 
     /// TD-FPRUNE-1 PR-E: encode Region E at `e_off` (just after Region D).

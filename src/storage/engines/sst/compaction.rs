@@ -3239,23 +3239,18 @@ impl Compaction {
             // Resolve schema_fingerprint via catalog lookup or bounded 64-byte
             // ranged header reads (NEVER full-object read_object_bytes in spill).
             let port = self.filesystem_port();
-            let (shred_spec, schema_fingerprint) =
+            let schema_fingerprint =
+                crate::storage::engines::sst::segment_format::resolve_compaction_schema_fingerprint_bounded(
+                    &port,
+                    &task.input_files,
+                    &collection_id,
+                )
+                .await;
+            let shred_spec =
                 if crate::storage::engines::sst::segment_format::filter_region_write_enabled() {
-                    Self::extract_shred_spec_and_fingerprint_from_inputs(
-                        &port,
-                        &task.input_files,
-                        &collection_id,
-                    )
-                    .await
+                    Self::extract_shred_spec_from_inputs(&port, &task.input_files).await
                 } else {
-                    let fingerprint =
-                        crate::storage::engines::sst::segment_format::resolve_compaction_schema_fingerprint_bounded(
-                            &port,
-                            &task.input_files,
-                            &collection_id,
-                        )
-                        .await;
-                    (Vec::new(), fingerprint)
+                    Vec::new()
                 };
             let mut writer =
                 crate::storage::engines::sst::segment_format::pax_spill_compaction_writer(
@@ -4496,30 +4491,37 @@ impl Compaction {
     /// full union across inputs is a robustness follow-up for cross-flush schema
     /// evolution). Any read/parse failure ⇒ empty spec (byte-identical, no shred),
     /// never a compaction failure.
+    async fn extract_shred_spec_from_inputs(
+        factory: &Arc<dyn proximadb_storage_ports::FilesystemPort>,
+        input_files: &[PathBuf],
+    ) -> Vec<proximadb_block_format::ShredColumn> {
+        use crate::storage::engines::sst::segment_format::read_coalesced_segment_footer;
+
+        for input in input_files {
+            if let Ok(Some(footer)) =
+                read_coalesced_segment_footer(factory, &input.to_string_lossy()).await
+                && !footer.shred_field_map.is_empty()
+            {
+                // Preserve declared types for residual tails. Older maps
+                // provide untyped columns and keep the complete tail.
+                return footer.shred_field_map;
+            }
+        }
+        Vec::new()
+    }
+
     async fn extract_shred_spec_and_fingerprint_from_inputs(
         factory: &Arc<dyn proximadb_storage_ports::FilesystemPort>,
         input_files: &[PathBuf],
         collection_id: &str,
     ) -> (Vec<proximadb_block_format::ShredColumn>, u64) {
         use crate::storage::engines::sst::segment_format::{
-            merge_input_schema_fingerprints, read_coalesced_segment_footer,
-            read_pax_schema_fingerprint_bounded,
+            merge_input_schema_fingerprints, read_pax_schema_fingerprint_bounded,
         };
-        let mut shred_spec = Vec::new();
+        let shred_spec = Self::extract_shred_spec_from_inputs(factory, input_files).await;
         let mut fingerprints = Vec::with_capacity(input_files.len());
         for input in input_files {
             let url = input.to_string_lossy();
-            if shred_spec.is_empty()
-                && let Ok(Some(footer)) = read_coalesced_segment_footer(factory, &url).await
-                && !footer.shred_field_map.is_empty()
-            {
-                // TD-FPRUNE-1 P5 slice 3: the v2 field-map carries the
-                // declared types, so compaction preserves residual outputs
-                // (typed re-shred) instead of regressing to the complete
-                // tail on rewrite. A v1 map (untyped, all-legacy) parses as
-                // untyped columns — the conservative complete-tail rewrite.
-                shred_spec = footer.shred_field_map;
-            }
             if let Ok(fp) = read_pax_schema_fingerprint_bounded(factory, &url).await {
                 fingerprints.push(fp);
             }

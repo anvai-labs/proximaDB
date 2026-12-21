@@ -22,13 +22,13 @@
 //!
 //! In-memory recall probes (the codec alone, against a brute-force oracle; they
 //! answer a go/no-go question and are never a performance claim):
+//!   `quant_probe_polish`                    an exact final polish of the top c·k rows after
+//!                                           the SQ8 rerank, against `c` (SIFT and Parquet)
 //!   `quant_probe_prefix_recall`         G3  ranking on a prefix of the code
 //!   `quant_probe_two_plane`                 a sign plane plus a magnitude plane
 //!   `quant_probe_truncated_rerank`     G1  rerank from truncated f32 bit planes,
 //!                                           on SIFT (Euclidean) and, through
 //!                                           `..._parquet`, on the Parquet corpus (cosine)
-//!   `quant_probe_polish`                    an exact final polish of the top c·k rows after
-//!                                           the SQ8 rerank, against `c` (SIFT and Parquet)
 //!
 //! Cells carry a `cache` label. The first query after a flush pays for what
 //! later queries find cached, so arms that are compared with each other are

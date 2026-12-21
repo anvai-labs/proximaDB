@@ -213,7 +213,7 @@ impl DeferredRehydrate {
     async fn rescore(
         &self,
         engine: &SstEngine,
-        records: &mut [OptimizedSearchRecord],
+        records: &mut [(OptimizedSearchRecord, Option<f32>)],
         by_path: BTreeMap<String, Vec<(usize, u32)>>,
         directory_cells: &HashMap<String, Arc<DirectoryChoice>>,
         polish: &ExactPolish,
@@ -252,12 +252,14 @@ impl DeferredRehydrate {
                 )));
             }
             for ((slot, _), row) in rows.into_iter().zip(exact) {
-                let Some(score) = row.as_deref().and_then(|row| polish.score(row)) else {
+                let Some((score, distance)) = row.as_deref().and_then(|row| polish.score(row))
+                else {
                     continue;
                 };
-                let record = records.get_mut(slot).ok_or_else(|| {
+                let (record, exact_distance) = records.get_mut(slot).ok_or_else(|| {
                     DeferredResolveError(format!("merged slot {slot} out of range"))
                 })?;
+                *exact_distance = Some(distance);
                 record.score = score;
                 record.similarity = Some(score);
                 rescored += 1;
@@ -287,16 +289,15 @@ impl DeferredRehydrate {
         if let Some(polish) = &self.polish {
             crate::storage::engines::sst::metrics::PAX_POLISH_SEARCHES.inc();
             let by_path = self.group_candidates(&records, &hits)?;
+            let mut candidates = records
+                .into_iter()
+                .map(|record| (record, None))
+                .collect::<Vec<_>>();
             let rescored = self
-                .rescore(engine, &mut records, by_path, directory_cells, polish)
+                .rescore(engine, &mut candidates, by_path, directory_cells, polish)
                 .await?;
             crate::storage::engines::sst::metrics::PAX_POLISH_RESCORED.inc_by(rescored as u64);
-            records.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            records.truncate(polish.k());
+            records = take_polished_winners(candidates, polish.k());
             debug!(
                 target: TRACE_TARGET,
                 factor = polish.factor(),
@@ -394,5 +395,46 @@ impl DeferredRehydrate {
             "deferred rehydrate: done"
         );
         Ok(records)
+    }
+}
+
+fn take_polished_winners(
+    mut candidates: Vec<(OptimizedSearchRecord, Option<f32>)>,
+    k: usize,
+) -> Vec<OptimizedSearchRecord> {
+    candidates.sort_by(|(a, a_distance), (b, b_distance)| {
+        // The bounded public score may round two distinct distances to the same
+        // value. Prefer the closer exact row at the cut, then keep merge order.
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a_distance
+                    .unwrap_or(f32::INFINITY)
+                    .total_cmp(&b_distance.unwrap_or(f32::INFINITY))
+            })
+    });
+    candidates
+        .into_iter()
+        .take(k)
+        .map(|(record, _)| record)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_distance_breaks_a_tie_in_the_public_score_at_the_cut() {
+        let polish = ExactPolish::new(2, 1, &[0.0], DistanceMetric::Euclidean);
+        let mut candidates = Vec::new();
+        for (id, vector) in [("worse", [2e-8]), ("better", [1e-8])] {
+            let (score, distance) = polish.score(&vector).expect("valid exact row");
+            assert_eq!(score, 1.0);
+            candidates.push((OptimizedSearchRecord::new(id.into(), score), Some(distance)));
+        }
+        let winners = take_polished_winners(candidates, 1);
+        assert_eq!(winners[0].id, "better");
     }
 }

@@ -124,8 +124,8 @@ impl ExactPolish {
 
     /// The canonical metric distance from the query to an exact row: rooted for L2,
     /// `1 − cos` for cosine, the inner product for dot — the value a cascade hit carries.
-    /// `None` for a row of another dimension or a distance that is not finite,
-    /// either of which then keeps its SQ8 score.
+    /// A row with the wrong dimension or a NaN distance keeps its SQ8 score.
+    /// Cosine uses positive infinity for zero vectors, which scores zero.
     fn distance(&self, row: &[f32]) -> Option<f32> {
         if row.len() != self.query.len() {
             return None;
@@ -133,17 +133,16 @@ impl ExactPolish {
         let distance = self
             .compute
             .distance_with_metric(&self.query, row, &self.metric);
-        distance.is_finite().then_some(distance)
+        (!distance.is_nan()).then_some(distance)
     }
 
     /// The record score of an exact row — what the merge orders by — from its
     /// canonical distance, as a cascade hit's score is made.
-    pub(crate) fn score(&self, row: &[f32]) -> Option<f32> {
+    pub(crate) fn score(&self, row: &[f32]) -> Option<(f32, f32)> {
         let distance = self.distance(row)?;
-        Some(OptimizedSearchRecord::standardized_distance_to_similarity(
-            distance,
-            &self.metric,
-        ))
+        let similarity =
+            OptimizedSearchRecord::standardized_distance_to_similarity(distance, &self.metric);
+        Some((similarity, distance))
     }
 }
 
@@ -279,13 +278,14 @@ pub(crate) async fn read_exact_rows_by_positions(
         });
         ensure!(
             remaining
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left
                     .checked_sub(bytes))
                 .is_ok(),
             "polish exact rows {path}: cross-segment byte budget exceeded"
         );
     }
     let buffers = read_ranges_wave_or_serial(fs, path, &ranges, "polish exact rows").await?;
+    crate::observability::io_trace::drain_and_forward_read_ranges_metrics();
     ensure!(
         buffers.len() == ranges.len(),
         "polish exact rows {path}: expected {} buffers, got {}",
@@ -389,6 +389,20 @@ mod tests {
         assert_eq!(ExactPolish::merge_capacity(10, None), 10);
         assert_eq!(ExactPolish::merge_capacity(10, Some(4)), 40);
         assert_eq!(ExactPolish::merge_capacity(1, Some(1)), 1);
+    }
+
+    #[test]
+    fn cosine_polish_rescores_a_zero_vector_as_zero_similarity() {
+        let query = [1.0, 0.0];
+        let polish = ExactPolish::new(2, 10, &query, DistanceMetric::Cosine);
+        // The vector kernel reports an undefined cosine distance as +inf.
+        assert_eq!(polish.distance(&[0.0, 0.0]), Some(f32::INFINITY));
+        assert_eq!(polish.score(&[0.0, 0.0]), Some((0.0, f32::INFINITY)));
+        assert!(
+            polish
+                .score(&[-1.0, 1.0])
+                .is_some_and(|(score, _)| score > 0.0)
+        );
     }
 
     /// The polish must score a row with the value a cascade hit carries

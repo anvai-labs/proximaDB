@@ -25,7 +25,7 @@
 //! entries is omitted too; filters on an omitted column use the full-row path.
 
 use std::collections::HashMap;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail, ensure};
@@ -86,21 +86,36 @@ enum Codes {
     Memory(Vec<u16>),
     File {
         path: PathBuf,
-        writer: BufWriter<std::fs::File>,
+        pending: Vec<u8>,
         len: u64,
     },
 }
 
+/// Only a fixed buffer stays resident per column. Each append opens and closes
+/// its file, so a wide schema does not keep a descriptor per filter column.
+const SPILL_CODE_BUFFER_BYTES: usize = 4096;
+
+fn append_codes(path: &Path, pending: &mut Vec<u8>) -> Result<()> {
+    if !pending.is_empty() {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)?
+            .write_all(pending)?;
+        pending.clear();
+    }
+    Ok(())
+}
+
 impl Codes {
-    /// Create and open the scratch file `path` (it must not exist).
+    /// Create the scratch file `path` (it must not exist).
     fn spill(path: PathBuf) -> Result<Self> {
-        let file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&path)?;
         Ok(Self::File {
             path,
-            writer: BufWriter::new(file),
+            pending: Vec::new(),
             len: 0,
         })
     }
@@ -108,8 +123,11 @@ impl Codes {
     fn push(&mut self, code: u16) -> Result<()> {
         match self {
             Self::Memory(codes) => codes.push(code),
-            Self::File { writer, len, .. } => {
-                writer.write_all(&code.to_le_bytes())?;
+            Self::File { path, pending, len } => {
+                pending.extend_from_slice(&code.to_le_bytes());
+                if pending.len() == SPILL_CODE_BUFFER_BYTES {
+                    append_codes(path, pending)?;
+                }
                 *len += 1;
             }
         }
@@ -121,7 +139,7 @@ impl Codes {
     fn in_memory_len(&self) -> usize {
         match self {
             Self::Memory(codes) => codes.len(),
-            Self::File { .. } => 0,
+            Self::File { pending, .. } => pending.len() / 2,
         }
     }
 
@@ -152,12 +170,12 @@ impl Codes {
                     push(code)?;
                 }
             }
-            Self::File { path, writer, len } => {
+            Self::File { path, pending, len } => {
                 ensure!(
                     *len == rows,
                     "filter column: scratch code count differs from rows"
                 );
-                writer.flush()?;
+                append_codes(path, pending)?;
                 let mut reader = BufReader::new(std::fs::File::open(&*path)?);
                 let mut bytes = [0u8; 2];
                 for _ in 0..rows {
@@ -752,8 +770,8 @@ mod tests {
         files
     }
 
-    /// TD-QTIER-4: a spilling builder holds no code in memory. Each column's
-    /// codes go to a scratch file as the rows arrive, and what it encodes is
+    /// TD-QTIER-4: a spilling builder holds a fixed buffer per column. Each
+    /// column's codes go to scratch in batches, and what it encodes is
     /// what the in-memory builder encodes from the same rows.
     #[test]
     fn spilled_codes_live_on_scratch_and_encode_like_memory_codes() -> Result<()> {
@@ -780,13 +798,19 @@ mod tests {
             spilled.push_row(&t)?;
             memory.push_row(&t)?;
             if i == ROWS / 2 {
-                // Halfway through, the spilled builder holds no code; the
-                // in-memory one holds one per column for every row so far.
-                assert_eq!(held_in_memory(&spilled), 0);
+                // Halfway through, each spilled column has flushed one full
+                // buffer while memory mode retains all codes so far.
+                for (_, size) in spilled_code_files(scratch.path()) {
+                    assert_eq!(size, SPILL_CODE_BUFFER_BYTES as u64);
+                }
+                assert_eq!(
+                    held_in_memory(&spilled),
+                    (i + 1) as usize * 2 - SPILL_CODE_BUFFER_BYTES
+                );
                 assert_eq!(held_in_memory(&memory), (i + 1) as usize * 2);
             }
         }
-        assert_eq!(held_in_memory(&spilled), 0);
+        assert!(held_in_memory(&spilled) < SPILL_CODE_BUFFER_BYTES);
         let from_scratch = spilled.finish(1 << 20)?;
         let from_memory = memory.finish(1 << 20)?;
         assert_eq!(from_scratch.columns, from_memory.columns);

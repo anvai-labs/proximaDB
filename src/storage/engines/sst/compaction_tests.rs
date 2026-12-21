@@ -73,6 +73,22 @@ async fn assert_listing_refreshes_then_hits(
     Ok(())
 }
 
+/// The compaction published `output` in place of `inputs`: the output exists,
+/// every input is gone and discovery lists the output at once. Its bytes.
+async fn output_replaced_inputs(
+    engine: &crate::storage::engines::sst::SstEngine,
+    directory: &str,
+    output: &PathBuf,
+    inputs: &[PathBuf],
+) -> anyhow::Result<Vec<u8>> {
+    assert!(output.exists(), "the compacted segment exists");
+    for input in inputs {
+        assert!(!input.exists(), "{input:?} was replaced by the compaction");
+    }
+    assert_listing_refreshes_then_hits(engine, directory, std::slice::from_ref(output)).await?;
+    Ok(std::fs::read(output)?)
+}
+
 /// Inspect the actual durable publication before the executor can retire any
 /// input. Filling the listing here independently exercises retirement's later
 /// invalidation; its exit guard cannot mask a missing publication invalidation.
@@ -1358,12 +1374,13 @@ async fn check_canonical_compaction_listing(
 
     assert_eq!(stats.base_stats.files_merged, 2);
     assert_eq!(stats.merged_vectors.len(), 4);
-    assert!(output.exists());
-    assert!(!input_a.exists());
-    assert!(!input_b.exists());
-    assert_listing_refreshes_then_hits(&engine, &directory, std::slice::from_ref(&output)).await?;
-
-    let output_bytes = std::fs::read(&output)?;
+    let output_bytes = output_replaced_inputs(
+        &engine,
+        &directory,
+        &output,
+        &[input_a.clone(), input_b.clone()],
+    )
+    .await?;
     let output_records = read_segment_records(&output_bytes, &[], &[], None)?;
     assert_eq!(output_records.len(), 4);
     assert!(
@@ -1460,7 +1477,7 @@ async fn check_local_spill_compaction_listing(
                 props: [(
                     "partition".into(),
                     proximadb_records::ProximaTreeNode::Value(
-                        proximadb_records::ProximaValue::Int64((row % 2) as i64),
+                        proximadb_records::ProximaValue::Int64(((row as u64 + version) % 2) as i64),
                     ),
                 )]
                 .into_iter()
@@ -1698,11 +1715,13 @@ async fn check_local_spill_compaction_listing(
 
     assert_eq!(stats.files_merged, 2);
     assert!(stats.bytes_written > 0);
-    assert!(output.exists());
-    assert!(!input_a.exists());
-    assert!(!input_b.exists());
-    assert_listing_refreshes_then_hits(&engine, &directory, std::slice::from_ref(&output)).await?;
-    let output_bytes = std::fs::read(&output)?;
+    let output_bytes = output_replaced_inputs(
+        &engine,
+        &directory,
+        &output,
+        &[input_a.clone(), input_b.clone()],
+    )
+    .await?;
     let footer =
         crate::storage::engines::sst::segment_format::checked_complete_footer(&output_bytes)?
             .expect("compacted PAX footer");
@@ -1717,7 +1736,10 @@ async fn check_local_spill_compaction_listing(
     let output_records = read_segment_records(&output_bytes, &[], &[], None)?;
     for (row, record) in output_records.iter().enumerate() {
         let index: i64 = record.oid.trim_start_matches("oid-").parse()?;
-        assert_eq!(column.literal(row)?, Some(&serde_json::json!(index % 2)));
+        assert_eq!(
+            column.literal(row)?,
+            Some(&serde_json::json!((index + 2) % 2))
+        );
     }
     assert_eq!(output_records.len(), 128);
     assert!(
