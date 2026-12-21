@@ -1390,13 +1390,22 @@ impl PaxSegmentWriter {
         self.current_writer.add_record(record)?;
         self.row_count += 1;
         if self.filter_region_on && self.coalesced_rabitq && !self.shred_spec.is_empty() {
-            let spec = &self.shred_spec;
-            self.filter_region
-                .get_or_insert_with(|| {
-                    let names: Vec<String> = spec.iter().map(|c| c.key.clone()).collect();
-                    crate::filter_region::FilterRegionBuilder::new(&names)
-                })
-                .push_row(&record.props);
+            if self.filter_region.is_none() {
+                let names: Vec<String> = self.shred_spec.iter().map(|c| c.key.clone()).collect();
+                // With local spill the codes go to the task's scratch directory
+                // too, so the builder does not grow with the rows (TD-QTIER-4).
+                let scratch = self
+                    .local_spill
+                    .as_ref()
+                    .map(|spill| spill.task_directory.path().to_path_buf());
+                self.filter_region = Some(match scratch {
+                    Some(dir) => crate::filter_region::FilterRegionBuilder::spilling(&names, &dir)?,
+                    None => crate::filter_region::FilterRegionBuilder::new(&names),
+                });
+            }
+            if let Some(builder) = self.filter_region.as_mut() {
+                builder.push_row(&record.props)?;
+            }
         }
         // ADR-042 / TD-PAXMETA-1: the per-block prune stats follow the same
         // rows, in the same order, for every coalesced segment with shred
@@ -1997,7 +2006,7 @@ impl PaxSegmentWriter {
             Vec::new()
         };
         let e_off = data_offset + spill.blocks_len;
-        let (filter_region_bytes, filter_region) = self.take_filter_region(e_off);
+        let (filter_region_bytes, filter_region) = self.take_filter_region(e_off)?;
         let footer = SegmentFooterIndex {
             row_count: self.row_count,
             rabitq_off,
@@ -2543,7 +2552,7 @@ impl PaxSegmentWriter {
             Vec::new()
         };
         let e_off = data_offset + self.file_buf.len() as u64;
-        let (filter_region_bytes, filter_region) = self.take_filter_region(e_off);
+        let (filter_region_bytes, filter_region) = self.take_filter_region(e_off)?;
         let footer = SegmentFooterIndex {
             row_count: self.row_count,
             rabitq_off,
@@ -2673,24 +2682,25 @@ impl PaxSegmentWriter {
     }
 
     /// TD-FPRUNE-1 PR-E: encode Region E at `e_off` (just after Region D).
-    /// No builder, or no column kept ⇒ no bytes and no footer section.
+    /// No builder, or no column kept ⇒ no bytes and no footer section. Reading
+    /// a spilled column's codes back can fail, so this is fallible.
     fn take_filter_region(
         &mut self,
         e_off: u64,
-    ) -> (Vec<u8>, Option<crate::filter_region::FilterRegionDirectory>) {
+    ) -> Result<(Vec<u8>, Option<crate::filter_region::FilterRegionDirectory>)> {
         let Some(builder) = self.filter_region.take() else {
-            return (Vec::new(), None);
+            return Ok((Vec::new(), None));
         };
-        let built = builder.finish(e_off);
+        let built = builder.finish(e_off)?;
         if built.columns.is_empty() {
-            return (Vec::new(), None);
+            return Ok((Vec::new(), None));
         }
         let directory = crate::filter_region::FilterRegionDirectory {
             e_off,
             e_len: built.bytes.len() as u64,
             columns: built.columns,
         };
-        (built.bytes, Some(directory))
+        Ok((built.bytes, Some(directory)))
     }
 
     /// Create the parent dir + write `buf` to `self.path`; returns bytes written.
@@ -3344,6 +3354,26 @@ mod tests {
             spilled.add_record(r)?;
             plain.add_record(r)?;
         }
+        // TD-QTIER-4: with the segment still open, the spill twin's Region-E
+        // codes are on scratch files in its task directory under the scratch
+        // root (one per filterable column).
+        let code_files = |root: &Path| -> Result<Vec<String>> {
+            let mut names = Vec::new();
+            for task in std::fs::read_dir(root)? {
+                for entry in std::fs::read_dir(task?.path())? {
+                    let name = entry?.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("filter-region-") {
+                        names.push(name);
+                    }
+                }
+            }
+            names.sort();
+            Ok(names)
+        };
+        assert_eq!(
+            code_files(scratch.path())?,
+            vec!["filter-region-0.codes", "filter-region-1.codes"]
+        );
         memory.finish()?;
         spilled.finish()?;
         plain.finish()?;

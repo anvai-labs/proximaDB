@@ -25,8 +25,10 @@
 //! entries is omitted too; filters on an omitted column use the full-row path.
 
 use std::collections::HashMap;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use proximadb_records::ProximaTree;
 use proximadb_search_types::sql_value_filter::resolve_filter_literal;
 
@@ -62,33 +64,159 @@ struct ColumnBuilder {
     index: HashMap<Option<Vec<u8>>, u16>,
     entries: Vec<Option<Vec<u8>>>,
     counts: Vec<u32>,
-    /// Dictionary codes (< `FILTER_REGION_MAX_DICT`, so `u16` suffices).
-    codes: Vec<u16>,
+    /// Dictionary codes (< `FILTER_REGION_MAX_DICT`, so `u16` suffices), one
+    /// per row in ordinal order: in memory, or on a scratch file when the
+    /// writer spills ([`Codes`]).
+    codes: Codes,
     /// Over the dictionary cap, or a literal that does not round-trip
     /// exactly: omitted at finish.
     dropped: bool,
 }
 
+/// A column's dictionary codes, one per row, in on-disk ordinal order.
+///
+/// In memory a code is 2 bytes, and there is one for every row of the segment
+/// until the segment finishes. A segment built with local spill keeps its
+/// other per-row data on scratch files; with [`Codes::spill`] these go to one
+/// as well, so what a spilled builder holds does not grow with the rows
+/// (TD-QTIER-4; closes the open item of TD-FPRUNE-1 PR-E). The file is `u16`
+/// little-endian, read back once, in order, when the column is encoded.
+#[derive(Debug)]
+enum Codes {
+    Memory(Vec<u16>),
+    File {
+        path: PathBuf,
+        writer: BufWriter<std::fs::File>,
+        len: u64,
+    },
+}
+
+impl Codes {
+    /// Create and open the scratch file `path` (it must not exist).
+    fn spill(path: PathBuf) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)?;
+        Ok(Self::File {
+            path,
+            writer: BufWriter::new(file),
+            len: 0,
+        })
+    }
+
+    fn push(&mut self, code: u16) -> Result<()> {
+        match self {
+            Self::Memory(codes) => codes.push(code),
+            Self::File { writer, len, .. } => {
+                writer.write_all(&code.to_le_bytes())?;
+                *len += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Codes held in memory.
+    #[cfg(test)]
+    fn in_memory_len(&self) -> usize {
+        match self {
+            Self::Memory(codes) => codes.len(),
+            Self::File { .. } => 0,
+        }
+    }
+
+    /// Append every code, `bits` bits each, LSB-first, to `out`.
+    fn pack(&mut self, rows: u64, bits: u8, out: &mut Vec<u8>) -> Result<()> {
+        let start = out.len();
+        let len = packed_len(rows, bits)
+            .ok_or_else(|| anyhow::anyhow!("filter column: code length overflows u64"))?;
+        out.resize(start + usize::try_from(len)?, 0);
+        if bits == 0 {
+            return Ok(());
+        }
+        let packed = &mut out[start..];
+        match self {
+            Self::Memory(codes) => {
+                ensure!(
+                    codes.len() as u64 == rows,
+                    "filter column: {} codes held, {rows} rows",
+                    codes.len()
+                );
+                for (row, &code) in codes.iter().enumerate() {
+                    pack_code(packed, row, bits, code);
+                }
+            }
+            Self::File { path, writer, .. } => {
+                writer.flush()?;
+                let mut reader = BufReader::new(std::fs::File::open(&*path)?);
+                let mut read = 0u64;
+                let mut bytes = [0u8; 2];
+                loop {
+                    match reader.read_exact(&mut bytes) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                        Err(e) => return Err(e.into()),
+                    }
+                    ensure!(
+                        read < rows,
+                        "filter column: more codes on disk ({}) than rows ({rows})",
+                        read + 1
+                    );
+                    pack_code(
+                        packed,
+                        usize::try_from(read)?,
+                        bits,
+                        u16::from_le_bytes(bytes),
+                    );
+                    read += 1;
+                }
+                ensure!(
+                    read == rows,
+                    "filter column: {read} codes on disk, {rows} rows"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Set `code`'s `bits` bits at row `row` of the packed codes in `packed`.
+fn pack_code(packed: &mut [u8], row: usize, bits: u8, code: u16) {
+    for bit in 0..bits as usize {
+        if code >> bit & 1 == 1 {
+            let p = row * bits as usize + bit;
+            packed[p / 8] |= 1 << (p % 8);
+        }
+    }
+}
+
 impl FilterRegionBuilder {
+    /// A builder that holds every column's codes in memory.
     pub fn new(names: &[String]) -> Self {
         Self {
             columns: names
                 .iter()
-                .map(|name| ColumnBuilder {
-                    name: name.clone(),
-                    index: HashMap::new(),
-                    entries: Vec::new(),
-                    counts: Vec::new(),
-                    codes: Vec::new(),
-                    dropped: false,
-                })
+                .map(|name| ColumnBuilder::with_codes(name.clone(), Codes::Memory(Vec::new())))
                 .collect(),
             rows: 0,
         }
     }
 
+    /// [`Self::new`], with each column's codes appended to
+    /// `filter-region-<column>.codes` under `scratch_dir` as the rows arrive,
+    /// instead of being held in memory. The caller owns the directory and
+    /// removes the files; they must not exist yet.
+    pub fn spilling(names: &[String], scratch_dir: &Path) -> Result<Self> {
+        let mut columns = Vec::with_capacity(names.len());
+        for (column, name) in names.iter().enumerate() {
+            let path = scratch_dir.join(format!("filter-region-{column}.codes"));
+            columns.push(ColumnBuilder::with_codes(name.clone(), Codes::spill(path)?));
+        }
+        Ok(Self { columns, rows: 0 })
+    }
+
     /// Record one row's props: each column's resolved filter literal.
-    pub fn push_row(&mut self, props: &ProximaTree) {
+    pub fn push_row(&mut self, props: &ProximaTree) -> Result<()> {
         self.rows += 1;
         for col in &mut self.columns {
             if col.dropped {
@@ -128,39 +256,52 @@ impl FilterRegionBuilder {
                 }
             };
             col.counts[code as usize] += 1;
-            col.codes.push(code);
+            col.codes.push(code)?;
         }
+        Ok(())
     }
 
     /// Encode the kept columns, contiguous, as if placed at `base_off`.
-    pub fn finish(self, base_off: u64) -> BuiltFilterRegion {
+    pub fn finish(self, base_off: u64) -> Result<BuiltFilterRegion> {
         let mut out = BuiltFilterRegion::default();
         if self.rows == 0 {
-            return out;
+            return Ok(out);
         }
-        for col in self.columns {
+        for mut col in self.columns {
             if col.dropped {
                 continue;
             }
             let start = out.bytes.len();
-            encode_column(&col, self.rows, &mut out.bytes);
+            encode_column(&mut col, self.rows, &mut out.bytes)?;
             out.columns.push((
                 col.name,
                 base_off + start as u64,
                 (out.bytes.len() - start) as u64,
             ));
         }
-        out
+        Ok(out)
     }
 }
 
 impl ColumnBuilder {
+    /// A column with an empty dictionary, keeping its codes in `codes`.
+    fn with_codes(name: String, codes: Codes) -> Self {
+        Self {
+            name,
+            index: HashMap::new(),
+            entries: Vec::new(),
+            counts: Vec::new(),
+            codes,
+            dropped: false,
+        }
+    }
+
     fn drop_all(&mut self) {
         self.dropped = true;
         self.index = HashMap::new();
         self.entries = Vec::new();
         self.counts = Vec::new();
-        self.codes = Vec::new();
+        self.codes = Codes::Memory(Vec::new());
     }
 }
 
@@ -178,7 +319,7 @@ fn packed_len(rows: u64, bits: u8) -> Option<u64> {
         .map(|b| b / 8)
 }
 
-fn encode_column(col: &ColumnBuilder, rows: u64, out: &mut Vec<u8>) {
+fn encode_column(col: &mut ColumnBuilder, rows: u64, out: &mut Vec<u8>) -> Result<()> {
     out.push(CHUNK_V1);
     out.extend_from_slice(&rows.to_le_bytes());
     out.extend_from_slice(&(col.entries.len() as u32).to_le_bytes());
@@ -200,20 +341,7 @@ fn encode_column(col: &ColumnBuilder, rows: u64, out: &mut Vec<u8>) {
     }
     let bits = code_bits(col.entries.len());
     out.push(bits);
-    let start = out.len();
-    let len = packed_len(rows, bits).unwrap_or(0) as usize;
-    out.resize(start + len, 0);
-    if bits > 0 {
-        for (row, &code) in col.codes.iter().enumerate() {
-            let pos = row * bits as usize;
-            for bit in 0..bits as usize {
-                if code >> bit & 1 == 1 {
-                    let p = pos + bit;
-                    out[start + p / 8] |= 1 << (p % 8);
-                }
-            }
-        }
-    }
+    col.codes.pack(rows, bits, out)
 }
 
 /// The footer's view of Region E (section 8): the region extent and, per
@@ -468,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn column_round_trips_every_resolved_literal() {
+    fn column_round_trips_every_resolved_literal() -> Result<()> {
         use ProximaValue as V;
         let values = [
             None,
@@ -491,9 +619,9 @@ mod tests {
         let rows: Vec<ProximaTree> = values.iter().cloned().map(|v| row("f", v)).collect();
         let mut builder = FilterRegionBuilder::new(&["f".to_string()]);
         for r in &rows {
-            builder.push_row(r);
+            builder.push_row(r)?;
         }
-        let built = builder.finish(1000);
+        let built = builder.finish(1000)?;
         assert_eq!(built.columns.len(), 1);
         let (name, off, len) = &built.columns[0];
         assert_eq!(name, "f");
@@ -508,16 +636,17 @@ mod tests {
         assert_eq!(col.code(2).unwrap(), col.code(rows.len() - 1).unwrap());
         let total: u64 = (0..col.dict_len()).map(|c| u64::from(col.count(c))).sum();
         assert_eq!(total, rows.len() as u64);
+        Ok(())
     }
 
     #[test]
-    fn code_width_follows_dictionary_size() {
+    fn code_width_follows_dictionary_size() -> Result<()> {
         for (distinct, bits) in [(1usize, 0u8), (2, 1), (16, 4), (4096, 12)] {
             let mut builder = FilterRegionBuilder::new(&["k".to_string()]);
             for i in 0..distinct * 2 {
-                builder.push_row(&row("k", Some(ProximaValue::Int64((i % distinct) as i64))));
+                builder.push_row(&row("k", Some(ProximaValue::Int64((i % distinct) as i64))))?;
             }
-            let built = builder.finish(0);
+            let built = builder.finish(0)?;
             let (_, off, len) = &built.columns[0];
             let col =
                 FilterColumn::parse(&built.bytes[*off as usize..(*off + *len) as usize]).unwrap();
@@ -527,10 +656,11 @@ mod tests {
                 assert_eq!(col.literal(i).unwrap(), Some(&json!((i % distinct) as i64)));
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn over_cap_column_is_omitted_and_others_kept() {
+    fn over_cap_column_is_omitted_and_others_kept() -> Result<()> {
         let names = ["hi".to_string(), "lo".to_string()];
         let mut builder = FilterRegionBuilder::new(&names);
         for i in 0..(FILTER_REGION_MAX_DICT + 1) {
@@ -539,33 +669,35 @@ mod tests {
                 "lo".into(),
                 ProximaTreeNode::Value(ProximaValue::Int64((i % 3) as i64)),
             );
-            builder.push_row(&t);
+            builder.push_row(&t)?;
         }
-        let built = builder.finish(0);
+        let built = builder.finish(0)?;
         let kept: Vec<&str> = built.columns.iter().map(|(n, _, _)| n.as_str()).collect();
         assert_eq!(kept, vec!["lo"]);
+        Ok(())
     }
 
     #[test]
-    fn empty_builder_or_no_columns_writes_nothing() {
-        let built = FilterRegionBuilder::new(&[]).finish(0);
+    fn empty_builder_or_no_columns_writes_nothing() -> Result<()> {
+        let built = FilterRegionBuilder::new(&[]).finish(0)?;
         assert!(built.bytes.is_empty() && built.columns.is_empty());
         let mut b = FilterRegionBuilder::new(&["x".to_string()]);
         let built = {
-            b.push_row(&ProximaTree::new());
-            b.finish(0)
+            b.push_row(&ProximaTree::new())?;
+            b.finish(0)?
         };
         // One absent-only row still records the column (absence is a value).
         assert_eq!(built.columns.len(), 1);
+        Ok(())
     }
 
     #[test]
-    fn corrupt_chunks_fail_closed() {
+    fn corrupt_chunks_fail_closed() -> Result<()> {
         let mut builder = FilterRegionBuilder::new(&["k".to_string()]);
         for i in 0..40 {
-            builder.push_row(&row("k", Some(ProximaValue::Int64(i % 5))));
+            builder.push_row(&row("k", Some(ProximaValue::Int64(i % 5))))?;
         }
-        let built = builder.finish(0);
+        let built = builder.finish(0)?;
         let good = built.bytes.clone();
         assert!(FilterColumn::parse(&good).is_ok());
         for cut in 0..good.len() {
@@ -588,5 +720,103 @@ mod tests {
         let last = bad_code.len() - 1;
         bad_code[last] = 0xFF;
         assert!(FilterColumn::parse(&bad_code).is_err());
+        Ok(())
+    }
+
+    /// The scratch file each spilled column's codes go to, and its size.
+    fn spilled_code_files(scratch: &Path) -> Vec<(String, u64)> {
+        let mut files: Vec<(String, u64)> = std::fs::read_dir(scratch)
+            .expect("scratch dir")
+            .map(|entry| {
+                let entry = entry.expect("entry");
+                let size = entry.metadata().expect("metadata").len();
+                (entry.file_name().to_string_lossy().into_owned(), size)
+            })
+            .filter(|(name, _)| name.starts_with("filter-region-"))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// TD-QTIER-4: a spilling builder holds no code in memory. Each column's
+    /// codes go to a scratch file as the rows arrive, and what it encodes is
+    /// what the in-memory builder encodes from the same rows.
+    #[test]
+    fn spilled_codes_live_on_scratch_and_encode_like_memory_codes() -> Result<()> {
+        const ROWS: u64 = 5000;
+        let names = ["cat".to_string(), "flag".to_string()];
+        let scratch = tempfile::tempdir()?;
+        let mut spilled = FilterRegionBuilder::spilling(&names, scratch.path())?;
+        let mut memory = FilterRegionBuilder::new(&names);
+        let held_in_memory = |builder: &FilterRegionBuilder| -> usize {
+            builder
+                .columns
+                .iter()
+                .map(|col| col.codes.in_memory_len())
+                .sum()
+        };
+        for i in 0..ROWS {
+            let mut t = row("cat", Some(ProximaValue::Int64((i % 7) as i64)));
+            if i % 5 != 0 {
+                t.insert(
+                    "flag".into(),
+                    ProximaTreeNode::Value(ProximaValue::Boolean(i % 2 == 0)),
+                );
+            }
+            spilled.push_row(&t)?;
+            memory.push_row(&t)?;
+            if i == ROWS / 2 {
+                // Halfway through, the spilled builder holds no code; the
+                // in-memory one holds one per column for every row so far.
+                assert_eq!(held_in_memory(&spilled), 0);
+                assert_eq!(held_in_memory(&memory), (i + 1) as usize * 2);
+            }
+        }
+        assert_eq!(held_in_memory(&spilled), 0);
+        let from_scratch = spilled.finish(1 << 20)?;
+        let from_memory = memory.finish(1 << 20)?;
+        assert_eq!(from_scratch.columns, from_memory.columns);
+        assert_eq!(from_scratch.bytes, from_memory.bytes);
+        // Finishing read each column's codes back from its scratch file: one
+        // `u16` per row was written to each.
+        assert_eq!(
+            spilled_code_files(scratch.path()),
+            vec![
+                ("filter-region-0.codes".to_string(), ROWS * 2),
+                ("filter-region-1.codes".to_string(), ROWS * 2),
+            ]
+        );
+        Ok(())
+    }
+
+    /// TD-QTIER-4: a column dropped while spilling (over the dictionary cap)
+    /// is omitted exactly as it is in memory, and its scratch file is never
+    /// read back.
+    #[test]
+    fn a_dropped_spilled_column_is_omitted_like_a_dropped_in_memory_one() -> Result<()> {
+        let names = ["hi".to_string(), "lo".to_string()];
+        let scratch = tempfile::tempdir()?;
+        let mut spilled = FilterRegionBuilder::spilling(&names, scratch.path())?;
+        let mut memory = FilterRegionBuilder::new(&names);
+        for i in 0..(FILTER_REGION_MAX_DICT as u64 + 1) {
+            let mut t = row("hi", Some(ProximaValue::Int64(i as i64)));
+            t.insert(
+                "lo".into(),
+                ProximaTreeNode::Value(ProximaValue::Int64((i % 3) as i64)),
+            );
+            spilled.push_row(&t)?;
+            memory.push_row(&t)?;
+        }
+        let from_scratch = spilled.finish(0)?;
+        let from_memory = memory.finish(0)?;
+        let kept: Vec<&str> = from_scratch
+            .columns
+            .iter()
+            .map(|(name, _, _)| name.as_str())
+            .collect();
+        assert_eq!(kept, vec!["lo"]);
+        assert_eq!(from_scratch.columns, from_memory.columns);
+        assert_eq!(from_scratch.bytes, from_memory.bytes);
+        Ok(())
     }
 }
