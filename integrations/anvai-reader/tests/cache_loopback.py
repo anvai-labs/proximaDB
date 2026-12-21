@@ -169,7 +169,7 @@ def exercise(core):
             # The adapter must hand the growth override to the embedded reader.
             # One fresh open per mode without a cache owner. The origin meter
             # inside the test and the GET bodies seen here must both show the
-            # unset scan reading like Off and Bulk coalescing old.parquet's two
+            # unset scan reading like Budgeted and Bulk coalescing old.parquet's two
             # touching ranges into one GET. On, Auto and Budgeted have a single
             # projected chunk per file here and read like Off.
             reads.clear()
@@ -193,7 +193,7 @@ def exercise(core):
             pattern = [sorted((name, size) for name, size, _ in phase) for phase in reads]
             print(json.dumps({"window_growth": dict(zip(modes, pattern))}))
             assert len(reads) == len(modes) and pattern[1], pattern
-            assert pattern[0] == pattern[1], "an unset growth must read like Off"
+            assert pattern[0] == pattern[modes.index("budgeted")], pattern
             assert pattern[modes.index("bulk")] != pattern[1], pattern
         finally:
             server.shutdown()

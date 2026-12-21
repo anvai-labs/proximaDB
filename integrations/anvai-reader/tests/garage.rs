@@ -261,7 +261,11 @@ fn read_window_growth_reaches_the_embedded_reader() {
             .unwrap()
     };
     let off = reads_of(Some(ReadWindowGrowth::Off));
-    assert_eq!(reads_of(None), off, "an unset growth must read like Off");
+    assert_eq!(
+        reads_of(None),
+        reads_of(Some(ReadWindowGrowth::default())),
+        "unset growth must inherit the pinned reader policy"
+    );
     // One projected chunk per file: on this fixture On, Auto and Budgeted
     // find nothing to coalesce and read like Off. Bulk also coalesces touching
     // pairs on the first file, so the two old.parquet ranges become one GET.

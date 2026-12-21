@@ -159,6 +159,8 @@ class GarageServer(Server):
                 "client": str(folder / "garage" / "client.json"),
                 "pin": layout["pin"],
                 "inventory": inventory,
+                # The fixed comparison expects hits throughout the multi-statement arm.
+                "inventory_ttl_ms": 60_000,
                 "ranges": ranges,
                 **({"cold_window": True} if cold_window else {}),
                 **({"coalesce": True} if coalesce else {}),

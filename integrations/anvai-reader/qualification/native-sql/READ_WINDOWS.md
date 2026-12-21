@@ -6,7 +6,7 @@ these independently. Bigger batches alone can leave the same object reads.
 
 | Host value | Reader intent |
 |---|---|
-| omitted | Inherit the recorded reader default. At pgdatalake `9d1a0129ed3` this is `off`. |
+| omitted | Inherit the recorded reader default. The shared default is `budgeted`. The earlier `9d1a0129ed3` pin used `off`. |
 | `off` | Explicitly keep ordinary windows even if the default changes. |
 | `on` | Allow growth at open. |
 | `auto` | Start conservatively and adapt to continued pulls. |
@@ -15,8 +15,8 @@ these independently. Bigger batches alone can leave the same object reads.
 
 PostgreSQL fork and stock FDW share `lakehouse.read_window_growth`, which
 defaults to `budgeted` at this revision. Set the same explicit value in both
-hosts when comparing. The recorded Rust and Python defaults still differ
-from PostgreSQL. Equal policy names do not imply equal file plans, concurrency,
+hosts when comparing. The recorded Rust and embedded Python readers now inherit
+the same policy as PostgreSQL. Equal policy names do not imply equal file plans, concurrency,
 validation costs or continued-group coalescing. No session can change another
 scan's preferences. The meter records requested policy and target rows.
 It cannot prove which physical windows were eligible.
