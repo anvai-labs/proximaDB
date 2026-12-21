@@ -517,6 +517,74 @@ impl MultiServer {
         });
     }
 
+    /// Share Flight wiring and admission across listener modes. Only a
+    /// single-node listener can opt into approved native reads.
+    fn spawn_flight(
+        &self,
+        services: &SharedServices,
+        arrow_bind_target: BindTarget,
+        #[cfg(feature = "native-sql-tiles")] published_host: Option<
+            crate::query::execution::native_published::Host,
+        >,
+    ) -> tokio::task::JoinHandle<()> {
+        let arrow_record_ops = services.record_ops.clone();
+        // TD-FLIGHT-1: same RecordOpsService Arc, coerced to the search port.
+        let arrow_record_search = services.record_ops.clone();
+        let arrow_vector_ops = services.vector_operations_service.clone();
+        let arrow_collection = services.collection_service.clone();
+        let arrow_graph = services.graph_service.clone();
+        let catalog_manager = services.catalog_manager.clone();
+        // TD-AUTH-FC (D3): coordinator presence (not the REST auth flag)
+        // decides — Arrow Flight's fail-closed rule ("coordinator present
+        // requires a credential") now holds in posture B too.
+        let security_coordinator = self.security_coordinator.clone();
+        let max_message_size = self.config.arrow_ipc_config.max_message_size;
+        // Slice 6.2 capture: same `Arc<PrimaryPodRegistry>` /
+        // pod-id pair the REST and gRPC v2 surfaces hold, so all
+        // three see identical routing decisions.
+        let primary_pod_registry = services.primary_pod_registry.clone();
+        let self_pod_id = services.self_pod_id.clone();
+        let tenant_header_trust = self.tenant_header_trust;
+        let tier_header_trust = self.tier_header_trust;
+        let tenant_deployment_mode = self.tenant_deployment_mode.clone();
+
+        tokio::spawn(async move {
+            use crate::network::arrow_ipc::{ArrowFlightServer, service::ProximaFlightService};
+
+            let flight_service = ProximaFlightService::from_services(
+                arrow_record_ops,
+                arrow_record_search,
+                arrow_vector_ops,
+                arrow_collection,
+                arrow_graph,
+            )
+            .with_tenant_header_trust(tenant_header_trust)
+            .with_tier_header_trust(tier_header_trust)
+            .with_tenant_deployment_mode(tenant_deployment_mode)
+            .with_stable_id_resolver(Some(Arc::new(
+                crate::security::CatalogTenantStableIdResolver::new(catalog_manager.clone()),
+            )
+                as Arc<dyn proximadb_tenant::TenantStableIdResolver>));
+            #[cfg(feature = "native-sql-tiles")]
+            let flight_service = flight_service.with_published_host(published_host);
+            match ArrowFlightServer::new(arrow_bind_target, flight_service)
+                .with_security_coordinator(security_coordinator)
+                .with_catalog_manager(Some(catalog_manager))
+                .with_max_message_size(max_message_size)
+                .with_primary_pod_gate(primary_pod_registry, self_pod_id)
+                .start()
+                .await
+            {
+                Ok(_) => {
+                    info!("Arrow IPC Server completed");
+                }
+                Err(e) => {
+                    tracing::error!("Arrow IPC Server error: {}", e);
+                }
+            }
+        })
+    }
+
     /// Start all configured servers
     ///
     /// In unified mode: All protocols (REST, gRPC, Arrow Flight) on single port (default 5678)
@@ -806,66 +874,12 @@ impl MultiServer {
 
             let arrow_bind_target = self.config.arrow_bind_target();
             let arrow_target_log = format!("{arrow_bind_target:?}");
-            let arrow_record_ops = services.record_ops.clone();
-            // TD-FLIGHT-1: same RecordOpsService Arc, coerced to the search port.
-            let arrow_record_search = services.record_ops.clone();
-            let arrow_vector_ops = services.vector_operations_service.clone();
-            let arrow_collection = services.collection_service.clone();
-            let arrow_graph = services.graph_service.clone();
-            let catalog_manager = services.catalog_manager.clone();
-            // TD-AUTH-FC (D3): coordinator presence (not the REST auth flag)
-            // decides — Arrow Flight's fail-closed rule ("coordinator present
-            // requires a credential") now holds in posture B too.
-            let security_coordinator = self.security_coordinator.clone();
-            let max_message_size = self.config.arrow_ipc_config.max_message_size;
-            // Slice 6.2 capture: same `Arc<PrimaryPodRegistry>` /
-            // pod-id pair the REST and gRPC v2 surfaces hold, so all
-            // three see identical routing decisions.
-            let primary_pod_registry = services.primary_pod_registry.clone();
-            let self_pod_id = services.self_pod_id.clone();
-            let tenant_header_trust = self.tenant_header_trust;
-            let tier_header_trust = self.tier_header_trust;
-            let tenant_deployment_mode = self.tenant_deployment_mode.clone();
-
-            #[cfg(feature = "native-sql-tiles")]
-            let published_host = self.published_host.clone();
-            let arrow_handle = tokio::spawn(async move {
-                use crate::network::arrow_ipc::{ArrowFlightServer, service::ProximaFlightService};
-
-                let flight_service = ProximaFlightService::from_services(
-                    arrow_record_ops,
-                    arrow_record_search,
-                    arrow_vector_ops,
-                    arrow_collection,
-                    arrow_graph,
-                )
-                .with_tenant_header_trust(tenant_header_trust)
-                .with_tier_header_trust(tier_header_trust)
-                .with_tenant_deployment_mode(tenant_deployment_mode)
-                .with_stable_id_resolver(Some(Arc::new(
-                    crate::security::CatalogTenantStableIdResolver::new(catalog_manager.clone()),
-                )
-                    as Arc<dyn proximadb_tenant::TenantStableIdResolver>));
+            handles.push(self.spawn_flight(
+                &services,
+                arrow_bind_target,
                 #[cfg(feature = "native-sql-tiles")]
-                let flight_service = flight_service.with_published_host(published_host);
-                match ArrowFlightServer::new(arrow_bind_target, flight_service)
-                    .with_security_coordinator(security_coordinator)
-                    .with_catalog_manager(Some(catalog_manager))
-                    .with_max_message_size(max_message_size)
-                    .with_primary_pod_gate(primary_pod_registry, self_pod_id)
-                    .start()
-                    .await
-                {
-                    Ok(_) => {
-                        info!("✅ Arrow IPC Server completed");
-                    }
-                    Err(e) => {
-                        tracing::error!("❌ Arrow IPC Server error: {}", e);
-                    }
-                }
-            });
-
-            handles.push(arrow_handle);
+                self.published_host.clone(),
+            ));
             info!("✅ Arrow IPC Server started on {}", arrow_target_log);
         }
 
@@ -1863,62 +1877,12 @@ impl MultiServer {
             // `tokio::spawn` below — mirrors the single-node start path's
             // `arrow_target_log` (the value has no `Display` impl).
             let arrow_target_log = format!("{arrow_bind_target:?}");
-            let arrow_record_ops = services.record_ops.clone();
-            // TD-FLIGHT-1: same RecordOpsService Arc, coerced to the search port.
-            let arrow_record_search = services.record_ops.clone();
-            let arrow_vector_ops = services.vector_operations_service.clone();
-            let arrow_collection = services.collection_service.clone();
-            let arrow_graph = services.graph_service.clone();
-            let catalog_manager = services.catalog_manager.clone();
-            // TD-AUTH-FC (D3): coordinator presence (not the REST auth flag)
-            // decides — Arrow Flight's fail-closed rule ("coordinator present
-            // requires a credential") now holds in posture B too.
-            let security_coordinator = self.security_coordinator.clone();
-            let max_message_size = self.config.arrow_ipc_config.max_message_size;
-            // Slice 6.2 capture: same `Arc<PrimaryPodRegistry>` /
-            // pod-id pair the REST and gRPC v2 surfaces hold, so all
-            // three see identical routing decisions.
-            let primary_pod_registry = services.primary_pod_registry.clone();
-            let self_pod_id = services.self_pod_id.clone();
-            let tenant_header_trust = self.tenant_header_trust;
-            let tier_header_trust = self.tier_header_trust;
-            let tenant_deployment_mode = self.tenant_deployment_mode.clone();
-
-            let arrow_handle = tokio::spawn(async move {
-                use crate::network::arrow_ipc::{ArrowFlightServer, service::ProximaFlightService};
-
-                let flight_service = ProximaFlightService::from_services(
-                    arrow_record_ops,
-                    arrow_record_search,
-                    arrow_vector_ops,
-                    arrow_collection,
-                    arrow_graph,
-                )
-                .with_tenant_header_trust(tenant_header_trust)
-                .with_tier_header_trust(tier_header_trust)
-                .with_tenant_deployment_mode(tenant_deployment_mode)
-                .with_stable_id_resolver(Some(Arc::new(
-                    crate::security::CatalogTenantStableIdResolver::new(catalog_manager.clone()),
-                )
-                    as Arc<dyn proximadb_tenant::TenantStableIdResolver>));
-                match ArrowFlightServer::new(arrow_bind_target, flight_service)
-                    .with_security_coordinator(security_coordinator)
-                    .with_catalog_manager(Some(catalog_manager))
-                    .with_max_message_size(max_message_size)
-                    .with_primary_pod_gate(primary_pod_registry, self_pod_id)
-                    .start()
-                    .await
-                {
-                    Ok(_) => {
-                        info!("Arrow IPC Server completed");
-                    }
-                    Err(e) => {
-                        tracing::error!("Arrow IPC Server error: {}", e);
-                    }
-                }
-            });
-
-            handles.push(arrow_handle);
+            handles.push(self.spawn_flight(
+                &services,
+                arrow_bind_target,
+                #[cfg(feature = "native-sql-tiles")]
+                None,
+            ));
             info!("Arrow IPC Server started on {}", arrow_target_log);
         }
 
