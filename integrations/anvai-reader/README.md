@@ -203,6 +203,30 @@ See [physical read ownership](PHYSICAL_READS.md) for the existing local,
 mapped and cached filesystem paths, the conditional range contract and
 the proposed Azure Blob and GCS adapters.
 
+## Repeat a Reader pin change
+
+Use the accepted adapter and the candidate on the same generated files.
+Run from the candidate adapter directory with Python 3.11+, PyArrow,
+avro-python3 and jsonschema. Supply a clean public checkout at the
+candidate SHA and the previous ProximaDB checkout's adapter directory.
+
+```sh
+python3 tests/fixture.py "$PGDATALAKE"     --rollback-adapter "$PREVIOUS/integrations/anvai-reader"
+```
+
+The control persists the zero-column and projected assignments separately
+with the public SQLite example. It discards the initial acknowledgements
+and reopens the records without a resolver. Each attempt runs the actual
+locked adapter tests in a new process with fresh grant checks. A revoked
+or cancelled count must expose no partial result or completion. A retry
+and the previous build must both match the same count and projected bag.
+Changed request bytes and damaged records must fail before dispatch.
+
+The local #473 → #475 → #473 run passed these checks with the previous
+adapter at ProximaDB `c461ab5e871`. This exercises local assignment recovery
+and reader rollback. Distributed retry arbitration, partial-count exchange
+and changes to SQL routing need independent evidence.
+
 ## Same-file failure controls
 
 From this adapter directory run `python3 tests/terminal.py /path/to/kit`
