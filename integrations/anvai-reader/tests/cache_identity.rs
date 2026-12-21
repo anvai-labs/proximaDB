@@ -6,7 +6,7 @@ use arrow_array::Int64Array;
 use arrow_schema::{DataType, Field, Schema};
 use futures::{StreamExt, TryStreamExt, executor::block_on, stream};
 use proximadb_anvai_reader::reader::{
-    InventoryCache, ReaderCache, ValidationProbe,
+    InventoryCache, InventoryPolicy, ReaderCache, ValidationProbe,
     catalog::run_input::{RunRecord, RunRequest},
     published_reader::{
         PublishedTable, PublishedTableConfig, ReaderAdmission, S3RequestMeter, StorageCredentials,
@@ -278,7 +278,10 @@ fn independent_operators_revalidate_cached_files() {
         "spill" => ReaderCache::new(6 << 10, 1 << 20),
         _ => panic!("unknown cache policy"),
     };
-    let inventory = InventoryCache::new(1 << 20);
+    let inventory = InventoryCache::from_policy(
+        InventoryPolicy::default().with_overrides(None, Some(60_000), Some(1 << 20)),
+        ValidationProbe::default(),
+    );
     let pool = ReaderAdmission::new(1, 2, 1 << 20);
     let full = ReaderAdmission::new(0, 2, 1 << 20);
     let pressure = ReaderCache::new(6 << 10, 0);

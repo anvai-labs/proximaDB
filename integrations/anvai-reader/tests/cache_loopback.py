@@ -71,9 +71,17 @@ def assignment(vector, files, root, port, **identity):
     }
 
 
-def exercise(core):
+def exercise(core, *, windows=False):
     fixture = runpy.run_path(core / "src/test/lakehouse/fixtures/embedded_reader_fixture.py")
     vector = json.loads(fixture["VECTOR_PATH"].read_bytes())
+    if windows:
+        # A single small group cannot separate inherited growth from Off.
+        # Leave the earlier file intact as the Bulk first-file control.
+        newer, = (f for f in vector["data_files"] if f["id"] == "new.parquet")
+        extra = range(65_536)
+        newer["rows"].extend([value, "keep"] for value in extra)
+        newer["row_group_size"] = 4096
+        vector["cases"][0]["expected"]["rows_unordered"].extend([value] for value in extra)
     root = "s3://warehouse/orders"
     with tempfile.TemporaryDirectory() as tmp:
         table = Path(tmp) / "orders"
@@ -139,39 +147,38 @@ def exercise(core):
                 AWS_ACCESS_KEY_ID="fixture",
                 AWS_SECRET_ACCESS_KEY="fixture-secret",
             )
-            for mode in ("off", "on"):
-                reads.clear()
-                subprocess.run(
-                    [
-                        "cargo",
-                        "test",
-                        "--locked",
-                        "--test",
-                        "garage",
-                        "--",
-                        "--ignored",
-                        "--nocapture",
-                        "--exact",
-                        "metered_published_s3_scan_in_native_pipeline",
-                    ],
-                    check=True,
-                    env=dict(env, NATIVE_CACHE_TRIAL=mode),
-                )
-                totals = [sum(size for _, size, _ in phase) for phase in reads]
-                print(json.dumps({"mode": mode, "data_body_bytes": totals, "data_gets": reads}))
-                assert len(reads) == 3 and totals[0] > 2
-                if mode == "on":
-                    for phase in reads[1:]:
-                        assert sorted(phase) == [("new.parquet", 1, True), ("old.parquet", 1, True)]
-                else:
-                    assert totals[0] == totals[1] == totals[2]
+            if not windows:
+                for mode in ("off", "on"):
+                    reads.clear()
+                    subprocess.run(
+                        [
+                            "cargo",
+                            "test",
+                            "--locked",
+                            "--test",
+                            "garage",
+                            "--",
+                            "--ignored",
+                            "--nocapture",
+                            "--exact",
+                            "metered_published_s3_scan_in_native_pipeline",
+                        ],
+                        check=True,
+                        env=dict(env, NATIVE_CACHE_TRIAL=mode),
+                    )
+                    totals = [sum(size for _, size, _ in phase) for phase in reads]
+                    print(json.dumps({"mode": mode, "data_body_bytes": totals, "data_gets": reads}))
+                    assert len(reads) == 3 and totals[0] > 2
+                    if mode == "on":
+                        for phase in reads[1:]:
+                            assert sorted(phase) == [("new.parquet", 1, True), ("old.parquet", 1, True)]
+                    else:
+                        assert totals[0] == totals[1] == totals[2]
 
-            # The adapter must hand the growth override to the embedded reader.
-            # One fresh open per mode without a cache owner. The origin meter
-            # inside the test and the GET bodies seen here must both show the
-            # unset scan reading like Off and Bulk coalescing old.parquet's two
-            # touching ranges into one GET. On, Auto and Budgeted have a single
-            # projected chunk per file here and read like Off.
+                return
+
+            # Fresh opens with no cache owner. Check both native request
+            # counters and the bodies actually sent by the test origin.
             reads.clear()
             subprocess.run(
                 [
@@ -193,11 +200,14 @@ def exercise(core):
             pattern = [sorted((name, size) for name, size, _ in phase) for phase in reads]
             print(json.dumps({"window_growth": dict(zip(modes, pattern))}))
             assert len(reads) == len(modes) and pattern[1], pattern
-            assert pattern[0] == pattern[1], "an unset growth must read like Off"
-            assert pattern[modes.index("bulk")] != pattern[1], pattern
+            assert pattern[0] == pattern[modes.index("budgeted")], pattern
+            assert len(pattern[0]) < len(pattern[modes.index("off")]), pattern
+            assert pattern[modes.index("bulk")] != pattern[0], pattern
         finally:
             server.shutdown()
 
 
 if __name__ == "__main__":
-    exercise(Path(sys.argv[1]).resolve())
+    checkout = Path(sys.argv[1]).resolve()
+    exercise(checkout)
+    exercise(checkout, windows=True)

@@ -11,6 +11,22 @@ from garage_publish import upload_once
 
 
 class TestMeter(unittest.TestCase):
+    def test_warm_matrix_sets_an_explicit_inventory_lifetime(self):
+        from garage_pg import GarageServer
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp, patch("runner.reserve_ports", return_value=[1]):
+            root = Path(tmp)
+            uri = "s3://published-inventory/scale-1a"
+            raw = json.dumps(dict(root=uri, metadata=uri + "/metadata/table.metadata.json",
+                                  files=1, data_validators={"one": "tag"})).encode()
+            (root / "fixture.json").write_bytes(raw)
+            arm = root / "warm"
+            arm.mkdir()
+            host = GarageServer(root, arm, root, 1, root, root, sha256(raw).hexdigest(),
+                                {"pin": 1}, True, True)
+            self.assertEqual(json.loads(host.pins.read_text())["inventory_ttl_ms"], 60_000)
+
     def test_window_comparison_is_complete_and_coverage_bound(self):
         from garage_pg import trial_settings
 

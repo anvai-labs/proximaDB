@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 9d1a0129ed3b6a65cd31a39a0ef80d287191d8c1. It builds
+pins pgdatalake-core at a25ef3f6f2869df6259cde96583d50e23cb480c8. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -230,7 +230,7 @@ provider abort latency or safe replay of an already published result.
 
 ## Recovering a recorded S3 validator sidecar
 
-A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/9d1a0129ed3b6a65cd31a39a0ef80d287191d8c1/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/a25ef3f6f2869df6259cde96583d50e23cb480c8/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
 on either REST or identified direct S3. On publication, persist the
 encoded bytes before committing their SHA-256 with the winning run and
 alias, principal, route, generation and policy in the trusted run store.
@@ -287,7 +287,7 @@ to a cache owner. Only an enrollment that enforces immutable keys can
 omit the requirement. Never infer that policy from an absent map.
 
 Use the reader's
-[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/9d1a0129ed3b6a65cd31a39a0ef80d287191d8c1/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
+[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/a25ef3f6f2869df6259cde96583d50e23cb480c8/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
 The host authenticates the proof independently at publication, budgets
 its file map and keeps it across restarts. Never reconstruct it from a
 fresh HEAD or the cache. Bound acquisition and decoding before building
@@ -315,9 +315,20 @@ used the immutable-key contract without publication tags.
 
 ## Optional published inventory and range reuse
 
-Use separate budgets per authorization domain. A host may bind
-`scan.with_inventory_cache(&inventory)` with a bounded
-`reader::InventoryCache::new(bytes)` for REST or direct S3. The inventory
+Use separate budgets per authorization domain. Start with Anvai Lake I/O
+`reader::InventoryPolicy::default()` and apply `with_overrides` from caller
+through server and session. Apply mandatory limits with `constrained_by`
+last. Omission inherits. The default ten seconds begins when the reader
+starts the inventory attempt. Zero lifetime or capacity bypasses reuse.
+
+Create one `reader::InventoryCache::from_policy` per authorization domain
+and effective policy. Reuse it with `scan.with_inventory_cache(&inventory)`
+for REST or direct S3. Passing a disabled owner clears a previous selection.
+The byte-only `reader::InventoryCache::new(bytes)` retains the earlier
+behavior without a time limit. `with_catalog_cache` still selects validated
+Parquet ranges.
+
+The inventory
 holds unfiltered file tasks and ordered manifest paths alongside their
 proofs. The embedded reader charges the paths against the inventory
 budget. If a publication no longer fits, the scan can still run uncached.
@@ -359,10 +370,11 @@ checkout used by Cargo. It runs the metered catalog adapter on a disposable
 loopback fixture with a 1 MiB memory budget and no spill. Two independent
 warm scans must each validate both Parquet data files with one conditional
 byte apiece. The denied attempt must make zero storage requests. It then
-opens the same fixture once per read-window growth mode without a cache
-owner: the unset scan must read like `off`, every mode must return the same
-rows, and the origin meter and the served GET bodies must both show a growth
-mode reading differently from `off`.
+opens a separate multi-group fixture once per read-window growth mode
+without a cache owner. All modes must agree on rows and sum. The unset
+scan must match `budgeted` and use fewer range requests than `off` in both
+the reader meter and the served GET log. The first file distinguishes
+`bulk` from the inherited policy.
 
 Run `python3 tests/cache_identity.py /path/to/pgdatalake` to check identity
 isolation across 32 operators using the same owners. Two synthetic S3
@@ -409,12 +421,10 @@ invalidations. Request counts must match the fixture log. The byte
 limit accounts for retained output buffers. Cache occupancy, read
 windows and transport abort latency need separate measurements.
 
-For a local Budgeted control, make an isolated copy and apply
-`with_read_window_growth(ReadWindowGrowth::Budgeted)` to the existing
-read options immediately after `with_integer_pruning` in `NativeRun::begin`.
-Keep the reader revision and lock identical. Use separate, fresh
-`CARGO_TARGET_DIR` paths for the two builds. The small fixture checks
-lifecycle behavior under both settings. It cannot prove growth occurred.
+For a local comparison use the multi-group loopback test above. It runs
+the same binary with the preference omitted, then with each explicit
+policy. The shared admission fixture checks lifecycle and byte limits.
+It cannot prove that windows grew.
 
 ### Full catalog cache profile
 
@@ -471,12 +481,12 @@ for the process setting and experiment protocol.
 ## Per-scan read windows
 
 Leave the window preference unset to inherit the recorded reader's default
-(`Off` at this pin). To override it, use the existing reader enum on a
+(`Budgeted` at this pin). To override it, use the existing reader enum on a
 fresh scan before execution.
 
 ```rust,ignore
 use pgdatalake_core::published_reader::ReadWindowGrowth;
-let scan = scan.with_read_window_growth(ReadWindowGrowth::Budgeted);
+let scan = scan.with_read_window_growth(ReadWindowGrowth::Off);
 ```
 
 The host supplies intent. AnvaiReader owns footer prefetch, eligibility,

@@ -324,7 +324,7 @@ impl AnvaiReaderScan {
     /// Local directory scans never use an S3 inventory owner.
     #[must_use]
     pub fn with_inventory_cache(mut self, cache: &reader::InventoryCache) -> Self {
-        self.caches.inventory = Some(cache.clone());
+        self.caches.inventory = cache.enabled().then(|| cache.clone());
         self
     }
 
@@ -380,7 +380,7 @@ impl NativeRun {
     }
 
     /// The read-window growth this attempt requests from the embedded reader.
-    /// `None` inherits the reader's own default (`Off` at the pinned revision).
+    /// `None` inherits the reader's own default (`Budgeted` at the pinned revision).
     /// Every route applies exactly this value to the reader's options.
     #[must_use]
     pub fn read_window_growth(&self) -> Option<reader::published_reader::ReadWindowGrowth> {

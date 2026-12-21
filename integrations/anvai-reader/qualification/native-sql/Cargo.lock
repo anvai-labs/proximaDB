@@ -183,7 +183,7 @@ dependencies = [
 [[package]]
 name = "anvai-io-plan"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=9d1a0129ed3b6a65cd31a39a0ef80d287191d8c1#9d1a0129ed3b6a65cd31a39a0ef80d287191d8c1"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=a25ef3f6f2869df6259cde96583d50e23cb480c8#a25ef3f6f2869df6259cde96583d50e23cb480c8"
 
 [[package]]
 name = "anyhow"
@@ -4775,7 +4775,7 @@ dependencies = [
 [[package]]
 name = "pgdatalake-core"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=9d1a0129ed3b6a65cd31a39a0ef80d287191d8c1#9d1a0129ed3b6a65cd31a39a0ef80d287191d8c1"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=a25ef3f6f2869df6259cde96583d50e23cb480c8#a25ef3f6f2869df6259cde96583d50e23cb480c8"
 dependencies = [
  "anvai-io-plan",
  "apache-avro 0.17.0",

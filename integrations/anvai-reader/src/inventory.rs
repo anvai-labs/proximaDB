@@ -55,3 +55,28 @@ fn documented_query_enums_match_the_host() {
         }
     }
 }
+
+#[test]
+fn disabled_inventory_replaces_the_prior_owner() {
+    use super::{
+        AnvaiReaderScan,
+        reader::{InventoryCache, InventoryPolicy, ValidationProbe},
+    };
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "score",
+        DataType::Int64,
+        true,
+    )]));
+    let on = InventoryPolicy::default();
+    let off = on.with_overrides(None, Some(0), None);
+    let owner = |policy| InventoryCache::from_policy(policy, ValidationProbe::default());
+    let scan = AnvaiReaderScan::new(schema, 1, 1024, |_| unreachable!())
+        .unwrap()
+        .with_inventory_cache(&owner(on));
+    assert!(scan.caches.inventory.is_some());
+    let scan = scan.with_inventory_cache(&owner(off));
+    assert!(scan.caches.inventory.is_none());
+}

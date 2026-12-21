@@ -463,7 +463,7 @@ publication. They are separate from the inventory, range and Arrow budgets.
 Larger deployments must budget their own publications and concurrency.
 
 Start from the shell used above after preparing both DS scales. Use the
-[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/9d1a0129ed3b6a65cd31a39a0ef80d287191d8c1/scripts/perf/published_inventory)
+[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/a25ef3f6f2869df6259cde96583d50e23cb480c8/scripts/perf/published_inventory)
 at the locked revision. It requires Docker and a bridge outside
 `192.168.1.0/24`. Use a private directory and keep the credentials, raw
 host logs and server inputs local. Run inside a subshell so the disposable
@@ -1088,7 +1088,7 @@ variable to inherit the reader's choice. Unknown values, empty strings
 and extra whitespace fail enrollment. This is a trusted host preference.
 SQL clients cannot change it. The standard Python driver builds a clean
 child environment from a whitelist that omits the variable, so one exported
-in an operator shell is dropped and the host inherits `off`. It reaches a
+in an operator shell is dropped and the host inherits `budgeted`. It reaches a
 host only through `garage_pg.py --compare-read-windows`, which runs each
 mode on a fresh Garage host and also fixes `PROXIMADB_ANVAI_BATCH_ROWS` at
 8,192; through `concurrent_proof.py --budgeted`, which selects `budgeted`;
@@ -1097,3 +1097,16 @@ only route for a local scan.
 
 See [qualification and results](READ_WINDOWS.md) for fresh process controls,
 the corresponding PostgreSQL setting, and the scope of the byte counters.
+
+### Qualification host inventory settings
+
+In the private Garage host input, `inventory` still selects the arm.
+Optional `inventory_ttl_ms` and `inventory_max_bytes` override the shared
+I/O preferences. The host caps inventory payload at 32 MiB per owner.
+Omission inherits the I/O lifetime of ten seconds. A zero value bypasses.
+The fixed Garage comparison explicitly requests 60 seconds because it
+checks warm hits across several statements and a revocation. This is a
+qualification preference only. The reader still verifies each open.
+The cold-window and coalescing comparisons require effective retention.
+A host that expects a warm observation must finish within the selected
+lifetime or record a miss. This does not change SQL clients or range policy.

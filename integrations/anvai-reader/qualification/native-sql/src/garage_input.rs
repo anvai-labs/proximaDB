@@ -6,7 +6,7 @@ use proximadb::datafusion::native_tiles::{BoundInput, ScanExecution, ScanRequest
 use proximadb_anvai_reader::{
     AnvaiReaderScan, S3RunBinding,
     reader::{
-        InventoryCache, ReaderCache, ValidationProbe,
+        InventoryCache, InventoryPolicy, ReaderCache, ValidationProbe,
         catalog::run_input::{RunRecord, RunRequest},
         published_reader::{
             StorageCredentials, VisibleReadError,
@@ -90,6 +90,8 @@ struct Spec {
     client: PathBuf,
     pin: i64,
     inventory: bool,
+    inventory_ttl_ms: Option<u64>,
+    inventory_max_bytes: Option<u64>,
     ranges: bool,
     #[serde(default)]
     coalesce: bool,
@@ -98,16 +100,30 @@ struct Spec {
 }
 
 impl Spec {
-    fn check_policy(&self, paired: bool, coverage: bool) -> Result<()> {
+    fn inventory_policy(&self) -> InventoryPolicy {
+        let requested = InventoryPolicy::default().with_overrides(
+            Some(self.inventory),
+            self.inventory_ttl_ms,
+            self.inventory_max_bytes,
+        );
+        // The qualification process reserves 32 MiB per inventory owner.
+        requested.constrained_by(InventoryPolicy {
+            max_bytes: 32 << 20,
+            ..requested
+        })
+    }
+
+    fn check_policy(&self, paired: bool, coverage: bool) -> Result<InventoryPolicy> {
+        let policy = self.inventory_policy();
         ensure!(
-            !self.cold_window || (self.inventory && self.ranges && !paired && coverage),
+            !self.cold_window || (policy.active() && self.ranges && !paired && coverage),
             "cold window comparison requires one subject, both caches and coverage"
         );
         ensure!(
-            !self.coalesce || (self.inventory && self.ranges && paired && coverage),
+            !self.coalesce || (policy.active() && self.ranges && paired && coverage),
             "shared misses require paired grants, coverage and both caches"
         );
-        Ok(())
+        Ok(policy)
     }
 }
 
@@ -169,7 +185,7 @@ pub(super) fn load(
 ) -> Result<BTreeMap<String, Enrollment>> {
     let settings = super::ReadSettings::load()?;
     let spec: Spec = serde_json::from_slice(&read_input(path)?)?;
-    spec.check_policy(grant.peer.is_some(), capture.is_some())?;
+    let policy = spec.check_policy(grant.peer.is_some(), capture.is_some())?;
     ensure!(
         spec.coalesce || !capture.is_some_and(|c| c.wait_group),
         "waiter trial requires shared ranges"
@@ -240,11 +256,10 @@ pub(super) fn load(
             report.with_file_name("meters.jsonl"),
         )?)),
         cold_window: spec.cold_window,
-        inventory: spec.inventory.then(|| {
-            let cache = InventoryCache::new_with_probe(32 << 20, probe)
-                .with_validation_concurrency(
-                    std::num::NonZeroUsize::new(4).expect("positive concurrency"),
-                );
+        inventory: policy.active().then(|| {
+            let cache = InventoryCache::from_policy(policy, probe).with_validation_concurrency(
+                std::num::NonZeroUsize::new(4).expect("positive concurrency"),
+            );
             if spec.cold_window {
                 cache.with_cold_manifest_window(
                     std::num::NonZeroUsize::new(COLD_SLOTS).expect("positive window"),
@@ -522,6 +537,27 @@ impl BoundInput for Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_settings_inherit_and_honor_the_host_cap() {
+        let mut input = json!({"fixture":"f","fixture_sha256":"h","client":"c","pin":1,
+                               "inventory":true,"ranges":true});
+        let spec: Spec = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(spec.inventory_policy(), InventoryPolicy::default());
+        input["inventory_ttl_ms"] = json!(30_000);
+        input["inventory_max_bytes"] = json!(64 << 20);
+        let spec: Spec = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(spec.inventory_policy().ttl_ms, 30_000);
+        assert_eq!(spec.inventory_policy().max_bytes, 32 << 20);
+        for field in ["inventory_ttl_ms", "inventory_max_bytes"] {
+            let mut disabled = input.clone();
+            disabled[field] = json!(0);
+            disabled["coalesce"] = json!(true);
+            let spec: Spec = serde_json::from_value(disabled).unwrap();
+            assert!(!spec.inventory_policy().active());
+            assert!(spec.check_policy(true, true).is_err());
+        }
+    }
 
     #[test]
     fn cold_window_only_accepts_explicit_serial_comparisons() {
