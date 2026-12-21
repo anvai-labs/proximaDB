@@ -542,6 +542,11 @@ jobs:
               # TD-RECALL-2/#1406: track what can break the outcome, not who
               # owns the file.
               - 'tests/sift_pax_recall_ratchet_test.rs'
+              # TD-QTIER-1: the ANN quality eval, and the shared harness every
+              # recall measurement now runs through — a harness edit changes
+              # what the ratchets measure.
+              - 'tests/ann_quality_eval.rs'
+              - 'src/bench/io_cost.rs'
               # TD-RDSTRAT-14 / #2419 review round 23: this lane now runs
               # recall_tune_auth_e2e.rs, whose assertions are about the REST
               # v2 collections surface (create refuses unpersisted
@@ -4552,7 +4557,7 @@ jobs:
           CARGO_BUILD_JOBS: "4"
         # Cache-regime admission is fail-closed: without `io-trace`, cache
         # probes intentionally no-op and the paired cohort remains `unknown`.
-        run: cargo test --release --features io-trace --test sift_pax_recall_ratchet_test --no-run
+        run: cargo test --release --features io-trace --test sift_pax_recall_ratchet_test --test ann_quality_eval --no-run
       - name: Run SIFT PAX recall ratchet (N=10000, floor=0.85)
         env:
           PROXIMADB_SIFT_DATASET_DIR: /home/runner/sift1m
@@ -4561,6 +4566,16 @@ jobs:
           PROXIMADB_SIFT_RECALL_FLOOR: "0.85"
           PROXIMADB_RECALL_DATASET_REQUIRED: "1"
         run: cargo test --release --features io-trace --test sift_pax_recall_ratchet_test -- --nocapture
+      # TD-QTIER-1: the ANN quality eval (output + trajectory rubric, mandate
+      # #13) over the default cascade, on the same corpus and scale as the
+      # ratchet above, through the same harness.
+      - name: Run ANN quality eval (N=10000)
+        env:
+          PROXIMADB_SIFT_DATASET_DIR: /home/runner/sift1m
+          PROXIMADB_SIFT_N: "10000"
+          PROXIMADB_SIFT_QUERIES: "100"
+          PROXIMADB_RECALL_DATASET_REQUIRED: "1"
+        run: cargo test --release --features io-trace --test ann_quality_eval -- --nocapture --test-threads=1
 
   # ============================================================================
   # SIFT OBJECT-STORE REQUEST COUNTS over Azurite (develop→qa tier, TD-PAXMETA-1)

@@ -1,0 +1,265 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+:status: In Progress — the harness, the eval suite and the first cells (SIFT at three scales, a 384-d corpus, top-100, shortlist, filter region, three probes) are in the first PR; the 768-d corpus, the compacted layout, the memtable leg and compaction wall time are open
+:dim: D3 (compute-per-modality), D5 (object storage)
+:pillar: PERF
+
+= TD-QTIER-1: quantization evidence matrix and ANN quality eval — one harness for every codec, gates for every default change
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **In Progress** (filed 2026-12-18). The first PR landed the shared harness module, the matrix legs, three in-memory recall probes, the ANN quality eval, the documentation corrections and the first cells (results below). Open until gate G0 is met: the 768-d corpus has no bed reachable from the machine that ran the matrix, and the compacted layout, the memtable leg and compaction wall time have no leg yet.
+| Priority | **HIGH.** Every later default change in the quantization program cites a cell of this matrix. Without the matrix those changes are assertions.
+| Component | `src/bench/io_cost.rs` (new); `tests/quant_matrix_eval.rs` (new); `tests/ann_quality_eval.rs` (new); `tests/sift_pax_recall_ratchet_test.rs`; `apps/proximadb-ann-bench`; `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`; `docs/10-quality/benchmarks/BENCHMARKS.adoc` |
+| Relates to | link:../../12-design/adr/ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104] (the decision record); link:TD-VECEVAL-1-io-cost-eval-harness-is-not-shipped.adoc[TD-VECEVAL-1] (this implements its design); link:TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1]; link:TD-RECALL-1-codesign-pax-scan-wrong-distances.adoc[TD-RECALL-1]; link:TD-PAXPREC-1-exact-tier-precision.adoc[TD-PAXPREC-1]; ADR-062; ADR-065; ADR-089
+|===
+
+== Problem
+
+ProximaDB's vector path is decided by measurements, but the measurements cover one corner of
+the space. The evidence ledger holds recall for SIFT at 128-d and top-10 (plus one 768-d
+entry). There is no number for a 384-d or 768-d corpus at top-100, for filter selectivity
+other than 12.5%, for any rerank tier other than SQ8, or for any shortlist size other than
+the default formula. Nothing times flush and compaction per codec. The shortlist override
+`PROXIMADB_PAX_RABITQ_POOL` is documented "for the recall sweep", and nothing sweeps it.
+
+The consequence is that several defaults rest on assumption rather than a cell: the
+shortlist formula `max(k·100, 1% of n, 1000)`, SQ8 as the rerank tier, and the claim that
+the pool is oversized for quality.
+
+ClickHouse's December 2026 post on quantized codecs shows the shape of the missing
+evidence: recall against shortlist multiplier, per codec, on 384-d and 768-d corpora,
+unfiltered and filtered, with insert and merge cost beside it.
+
+== Why the earlier sweep could not answer the pool question
+
+link:TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1] records the multiplier sweep as
+moot. Its arms were ×10, ×30 and ×100 of the multiplier term in
+`M = max(k·mult, ceil(n·rate), min)`. At top-10 those give 100, 300 and 1,000, all at or
+below the 1,000 floor, so every arm computed the same pool. The record left no artifact, so
+this is an arithmetic reading, not a re-run. The new sweep pins `M` itself and states each
+arm's effective pool.
+
+== Decision
+
+One shared module, one matrix, one eval. Every later quantization track adds its legs here
+instead of starting a second harness.
+
+=== Harness
+
+* A small library module, `proximadb::bench::io_cost`, holding what the ratchet test and the
+  user-facing tool both need: the `.fvecs` / `.ivecs` parser, a Parquet corpus loader (the
+  existing external-collection reader, made crate-visible), the brute-force oracle, the
+  production flush and unified-search calls, and a JSON emitter. A `Corpus` loads, flushes and
+  measures: both callers are thin. The counters CI gates on and the counters a user runs
+  cannot drift apart.
+* A new `proximadb-ann-bench io-cost` subcommand on the existing benchmark binary. No third
+  benchmark vehicle.
+* The corpus, the dimension, `top_k` and the filter partitioning are parameters of the legs;
+  in the CI ratchet they are constants.
+* A pinned shortlist needs no engine change. `PROXIMADB_PAX_RABITQ_POOL` is read on every
+  search, so a sweep sets it between arms on one flush and each cell records the pool the engine
+  reports for that arm. The pool is per segment: the engine evaluates
+  `M = max(k·mult, ceil(n·rate), min)` with the row count of each segment
+  (`pax_rabitq_pool_for_top_k(k, region.n_rows())`), and the override pins that per-segment
+  value. A cell's `pool_m` is therefore the survivors kept from each segment. With 1M rows in
+  nine segments the default keeps about 1,112 from each; pinning 10,000 keeps nine times the
+  default, not the default. The explicit policy value (per-request, per-collection, then the
+  legacy formula) is the shortlist-policy track's seam, not this one.
+* Every cell carries a `cache` label. Arms that are compared with each other are measured
+  `warm`, after an unmeasured warm-up pass; each leg also emits one `cold` cell (the first query
+  after the flush). In a sweep every arm is warmed immediately before it is measured: without it
+  the arm sharing the warm-up's shortlist reads less for a reason unrelated to its size.
+* Every cell says whether the engine's survivor range cache was armed (`survivor_cache`). That
+  cache (ADR-065 Q3) serves a survivor range only to a query that repeats it. A harness that
+  measures the same queries twice is such a query, so with the cache armed a warm cell can read
+  no survivor bytes at all while the same query seen for the first time reads most of the rerank
+  region. Whether that happens depends on whether the distinct ranges of the query set fit the
+  cache budget, which is a property of the query set and not of the read plan. Legs whose arms
+  differ in their survivor ranges (the shortlist sweep, the rerank tiers, the filter region off
+  and on) therefore refuse to run unless the cache is disarmed with
+  `PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0`; the legs that report the shipped configuration (the
+  top-k leg and the Parquet corpus) refuse to run with it disarmed. The engine creates its
+  warm-tier caches once per process, so each leg runs in a process of its own, as it does under
+  nextest. In one process the first collection flushed was served from the cache and the later
+  ones were not.
+* No leg may return a hit that is not a row of the corpus: every engine leg asserts on
+  `hits_outside_corpus`, and the ANN quality eval checks it for its first query as well.
+* The pool is per segment under a filter too. The engine sizes a filtered scan's pool from the
+  rows the filter admits, not from the segment, so a selective filter keeps every admitted row
+  instead of the 1,000 floor. A cell reports what the engine computes for both cases
+  (`survivors_per_segment`), and the unit tests pin it against the engine's expression.
+* The in-memory probes rank one shortlist over the whole corpus, with one centroid and one SQ8
+  fit; the cascade keeps a shortlist from each segment with its own. A probe's shortlist is
+  therefore a number of rows over the corpus, and its largest one is the engine's default in
+  all (`engine_default_shortlist`): the row to compare with the engine's cells. The probes say
+  whether a precision or a plane ranks better; the engine legs say what the cascade reads.
+* Bytes per query describe the local-disk profile. Survivor ranges are planned for the backend's
+  I/O size (`IopsBudget::for_path`), and every cell here is a `file://` store. On object storage
+  the same query is planned for that backend's target block size. GET counts and recall do not
+  depend on it; bytes per query do not transfer.
+* What `cold` does and does not price. The engine arms its warm-tier caches by default
+  (segment invariants 256 MB, survivors 1024 MB; TD-CACHE-4), and the writer seeds a flushed
+  segment's control metadata and RaBitQ code region into the invariants cache
+  (`CacheOnWritePolicy::Invariant`, the default). The code scan is therefore resident before
+  the first query, so the `cold` cell prices the survivor fetch, the filter pass and
+  rehydration, never the code scan. `tier_bytes_per_query` shows this directly: the code
+  scan tier (`IdxA`) is absent from every cell. A multi-collection or cache-disabled run is
+  needed to price the scan; that is an open item of this TD.
+* Every cell records `l0_segments`. With compaction off the engine's L0 admission stop (ten
+  files) rejects the eleventh flush, so the harness sizes its batches for at most nine segments:
+  1M rows land in nine segments of about 111k rows, 100k rows in five of 20k. GETs per query
+  depend on the count; cells are compared only at equal counts.
+* Every cell says where the bytes went: `tier_bytes_per_query` is the engine's own per-tier GET
+  attribution (code scan, control, survivor payload, filter pass, rehydration), so a difference
+  between two arms can be read as a difference in a stage rather than guessed at.
+* The filter legs flush every partition count twice, identically except for the filter-column
+  region's write gate (`PROXIMADB_PAX_WRITE_FILTER_REGION`, off by default). That is the G4
+  measurement: the off arm answers the filter from full row blocks, the on arm from the
+  filter column alone.
+* JSON per cell: `corpus_n`, `dim`, `top_k`, `nprobe`, `budget_target_bytes`, `recall_at_k`,
+  `gets_per_query`, `bytes_per_query`, `bytes_per_get`, `compute_ms_per_query`, `p50_us`,
+  `p95_us`, `tier1`, `rerank_tier`, `pool_m`, `route`, `filter_selectivity`,
+  `filter_violations`, `flush_s`, `cache`, `filter_region`, `l0_segments`, `survivor_cache`,
+  `hits_outside_corpus`, `tier_bytes_per_query`, `stage_us_per_query`. Flush wall time is
+  recorded per cell.
+  `tier_bytes_per_query` is bytes per query by cascade tier. `stage_us_per_query` is microseconds
+  per query by stage, from the engine's own stage accumulators: each is summed over the per-segment
+  cascades a query runs, several at a time, so it is task time rather than wall time and a stage's
+  share of `search` is an upper bound (the region-B timer also spans planning and fetching the
+  survivor ranges, not the re-rank alone). Compaction wall time is NOT
+  yet measured: it needs a harness that drives a compaction, and it stays an open item of this
+  TD.
+
+=== Matrix
+
+[cols="2,5",options="header"]
+|===
+| Axis | Values
+| Corpus | SIFT1M; SIFT100k; Hacker News MiniLM (300k × 384-d, public Parquet); the BGE 768-d bed
+| top_k | 10; 100
+| Filter | none; 1%; 12.5%; 50% selectivity
+| Tier-1 | RaBitQ sign plane (default); SQ8; raw f32 exact; later: refinement plane, product quantization
+| Rerank tier | SQ8 (default); FP16; exact
+| Shortlist | per segment: the default formula; pinned at k·5, k·20, k·100, the 1,000 floor and the default's own size
+|===
+
+=== Gates
+
+[cols="1,3,3",options="header"]
+|===
+| Gate | Question | Decides
+| G0 | Is the baseline matrix complete? | Every later default claim
+| G1 | How much recall does a finer rerank tier buy over SQ8? | The exact final polish, the transposed-tier spike, the FP16 default (TD-PAXPREC-1)
+| G2 | Recall, GETs and bytes against a pinned shortlist | An adaptive pool policy; whether a refinement plane beats a larger pool
+| G3 | Recall of a prefix of the rotated code at 1/8, 1/4, 1/2 | The prefix-scan track
+| G4 | Is the filter-column region's bake criterion met? | The Region E write default (TD-FPRUNE-1)
+|===
+
+=== Probes that precede format work
+
+Three questions can be answered in memory, against a brute-force oracle, before any format
+changes. They measure recall only; no performance claim is taken from them.
+
+. How well does a prefix of the rotated code rank, relative to the whole code? (Gate G3.)
+. Does a sign plane plus a magnitude plane rank better than the sign plane alone at the same
+  shortlist? (Input to the refinement-plane track.)
+. Does reranking from truncated f32 bit planes match SQ8? (Input to the transposed-tier spike.)
+
+=== ANN quality eval
+
+A test-shaped eval, `tests/ann_quality_eval.rs`, following the existing eval files: named as
+an eval in its module doc, with an output rubric and a trajectory rubric, and thresholds
+declared as ratchet constants that are raised and never lowered.
+
+* Output rubric: recall@k at or above the floor for each leg; every returned row satisfies
+  the filter.
+* Trajectory rubric: the route is the expected one; GETs per query and rerank bytes are
+  within budget; a clustered layout never falls back to reading the whole rerank region.
+
+== Results of the first run (2026-12-18)
+
+One release build with `--features io-trace` on a local development machine (Apple M1 Max, 64 GB, macOS 26.2),
+tree `a71764bcd` (its own sources, listed by blob id in the record). Every table of the run is in
+link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence record], and the
+ledger rows are `quant_matrix_*`, `quant_probe_*` and `ann_quality_eval_ci_scale` in
+`docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`. This section records the three probes and what
+the gates decide; it repeats no table from the record. Nothing here is a service-level figure.
+
+The engine cells answer the acceptance items: the default cascade on SIFT at 10k, 100k and 1M and
+on a 384-d cosine corpus, top-100, the shortlist pinned per segment, the filter-column region off
+and on at three selectivities, and the rerank-tier gate as a negative control.
+
+=== The three probes (in memory, recall only)
+
+[cols="2,3,5",options="header"]
+|===
+| Probe | Question | What it read (recall@10 of the true neighbours, 100 queries)
+
+| Rerank precision (gate G1) | How much recall does a finer rerank tier buy over SQ8? | SIFT, at the default shortlist (1,000 at 10k, 5,000 at 100k, 10,008 at 1M): the one-plane code holds 1.0000 / 1.0000 / 1.0000; re-ranked from SQ8 0.9890 / 0.9890 / 0.9880; from FP16 1.0000 / 1.0000 / 0.9990; from the top two bytes of f32 1.0000 / 1.0000 / 0.9990; from exact f32 1.0000 / 1.0000 / 0.9990; from the most significant byte alone 0.3160 / 0.2160 / 0.1320 (10k / 100k / 1M). On the 384-d cosine corpus: code 1.0000, SQ8 0.9810, FP16 0.9900, top two bytes 0.9890, exact 0.9980, one byte 0.7730.
+
+| A second bit plane | Does a sign plane plus a magnitude-class plane rank better than the sign plane alone at the same shortlist? | SIFT, shortlist of 100 rows: 0.9770 with the sign plane, 0.9990 with both planes, at 10k; 0.8720 with the sign plane, 0.9960 with both planes, at 100k; 0.7400 with the sign plane, 0.9730 with both planes, at 1M.
+
+| A prefix of the code (gate G3) | How well does a prefix of the rotated code rank? | SIFT, shortlist of 10,008 rows at 1M: whole code 1.0000, first half 0.9630, first quarter 0.3330, first eighth 0.0610. Shortlist of 5,000 at 100k: 1.0000, 0.9950, 0.7000, 0.2250. Shortlist of 1,000 at 10k: 1.0000, 0.9950, 0.8440, 0.3900.
+|===
+
+=== What the readings decide
+
+* **G1: a finer rerank tier buys recall.** At the default shortlist the one-plane code already
+  holds nearly every true neighbour; what the cascade loses, it loses in the SQ8 rerank. FP16,
+  the top two bytes of f32 and exact f32 all keep what SQ8 drops, and the most significant byte
+  alone keeps little. The rerank-precision track therefore has its case (an exact or FP16 final
+  polish), and the transposed-tier spike may start: its condition was that re-ranking from
+  truncated f32 bit planes matches SQ8, which the top two bytes do. The spike works with a
+  16-bit plane, never with one byte.
+* **G2: the shortlist is not oversized.** Recall is flat at the 1,000 floor and falls quickly
+  below it, at every scale. Shrinking the pool below the floor is not a lever, and a larger pool
+  per segment reads more survivor bytes for the same recall. The adaptive-pool part of the
+  shortlist-policy track has nothing to gain on recall from this corpus; its value is
+  per-request control.
+* **G3: a prefix of the code does not hold recall.** Below the first half of the code the
+  shortlist loses most of the true neighbours, at every scale and shortlist measured. The
+  prefix-scan track is not justified by this evidence and stays unstarted unless another corpus
+  shows otherwise.
+* **G4: the filter-column region keeps recall and the survivor fetch and removes nearly all of
+  the filter pass's bytes**, with fewer GETs for the first query. Whether it is written by
+  default is the rerank-precision track's decision, against TD-FPRUNE-1's bake criterion.
+* **A second bit plane** is the one probe that moved the shortlist materially: at equal shortlist
+  sizes it recovers most of what one plane needs a far larger pool for, for one more bit per
+  dimension. Whether it beats a larger pool on bytes and recall together is the
+  refinement-plane track's own G2 measurement, through the engine.
+
+== Acceptance
+
+. `proximadb::bench::io_cost` exists and is the only path by which the ratchet test and
+  `ann-bench io-cost` compute recall and I/O.
+. The legs exist: pinned shortlist sweep; rerank tier SQ8, FP16 and exact; top-100; filter
+  selectivity 1%, 12.5% and 50%; a non-empty memtable leg (TD-RECALL-1's open case); flush
+  and compaction wall time. Status in the first PR: the first five exist and flush wall time
+  is recorded; the memtable leg and compaction wall time do not exist yet.
+. The three probes exist and their results are recorded in this TD.
+. `tests/ann_quality_eval.rs` runs in a CI lane. Done: beside the SIFT recall ratchet in `qa-gate.yml`, and in the `ci.yml` ratchet job, which runs on a manual dispatch only.
+. Ledger rows are `measured` for the SIFT1M and HN-MiniLM cells. Done on 2026-12-18: twelve
+  rows. The 768-d row is open: no 768-d bed was reachable from the machine that ran the matrix.
+. The quantization table in `docs/10-quality/benchmarks/BENCHMARKS.adoc` is rebuilt from
+  those rows.
+
+== Premises verified against develop `e3c95eeb2` before acting
+
+Each row was checked in source before this TD was filed. Corrections are in the same PR.
+
+[cols="4,4,3",options="header"]
+|===
+| Claim found | What is true (how verified) | Correction
+| The support matrix said RaBitQ/SQ8 is flag-gated and default OFF | Flush defaults to RaBitQ: `resolve_pax_vector_quant` in `src/storage/engines/sst/flush/mod.rs`. The named flag no longer exists. | `docs/SUPPORTED_SURFACE.adoc` corrected
+| The shortlist sweep is moot | Its arms could not differ at top-10 (`pax_rabitq_pool_for_top_k`, `segment_format.rs`) | Dated note in TD-FPRUNE-1; re-measured here
+| INT8 distance works | It returns 0.0 for every pair (`calculate_int8_distance`, `crates/foundation/proximadb-distance-kernel/src/engine.rs`), reached from the `SelectedFormat::INT8` path | Fixed by the scalar-kernels track
+| Product quantization encodes with its codebook | Codes are assigned by hashing the subvector (`quantize_to_pq`); NOVA trains a codebook and then calls it | Completed by the product-quantization track
+| The cascade's SQ8 rerank is scalar (the program plan's premise) | It is not. The coalesced cascade reranks through the codec crate's fused SIMD kernel `sq8::l2_squared` (`rerank_sq8_distance` in `src/storage/engines/sst/segment_format.rs`). The scalar helper in `proximadb-block-format/src/reader.rs` serves the block-reader API, and `affine_u8.rs` in the distance kernel is an unwired second copy of the same L2 kernel | Plan corrected: the scalar-kernels track adds the missing dot and norm kernels beside `sq8::l2_squared` and fixes INT8; `affine_u8.rs` is a consolidation candidate, not a wiring target |
+| The rerank tier can be changed with `PROXIMADB_PAX_RERANK_QUANT` to measure gate G1 (the program plan's premise) | Not on the default layout. Region B, which the cascade reranks from, is always encoded as SQ8 (`finish_coalesced` in `crates/storage/proximadb-storage-common/src/pax_block.rs`); the gate reaches only an in-block stripe. Observed: with the survivor range cache disarmed, the three flushes read the same bytes per query and returned the same recall at every scale measured (the Negative control section of the evidence record) | Gate G1 is measured by the in-memory `quant_probe_truncated_rerank` probe; the engine leg `quant_matrix_rerank_tier_eval` reports whether the gate reaches the cascade. A finer rerank tier on the default path is writer and reader work for the rerank-precision track
+| `index_policy.nprobe` and `rehydrate` are settings | Both are validated by REST and read by nothing | Made live by the shortlist-policy track
+| Filtered recall is gated by selectivity band | `tests/filtered_ann_recall_bands.rs` is `#[ignore]`d | Selectivity legs added here
+| The benchmark page quantizes to INT8 and PQ at stated recall | No artifact exists for either row | Rows removed; table rebuilt from the ledger
+| ClickHouse's filtered search is a weakness to cite | It is now its recommended path for ingestion-heavy workloads, the same shape as ADR-062/070 | Dated amendments in ADR-052 and ADR-054
+|===
