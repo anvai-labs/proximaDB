@@ -721,8 +721,18 @@ pub struct OnConflictClause {
 /// to the canonical relational [`proximadb_relational_types::Expr`] over the
 /// row `existing ++ proposed` (see `lower_on_conflict_expr`).
 struct BoundOnConflictUpdate {
-    assignments: Vec<(String, proximadb_relational_types::Expr)>,
+    assignments: Vec<(String, BoundAssignment)>,
     selection: Option<proximadb_relational_types::Expr>,
+}
+
+// The relational evaluator represents fractional SQL literals as doubles.
+// Keep a NUMERIC operand exact until the integer side has evaluated.
+enum BoundAssignment {
+    Scalar(proximadb_relational_types::Expr),
+    Decimal {
+        expression: Box<sqlparser::ast::Expr>,
+        ordinals: Vec<usize>,
+    },
 }
 
 /// TD-DML-3: an existing row read for UPDATE / DO UPDATE / arbitration.
@@ -7181,11 +7191,29 @@ impl DmlService {
             )?;
             let mut assigned = Vec::with_capacity(update.assignments.len());
             let mut assigned_timestamp_ns = None;
-            for (column_name, expr) in &update.assignments {
-                let value = expr.eval(&eval_row, funcs).map_err(|e| {
-                    Self::expr_error(&format!("ON CONFLICT DO UPDATE SET {column_name}"), e)
-                })?;
-                let value = self.coerce_assigned_value(column_name, value, &table_schema)?;
+            for (column_name, assignment) in &update.assignments {
+                let eval = |expr: &proximadb_relational_types::Expr| {
+                    expr.eval(&eval_row, funcs).map_err(|e| {
+                        Self::expr_error(&format!("ON CONFLICT DO UPDATE SET {column_name}"), e)
+                    })
+                };
+                let value = match assignment {
+                    BoundAssignment::Scalar(expr) => {
+                        self.coerce_assigned_value(column_name, eval(expr)?, &table_schema)?
+                    }
+                    BoundAssignment::Decimal {
+                        expression,
+                        ordinals,
+                    } => {
+                        let result =
+                            Self::evaluate_decimal_assignment(expression, ordinals, &eval_row)?;
+                        self.literal_to_proxima_value_for_column(
+                            column_name,
+                            &result,
+                            &table_schema,
+                        )?
+                    }
+                };
                 if column_name == "timestamp" {
                     assigned_timestamp_ns = match &value {
                         ProximaValue::Timestamp(
@@ -7540,12 +7568,15 @@ impl DmlService {
                         .find(|column| column.name == column_name)
                         .map(|column| column.data_type.clone())
                         .ok_or_else(|| anyhow!("Column '{column_name}' does not exist"))?;
-                    proximadb_relational_types::Expr::Literal { value, ty }
+                    BoundAssignment::Scalar(proximadb_relational_types::Expr::Literal { value, ty })
                 }
                 // A typed error the fold produced (22012 division by zero,
                 // 22003 out of range, 22P02 bad text): PostgreSQL's own.
                 Some(Err(error)) => return Err(error),
-                None => lower(expr)?,
+                None => {
+                    let folded = Self::fold_assignment_casts(expr)?;
+                    Self::bind_assignment_arithmetic(folded, &lower)?
+                }
             };
             bound.push((column_name, lowered));
         }
@@ -7554,6 +7585,122 @@ impl DmlService {
             assignments: bound,
             selection,
         })
+    }
+
+    // Retain the cast's type, but replace a constant input with its already
+    // rounded integer. This works inside CASE and column-dependent expressions.
+    fn fold_assignment_casts(expr: &sqlparser::ast::Expr) -> Result<sqlparser::ast::Expr> {
+        use sqlparser::ast::{Expr, Value};
+        use std::ops::ControlFlow;
+        let mut folded = expr.clone();
+        let result = sqlparser::ast::visit_expressions_mut(&mut folded, |node| {
+            if matches!(node, Expr::Cast { .. }) {
+                match Self::constant_dml_literal(node) {
+                    Some(Err(e)) => return ControlFlow::Break(e),
+                    Some(Ok(SqlValueLiteral::Integer(n))) => {
+                        if let Expr::Cast { expr, .. } = node {
+                            **expr = Expr::Value(Value::Number(n.to_string(), false).into());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        match result {
+            ControlFlow::Break(error) => Err(error),
+            ControlFlow::Continue(()) => Ok(folded),
+        }
+    }
+
+    // Resolve references with the same frontend as scalar assignments. Only
+    // integer-column arithmetic with a fractional token needs deferred folding.
+    fn bind_assignment_arithmetic(
+        sql: sqlparser::ast::Expr,
+        lower: &impl Fn(&sqlparser::ast::Expr) -> Result<proximadb_relational_types::Expr>,
+    ) -> Result<BoundAssignment> {
+        use sqlparser::ast::{BinaryOperator as Op, Expr, Value};
+        use std::ops::ControlFlow;
+        let lowered = lower(&sql)?;
+        let mut ordinals = Vec::new();
+        let mut decimal = false;
+        let eligible = sqlparser::ast::visit_expressions(&sql, |node| {
+            match node {
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                    let Ok(proximadb_relational_types::Expr::Column(col)) = lower(node) else {
+                        return ControlFlow::Break(());
+                    };
+                    if !matches!(
+                        col.ty,
+                        ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64
+                    ) {
+                        return ControlFlow::Break(());
+                    }
+                    ordinals.push(col.ordinal);
+                }
+                Expr::Value(v) => {
+                    if let Value::Number(text, _) = &v.value {
+                        decimal |= text.contains(['.', 'e', 'E']);
+                    }
+                }
+                Expr::Nested(_)
+                | Expr::UnaryOp { .. }
+                | Expr::Cast { .. }
+                | Expr::BinaryOp {
+                    op: Op::Plus | Op::Minus | Op::Multiply | Op::Divide | Op::Modulo,
+                    ..
+                } => {}
+                _ => return ControlFlow::Break(()),
+            }
+            ControlFlow::Continue(())
+        });
+        if eligible.is_continue() && decimal && !ordinals.is_empty() {
+            Ok(BoundAssignment::Decimal {
+                expression: Box::new(sql),
+                ordinals,
+            })
+        } else {
+            Ok(BoundAssignment::Scalar(lowered))
+        }
+    }
+
+    // Substitute typed AST values, never SQL strings. Both visitors enumerate
+    // the same leaves in order. Fail closed if a bound column is unavailable.
+    fn evaluate_decimal_assignment(
+        sql: &sqlparser::ast::Expr,
+        ordinals: &[usize],
+        row: &[ProximaValue],
+    ) -> Result<SqlValueLiteral> {
+        use sqlparser::ast::{CastKind, DataType, Expr, Value};
+        use std::ops::ControlFlow;
+        let mut expression = sql.clone();
+        let mut positions = ordinals.iter();
+        let result = sqlparser::ast::visit_expressions_mut(&mut expression, |node| {
+            if matches!(node, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                let (value, data_type) = match positions.next().and_then(|i| row.get(*i)) {
+                    Some(ProximaValue::Null) => {
+                        *node = Expr::Value(Value::Null.into());
+                        return ControlFlow::Continue(());
+                    }
+                    Some(ProximaValue::Int16(v)) => (v.to_string(), DataType::SmallInt(None)),
+                    Some(ProximaValue::Int32(v)) => (v.to_string(), DataType::Integer(None)),
+                    Some(ProximaValue::Int64(v)) => (v.to_string(), DataType::BigInt(None)),
+                    _ => return ControlFlow::Break(()),
+                };
+                *node = Expr::Cast {
+                    kind: CastKind::Cast,
+                    data_type,
+                    format: None,
+                    expr: Box::new(Expr::Value(Value::Number(value, false).into())),
+                };
+            }
+            ControlFlow::Continue(())
+        });
+        if result.is_break() || positions.next().is_some() {
+            return Err(anyhow!("invalid integer binding in ON CONFLICT assignment"));
+        }
+        crate::query::sql_frontend::SqlFrontendParser::new()
+            .convert_expr_to_dml_literal(&expression)
     }
 
     /// A constant expression in a `DO UPDATE SET` expression — `2.5`, `-7`,

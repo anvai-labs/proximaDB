@@ -472,10 +472,14 @@ impl Expr {
                     if lt == rt {
                         lt
                     } else if numeric_type(&lt) && numeric_type(&rt) {
-                        // Mixed numeric arithmetic widens both sides to f64 at
-                        // evaluation (`eval_arithmetic`, TPC-H Q19) — the plan
-                        // schema must agree.
-                        ProximaType::Float64
+                        // The advertised result must match eval_arithmetic.
+                        use ProximaType::{Float64, Int8, Int16, Int32, Int64};
+                        match (lt, rt) {
+                            (Int64, Int8 | Int16 | Int32) | (Int8 | Int16 | Int32, Int64) => Int64,
+                            (Int32, Int8 | Int16) | (Int8 | Int16, Int32) => Int32,
+                            (Int16, Int8) | (Int8, Int16) => Int16,
+                            _ => Float64,
+                        }
                     } else {
                         // Best-effort for display; evaluation errors loudly.
                         lt
@@ -1107,7 +1111,7 @@ fn signed_integer(value: &ProximaValue) -> Option<i64> {
 /// Preserve exact equality and ordering across signed and unsigned widths.
 /// Row hash joins encode the same domain as i128. Widening via f64 instead
 /// would merge adjacent keys above 2^53 when a plan falls back to scalar ON.
-fn compare_integers(l: &ProximaValue, r: &ProximaValue) -> Option<std::cmp::Ordering> {
+pub fn compare_integers(l: &ProximaValue, r: &ProximaValue) -> Option<std::cmp::Ordering> {
     fn integer(value: &ProximaValue) -> Option<i128> {
         use ProximaValue::*;
         Some(match value {
@@ -2456,6 +2460,9 @@ mod tests {
         ] {
             let got =
                 eval_binary(op, &l, &r).unwrap_or_else(|e| panic!("{op:?} {l:?} {r:?}: {e:?}"));
+            let declared =
+                Expr::bin(op, Expr::literal(l.clone()), Expr::literal(r.clone())).result_type();
+            assert_eq!(proxima_value_type(&got), Some(declared));
             assert_eq!(signed_integer(&got), Some(want), "{op:?} {l:?} {r:?}");
         }
         for (op, l, r) in [

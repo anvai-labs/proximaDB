@@ -6013,6 +6013,13 @@ async fn on_conflict_set_numeric_casts_and_arithmetic_round_half_away() {
         .expect("create");
     let read = format!("i FROM {table} WHERE id = 1");
     for (assignment, expected) in [
+        ("excluded.i + 2.5::int", "10"),
+        ("excluded.i + 2.5::float8::int", "9"),
+        ("excluded.i + 1.5", "9"),
+        ("(excluded.i + 1.5)::int", "9"),
+        ("(excluded.i + 1.5) * 1", "9"),
+        ("excluded.i + 1.5 + excluded.i", "16"),
+        ("2.5 - excluded.i", "-5"),
         ("2.5::int", "3"),
         ("2.5::int4", "3"),
         ("2.5::integer", "3"),

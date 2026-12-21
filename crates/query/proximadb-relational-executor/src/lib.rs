@@ -744,13 +744,13 @@ impl ExecNode for ScanExec {
                 // one key twice (and `IN (1, 1)` too), the batch concatenates
                 // its rows, and the duplicate was read — and counted — twice
                 // (`count(*) … WHERE id = 1 OR id = 1` answered 2 where
-                // PostgreSQL answers 1). Values carry no hash; their printed
-                // form identifies them.
+                // PostgreSQL answers 1). Join keys normalize integer widths
+                // and signed zero before comparing the tuple.
                 let mut seen = std::collections::HashSet::new();
                 let mut key_values = Vec::with_capacity(keys.len());
                 for k in keys {
                     let value = evaluate_key(k)?;
-                    if seen.insert(format!("{value:?}")) {
+                    if seen.insert(GroupKey::from_join_values(&value)?) {
                         key_values.push(value);
                     }
                 }
@@ -3985,7 +3985,9 @@ mod tests {
             limit: None,
             access: ScanAccess::PkLookupBatch {
                 keys: vec![
+                    vec![Expr::literal(ProximaValue::Int16(1))],
                     vec![Expr::literal(ProximaValue::Int64(1))],
+                    vec![Expr::literal(ProximaValue::UInt32(3))],
                     vec![Expr::literal(ProximaValue::Int64(3))],
                     vec![same_as_one],
                     vec![Expr::literal(ProximaValue::Int64(1))],
