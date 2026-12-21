@@ -25,6 +25,8 @@
 //!   `quant_probe_truncated_rerank`     G1  rerank from truncated f32 bit planes,
 //!                                           on SIFT (Euclidean) and, through
 //!                                           `..._parquet`, on the Parquet corpus (cosine)
+//!   `quant_probe_polish`                    an exact final polish of the top c·k rows after
+//!                                           the SQ8 rerank, against `c` (SIFT and Parquet)
 //!
 //! Cells carry a `cache` label. The first query after a flush pays for what
 //! later queries find cached, so arms that are compared with each other are
@@ -686,12 +688,14 @@ fn sweep(
         .collect())
 }
 
-/// One probe line per pool. `rows[i]` holds the recall columns of `pools[i]`.
+/// One probe line per pool. `rows[i]` holds the recall columns of `pools[i]`,
+/// named by `columns` in the emitted cell.
 fn emit_probe_rows(
     kind: &str,
     corpus: &Corpus,
     top_k: usize,
     pools: &[usize],
+    columns: &[&str],
     rows: &[Vec<f64>],
 ) -> Result<()> {
     for (pool, row) in pools.iter().zip(rows) {
@@ -703,6 +707,7 @@ fn emit_probe_rows(
                 "dim": corpus.dimension(),
                 "top_k": top_k,
                 "pool_m": pool,
+                "recall_columns": columns,
                 "recall_at_k": row,
             }),
         )?;
@@ -716,12 +721,13 @@ fn run_probe(
     kind: &str,
     corpus: &Corpus,
     coded: &Coded,
+    columns: &[&str],
     variants: &[&ScoringVariant<'_>],
 ) -> Result<()> {
     let top_k = top_k();
     let pools = harness::probe_shortlist_sizes(top_k, corpus.base.len());
     let rows = sweep(corpus, coded, &pools, top_k, variants)?;
-    emit_probe_rows(kind, corpus, top_k, &pools, &rows)
+    emit_probe_rows(kind, corpus, top_k, &pools, columns, &rows)
 }
 
 /// G3. Recall of the exact top-`k` inside a shortlist chosen by the first
@@ -746,6 +752,7 @@ fn quant_probe_prefix_recall() -> Result<()> {
         "prefix_recall",
         &corpus,
         &coded,
+        &["whole", "half", "quarter", "eighth"],
         &[&whole, &half, &quarter, &eighth],
     )
 }
@@ -768,7 +775,13 @@ fn quant_probe_two_plane() -> Result<()> {
     let dim = coded.params.dim;
     let one = |coded: &Coded, q: &[f32]| coded.scores(q, dim);
     let both = |coded: &Coded, q: &[f32]| coded.scores_two_plane(q);
-    run_probe("two_plane", &corpus, &coded, &[&one, &both])?;
+    run_probe(
+        "two_plane",
+        &corpus,
+        &coded,
+        &["sign_plane", "sign_and_magnitude"],
+        &[&one, &both],
+    )?;
     emit_probe(
         "two_plane",
         serde_json::json!({"extra_bytes_per_vector": dim.div_ceil(8)}),
@@ -784,6 +797,59 @@ enum Precision {
     Exact,
 }
 
+/// The metric distance between the f32 `query` and a row of `corpus` as stored
+/// at `precision`, with the query kept at f32. SQ8 here is the PAX rerank tier:
+/// one affine scale over the whole corpus. The query's norm is constant for a
+/// query, so cosine ranking needs only the stored row's norm.
+fn distance_at_precision(
+    corpus: &Corpus,
+    metric: DistanceMetric,
+) -> impl Fn(&[f32], usize, Precision) -> f32 + '_ {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for value in corpus.base.iter().flatten() {
+        lo = lo.min(*value);
+        hi = hi.max(*value);
+    }
+    let span = (hi - lo).max(1e-12);
+    move |query: &[f32], row: usize, precision: Precision| -> f32 {
+        let round = |value: f32| match precision {
+            Precision::Sq8 => {
+                ((value - lo) / span * 255.0).round().clamp(0.0, 255.0) / 255.0 * span + lo
+            }
+            Precision::Fp16 => half::f16::from_f32(value).to_f32(),
+            Precision::Top1Byte => f32::from_bits(value.to_bits() & 0xFF00_0000),
+            Precision::Top2Bytes => f32::from_bits(value.to_bits() & 0xFFFF_0000),
+            Precision::Exact => value,
+        };
+        let mut squared = 0.0f32;
+        let mut dot = 0.0f32;
+        let mut norm = 0.0f32;
+        for (&a, &b) in corpus.base[row].iter().zip(query.iter()) {
+            let stored = round(a);
+            squared += (stored - b) * (stored - b);
+            dot += stored * b;
+            norm += stored * stored;
+        }
+        match metric {
+            DistanceMetric::Cosine => 1.0 - dot / norm.sqrt().max(1e-12),
+            _ => squared,
+        }
+    }
+}
+
+/// `candidates` in ascending order of `score`.
+fn ranked_by(candidates: &[usize], score: impl Fn(usize) -> f32) -> Vec<usize> {
+    let mut ranked: Vec<(usize, f32)> = candidates.iter().map(|row| (*row, score(*row))).collect();
+    ranked.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    ranked.into_iter().map(|(row, _)| row).collect()
+}
+
+/// How many true neighbours are in the first `top_k` of `ranked`.
+fn true_in_top_k(ranked: &[usize], top_k: usize, is_true: &impl Fn(&usize) -> bool) -> usize {
+    ranked.iter().take(top_k).filter(|row| is_true(row)).count()
+}
+
 /// G1. Does reranking from a finer stored precision than SQ8 buy recall? A
 /// shortlist is chosen by the one-plane code; inside it, rows are re-ranked by
 /// metric distances computed from each stored precision, with the query kept at
@@ -794,40 +860,7 @@ fn truncated_rerank_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()>
     let top_k = top_k();
     let coded = Coded::encode(&corpus.base, false, metric)?;
     let dim = coded.params.dim;
-    let mut lo = f32::INFINITY;
-    let mut hi = f32::NEG_INFINITY;
-    for value in corpus.base.iter().flatten() {
-        lo = lo.min(*value);
-        hi = hi.max(*value);
-    }
-    let span = (hi - lo).max(1e-12);
-    let round = |precision: Precision, value: f32| match precision {
-        Precision::Sq8 => {
-            ((value - lo) / span * 255.0).round().clamp(0.0, 255.0) / 255.0 * span + lo
-        }
-        Precision::Fp16 => half::f16::from_f32(value).to_f32(),
-        Precision::Top1Byte => f32::from_bits(value.to_bits() & 0xFF00_0000),
-        Precision::Top2Bytes => f32::from_bits(value.to_bits() & 0xFFFF_0000),
-        Precision::Exact => value,
-    };
-    // Squared L2 and 1 − cosine between the f32 `query` and a row as stored at
-    // `precision`. The query's norm is constant for a query, so cosine ranking
-    // needs only the stored row's norm.
-    let distance = |query: &[f32], row: usize, precision: Precision| -> f32 {
-        let mut squared = 0.0f32;
-        let mut dot = 0.0f32;
-        let mut norm = 0.0f32;
-        for (&a, &b) in corpus.base[row].iter().zip(query.iter()) {
-            let stored = round(precision, a);
-            squared += (stored - b) * (stored - b);
-            dot += stored * b;
-            norm += stored * stored;
-        }
-        match metric {
-            DistanceMetric::Cosine => 1.0 - dot / norm.sqrt().max(1e-12),
-            _ => squared,
-        }
-    };
+    let distance = distance_at_precision(corpus, metric);
     let variants = [
         ("sq8", Precision::Sq8),
         ("fp16", Precision::Fp16),
@@ -865,15 +898,72 @@ fn truncated_rerank_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()>
         .iter()
         .map(|per_pool| per_pool.iter().map(|values| mean(values)).collect())
         .collect();
+    let mut columns = vec!["shortlist"];
+    columns.extend(variants.iter().map(|(name, _)| *name));
     eprintln!(
-        "truncated-rerank probe ({metric:?}) columns: shortlist, {}",
-        variants
-            .iter()
-            .map(|(name, _)| *name)
-            .collect::<Vec<_>>()
-            .join(", ")
+        "truncated-rerank probe ({metric:?}) columns: {}",
+        columns.join(", ")
     );
-    emit_probe_rows("truncated_rerank", corpus, top_k, &pools, &rows)
+    emit_probe_rows("truncated_rerank", corpus, top_k, &pools, &columns, &rows)
+}
+
+/// The `c` of an exact final polish: the `c·k` rows the SQ8 rerank ranks
+/// highest are re-scored from the exact tier.
+const POLISH_FACTORS: [usize; 5] = [1, 2, 4, 8, 16];
+
+/// G1, the step after it: an exact final polish re-scores, from the exact tier,
+/// the rows the SQ8 rerank ranks highest, and reads one exact row for every row
+/// it re-scores. How many rows does it take to recover what SQ8 loses? A
+/// shortlist is chosen by the one-plane code and ranked by SQ8; the best `c·k`
+/// are re-ranked by the exact distance and cut to `k`. Columns: recall from the
+/// SQ8 ranking alone, then with a polish of the top `c·k` for each `c` in
+/// `POLISH_FACTORS`, then with the whole shortlist re-ranked exactly.
+fn polish_probe(corpus: &Corpus, metric: DistanceMetric) -> Result<()> {
+    let top_k = top_k();
+    let coded = Coded::encode(&corpus.base, false, metric)?;
+    let dim = coded.params.dim;
+    let distance = distance_at_precision(corpus, metric);
+    let pools = harness::probe_shortlist_sizes(top_k, corpus.base.len());
+    let mut columns = vec!["sq8".to_string()];
+    columns.extend(
+        POLISH_FACTORS
+            .iter()
+            .map(|factor| format!("polish_c{factor}")),
+    );
+    columns.push("polish_all".to_string());
+    let mut samples = vec![vec![Vec::new(); columns.len()]; pools.len()];
+    for query in &corpus.queries {
+        let (truth, q_rotated) = coded.prepare(corpus, query, top_k)?;
+        let scores = coded.scores(&q_rotated, dim);
+        for (pool_index, pool) in pools.iter().enumerate() {
+            let candidates = shortlist(&scores, *pool);
+            let is_true = |row: &usize| truth.contains(row);
+            let by_sq8 = ranked_by(&candidates, |row| distance(query, row, Precision::Sq8));
+            let by_exact = ranked_by(&by_sq8, |row| distance(query, row, Precision::Exact));
+            samples[pool_index][0]
+                .push(true_in_top_k(&by_sq8, top_k, &is_true) as f64 / top_k as f64);
+            // The polish keeps the first `kept` of the SQ8 order and ranks them
+            // by the exact distance: the exact order of a prefix of `by_sq8`.
+            let mut prefix: Vec<usize> = Vec::new();
+            for (column, factor) in POLISH_FACTORS.iter().enumerate() {
+                let kept = (factor * top_k).min(by_sq8.len());
+                prefix.extend(by_sq8[prefix.len()..kept].iter().copied());
+                let order = ranked_by(&prefix, |row| distance(query, row, Precision::Exact));
+                samples[pool_index][column + 1]
+                    .push(true_in_top_k(&order, top_k, &is_true) as f64 / top_k as f64);
+            }
+            let last = columns.len() - 1;
+            samples[pool_index][last]
+                .push(true_in_top_k(&by_exact, top_k, &is_true) as f64 / top_k as f64);
+        }
+    }
+    let rows: Vec<Vec<f64>> = samples
+        .iter()
+        .map(|per_pool| per_pool.iter().map(|values| mean(values)).collect())
+        .collect();
+    eprintln!("polish probe ({metric:?}) columns: {}", columns.join(", "));
+    let names: Vec<&str> = columns.iter().map(String::as_str).collect();
+    emit_probe_rows("polish", corpus, top_k, &pools, &names, &rows)
 }
 
 /// G1 on SIFT (Euclidean).
@@ -897,4 +987,26 @@ fn quant_probe_truncated_rerank_parquet() -> Result<()> {
         return Ok(());
     };
     truncated_rerank_probe(&corpus, DistanceMetric::Cosine)
+}
+
+/// The polish curve on SIFT (Euclidean): recall against the number of rows an
+/// exact final polish re-scores.
+#[test]
+#[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
+fn quant_probe_polish() -> Result<()> {
+    let Some((_serial, corpus)) = probe_corpus()? else {
+        return Ok(());
+    };
+    polish_probe(&corpus, EUCLIDEAN)
+}
+
+/// The polish curve on real embeddings (the Parquet corpus, cosine).
+#[test]
+#[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
+fn quant_probe_polish_parquet() -> Result<()> {
+    let _serial = harness::serial_leg();
+    let Some(corpus) = load_parquet_corpus()? else {
+        return Ok(());
+    };
+    polish_probe(&corpus, DistanceMetric::Cosine)
 }
