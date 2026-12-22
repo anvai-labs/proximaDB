@@ -216,8 +216,8 @@ a review that approved the head counts too. Nothing else is read as a verdict, s
 be mistaken for one: a finding, a `BLOCKED`, a request for changes, a note, a CLEAR for another
 head — anything posted after the CLEAR blocks the merge until a CLEAR for the current head is
 posted after it. A first round that said NOT CLEAR is settled by the delta review's CLEAR, not
-by editing the first comment: a comment counts at its last edit, except one that reads as a
-CLEAR, which counts when it was created (GitHub reports no edit of a review). The PR, its
+by editing the first comment: a comment counts at its last edit, and an edited comment
+never clears anything, so post a new one (GitHub reports no edit of a review). The PR, its
 checks and its posts are read after the fetches, just before the merge. The guard cannot tell the author's post from the reviewer's — every session posts as
 the owner — so post a CLEAR only as the verdict of a review that ran.
 

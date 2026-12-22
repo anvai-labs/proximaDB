@@ -160,9 +160,9 @@ def clears_line(line, head):
 def posts(reviews, comments):
     """Every review and comment as (when, kind, state, first line, commit), oldest first.
 
-    A review counts when it was submitted. A comment counts when it was last edited,
-    because the edit can add a finding; but one that reads as a verdict line counts
-    when it was created, so editing an old CLEAR cannot move it past a later finding.
+    A review counts when it was submitted and a comment when it was last edited. An
+    edited comment clears nothing: neither an old CLEAR touched after a finding, nor
+    a finding rewritten into a CLEAR, is the word of a review that ran.
     """
     items = []
     for review in reviews:
@@ -179,16 +179,14 @@ def posts(reviews, comments):
             )
         )
     for comment in comments:
-        line = first_line(comment.get("body"))
-        when = comment.get("created_at") or ""
-        if not POSTED_CLEAR.fullmatch(line):
-            when = max(when, comment.get("updated_at") or "")
+        created = comment.get("created_at") or ""
+        when = max(created, comment.get("updated_at") or "")
         items.append(
             (
                 when,
-                "a comment",
+                "a comment" if when == created else "an edited comment",
                 None,
-                line,
+                first_line(comment.get("body")),
                 None,
             )
         )
@@ -203,7 +201,9 @@ def is_clear(post, head):
     _, kind, state, line, commit = post
     if clears_line(line, head):
         return kind == "a comment" or state in ("COMMENTED", "APPROVED")
-    if re.search(r"clear|block|verdict", line, re.IGNORECASE):
+    if re.search(
+        r"clear|blocked|blocking|verdict|\bP[0-3]\b|not merge", line, re.IGNORECASE
+    ):
         return False
     return kind == "a review" and state == "APPROVED" and commit == head
 
@@ -241,7 +241,7 @@ def body_head(body):
     """
     stated, fence, hidden = None, None, False
     for line in (body or "").splitlines():
-        mark = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        mark = re.match(r" {0,3}(`{3,}(?!.*`)|~{3,})(.*)", line)
         in_code = fence is not None
         if mark and fence is None:
             fence = mark.group(1)
@@ -249,10 +249,11 @@ def body_head(body):
             fence = None
         was_hidden = hidden
         if not in_code:
-            opened, closed = line.rfind("<!--"), line.rfind("-->")
+            text = re.sub(r"`[^`]*`", "", line)
+            opened, closed = text.rfind("<!--"), text.rfind("-->")
             if opened != closed:
                 hidden = opened > closed
-        if "review verdict" in re.sub(r"[*_`]", "", line).lower():
+        if re.search(r"review[\W_]+verdict", line, re.IGNORECASE):
             quoted = in_code or was_hidden or hidden
             exact = None if quoted else BODY_VERDICT.fullmatch(line)
             stated = exact.group(1) if exact else ""
@@ -647,6 +648,12 @@ def self_test():
         refuses(
             latest_word, posts(found[0], [comment(clear, one, two), *found[1]]), head
         )
+    # Nor does an edit turn a finding into a CLEAR.
+    refuses(latest_word, posts([], [comment(clear, one, two)]), head)
+    # An approval that names a problem is not one; one that names none is.
+    for said, wanted in (("P1 open, do not merge", 0), ("LGTM, no blockers", 1)):
+        items = posts([review("APPROVED", said, two)], [])
+        expect(sum(is_clear(item, head) for item in items), wanted)
     # A review that asks for changes clears nothing, whatever its first line says.
     refuses(latest_word, posts([review("CHANGES_REQUESTED", clear, two)], []), head)
     refuses(
@@ -684,10 +691,15 @@ def self_test():
         "Review verdict (round 2): BLOCKED",
         "Final review verdict: BLOCKED",
         "__Review verdict__: BLOCKED",
+        "Review  verdict: BLOCKED",
+        "Review\u00a0verdict: BLOCKED",
+        "Review-verdict: BLOCKED",
     ):
         expect(body_head(f"Review verdict: CLEAR at 07795d8c9\n{later}"), None)
     expect(
-        body_head("<!-- note -->\n```\nx\n```\nReview verdict: CLEAR at 07795d8c9"),
+        body_head(
+            "<!-- note -->\nuse `<!--` here\n```\nx\n```\nReview verdict: CLEAR at 07795d8c9"
+        ),
         "07795d8c9",
     )
 
@@ -745,7 +757,11 @@ def self_test_merge():
     """
     global run
     real_run, home, day = run, os.getcwd(), 24 * 3600
-    shelf = tempfile.TemporaryDirectory()
+    # A hook exports GIT_DIR: with it, git here would write to the caller's repository.
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        del os.environ[name]
+    shelf, heads = tempfile.TemporaryDirectory(), []
+    green = {"name": CI_CHECK, "bucket": "pass"}
     ident = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
     ident += ["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
 
@@ -799,22 +815,27 @@ def self_test_merge():
 
     def decide(head, state):
         global run
+        heads.append(head)
         merges, reads = [], []
         clear = f"Adversarial review verdict at {head[:9]} — CLEAR"
 
         def fake(args, what, allow_failure=False):
             if args[0] != "gh":
                 return real_run(args, what, allow_failure)
-            verb = " ".join(args[1:3])
+            verb, second = " ".join(args[1:3]), len(reads) > 1
             if verb == "pr merge":
                 merges.append(args)
+                if state.get("merge_fails"):
+                    if allow_failure:
+                        return subprocess.CompletedProcess(args, 1, "", "no")
+                    raise Refused(f"cannot {what}: no")
                 answer = None
             elif verb == "repo view":
                 answer = {"nameWithOwner": "o/r"}
             elif verb == "pr view":
                 reads.append(args)
                 answer = {
-                    "state": "MERGED" if merges else "OPEN",
+                    "state": state.get("after", "MERGED") if merges else "OPEN",
                     "isDraft": False,
                     "baseRefName": BASE,
                     "headRefOid": head,
@@ -827,6 +848,7 @@ def self_test_merge():
                     answer.update(state.get("second_view", {}))
             elif verb == "pr checks":
                 answer = state.get("checks", [{"name": CI_CHECK, "bucket": "pass"}])
+                answer = answer if second or "late" not in state else [green]
             elif verb == "pr list":
                 same = {"number": 1, "headRefOid": head}
                 others = state.get("others", [])
@@ -837,9 +859,11 @@ def self_test_merge():
                 ]
             elif args[-1].endswith("/comments"):
                 posted = {"body": clear, "created_at": "2026-12-22T10:00:00Z"}
-                answer = [[posted], state.get("later", [])]
+                later = state.get("later", []) if second or "late" not in state else []
+                # A listing read without its later pages does not see them.
+                answer = [[posted], later] if "--paginate" in args else [[posted]]
             else:
-                answer = [[]]
+                answer = [state.get("reviews", [])]
             return subprocess.CompletedProcess(args, 0, json.dumps(answer), "")
 
         run = fake
@@ -863,10 +887,15 @@ def self_test_merge():
         ran += 1
         if reason is not None or len(merges) != int(want):
             raise AssertionError(f"{args}: {len(merges)} merge(s), {reason}")
-        if want and merges[0][4:7] != ["--merge", "--admin", "--match-head-commit"]:
-            raise AssertionError(f"merged with {merges[0]}")
+        expected = ["gh", "pr", "merge", "1", "--merge", "--admin"]
+        expected += ["--match-head-commit", heads[-1]]
+        if want and merges[0] != expected:
+            raise AssertionError(f"merged with {merges[0]}, not {expected}")
     stale = {"moved": True}
-    green = {"name": CI_CHECK, "bucket": "pass"}
+    red = {"name": "x", "bucket": "fail"}
+    late = {"late": True}
+    asked = {"state": "CHANGES_REQUESTED", "body": "Please fix.", "commit_id": "x"}
+    asked["submitted_at"] = "2026-12-22T11:00:00Z"
     note = {"body": "P1 open", "created_at": "2026-12-22T11:00:00Z"}
     seam = "cross-cutting"
     for expected, change, args in (
@@ -878,7 +907,9 @@ def self_test_merge():
         ("still open", plain, {"others": [{"number": 3, "headRefOid": None}]}),
         ("not pass", plain, {"checks": [{"name": CI_CHECK, "bucket": "pending"}]}),
         ("not pass", plain, {"checks": [{"name": "Lint", "bucket": "pass"}]}),
-        ("not settled", plain, {"checks": [green, {"name": "x", "bucket": "fail"}]}),
+        ("not settled", plain, {"checks": [green, red]}),
+        ("PR is CLOSED", plain, {"view": {"state": "CLOSED"}}),
+        ("posted after", plain, {"reviews": [asked]}),
         ("reports none", plain, {"checks": []}),
         ("is a draft", plain, {"view": {"isDraft": True}}),
         ("base is main", plain, {"view": {"baseRefName": "main"}}),
@@ -886,12 +917,23 @@ def self_test_merge():
         ("PR body", plain, {"view": {"body": "no word"}}),
         ("posted after", plain, {"later": [note]}),
         # What arrives while the fetches run is still seen.
+        ("not settled", plain, {"checks": [green, red], **late}),
+        ("posted after", plain, {"later": [note], **late}),
         ("PR body", plain, {"second_view": {"body": "Review verdict: BLOCKED"}}),
         ("not the verified", plain, {"second_view": {"headRefOid": "0" * 40}}),
     ):
         merges, reason = scenario(change, **args)
         ran += 1
         if merges or expected not in (reason or ""):
+            raise AssertionError(f"{expected!r}: {len(merges)} merge(s), {reason}")
+    # A merge that GitHub refuses, or that did not happen, is not reported as one.
+    for expected, args in (
+        ("cannot merge", {"merge_fails": True}),
+        ("but the PR is OPEN", {"after": "OPEN"}),
+    ):
+        merges, reason = scenario(plain, **args)
+        ran += 1
+        if len(merges) != 1 or expected not in (reason or ""):
             raise AssertionError(f"{expected!r}: {len(merges)} merge(s), {reason}")
     shelf.cleanup()
     return ran
