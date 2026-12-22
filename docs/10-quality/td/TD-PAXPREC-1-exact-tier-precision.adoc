@@ -93,7 +93,7 @@ What this decides for this TD:
 
 * A finer rerank tier buys recall. The SQ8 rerank, not the shortlist, is where the default
   cascade loses recall at the default pool, so the exact final polish in ADR-104 D7 has a case.
-* A 16-bit tier recovers almost all of it on both corpora; a transposed tier built from the top
+* A 16-bit tier recovers almost all of it on SIFT and about half on the 384-d corpus; a transposed tier built from the top
   two bytes of f32 is the candidate for the transposed-tier spike of ADR-104. One byte does not.
 * The polish reads the tier hot, so it cannot live in a cold access tier; the three modes below
   (lossy only, cold exact tier, exact polish) still need their amendment. That is the

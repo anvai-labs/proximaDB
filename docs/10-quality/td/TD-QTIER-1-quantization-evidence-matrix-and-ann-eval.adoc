@@ -207,9 +207,11 @@ and on at three selectivities, and the rerank-tier gate as a negative control.
 === What the readings decide
 
 * **G1: a finer rerank tier buys recall.** At the default shortlist the one-plane code already
-  holds nearly every true neighbour; what the cascade loses, it loses in the SQ8 rerank. FP16,
-  the top two bytes of f32 and exact f32 all keep what SQ8 drops, and the most significant byte
-  alone keeps little. The rerank-precision track therefore has its case (an exact or FP16 final
+  holds nearly every true neighbour; what the cascade loses, it loses in the SQ8 rerank. On SIFT,
+  FP16, the top two bytes of f32 and exact f32 all keep what SQ8 drops, to within 0.001. On the
+  384-d corpus only exact f32 does (0.9980 against SQ8's 0.9810); the two 16-bit forms recover
+  about half of the difference (0.9900 and 0.9890). The most significant byte alone keeps
+  little. The rerank-precision track therefore has its case (an exact or FP16 final
   polish), and the transposed-tier spike may start: its condition was that re-ranking from
   truncated f32 bit planes matches SQ8, which the top two bytes do. The spike works with a
   16-bit plane, never with one byte.
