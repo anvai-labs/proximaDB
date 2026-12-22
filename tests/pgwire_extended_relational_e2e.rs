@@ -1172,6 +1172,10 @@ async fn a_projected_vector_distance_orders_by_alias_and_position_e2e() {
         ),
         format!("SELECT id FROM {name} WHERE embedding <-> '[1,0]' < 1"),
         format!("SELECT id, (embedding <-> '[1,0]')::text AS d FROM {name} ORDER BY d"),
+        // Clauses the search would drop.
+        format!("{select} ORDER BY distance"),
+        format!("{select} TABLESAMPLE BERNOULLI (1) ORDER BY distance LIMIT 3"),
+        format!("{select} ORDER BY distance LIMIT 3 FOR UPDATE"),
     ] {
         let refused = client.simple_query(&sql).await.expect_err(&sql);
         assert_eq!(

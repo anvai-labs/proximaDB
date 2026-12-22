@@ -135,7 +135,7 @@ Every place that turns a name into a collection, and whether it is tenant-scoped
 | **Yes**
 | pgwire SELECT/DML (called from `src/network/postgres/relational_pipeline.rs:4417`).
 
-| pgwire `execute_collection_query` (`src/network/postgres/protocol.rs:5311-5330`), `ensure_relational_backing_collection` (`:3920`)
+| pgwire `execute_collection_query` (`src/network/postgres/protocol.rs:5311-5330`; removed since, TD-PGVEC-1), `ensure_relational_backing_collection` (`:3920`)
 | Port call with a tenant
 | `collection_port.get_collection(name, tenant_scope)`; the backing-collection create is refused by the global check and swallowed (the finding above).
 
@@ -405,7 +405,7 @@ By reading, and by a throwaway e2e (not committed) against a running server.
 | **Not scoped** (System `resolve_collection_id`); the cache was keyed by the bare name
 | `resolution_tenant`; the cache is keyed `(tenant, name)`. (No production constructor exists.)
 
-| pgwire: `execute_collection_query`, `ensure_relational_backing_collection`, the backing create and its `IF NOT EXISTS` (`src/network/postgres/protocol.rs`); SELECT/DML through `DmlService::resolve_select_table` → `resolve_table_scoped(name, tenant)` (`src/services/dml/mod.rs:4535`, `crates/control/proximadb-catalog/src/manager.rs:899`); `validate_record_batch_against_schema(name, tenant)` (`dml/mod.rs:7846`)
+| pgwire: `execute_collection_query` (removed since, TD-PGVEC-1), `ensure_relational_backing_collection`, the backing create and its `IF NOT EXISTS` (`src/network/postgres/protocol.rs`); SELECT/DML through `DmlService::resolve_select_table` → `resolve_table_scoped(name, tenant)` (`src/services/dml/mod.rs:4535`, `crates/control/proximadb-catalog/src/manager.rs:899`); `validate_record_batch_against_schema(name, tenant)` (`dml/mod.rs:7846`)
 | Scoped
 | Unchanged. `scan_table_records` (`dml/mod.rs:2106`) resolves with no tenant, which is the default tenant's key; it has test callers only.
 

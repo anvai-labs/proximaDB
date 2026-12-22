@@ -31,8 +31,12 @@ operator form, in the statement that runs and in the one the extended protocol d
 (`pgvector_search`). A projected distance has to be the one the query orders by: the same metric,
 column and vector. Vectors sent as parameters are compared when they have values.
 
-The search is refused when it would drop part of the statement: `WITH`, `FETCH`, `DISTINCT`,
-`GROUP BY`, `HAVING`, `NULLS FIRST`. The operator form used to ignore them. A distance cast to
+The search is refused with `0A000` when it would drop part of the statement: `WITH`, `FETCH`,
+`DISTINCT`, `INTO`, `TABLESAMPLE`, `FOR UPDATE`, `GROUP BY`, `HAVING`, `WINDOW`, `NULLS FIRST` and
+the rest. The operator form used to ignore them. `pgvector_search` names every field of the parser's
+query, select and table, so a new clause does not compile until it is handled or refused. `LIMIT` is
+required: a search without one used to return 10 rows and no error. A name two outputs share is
+`42702`. Describe and Execute answer with the same code. A distance cast to
 anything but a floating-point type is not the distance, because the cast changes the order or the
 type.
 
@@ -41,6 +45,10 @@ statement whose text holds a distance operator or `VECTOR_DISTANCE` and that no 
 such a statement now fails with `0A000`: a distance nothing orders by, one in `WHERE`, or
 `1 - (v <=> '[..]') AS similarity ... ORDER BY similarity DESC`. Serving the last two is not part
 of this entry.
+
+Not PostgreSQL's answer yet: a row whose vector is NULL is left out, where PostgreSQL sorts it last
+(it shows when `LIMIT` exceeds the rows that have a vector), and `ORDER BY $1` bound to a number is
+read as a position.
 
 Tests: `a_projected_vector_distance_orders_by_alias_and_position_e2e` over pgwire, and the
 `pgvector_*` unit tests in `relational_pipeline.rs`. With the alias and position lookup disabled the

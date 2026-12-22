@@ -10274,6 +10274,14 @@ impl PostgresProtocol {
         }
     }
 
+    /// A statement that cannot be described: its own SQLSTATE, 0A000 when it
+    /// carries none.
+    async fn send_describe_error(&mut self, message: &str) -> Result<()> {
+        let (code, message) =
+            super::relational_pipeline::split_coded_error(message).unwrap_or(("0A000", message));
+        self.send_error("ERROR", code, message).await
+    }
+
     /// Handle Describe message
     async fn handle_describe(&mut self, body: &[u8]) -> Result<()> {
         if body.is_empty() {
@@ -10307,7 +10315,7 @@ impl PostgresProtocol {
                     // empty means unknown — the pre-fix behavior. An
                     // unsupported pgvector shape fails here, as before (TD-102).
                     match describe_error {
-                        Some(error) => self.send_error("ERROR", "0A000", &error).await?,
+                        Some(error) => self.send_describe_error(&error).await?,
                         None if no_result => self.send_no_data().await?,
                         None => self.send_row_description(&fields).await?,
                     }
@@ -10329,7 +10337,7 @@ impl PostgresProtocol {
                     )
                 });
                 match portal {
-                    Some((_, _, Some(error))) => self.send_error("ERROR", "0A000", &error).await?,
+                    Some((_, _, Some(error))) => self.send_describe_error(&error).await?,
                     Some((_, true, None)) => self.send_no_data().await?,
                     Some((fields, false, None)) => self.send_row_description(&fields).await?,
                     None if name.is_empty() => self.send_row_description(&[]).await?,
