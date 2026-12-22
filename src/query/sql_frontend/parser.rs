@@ -341,22 +341,9 @@ impl SqlFrontendParser {
     /// Parse SQL text into the internal AST.
     pub fn parse(&self, sql: &str) -> Result<Query> {
         // Parse SQL using sqlparser-rs
-        let statements = parse_admitted(sql, &self.dialect)?;
-
-        if statements.is_empty() {
-            return Err(anyhow!("No SQL statements found"));
-        }
-
-        if statements.len() > 1 {
-            return Err(anyhow!(
-                "Multiple statements not supported, found {}",
-                statements.len()
-            ));
-        }
-
+        let statements = self.parse_single_statement(sql)?;
         // Convert the first statement to internal AST
-        let statement = &statements[0];
-        self.convert_statement(statement)
+        self.convert_statement(&statements[0])
     }
 
     fn convert_statement(&self, statement: &Statement) -> Result<Query> {
@@ -1274,21 +1261,24 @@ impl SqlFrontendParser {
 
     /// Parse SQL text and return a DML statement if it's INSERT/UPDATE/DELETE
     pub fn parse_dml(&self, sql: &str) -> Result<Option<DmlStatement>> {
-        let statements = parse_admitted(sql, &self.dialect)?;
+        let statements = self.parse_single_statement(sql)?;
+        self.try_convert_dml(&statements[0])
+    }
 
+    /// `parse_admitted`, refusing an empty text or more than one statement
+    /// (the single-statement parse entries all run exactly one).
+    fn parse_single_statement(&self, sql: &str) -> Result<Vec<Statement>> {
+        let statements = parse_admitted(sql, &self.dialect)?;
         if statements.is_empty() {
             return Err(anyhow!("No SQL statements found"));
         }
-
         if statements.len() > 1 {
             return Err(anyhow!(
                 "Multiple statements not supported, found {}",
                 statements.len()
             ));
         }
-
-        let statement = &statements[0];
-        self.try_convert_dml(statement)
+        Ok(statements)
     }
 
     /// [`Self::parse_dml`] with the statement's `RETURNING` list: the DML
@@ -1298,16 +1288,7 @@ impl SqlFrontendParser {
         &self,
         sql: &str,
     ) -> Result<Option<(DmlStatement, Vec<ReturningItem>)>> {
-        let statements = parse_admitted(sql, &self.dialect)?;
-        if statements.is_empty() {
-            return Err(anyhow!("No SQL statements found"));
-        }
-        if statements.len() > 1 {
-            return Err(anyhow!(
-                "Multiple statements not supported, found {}",
-                statements.len()
-            ));
-        }
+        let statements = self.parse_single_statement(sql)?;
         let statement = &statements[0];
         let Some(converted) = self.try_convert_dml(statement)? else {
             return Ok(None);
@@ -4999,21 +4980,8 @@ impl SqlFrontendParser {
             return Ok(Some(result));
         }
 
-        let statements = parse_admitted(sql, &self.dialect)?;
-
-        if statements.is_empty() {
-            return Err(anyhow!("No SQL statements found"));
-        }
-
-        if statements.len() > 1 {
-            return Err(anyhow!(
-                "Multiple statements not supported, found {}",
-                statements.len()
-            ));
-        }
-
-        let statement = &statements[0];
-        self.try_convert_ddl(statement)
+        let statements = self.parse_single_statement(sql)?;
+        self.try_convert_ddl(&statements[0])
     }
 
     /// Intercept `ALTER TABLE <name> MATERIALIZE` before sqlparser (MATERIALIZE is a

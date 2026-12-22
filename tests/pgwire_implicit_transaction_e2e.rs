@@ -30,28 +30,61 @@ mod pg_wire;
 use pg_server::TestPgServer;
 use pg_wire::*;
 
-fn run(test: impl std::future::Future<Output = ()>) {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_stack_size(8 * 1024 * 1024)
-        .enable_all()
-        .build()
-        .expect("runtime")
-        .block_on(test);
-}
+use pg_wire::run_test as run;
 
 async fn connect(server: &TestPgServer) -> Wire {
     Wire::connect(server, None).await
 }
 
-fn unique(prefix: &str) -> String {
-    format!(
-        "{prefix}_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    )
+/// A statement succeeded (no ErrorResponse) and answered exactly `columns`
+/// and `rows`: the RETURNING contract in one assertion.
+fn expect_result(messages: &[Msg], columns: &[(&str, i32)], rows: &[&[&str]]) {
+    assert_eq!(error(messages), None, "{messages:?}");
+    let columns: Vec<Vec<(String, i32)>> = vec![
+        columns
+            .iter()
+            .map(|(name, oid)| (name.to_string(), *oid))
+            .collect(),
+    ];
+    assert_eq!(described_columns(messages), columns, "{messages:?}");
+    let rows: Vec<Vec<Option<String>>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| Some(cell.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(data_rows(messages), rows, "{messages:?}");
+}
+
+/// The transaction-ending statement answered `ROLLBACK` and left the session
+/// idle with nothing in `table`.
+async fn expect_rolled_back_and_empty(wire: &mut Wire, messages: &[Msg], table: &str) {
+    assert_eq!(command_tags(messages), ["ROLLBACK"], "{messages:?}");
+    assert_eq!(ready_status(messages), "I");
+    assert_eq!(
+        count(wire, &format!("SELECT count(*) FROM {table}")).await,
+        0
+    );
+}
+
+/// The statement answered exactly one WARNING.
+fn expect_notice(messages: &[Msg], code: &str, message: &str) {
+    assert_eq!(
+        notices(messages),
+        [(code.to_string(), message.to_string())],
+        "{messages:?}"
+    );
+}
+
+/// Send one parameterless statement (Parse, Bind, Describe, Execute) and a
+/// Sync without reading the answer — for a statement that must wait.
+async fn send_statement(wire: &mut Wire, sql: &str) {
+    for (tag, body) in one_statement(sql) {
+        wire.send(tag, &body).await;
+    }
+    wire.send(b'S', &[]).await;
 }
 
 /// Create a fresh `(id BIGINT PRIMARY KEY, label VARCHAR)` table.
@@ -115,7 +148,7 @@ fn simple_query_insert_insert_division_by_zero_keeps_nothing() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut wire = connect(&server).await;
-        let t = unique("imp_a");
+        let t = server.unique_name("imp_a");
         table(&mut wire, &t).await;
 
         let messages = wire
@@ -151,7 +184,7 @@ fn extended_group_with_duplicate_third_statement_applies_nothing() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut wire = connect(&server).await;
-        let t = unique("imp_b");
+        let t = server.unique_name("imp_b");
         table(&mut wire, &t).await;
         exec(
             &mut wire,
@@ -192,7 +225,7 @@ fn extended_group_with_division_by_zero_third_statement_applies_nothing() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut wire = connect(&server).await;
-        let t = unique("imp_c");
+        let t = server.unique_name("imp_c");
         table(&mut wire, &t).await;
 
         let mut group = Vec::new();
@@ -220,7 +253,7 @@ fn extended_successes_across_two_syncs_are_two_transactions() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut wire = connect(&server).await;
-        let t = unique("imp_d");
+        let t = server.unique_name("imp_d");
         table(&mut wire, &t).await;
 
         let messages = wire
@@ -250,7 +283,7 @@ fn simple_update_delete_then_error_keeps_rows_unchanged() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut wire = connect(&server).await;
-        let t = unique("imp_e");
+        let t = server.unique_name("imp_e");
         table(&mut wire, &t).await;
         exec(
             &mut wire,
@@ -289,7 +322,7 @@ fn simple_select_in_the_same_message_reads_the_earlier_insert() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut wire = connect(&server).await;
-        let t = unique("imp_f");
+        let t = server.unique_name("imp_f");
         table(&mut wire, &t).await;
 
         let messages = wire
@@ -318,7 +351,7 @@ fn explicit_transaction_reads_its_own_writes_and_tags_its_rows() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("ryw_a");
+        let t = server.unique_name("ryw_a");
         table(&mut a, &t).await;
         exec(
             &mut a,
@@ -380,7 +413,7 @@ fn extended_statements_in_explicit_transaction_read_its_writes() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("ryw_b");
+        let t = server.unique_name("ryw_b");
         table(&mut a, &t).await;
 
         let messages = a.round_trip(&one_statement("BEGIN")).await;
@@ -454,7 +487,7 @@ fn rollback_discards_staged_writes() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("ryw_c");
+        let t = server.unique_name("ryw_c");
         table(&mut a, &t).await;
         exec(
             &mut a,
@@ -487,7 +520,7 @@ fn extended_implicit_insert_and_select_in_one_sync_reads_it() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("ryw_d");
+        let t = server.unique_name("ryw_d");
         table(&mut a, &t).await;
 
         let mut group = one_statement(&format!("INSERT INTO {t} (id, label) VALUES (6, 'b6')"));
@@ -514,7 +547,7 @@ fn update_with_parameters_inside_transaction_reports_one_row() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("ryw_e");
+        let t = server.unique_name("ryw_e");
         table(&mut a, &t).await;
         exec(
             &mut a,
@@ -559,7 +592,7 @@ fn insert_returning_over_the_simple_protocol_describes_and_returns_the_row() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("ret_a");
+        let t = server.unique_name("ret_a");
         table(&mut a, &t).await;
 
         let messages = a
@@ -567,17 +600,7 @@ fn insert_returning_over_the_simple_protocol_describes_and_returns_the_row() {
                 "INSERT INTO {t} (id, label) VALUES (5, 'e') RETURNING id, label"
             ))
             .await;
-        assert_eq!(error(&messages), None, "{messages:?}");
-        assert_eq!(
-            described_columns(&messages),
-            [[("id".into(), INT8), ("label".into(), TEXT)]],
-            "{messages:?}"
-        );
-        assert_eq!(
-            data_rows(&messages),
-            [[Some("5".into()), Some("e".into())]],
-            "{messages:?}"
-        );
+        expect_result(&messages, &[("id", INT8), ("label", TEXT)], &[&["5", "e"]]);
         assert_eq!(command_tags(&messages), ["INSERT 0 1"], "{messages:?}");
         assert_eq!(ready_status(&messages), "I");
     });
@@ -588,7 +611,7 @@ fn insert_returning_extended_text_describes_the_portal_and_returns_the_row() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("ret_b");
+        let t = server.unique_name("ret_b");
         table(&mut a, &t).await;
 
         let messages = a
@@ -602,17 +625,8 @@ fn insert_returning_extended_text_describes_the_portal_and_returns_the_row() {
                 execute(),
             ])
             .await;
-        assert_eq!(error(&messages), None, "{messages:?}");
-        assert_eq!(
-            described_columns(&messages),
-            [[("id".into(), INT8), ("label".into(), TEXT)]],
-            "Describe(portal) must report the RETURNING columns: {messages:?}"
-        );
-        assert_eq!(
-            data_rows(&messages),
-            [[Some("7".into()), Some("g".into())]],
-            "{messages:?}"
-        );
+        // Describe(portal) must report the RETURNING columns.
+        expect_result(&messages, &[("id", INT8), ("label", TEXT)], &[&["7", "g"]]);
         assert_eq!(command_tags(&messages), ["INSERT 0 1"], "{messages:?}");
     });
 }
@@ -622,7 +636,7 @@ fn insert_returning_extended_binary_returns_the_row_in_binary() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("ret_c");
+        let t = server.unique_name("ret_c");
         table(&mut a, &t).await;
 
         let messages = a
@@ -639,7 +653,7 @@ fn insert_returning_extended_binary_returns_the_row_in_binary() {
         assert_eq!(error(&messages), None, "{messages:?}");
         assert_eq!(
             described_columns(&messages),
-            [[("id".into(), INT8), ("label".into(), TEXT)]]
+            vec![vec![("id".into(), INT8), ("label".into(), TEXT)]]
         );
         let rows = data_rows_bytes(&messages);
         assert_eq!(rows.len(), 1, "{messages:?}");
@@ -658,7 +672,7 @@ fn update_and_delete_returning_report_the_affected_images() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("ret_d");
+        let t = server.unique_name("ret_d");
         table(&mut a, &t).await;
         exec(
             &mut a,
@@ -711,7 +725,7 @@ fn describe_statement_of_insert_returning_lists_the_columns() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("ret_e");
+        let t = server.unique_name("ret_e");
         table(&mut a, &t).await;
 
         let messages = a
@@ -738,7 +752,7 @@ fn returning_star_qualified_columns_and_aliases() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("ret_f");
+        let t = server.unique_name("ret_f");
         table(&mut a, &t).await;
 
         let messages = a
@@ -746,30 +760,14 @@ fn returning_star_qualified_columns_and_aliases() {
                 "INSERT INTO {t} (id, label) VALUES (11, 'k') RETURNING *"
             ))
             .await;
-        assert_eq!(error(&messages), None, "{messages:?}");
-        assert_eq!(
-            described_columns(&messages),
-            [[("id".into(), INT8), ("label".into(), TEXT)]]
-        );
-        assert_eq!(
-            data_rows(&messages),
-            [[Some("11".into()), Some("k".into())]]
-        );
+        expect_result(&messages, &[("id", INT8), ("label", TEXT)], &[&["11", "k"]]);
 
         let messages = a
             .simple(&format!(
                 "UPDATE {t} SET label = 'k2' WHERE id = 11 RETURNING {t}.id AS n, {t}.label"
             ))
             .await;
-        assert_eq!(error(&messages), None, "{messages:?}");
-        assert_eq!(
-            described_columns(&messages),
-            [[("n".into(), INT8), ("label".into(), TEXT)]]
-        );
-        assert_eq!(
-            data_rows(&messages),
-            [[Some("11".into()), Some("k2".into())]]
-        );
+        expect_result(&messages, &[("n", INT8), ("label", TEXT)], &[&["11", "k2"]]);
         assert_eq!(command_tags(&messages), ["UPDATE 1"]);
     });
 }
@@ -779,7 +777,7 @@ fn returning_inside_a_transaction_returns_the_staged_image_and_rollback_discards
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("ret_g");
+        let t = server.unique_name("ret_g");
         table(&mut a, &t).await;
 
         let messages = a
@@ -839,7 +837,7 @@ fn error_inside_transaction_answers_25p02_until_rollback() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("err_a");
+        let t = server.unique_name("err_a");
         table(&mut a, &t).await;
 
         let messages = a
@@ -871,9 +869,7 @@ fn error_inside_transaction_answers_25p02_until_rollback() {
         assert_eq!(ready_status(&messages), "E");
 
         let messages = a.simple("COMMIT").await;
-        assert_eq!(command_tags(&messages), ["ROLLBACK"], "{messages:?}");
-        assert_eq!(ready_status(&messages), "I");
-        assert_eq!(count(&mut a, &format!("SELECT count(*) FROM {t}")).await, 0);
+        expect_rolled_back_and_empty(&mut a, &messages, &t).await;
 
         // The same over the extended protocol: the failing Execute leaves the
         // transaction aborted; the next Execute answers 25P02 until ROLLBACK.
@@ -899,9 +895,7 @@ fn error_inside_transaction_answers_25p02_until_rollback() {
             )
         );
         let messages = a.round_trip(&one_statement("ROLLBACK")).await;
-        assert_eq!(command_tags(&messages), ["ROLLBACK"], "{messages:?}");
-        assert_eq!(ready_status(&messages), "I");
-        assert_eq!(count(&mut a, &format!("SELECT count(*) FROM {t}")).await, 0);
+        expect_rolled_back_and_empty(&mut a, &messages, &t).await;
     });
 }
 
@@ -915,11 +909,7 @@ fn rollback_then_select_in_one_message_warns_and_selects() {
 
         let messages = a.simple("ROLLBACK; SELECT 1").await;
         assert_eq!(error(&messages), None, "{messages:?}");
-        assert_eq!(
-            notices(&messages),
-            [("25P01".into(), "there is no transaction in progress".into())],
-            "{messages:?}"
-        );
+        expect_notice(&messages, "25P01", "there is no transaction in progress");
         assert_eq!(
             command_tags(&messages),
             ["ROLLBACK", "SELECT 1"],
@@ -929,10 +919,7 @@ fn rollback_then_select_in_one_message_warns_and_selects() {
         assert_eq!(ready_status(&messages), "I");
 
         let messages = a.simple("COMMIT; SELECT 2").await;
-        assert_eq!(
-            notices(&messages),
-            [("25P01".into(), "there is no transaction in progress".into())]
-        );
+        expect_notice(&messages, "25P01", "there is no transaction in progress");
         assert_eq!(
             command_tags(&messages),
             ["COMMIT", "SELECT 1"],
@@ -949,18 +936,15 @@ fn set_transaction_read_only_outside_a_transaction_warns_and_does_not_leak() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("ro_a");
+        let t = server.unique_name("ro_a");
         table(&mut a, &t).await;
 
         let messages = a.simple("SET TRANSACTION READ ONLY").await;
         assert_eq!(error(&messages), None, "{messages:?}");
-        assert_eq!(
-            notices(&messages),
-            [(
-                "25P01".into(),
-                "SET TRANSACTION can only be used in transaction blocks".into()
-            )],
-            "{messages:?}"
+        expect_notice(
+            &messages,
+            "25P01",
+            "SET TRANSACTION can only be used in transaction blocks",
         );
         assert_eq!(command_tags(&messages), ["SET"], "{messages:?}");
 
@@ -1006,7 +990,7 @@ fn another_connection_waits_for_the_key_and_answers_23505_after_commit() {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
         let mut b = connect(&server).await;
-        let t = unique("two_a");
+        let t = server.unique_name("two_a");
         table(&mut a, &t).await;
 
         assert_eq!(
@@ -1025,11 +1009,11 @@ fn another_connection_waits_for_the_key_and_answers_23505_after_commit() {
         );
 
         // B's insert of the same key: sent now, answered only after A ends.
-        for (tag, body) in one_statement(&format!("INSERT INTO {t} (id, label) VALUES (100, 'b')"))
-        {
-            b.send(tag, &body).await;
-        }
-        b.send(b'S', &[]).await;
+        send_statement(
+            &mut b,
+            &format!("INSERT INTO {t} (id, label) VALUES (100, 'b')"),
+        )
+        .await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(command_tags(&a.simple("COMMIT").await), ["COMMIT"]);
         let messages = b.until_ready().await;
@@ -1051,11 +1035,11 @@ fn another_connection_waits_for_the_key_and_answers_23505_after_commit() {
             ),
             ["BEGIN", "INSERT 0 1"]
         );
-        for (tag, body) in one_statement(&format!("INSERT INTO {t} (id, label) VALUES (101, 'b')"))
-        {
-            b.send(tag, &body).await;
-        }
-        b.send(b'S', &[]).await;
+        send_statement(
+            &mut b,
+            &format!("INSERT INTO {t} (id, label) VALUES (101, 'b')"),
+        )
+        .await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(command_tags(&a.simple("ROLLBACK").await), ["ROLLBACK"]);
         let messages = b.until_ready().await;
@@ -1072,7 +1056,7 @@ fn another_connection_waits_for_the_key_and_answers_23505_after_commit() {
 fn committed_rows_survive_a_restart_and_uncommitted_rows_do_not() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
-        let t = unique("dur_a");
+        let t = server.unique_name("dur_a");
         {
             let mut a = connect(&server).await;
             table(&mut a, &t).await;
@@ -1121,7 +1105,7 @@ fn statements_after_an_explicit_commit_in_one_message_form_a_new_implicit_unit()
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("bound_a");
+        let t = server.unique_name("bound_a");
         table(&mut a, &t).await;
 
         let messages = a
@@ -1152,7 +1136,7 @@ fn commit_inside_an_implicit_unit_warns_and_changes_nothing() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("bound_b");
+        let t = server.unique_name("bound_b");
         table(&mut a, &t).await;
 
         let messages = a
@@ -1162,11 +1146,7 @@ fn commit_inside_an_implicit_unit_warns_and_changes_nothing() {
             ))
             .await;
         assert_eq!(error(&messages), None, "{messages:?}");
-        assert_eq!(
-            notices(&messages),
-            [("25P01".into(), "there is no transaction in progress".into())],
-            "{messages:?}"
-        );
+        expect_notice(&messages, "25P01", "there is no transaction in progress");
         assert_eq!(
             command_tags(&messages),
             ["INSERT 0 1", "COMMIT", "INSERT 0 1"],
@@ -1183,7 +1163,7 @@ fn rollback_inside_an_implicit_unit_discards_what_came_before_and_the_unit_conti
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("bound_c");
+        let t = server.unique_name("bound_c");
         table(&mut a, &t).await;
 
         let messages = a
@@ -1192,10 +1172,7 @@ fn rollback_inside_an_implicit_unit_discards_what_came_before_and_the_unit_conti
                  INSERT INTO {t} (id, label) VALUES (4, 'd')"
             ))
             .await;
-        assert_eq!(
-            notices(&messages),
-            [("25P01".into(), "there is no transaction in progress".into())]
-        );
+        expect_notice(&messages, "25P01", "there is no transaction in progress");
         assert_eq!(
             command_tags(&messages),
             ["INSERT 0 1", "ROLLBACK", "INSERT 0 1"]
@@ -1212,7 +1189,7 @@ fn begin_promotes_an_implicit_unit_without_a_warning() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("bound_d");
+        let t = server.unique_name("bound_d");
         table(&mut a, &t).await;
 
         let messages = a
@@ -1242,7 +1219,7 @@ fn nested_begin_warns_and_keeps_the_transaction() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("bound_e");
+        let t = server.unique_name("bound_e");
         table(&mut a, &t).await;
 
         let messages = a
@@ -1250,13 +1227,10 @@ fn nested_begin_warns_and_keeps_the_transaction() {
                 "BEGIN; INSERT INTO {t} (id, label) VALUES (1, 'a'); BEGIN; COMMIT"
             ))
             .await;
-        assert_eq!(
-            notices(&messages),
-            [(
-                "25001".into(),
-                "there is already a transaction in progress".into()
-            )],
-            "{messages:?}"
+        expect_notice(
+            &messages,
+            "25001",
+            "there is already a transaction in progress",
         );
         assert_eq!(
             command_tags(&messages),
@@ -1307,7 +1281,7 @@ fn olap_route_refuses_while_the_transaction_holds_staged_writes() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("olap_a");
+        let t = server.unique_name("olap_a");
         let messages = a
             .simple(&format!(
                 "CREATE TABLE {t} (id INT PRIMARY KEY, v INT); \
@@ -1356,7 +1330,7 @@ fn set_session_characteristics_sets_the_default_of_every_later_transaction() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("sess_a");
+        let t = server.unique_name("sess_a");
         table(&mut a, &t).await;
 
         let messages = a
@@ -1427,7 +1401,7 @@ fn a_returning_expression_is_refused_as_a_missing_feature_on_both_protocols() {
     run(async {
         let server = TestPgServer::start().await.expect("server");
         let mut a = connect(&server).await;
-        let t = unique("expr_a");
+        let t = server.unique_name("expr_a");
         table(&mut a, &t).await;
 
         let messages = a

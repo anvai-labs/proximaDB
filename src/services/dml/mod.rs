@@ -1677,19 +1677,10 @@ impl DmlService {
             self.held_op_locks.is_some(),
             "refork_with_held_op_locks is defined for a transaction fork only"
         );
-        Self {
-            catalog_manager: self.catalog_manager.clone(),
-            record_store: self.record_store.clone(),
-            table_write_executor: self.table_write_executor.clone(),
-            dml_lock_service: self.dml_lock_service.clone(),
-            conditional_key_store: self.conditional_key_store.clone(),
-            publish_lease: self.publish_lease.clone(),
-            #[cfg(feature = "abac-policy")]
-            abac_enforcer: self.abac_enforcer.clone(),
-            held_op_locks: Some(Arc::new(held_op_locks)),
-            deferred_stats: self.deferred_stats.clone(),
-            retained_dml_guards: self.retained_dml_guards.clone(),
-        }
+        let mut fork = self.fork_for_transaction(self.record_store.clone(), held_op_locks);
+        fork.deferred_stats = self.deferred_stats.clone();
+        fork.retained_dml_guards = self.retained_dml_guards.clone();
+        fork
     }
 
     /// Drain the statistics bumps this transaction fork queued (empty when not

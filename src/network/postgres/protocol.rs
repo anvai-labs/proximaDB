@@ -3512,33 +3512,31 @@ impl PostgresProtocol {
         }
     }
 
-    /// The session's `statement_timeout` (ms), when set above zero.
-    async fn statement_timeout(&self) -> Option<std::time::Duration> {
+    /// A session timeout parameter in milliseconds (`statement_timeout`,
+    /// `lock_timeout`), when set above zero.
+    async fn session_timeout(&self, name: &str) -> Option<std::time::Duration> {
         self.session
             .read()
             .await
             .parameters
-            .get("statement_timeout")
+            .get(name)
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|ms| *ms > 0)
             .map(std::time::Duration::from_millis)
     }
 
+    /// The session's `statement_timeout`, when set.
+    async fn statement_timeout(&self) -> Option<std::time::Duration> {
+        self.session_timeout("statement_timeout").await
+    }
+
     /// The bounded wait for a later statement's table lock: the session's
-    /// `lock_timeout` (ms) when set above zero, else the default
+    /// `lock_timeout` when set, else the default
     /// ([`crate::services::atomic_txn::CONNECTION_LOCK_WAIT`]).
     async fn lock_wait(&self) -> std::time::Duration {
-        self.session
-            .read()
+        self.session_timeout("lock_timeout")
             .await
-            .parameters
-            .get("lock_timeout")
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|ms| *ms > 0)
-            .map_or(
-                crate::services::atomic_txn::CONNECTION_LOCK_WAIT,
-                std::time::Duration::from_millis,
-            )
+            .unwrap_or(crate::services::atomic_txn::CONNECTION_LOCK_WAIT)
     }
 
     /// Open the connection's staged unit unless it is open: an explicit

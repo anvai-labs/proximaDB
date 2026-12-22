@@ -29,7 +29,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 // (both under `tests/common/`), so one `TestPgServer` type serves the target.
 use super::pg_server::TestPgServer as PgServer;
 
-// PostgreSQL type OIDs, as ParameterDescription and RowDescription report them.
+// PostgreSQL type OIDs, as ParameterDescription reports them.
 pub const BOOL: i32 = 16;
 pub const BYTEA: i32 = 17;
 pub const INT8: i32 = 20;
@@ -420,4 +420,16 @@ pub fn binary_int8(value: i64) -> Vec<u8> {
 /// Decode a binary int8 cell.
 pub fn int8_of(cell: &[u8]) -> i64 {
     i64::from_be_bytes(cell.try_into().expect("an eight-byte int8"))
+}
+
+/// Run one test on a multi-thread runtime with the stack the server-backed
+/// e2e suites need (the server-boot future is large in a debug build).
+pub fn run_test(test: impl std::future::Future<Output = ()>) {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(8 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(test);
 }
