@@ -875,7 +875,7 @@ jobs:
               - 'src/connectors/**'
               - 'tests/connectors_openapi_contract.rs'
               - 'tests/connectors_flight_contract.rs'
-              - 'tests/openapi_helpers.rs'
+              - 'tests/common/openapi_helpers.rs'
             spark_jni:
               - 'crates/binding/proximadb-spark-jni/**'
               - 'clients/jvm/spark-connector/**'

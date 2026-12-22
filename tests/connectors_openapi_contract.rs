@@ -14,7 +14,7 @@
 //!
 //! No live ProximaDB server is started. The gate is hermetic and fast.
 
-#[path = "openapi_helpers.rs"]
+#[path = "common/openapi_helpers.rs"]
 mod helpers;
 
 use helpers::{collect_required_fields, load_spec, operation, operation_id, request_body_schema};
