@@ -28,10 +28,20 @@ Test both forms end to end over pgwire.
 
 `ORDER BY` an alias or a position that names a projected distance lowers to the same plan as the
 operator form, in the statement that runs and in the one the extended protocol describes
-(`pgvector_ordering`). A projected distance has to be the one the query orders by: the same metric,
-column and vector. A distance nothing orders by is refused with `0A000` instead of answering the
-collection's name, dimension and count.
+(`pgvector_search`). A projected distance has to be the one the query orders by: the same metric,
+column and vector. Vectors sent as parameters are compared when they have values.
 
-Tests: `a_projected_vector_distance_orders_by_alias_and_position_e2e` over pgwire, and
-`pgvector_ordering_by_alias_or_position_is_the_operator_form`. With the alias and position lookup
-disabled both fail.
+The search is refused when it would drop part of the statement: `WITH`, `FETCH`, `DISTINCT`,
+`GROUP BY`, `HAVING`, `NULLS FIRST`. The operator form used to ignore them. A distance cast to
+anything but a floating-point type is not the distance, because the cast changes the order or the
+type.
+
+The path that answered the collection's name, dimension and count is gone. It was reached only by a
+statement whose text holds a distance operator or `VECTOR_DISTANCE` and that no search serves, so
+such a statement now fails with `0A000`: a distance nothing orders by, one in `WHERE`, or
+`1 - (v <=> '[..]') AS similarity ... ORDER BY similarity DESC`. Serving the last two is not part
+of this entry.
+
+Tests: `a_projected_vector_distance_orders_by_alias_and_position_e2e` over pgwire, and the
+`pgvector_*` unit tests in `relational_pipeline.rs`. With the alias and position lookup disabled the
+end-to-end test and `pgvector_ordering_by_alias_or_position_is_the_operator_form` both fail.

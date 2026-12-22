@@ -1116,25 +1116,70 @@ async fn a_projected_vector_distance_orders_by_alias_and_position_e2e() {
             .unwrap_or_else(|e| panic!("{sql}: {}", explain_err(&e)));
     }
 
+    let want = [("near", 0.0), ("mid", 2.0), ("far", 10f64.sqrt())];
+    let close = |got: &[(String, f64)]| {
+        got.len() == want.len()
+            && got
+                .iter()
+                .zip(want)
+                .all(|(got, want)| got.0 == want.0 && (got.1 - want.1).abs() < 1e-5)
+    };
     let select = format!("SELECT id, embedding <-> '[1,0]' AS distance FROM {name}");
     for order in ["embedding <-> '[1,0]'", "distance", "2"] {
         let sql = format!("{select} ORDER BY {order} LIMIT 3");
-        let simple = pg_server::rows(&client, &sql).await;
-        let ids: Vec<&str> = simple.iter().map(|row| row[0].as_str()).collect();
-        assert_eq!(ids, ["near", "mid", "far"], "{sql}: {simple:?}");
-        let extended = client
+        let simple: Vec<(String, f64)> = pg_server::rows(&client, &sql)
+            .await
+            .iter()
+            .map(|row| (row[0].clone(), row[1].parse().expect("a number")))
+            .collect();
+        assert!(close(&simple), "{sql}: {simple:?}");
+        let extended: Vec<(String, f64)> = client
             .query(&sql, &[])
             .await
-            .unwrap_or_else(|e| panic!("{sql}: {}", explain_err(&e)));
-        let distances: Vec<f64> = extended.iter().map(|row| row.get("distance")).collect();
-        for (got, want) in distances.iter().zip([0.0, 2.0, 10f64.sqrt()]) {
-            assert!((got - want).abs() < 1e-5, "{sql}: {distances:?}");
-        }
+            .unwrap_or_else(|e| panic!("{sql}: {}", explain_err(&e)))
+            .iter()
+            .map(|row| (row.get("id"), row.get("distance")))
+            .collect();
+        assert!(close(&extended), "{sql}: {extended:?}");
     }
-    for sql in [select.clone(), format!("{select} ORDER BY id LIMIT 3")] {
+
+    // One vector bound twice under two numbers, and two different vectors.
+    let sql = format!(
+        "SELECT id, embedding <-> $1 AS distance FROM {name} ORDER BY embedding <-> $2 LIMIT 3"
+    );
+    let bound: Vec<(String, f64)> = client
+        .query(&sql, &[&"[1,0]", &"[1,0]"])
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {}", explain_err(&e)))
+        .iter()
+        .map(|row| (row.get("id"), row.get("distance")))
+        .collect();
+    assert!(close(&bound), "{sql}: {bound:?}");
+    let differ = client
+        .query(&sql, &[&"[0,1]", &"[1,0]"])
+        .await
+        .expect_err("two distances");
+    assert!(
+        explain_err(&differ).contains("the same column"),
+        "{}",
+        explain_err(&differ)
+    );
+
+    // A distance outside a nearest-neighbour ordering has no evaluator here.
+    for sql in [
+        select.clone(),
+        format!("{select} ORDER BY id LIMIT 3"),
+        format!(
+            "SELECT id, 1 - (embedding <=> '[1,0]') AS similarity FROM {name} \
+             ORDER BY similarity DESC LIMIT 3"
+        ),
+        format!("SELECT id FROM {name} WHERE embedding <-> '[1,0]' < 1"),
+        format!("SELECT id, (embedding <-> '[1,0]')::text AS d FROM {name} ORDER BY d"),
+    ] {
         let refused = client.simple_query(&sql).await.expect_err(&sql);
-        assert!(
-            explain_err(&refused).contains("requires ORDER BY that distance"),
+        assert_eq!(
+            refused.code().map(|code| code.code()),
+            Some("0A000"),
             "{sql}: {}",
             explain_err(&refused)
         );
