@@ -27,8 +27,10 @@ scripts do not assume a directory of their own.
 | 4 | **Negative controls** for every "fails without X" claim: back up, mutate one thing, expect red on that assertion, restore, compare, green again. | playbook §4 |
 | 5 | **Trial-merge sibling and stacked PRs**: each, every pair, the whole set. | `scripts/trial_merge.sh <ref> [<ref> …]` |
 | 6 | **Stacking on unmerged work**: an integration base built by plumbing, nothing checked out. | `scripts/stack_base.sh <new-branch> <ref> …` |
-| 7 | **Fresh zero-context adversarial review** as the first reviewer (mandate 20), then a PR body that names only gates whose output was read. | playbook §7 |
+| 7 | **Fresh zero-context adversarial review** as the first reviewer (mandate 20), then a PR body that names only gates whose output was read — and the review's verdict, `CLEAR`. | playbook §7 |
+| 8 | **Merge when green and clean**, without waiting for an approval (owner rule, 2026-12-21): CI green on the verified head, not stale, every review of that head settled. | `scripts/merge_clean.sh <pr> <verified head>` · playbook §9 |
 
 The rules themselves, their reasons and what each cost: `CLAUDE.md` mandate 21
 (`GEMINI.md` 33; `AGENTS.md` "Verification economics"). Exact commands, environment facts
-and the traps behind each rule: `references/playbook.md`.
+and the traps behind each rule: `references/playbook.md`. A PR is not clean while any
+review of its current head has open findings — the owner's own review included.

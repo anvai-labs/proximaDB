@@ -176,3 +176,23 @@ scripts/worktree.sh new <type/topic> feat/<program>-waveN-stack
   legacy block file.
 - After a limit stop or a killed agent: read its notes and `git status` in its worktree,
   then finish by hand; do not rely on resuming it.
+
+## 9. Merge when green and clean
+
+```bash
+scripts/merge_clean.sh <pr> <verified head> --dry-run   # the verdict; nothing is merged
+scripts/merge_clean.sh <pr> <verified head>             # merge commit, --admin, this head only
+```
+
+Green and clean, and nothing less, merges without waiting for an approval (owner rule,
+2026-12-21). "Clean" means every review of the current head is settled. Three things must hold. The
+PR body states the zero-context review's verdict — the word `CLEAR`, not only as part of
+"NOT CLEAR". The PR carries at least one posted verdict, as a review or a comment. And the
+latest posted verdict is `CLEAR`: a first review that said NOT CLEAR or BLOCKED counts as
+settled only when a later review or comment says CLEAR. A body is not dated, so it is not
+the latest word — a BLOCKED posted after it blocks the merge until a CLEAR is posted after
+that. A PR that contains another open PR's commits is not merged before that PR is merged.
+
+The script refuses a head that moved after verification, a failed or pending check, a
+conflict with `develop`, and a body without the verdict; each refusal is one line.
+`--admin` carries the merge past `develop`'s required review and is used for this case only.
