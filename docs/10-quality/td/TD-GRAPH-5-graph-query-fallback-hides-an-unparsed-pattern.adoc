@@ -1,0 +1,32 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-GRAPH-5: `GRAPH_QUERY` answers a pattern it cannot parse with other rows
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.** Found 2026-12-22 by review, from reading the code.
+| Priority | P2 — a wrong answer with a success status. The rows are the caller's own.
+| Component | `src/query/federated/execution/mod.rs` (the `lower_supported_graph_query_expr` call and the store fallback after it)
+| Relates to | TD-GRAPH-4
+|===
+
+== The finding
+
+The federated executor lowers the Cypher text of `GRAPH_QUERY`. When that fails,
+the error is dropped and a fallback matches only a label, or nothing, against
+the caller's first graph. A `FROM` clause, a filter or a projection in the text
+is then ignored, and the caller sees no sign of it.
+
+== Exit criterion
+
+A text that does not lower is refused as a client error that names the
+unsupported part. The fallback stays only for a graph store without a service,
+or goes.
+
+== Same seam: two strategies that take a name as given
+
+`DocumentStrategy` and `ObservabilityStrategy` (`src/query/facade/strategies/`)
+pass a collection or namespace name on without composing it within the request
+tenant. No live caller was found. They must compose it, as `GraphStrategy` does,
+before anything calls them.

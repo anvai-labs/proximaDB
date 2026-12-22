@@ -30,7 +30,6 @@
 //! ## Migration Status
 //!
 //! This file is being decomposed. The following components have been extracted:
-//! - `PseudoQueryGenerator`, `DefaultPseudoQueryGenerator` → `validation/metadata.rs`
 //! - `build_axis_hybrid_query` → `hybrid/axis_builder.rs`
 //! - `UnifiedSearchConfig`, `SearchPlanHints` → `config.rs`
 //!
@@ -72,9 +71,6 @@ use super::config::{SearchPlanHints, UnifiedSearchConfig};
 use super::hybrid::{build_axis_hybrid_query, build_axis_hybrid_query_with_policy};
 use super::search::executor::proto_results_to_vector_records;
 use super::search::pipeline::default_progressive_stages;
-use super::validation::{
-    DefaultPseudoQueryGenerator, PseudoQueryGenerator, apply_pseudo_query_metadata,
-};
 use super::write::{
     duplicate_insert_conflict_result, ensure_tenant_on_records,
     insert_existing_record_conflict_result, insert_only_lock_key, tombstone_records_for_ids,
@@ -622,9 +618,6 @@ pub struct VectorOperationsService {
     /// Validates metadata for SQL injection and data integrity
     metadata_validator: MetadataValidator,
 
-    /// Ingestion-time pseudo-query enrichment for auditable retrieval.
-    pseudo_query_generator: Arc<dyn PseudoQueryGenerator>,
-
     /// Per tenant+collection guard for insert-only check-and-append operations.
     insert_only_locks: Arc<dashmap::DashMap<String, Arc<Mutex<()>>>>,
 
@@ -662,6 +655,18 @@ fn abac_security_is_pushdown(
     user_filter: Option<&crate::core::search::FilterExpression>,
 ) -> bool {
     abac_filter_is_conjunctive(security) && user_filter.is_none_or(abac_filter_is_conjunctive)
+}
+
+/// What an insert reports as written: each record's first vector at four bytes
+/// a value, its id, and a fixed 32 bytes for the rest.
+fn inserted_bytes_estimate(records: &[ProximaRecord]) -> i64 {
+    records
+        .iter()
+        .map(|record| {
+            let vector = record.embeddings.first().map_or(0, |e| e.values.len() * 4);
+            vector + record.oid.len() + 32
+        })
+        .sum::<usize>() as i64
 }
 
 /// Metadata captured from Stage 1's single unflushed-WAL snapshot scan so
@@ -2414,7 +2419,6 @@ impl VectorOperationsService {
 
             // Security validation for metadata fields
             metadata_validator: MetadataValidator::default(),
-            pseudo_query_generator: Arc::new(DefaultPseudoQueryGenerator),
             insert_only_locks: Arc::new(dashmap::DashMap::new()),
             affinity_registry: None,
         }
@@ -2743,15 +2747,6 @@ impl VectorOperationsService {
     /// - Strict mode for enhanced security
     pub fn with_metadata_validation_config(mut self, config: MetadataValidationConfig) -> Self {
         self.metadata_validator = MetadataValidator::new(config);
-        self
-    }
-
-    /// Configure the pseudo-query generator used for ingestion metadata enrichment.
-    pub fn with_pseudo_query_generator<G>(mut self, generator: G) -> Self
-    where
-        G: PseudoQueryGenerator + 'static,
-    {
-        self.pseudo_query_generator = Arc::new(generator);
         self
     }
 
@@ -5367,35 +5362,33 @@ impl VectorOperationsService {
         Ok(serde_json::to_vec(&response)?)
     }
 
+    /// The object id of the collection an insert names, once `records` are
+    /// valid for it.
+    async fn resolve_insert_target(
+        &self,
+        collection_id: &str,
+        records: &[ProximaRecord],
+    ) -> Result<String> {
+        let collection_id = self
+            .resolve_collection_object_id(collection_id)
+            .await?
+            .to_string();
+        self.validate_records_for_insert(&collection_id, records)
+            .await?;
+        Ok(collection_id)
+    }
+
     /// Insert a record batch through the same WAL-first pipeline used by the server batch APIs.
     pub async fn insert_vectors_via_batch_pipeline(
         &self,
         collection_id: &str,
         vectors: Vec<ProximaRecord>,
     ) -> Result<crate::storage::engines::InsertResult> {
-        let collection_id = self
-            .resolve_collection_object_id(collection_id)
-            .await?
-            .to_string();
-        let mut vectors = vectors;
-        apply_pseudo_query_metadata(&mut vectors, &*self.pseudo_query_generator);
-
-        self.validate_records_for_insert(&collection_id, &vectors)
-            .await?;
+        let entries_written = vectors.len() as i64;
+        let bytes_written = inserted_bytes_estimate(&vectors);
+        let collection_id = self.resolve_insert_target(collection_id, &vectors).await?;
 
         let start = std::time::Instant::now();
-        let entries_written = vectors.len() as i64;
-        let bytes_written = vectors
-            .iter()
-            .map(|v| {
-                v.embeddings
-                    .first()
-                    .map(|e| e.values.len() * 4)
-                    .unwrap_or(0)
-                    + v.oid.len()
-                    + 32
-            })
-            .sum::<usize>() as i64;
 
         self.wal_manager
             .write_vector_batch_native_arc(&collection_id, Arc::new(vectors))
@@ -5416,20 +5409,12 @@ impl VectorOperationsService {
         collection_id: &str,
         vectors: Arc<Vec<ProximaRecord>>,
     ) -> Result<crate::storage::engines::InsertResult> {
-        let collection_id = self
-            .resolve_collection_object_id(collection_id)
-            .await?
-            .to_string();
-        let mut vectors: Vec<ProximaRecord> = (*vectors).clone();
-        apply_pseudo_query_metadata(&mut vectors, &*self.pseudo_query_generator);
-
-        self.validate_records_for_insert(&collection_id, &vectors)
-            .await?;
+        let collection_id = self.resolve_insert_target(collection_id, &vectors).await?;
 
         let start = std::time::Instant::now();
         let _batch_result = self
             .wal_manager
-            .write_vector_batch_native_arc(&collection_id, Arc::new(vectors.clone()))
+            .write_vector_batch_native_arc(&collection_id, vectors.clone())
             .await?;
 
         #[cfg(feature = "axis")]
@@ -5474,17 +5459,7 @@ impl VectorOperationsService {
         let axis_duration = std::time::Duration::ZERO;
 
         let duration_micros = start.elapsed().as_micros() as i64;
-        let bytes_written = vectors
-            .iter()
-            .map(|v| {
-                v.embeddings
-                    .first()
-                    .map(|e| e.values.len() * 4)
-                    .unwrap_or(0)
-                    + v.oid.len()
-                    + 32
-            })
-            .sum::<usize>() as i64;
+        let bytes_written = inserted_bytes_estimate(&vectors);
 
         debug!(
             "✅ Direct insert: wrote {} records to WAL for collection {} in {}μs (AXIS: {:?})",
@@ -5610,7 +5585,6 @@ impl VectorOperationsService {
         super::write::VectorWriteCoordinator::new(
             self.wal_manager.clone(),
             self.bulk_write_router.clone(),
-            self.pseudo_query_generator.clone(),
             self.collection_resolver(),
         )
     }
@@ -6233,104 +6207,6 @@ mod tenant_tests {
         assert_eq!(tombstones[0].updated_at_ns, now_ns);
         assert_eq!(tombstones[0].valid_to_ns, Some(0));
         assert_eq!(tombstones[0].origin.as_deref(), Some("delete"));
-    }
-}
-
-#[cfg(test)]
-mod pseudo_query_tests {
-    use super::*;
-    use crate::services::operations::vectors::validation::{
-        PROXIMADB_PSEUDO_QUERY_FIELD, PROXIMADB_PSEUDO_QUERY_SOURCE_FIELD,
-    };
-    use proximadb_data_model::ProximaValue;
-    use proximadb_records::{EmbeddingCell, ProximaTreeNode};
-
-    fn make_record(id: &str, props: Vec<(&str, &str)>) -> ProximaRecord {
-        let mut tree = proximadb_records::ProximaTree::new();
-        for (key, value) in props {
-            tree.insert(
-                key.to_string(),
-                ProximaTreeNode::Value(ProximaValue::String(value.to_string())),
-            );
-        }
-        ProximaRecord {
-            oid: id.to_string(),
-            embeddings: vec![EmbeddingCell::new_fp32(
-                "default",
-                "vector",
-                3,
-                vec![1.0, 2.0, 3.0],
-            )],
-            props: tree,
-            ..Default::default()
-        }
-    }
-
-    fn get_pseudo_string(record: &ProximaRecord, key: &str) -> Option<String> {
-        match record.props.get(key) {
-            Some(ProximaTreeNode::Value(ProximaValue::String(s))) => Some(s.clone()),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn test_default_pseudo_query_generator_appends_metadata() {
-        let mut records = vec![make_record(
-            "vec-1",
-            vec![
-                ("title", "Rust Vector Search"),
-                ("content", "Plan-Retrieve-Evaluate loop for dataset recall."),
-                ("category", "retrieval"),
-            ],
-        )];
-
-        let generator = DefaultPseudoQueryGenerator;
-        apply_pseudo_query_metadata(&mut records, &generator);
-
-        let pseudo_query = get_pseudo_string(&records[0], PROXIMADB_PSEUDO_QUERY_FIELD);
-        let source_fields = get_pseudo_string(&records[0], PROXIMADB_PSEUDO_QUERY_SOURCE_FIELD);
-
-        assert!(pseudo_query.is_some());
-        assert!(source_fields.as_deref().is_some_and(|f| f.contains("title")
-            && f.contains("content")
-            && f.contains("category")));
-    }
-
-    #[test]
-    fn test_default_pseudo_query_generator_no_candidate_fields() {
-        let mut records = vec![make_record(
-            "vec-2",
-            vec![("noisy", "value"), ("count", "1")],
-        )];
-        let generator = DefaultPseudoQueryGenerator;
-
-        apply_pseudo_query_metadata(&mut records, &generator);
-
-        assert!(!records[0].props.contains_key(PROXIMADB_PSEUDO_QUERY_FIELD));
-        assert!(
-            !records[0]
-                .props
-                .contains_key(PROXIMADB_PSEUDO_QUERY_SOURCE_FIELD)
-        );
-    }
-
-    #[test]
-    fn test_default_pseudo_query_generator_preserves_existing_pseudo_query() {
-        let mut record = make_record("vec-3", vec![("title", "Original Title")]);
-        record.props.insert(
-            PROXIMADB_PSEUDO_QUERY_FIELD.to_string(),
-            ProximaTreeNode::Value(ProximaValue::String("custom pseudo".to_string())),
-        );
-
-        let existing = get_pseudo_string(&record, PROXIMADB_PSEUDO_QUERY_FIELD);
-
-        let mut records = vec![record];
-        let generator = DefaultPseudoQueryGenerator;
-        apply_pseudo_query_metadata(&mut records, &generator);
-
-        let after = get_pseudo_string(&records[0], PROXIMADB_PSEUDO_QUERY_FIELD);
-
-        assert_eq!(existing, after);
     }
 }
 

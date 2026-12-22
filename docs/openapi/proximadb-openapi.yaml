@@ -2381,6 +2381,8 @@ paths:
           $ref: '#/components/responses/UnifiedBadRequest'
         '401':
           $ref: '#/components/responses/UnifiedMissingIdentity'
+        '404':
+          $ref: '#/components/responses/UnifiedCollectionNotFound'
         '415':
           $ref: '#/components/responses/UnifiedUnsupportedMediaType'
         '422':
@@ -2435,6 +2437,8 @@ paths:
           $ref: '#/components/responses/UnifiedBadRequest'
         '401':
           $ref: '#/components/responses/UnifiedMissingIdentity'
+        '404':
+          $ref: '#/components/responses/UnifiedCollectionNotFound'
         '415':
           $ref: '#/components/responses/UnifiedUnsupportedMediaType'
         '422':
@@ -2489,6 +2493,8 @@ paths:
           $ref: '#/components/responses/UnifiedBadRequest'
         '401':
           $ref: '#/components/responses/UnifiedMissingIdentity'
+        '404':
+          $ref: '#/components/responses/UnifiedCollectionNotFound'
         '415':
           $ref: '#/components/responses/UnifiedUnsupportedMediaType'
         '422':
@@ -2543,6 +2549,8 @@ paths:
           $ref: '#/components/responses/UnifiedBadRequest'
         '401':
           $ref: '#/components/responses/UnifiedMissingIdentity'
+        '404':
+          $ref: '#/components/responses/UnifiedCollectionNotFound'
         '415':
           $ref: '#/components/responses/UnifiedUnsupportedMediaType'
         '422':
@@ -2711,6 +2719,8 @@ paths:
           $ref: '#/components/responses/UnifiedBadRequest'
         '401':
           $ref: '#/components/responses/UnifiedMissingIdentity'
+        '404':
+          $ref: '#/components/responses/UnifiedCollectionNotFound'
         '415':
           $ref: '#/components/responses/UnifiedUnsupportedMediaType'
         '422':
@@ -10480,6 +10490,15 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/UnifiedBareError'
+    UnifiedCollectionNotFound:
+      description: |-
+        The vector or document search in the query names a collection that does
+        not exist for this tenant. A plain SQL table that does not exist, and an
+        unknown prepared statement, are answered with 500.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
     UnifiedDeadlineExceeded:
       description: The unified query exceeded the execution deadline.
       content:

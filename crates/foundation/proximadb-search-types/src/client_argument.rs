@@ -112,7 +112,9 @@ pub fn label_client_collection(mut err: anyhow::Error, requested: &str) -> anyho
 /// internal object id before searching (a tenant-boundary requirement) has only
 /// the id to hand the search, so the search labels a query-vector error with
 /// that id as "the identifier its caller supplied". This replaces exactly that
-/// label with the identifier the caller supplied, and nothing else: the label
+/// label with the identifier the caller supplied — also in a
+/// [`CollectionNotFound`], which names what it could not find by the same id —
+/// and nothing else: the label
 /// must be `resolved`, and `requested` must be something else. Nothing is read
 /// from the catalog.
 pub fn relabel_client_collection(
@@ -126,6 +128,14 @@ pub fn relabel_client_collection(
         && invalid.collection.as_deref() == Some(resolved)
     {
         invalid.collection = Some(requested.to_string());
+    }
+    // A collection dropped between the caller's resolution and the search's is
+    // reported missing by the id the search was handed.
+    if !requested.is_empty()
+        && let Some(missing) = err.downcast_mut::<CollectionNotFound>()
+        && missing.identifier == resolved
+    {
+        missing.identifier = requested.to_string();
     }
     err
 }
@@ -341,6 +351,15 @@ mod tests {
             client_argument_message(&relabel_client_collection(by_id_already, "1", "1"))
                 .is_some_and(|m| m.contains("collection '1'"))
         );
+        // A not-found error names the collection by the same rule.
+        for (raised, expected) in [("1", "orders"), ("17", "17")] {
+            let missing = anyhow::Error::new(CollectionNotFound::new(raised)).context("search");
+            let missing = relabel_client_collection(missing, "1", "orders");
+            assert_eq!(
+                collection_not_found(&missing).map(|m| m.identifier.as_str()),
+                Some(expected)
+            );
+        }
         // Non-client errors pass through untouched.
         let server = relabel_client_collection(anyhow::anyhow!("disk full"), "1", "orders");
         assert_eq!(server.to_string(), "disk full");

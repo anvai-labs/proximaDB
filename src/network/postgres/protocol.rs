@@ -547,6 +547,10 @@ fn message_error_sqlstate(message: &str) -> &'static str {
 /// (`bigint out of range`) and a zero divisor 22012. Matched on the WHOLE
 /// message in the shape the engine writes it, so a user value inside another
 /// error never reads as one.
+///
+/// A query vector of the wrong dimension is text by then too, and is 22000
+/// (data exception), the code pgvector raises for "different vector
+/// dimensions": from `ORDER BY embedding <-> …`, and from `vector_search(…)`.
 fn expression_error_sqlstate(message: &str) -> Option<&'static str> {
     static PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
         std::sync::LazyLock::new(|| {
@@ -558,6 +562,14 @@ fn expression_error_sqlstate(message: &str) -> Option<&'static str> {
                 (
                     r"^query execution error: open: expression error: division by zero$",
                     "22012",
+                ),
+                (
+                    r"^(catalog-table|native collection) vector search failed: [Qq]uery vector has dimension \d+,? but .+ (requires|expects dimension) \d+$",
+                    "22000",
+                ),
+                (
+                    r"^query execution error: [a-z_ ]+: Execution error: vector search: Query vector has dimension \d+ but .+ expects dimension \d+$",
+                    "22000",
                 ),
             ]
             .into_iter()

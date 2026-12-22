@@ -349,26 +349,22 @@ a silent no-op. They must keep resolving (TD-COLLNAME-1: the search acts on the 
 | `gap_implementation_tests` (its real tests sit in a module that never compiles; four are comment-only), `test_record_store_route` (one empty placeholder), `filesystem_integration_test` (one test that only emits debug lines), `tests/lib.rs` (included by nothing) and `rest_grpc_parity_test` (v1 REST routes and v1 gRPC services, neither served any more; a v2 wire-parity suite is still to be written) no longer exist: deleted by owner decision. `tests/openapi_helpers.rs` moved under `tests/common/`: a top-level `tests/*.rs` file is a test target, and this one ran zero tests.
 |===
 
-=== Found on the way, not changed here
+=== Found on the way
 
-* **The v2 unified query routes answer a client condition as a server fault.**
-  On a server of `f4f913660` holding no data, a query over a collection that
-  does not exist gets `500 {"error":"sql authority execution failed"}` from
+* **The v2 unified query routes answered a client condition as a server
+  fault. Fixed in the follow-up change for vector and document searches.** One
+  over a collection that does not exist got `500 {"error":"sql authority execution failed"}` from
   `POST /api/v2/unified/federated` and `500 {"error":"federated_query failed"}`
-  from `POST /api/v2/unified/multi-model`. The status is wrong for the request
-  and the message does not say what to do. The two multimodal tests pin
-  that 500, so correcting the status has to change them. Owner decision
-  2026-12-22: answer 404 `collection_not_found`, naming the collection, as the
-  other REST routes do; follow-up change.
-* **pgwire answers a wrong-dimension vector as an internal error.** `SELECT id
-  FROM t ORDER BY embedding <-> '[1,0,0]'::vector` on a `VECTOR(4)` column
-  fails with SQLSTATE `XX000`: `catalog-table vector search failed: query
-  vector has dimension 3, but 't.embedding' requires 4`. The message is right
-  (it names the table as the caller did); the class is not. A client's literal
-  is reported as a server fault, so a driver raises an internal error where a
-  data-condition class would let it surface as the user's mistake. Owner
-  decision 2026-12-22: SQLSTATE `22000`, the class pgvector uses for it;
-  follow-up change.
+  from `POST /api/v2/unified/multi-model`. Both answer 404
+  `collection_not_found` now, naming the collection, as `/api/v2/query` and the
+  other REST routes do; the two multimodal tests assert it. Still answered with
+  500 on these routes: plain SQL over a table that does not exist, a prepared
+  statement that does not exist, and a query vector of the wrong dimension.
+* **pgwire answered a wrong-dimension vector as an internal error. Fixed in
+  the follow-up change.** `vector_search(...)` and `ORDER BY embedding <-> …`,
+  over a catalog table and over a native collection, failed with SQLSTATE
+  `XX000`; they answer `22000` now, the class pgvector uses. The message is
+  unchanged.
 * `helix_performance_comparison_test::test_memory_efficiency` and
   `test_concurrent_query_performance` carry no assertion (they fail only on
   an error). `benchmark_engine` now requires that an engine answer every
@@ -384,18 +380,15 @@ a silent no-op. They must keep resolving (TD-COLLNAME-1: the search acts on the 
   polled: the server's tasks end with the process and the temp directory is
   removed while they may still write. True of every user of that harness
   (97 targets); this change adds about 24 boots per lane run.
-* **Every insert adds two derived props, and search returns them with the
-  record.** `proximadb.pseudo_query` (the record's `title`, `content`,
-  `description`, `summary`, `body`, `category` and `tags` text, concatenated,
-  up to 512 bytes) and `proximadb.pseudo_query_source_fields`
-  (`src/services/operations/vectors/validation/metadata.rs`). Observed on
-  `f4f913660`: a collection created with `enforcement: "strict"` and
-  `allow_additional_fields: false` and one `title` column takes a record whose
-  only prop is `title`, and gives it back with both keys in `props`. The
-  caller never wrote them, the strict schema does not reject them, and the
-  text is stored twice. Nothing in the server, the SDKs or the
-  user docs reads either key. Owner decision 2026-12-22: stop writing them and
-  delete the generator, in a follow-up change.
+* **Every insert added two derived props, and could panic doing it. Fixed in
+  the follow-up change.** `proximadb.pseudo_query` (the record's `title`,
+  `content`, `description`, `summary`, `body`, `category` and `tags` text,
+  concatenated) and `proximadb.pseudo_query_source_fields` were stored with the
+  record and returned by search, past a strict schema and with no reader. The
+  text was cut with `String::truncate(512)`, which panics when byte 512 is
+  inside a character: on `8968a69d9`, one REST insert whose `content` is 300
+  times `あ` got a closed connection. The generator is deleted (owner decision
+  2026-12-22), and `api_v2_integration_test` inserts that record.
 * `helix_performance_comparison_test::test_pruning_effectiveness` is
   `#[ignore]`d; run explicitly on `f4f913660` it fails ("0/10 from correct
   cluster"). Same family as the two HELIX rows above.

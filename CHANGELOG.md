@@ -23,6 +23,22 @@ replaced by the counter
 Point dashboards at the new name; for bytes at rest use
 `stats.storage_size_bytes` of `GET /api/v2/collections/{name}`.
 
+**Fixed:** inserting a record whose `title`, `content`, `description`,
+`summary`, `body`, `category` or `tags` text was long and not plain ASCII
+could panic the request, and the client got a closed connection. The code that
+did it derived two props the client never sent, `proximadb.pseudo_query` and
+`proximadb.pseudo_query_source_fields`; it is removed.
+
+**Breaking:**
+
+* New records no longer carry those two props. Records already stored keep
+  theirs until they are rewritten.
+* `/api/v2/unified/*` answers a vector or document search over a collection
+  that does not exist with 404 `collection_not_found`, naming it, instead of
+  500. The body is the standard error envelope.
+* pgwire reports a query vector of the wrong dimension as SQLSTATE `22000`
+  instead of `XX000`; the message is unchanged.
+
 ## [0.7.0] - 2026-11-10
 
 Platform and packaging release: macOS Apple Silicon joins the supported

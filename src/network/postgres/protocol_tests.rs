@@ -2331,6 +2331,18 @@ fn missing_column_and_table_errors_map_to_their_sqlstates() {
             "query execution error: open: expression error: division by zero",
             "22012",
         ),
+        (
+            "catalog-table vector search failed: query vector has dimension 3, but 't.embedding' requires 4",
+            "22000",
+        ),
+        (
+            "native collection vector search failed: Query vector has dimension 3 but the collection expects dimension 4",
+            "22000",
+        ),
+        (
+            "query execution error: collect: Execution error: vector search: Query vector has dimension 3 but collection 'docs' expects dimension 4",
+            "22000",
+        ),
     ] {
         assert_eq!(message_error_sqlstate(message), code, "{message}");
     }
@@ -2338,6 +2350,10 @@ fn missing_column_and_table_errors_map_to_their_sqlstates() {
         "query execution error: open: expression error: operator - is not defined for operand types String and String",
         "query execution error: open: expression error: arithmetic overflow in 'x'",
         "invalid input 'query execution error: open: expression error: arithmetic overflow'",
+        // A stored vector of another dimension is the server's fault, and a
+        // value that quotes the message is not the message.
+        "catalog-table vector search failed: stored vector in 't.embedding' has dimension 3, expected 4",
+        "invalid input 'catalog-table vector search failed: query vector has dimension 3, but 't.e' requires 4'",
         "division by zero",
     ] {
         assert_eq!(message_error_sqlstate(message), "XX000", "{message}");

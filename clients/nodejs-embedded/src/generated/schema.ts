@@ -5350,6 +5350,19 @@ export interface components {
                 "application/json": components["schemas"]["UnifiedBareError"];
             };
         };
+        /**
+         * @description The vector or document search in the query names a collection that does
+         *     not exist for this tenant. A plain SQL table that does not exist, and an
+         *     unknown prepared statement, are answered with 500.
+         */
+        UnifiedCollectionNotFound: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ErrorResponse"];
+            };
+        };
         /** @description The unified query exceeded the execution deadline. */
         UnifiedDeadlineExceeded: {
             headers: {
@@ -7787,6 +7800,7 @@ export interface operations {
             };
             400: components["responses"]["UnifiedBadRequest"];
             401: components["responses"]["UnifiedMissingIdentity"];
+            404: components["responses"]["UnifiedCollectionNotFound"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7837,6 +7851,7 @@ export interface operations {
             };
             400: components["responses"]["UnifiedBadRequest"];
             401: components["responses"]["UnifiedMissingIdentity"];
+            404: components["responses"]["UnifiedCollectionNotFound"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7887,6 +7902,7 @@ export interface operations {
             };
             400: components["responses"]["UnifiedBadRequest"];
             401: components["responses"]["UnifiedMissingIdentity"];
+            404: components["responses"]["UnifiedCollectionNotFound"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7937,6 +7953,7 @@ export interface operations {
             };
             400: components["responses"]["UnifiedBadRequest"];
             401: components["responses"]["UnifiedMissingIdentity"];
+            404: components["responses"]["UnifiedCollectionNotFound"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -8089,6 +8106,7 @@ export interface operations {
             };
             400: components["responses"]["UnifiedBadRequest"];
             401: components["responses"]["UnifiedMissingIdentity"];
+            404: components["responses"]["UnifiedCollectionNotFound"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
