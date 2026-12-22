@@ -28,6 +28,13 @@ fn deterministic_unit_vector(index: usize, dimension: usize) -> Vec<f32> {
         .collect()
 }
 
+/// The collection as the catalog holds it, by name. This is the internal
+/// lookup, the one documented for the single-process embedded library. The
+/// request-scoped `get_collection_with_tenant_context` answers `None` for a
+/// request that carries no tenant context (fail closed) — which is what this
+/// helper used to pass, so it never found the collection it had just created
+/// and `embedded_flush_persists_and_recovers` failed on every run
+/// (TD-LANECOV-1).
 fn catalog_collection(
     db: &EmbeddedProximaDB,
     name: &str,
@@ -36,7 +43,7 @@ fn catalog_collection(
         .block_on(
             db.shared_services()
                 .collection_service
-                .get_collection_with_tenant_context(name, None),
+                .collection_internal(name),
         )
         .expect("catalog lookup")
         .expect("catalog collection")
@@ -535,7 +542,7 @@ fn cold_read_recall_survives_flush_and_reopen() {
     let data_path = temp_dir.path().join("data");
     std::fs::create_dir_all(&data_path).expect("create data dir");
 
-    let mut seed: u64 = 0xC0FFEE_1234_5678;
+    let mut seed: u64 = 0x00C0_FFEE_1234_5678;
     let vectors: Vec<Vec<f32>> = (0..n).map(|_| unit_vec(&mut seed, dim)).collect();
 
     let mut config = EmbeddedConfig::for_low_memory(data_path.to_string_lossy().to_string());
