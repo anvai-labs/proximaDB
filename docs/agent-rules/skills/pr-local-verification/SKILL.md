@@ -27,8 +27,8 @@ scripts do not assume a directory of their own.
 | 4 | **Negative controls** for every "fails without X" claim: back up, mutate one thing, expect red on that assertion, restore, compare, green again. | playbook §4 |
 | 5 | **Trial-merge sibling and stacked PRs**: each, every pair, the whole set. | `scripts/trial_merge.sh <ref> [<ref> …]` |
 | 6 | **Stacking on unmerged work**: an integration base built by plumbing, nothing checked out. | `scripts/stack_base.sh <new-branch> <ref> …` |
-| 7 | **Fresh zero-context adversarial review** as the first reviewer (mandate 20), then a PR body that names only gates whose output was read — and the review's verdict, `CLEAR`. | playbook §7 |
-| 8 | **Merge when green and clean**, without waiting for an approval (owner rule, 2026-12-21): CI green on the verified head, not stale, every review of that head settled. | `scripts/merge_clean.sh <pr> <verified head>` · playbook §9 |
+| 7 | **Fresh zero-context adversarial review** as the first reviewer (mandate 20), its verdict posted where step 8 reads it; then a PR body that names only gates whose output was read and, once the review is CLEAR on the final head, states `Review verdict: CLEAR at <head>`. | playbook §9 |
+| 8 | **Merge when green and clean**, without waiting for an approval (owner rule, 2026-12-21): CI green on the verified head, not stale, every review of that head settled. The script checks all of it first; only `--merge` merges. | `scripts/merge_clean.sh <pr> <verified head> [--merge]` · playbook §9 |
 
 The rules themselves, their reasons and what each cost: `CLAUDE.md` mandate 21
 (`GEMINI.md` 33; `AGENTS.md` "Verification economics"). Exact commands, environment facts

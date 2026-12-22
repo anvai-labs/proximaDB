@@ -180,19 +180,50 @@ scripts/worktree.sh new <type/topic> feat/<program>-waveN-stack
 ## 9. Merge when green and clean
 
 ```bash
-scripts/merge_clean.sh <pr> <verified head> --dry-run   # the verdict; nothing is merged
-scripts/merge_clean.sh <pr> <verified head>             # merge commit, --admin, this head only
+scripts/merge_clean.sh --self-test                    # the verdict readers' 50 cases
+scripts/merge_clean.sh <pr> <verified head>           # check only: the verdict, nothing merged
+scripts/merge_clean.sh <pr> <verified head> --merge   # merge commit, --admin, this head only
 ```
 
 Green and clean, and nothing less, merges without waiting for an approval (owner rule,
-2026-12-21). "Clean" means every review of the current head is settled. Three things must hold. The
-PR body states the zero-context review's verdict — the word `CLEAR`, not only as part of
-"NOT CLEAR". The PR carries at least one posted verdict, as a review or a comment. And the
-latest posted verdict is `CLEAR`: a first review that said NOT CLEAR or BLOCKED counts as
-settled only when a later review or comment says CLEAR. A body is not dated, so it is not
-the latest word — a BLOCKED posted after it blocks the merge until a CLEAR is posted after
-that. A PR that contains another open PR's commits is not merged before that PR is merged.
+2026-12-21). "Clean" means every finding of every review of the current head is fixed or
+explicitly refuted — the owner's own review included. `merge_clean.py` (behind the `.sh`)
+checks seven things on the PR's *current* head and refuses at the first that fails:
 
-The script refuses a head that moved after verification, a failed or pending check, a
-conflict with `develop`, and a body without the verdict; each refusal is one line.
-`--admin` carries the merge past `develop`'s required review and is used for this case only.
+| # | Condition | The refusal names |
+|---|---|---|
+| 1 | open, not a draft, base `develop` | the state, the draft, the base |
+| 2 | the remote head starts with the verified head (8–40 hex digits); GitHub says `MERGEABLE` | `it moved after verification`; `GitHub reports the PR as …` |
+| 3 | `CI Success` passed; no check failed, pending or cancelled | `CI Success is …`; `checks that are not settled: …` |
+| 4 | not stale: the head contains the tip of `origin/develop` | `develop moved: N commit(s) … — rebase, re-verify, push with a lease, wait for CI` |
+| 5 | the body's last `Review verdict:` line is `CLEAR at <that head>` | `the PR body does not end with the line …` |
+| 6 | the latest posted verdict is `CLEAR` and names the head; nothing refusing after it | `the latest posted verdict is NOT CLEAR …`; `… does not name the current head …`; `an unsubmitted review is pending` |
+| 7 | no other open PR's head is an ancestor of this one | `it contains #N, which is still open` |
+
+A command that fails refuses as well (`cannot read the PR's reviews: …`): a check that could
+not be made is not a check that passed. Without `--merge` nothing is written — the script reads
+GitHub and fetches into temporary `refs/merge-clean/` refs, which it deletes. Anything else on
+the command line is a usage error; there is no `--dry-run` flag, because a flag that must be
+remembered is a merge that happens when it is forgotten.
+
+**Why the body line and a posted verdict are both required.** A body is not dated and is edited
+by whoever wants the merge; a posted verdict is. So the body states the final verdict *for the
+head* — `Review verdict: CLEAR at <head>` — and the posted verdicts decide which review came last.
+
+**How to post a verdict so the guard reads it.** First line of the review or the comment, the
+word `verdict`, one verdict word: `**Adversarial review verdict at ``07795d8c9`` — CLEAR**`, or
+`**Adversarial review verdict at ``07795d8c9`` — NOT CLEAR: no P1, two P2 open.**` while any
+finding is open. A CLEAR counts for a head only when its line names it (a review also names it
+through the commit it was made on). A `BLOCKED`, a `NOT CLEAR` or a review that requested
+changes, posted later, blocks until a `CLEAR` for the current head is posted after it. A first
+round that said NOT CLEAR is settled by the delta review's `CLEAR`, never by editing the first
+comment: an edited refusal counts at the time it was edited.
+
+**Not stale** means the head contains `develop`'s tip. CI ran on the merge of the head with
+`develop` as it was; once `develop` moves, the merge result was never built. One restack per
+landing: rebase, re-run `local_gates.sh` and the branch's test filter, push with a lease, wait
+for CI.
+
+`--admin` carries the merge past `develop`'s required review and is used for this case only;
+any other use needs the owner's explicit word for that PR. Use merge commits, not squash, while
+PRs are stacked on each other.
