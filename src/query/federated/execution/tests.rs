@@ -6,7 +6,9 @@ mod tests {
     use std::collections::HashMap;
 
     // Import required types from parent module
-    use crate::query::federated::execution::{ExecutionConfig, ExecutionResult, FederatedExecutor};
+    use crate::query::federated::execution::{
+        ExecutionConfig, ExecutionResult, FederatedExecutionResult, FederatedExecutor,
+    };
     use crate::storage::MultiModelStorageFacade;
     use crate::storage::traits::DocumentRecord;
     use arrow::array::{Array, ArrayRef, StringArray};
@@ -265,29 +267,50 @@ mod tests {
         service
     }
 
+    fn graph_executor(service: Arc<GraphOperationsService>) -> FederatedExecutor {
+        let graph_store = crate::storage::multimodel::stores::GraphStore::new(Default::default())
+            .with_service(service);
+        FederatedExecutor::new(Arc::new(
+            MultiModelStorageFacade::new().with_graph_store(Arc::new(graph_store)),
+        ))
+    }
+
+    /// Run `cypher` as explicitly internal execution: graph reads need a scope.
+    async fn traverse_internally(
+        executor: &FederatedExecutor,
+        cypher: &str,
+        start_nodes: Option<&Vec<String>>,
+        source_alias: Option<&str>,
+    ) -> anyhow::Result<FederatedExecutionResult> {
+        crate::query::request_scope::with_internal_scope(
+            "test",
+            executor.execute_graph_traversal(cypher, start_nodes, source_alias),
+        )
+        .await
+    }
+
+    fn column_names(batch: &RecordBatch) -> Vec<String> {
+        let schema = batch.schema();
+        schema.fields().iter().map(|f| f.name().clone()).collect()
+    }
+
     #[tokio::test]
     async fn test_graph_query_uses_service_target_and_legacy_node_shape() {
         let graph_service = seed_service_backed_graph().await;
-        let graph_store = Arc::new(
-            crate::storage::multimodel::stores::GraphStore::new(Default::default())
-                .with_service(graph_service),
-        );
-        let storage = Arc::new(MultiModelStorageFacade::new().with_graph_store(graph_store));
-        let executor = FederatedExecutor::new(storage);
+        let executor = graph_executor(graph_service);
 
-        let result = executor
-            .execute_graph_traversal("MATCH (n:Person) FROM right RETURN n", None, Some("g"))
-            .await
-            .expect("service-backed graph query should execute");
+        let result = traverse_internally(
+            &executor,
+            "MATCH (n:Person) FROM right RETURN n",
+            None,
+            Some("g"),
+        )
+        .await
+        .expect("service-backed graph query should execute");
 
         assert_eq!(result.row_count(), 1);
         let batch = &result.batches[0];
-        let fields: Vec<String> = batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().clone())
-            .collect();
+        let fields = column_names(batch);
         assert_eq!(fields, vec!["node_id", "label", "properties", "embedding"]);
 
         let ids = batch
@@ -306,29 +329,19 @@ mod tests {
     #[tokio::test]
     async fn test_graph_query_uses_projected_columns_for_scalar_subset_queries() {
         let graph_service = seed_service_backed_graph().await;
-        let graph_store = Arc::new(
-            crate::storage::multimodel::stores::GraphStore::new(Default::default())
-                .with_service(graph_service),
-        );
-        let storage = Arc::new(MultiModelStorageFacade::new().with_graph_store(graph_store));
-        let executor = FederatedExecutor::new(storage);
+        let executor = graph_executor(graph_service);
 
-        let result = executor
-            .execute_graph_traversal(
-                "MATCH (n:Person) FROM right RETURN n.name AS person_name",
-                None,
-                None,
-            )
-            .await
-            .expect("scalar graph projection should execute");
+        let result = traverse_internally(
+            &executor,
+            "MATCH (n:Person) FROM right RETURN n.name AS person_name",
+            None,
+            None,
+        )
+        .await
+        .expect("scalar graph projection should execute");
 
         let batch = &result.batches[0];
-        let fields: Vec<String> = batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().clone())
-            .collect();
+        let fields = column_names(batch);
         assert_eq!(fields, vec!["person_name"]);
 
         let names = batch
@@ -392,30 +405,20 @@ mod tests {
             .await
             .expect("graph edge should be created");
 
-        let graph_store = Arc::new(
-            crate::storage::multimodel::stores::GraphStore::new(Default::default())
-                .with_service(graph_service),
-        );
-        let storage = Arc::new(MultiModelStorageFacade::new().with_graph_store(graph_store));
-        let executor = FederatedExecutor::new(storage);
+        let executor = graph_executor(graph_service);
 
         let start_nodes = vec!["alice".to_string()];
-        let result = executor
-            .execute_graph_traversal(
-                "MATCH (n:Person)-[:KNOWS]->(m:Person) FROM social RETURN m.name AS neighbor",
-                Some(&start_nodes),
-                None,
-            )
-            .await
-            .expect("bound graph query should execute");
+        let result = traverse_internally(
+            &executor,
+            "MATCH (n:Person)-[:KNOWS]->(m:Person) FROM social RETURN m.name AS neighbor",
+            Some(&start_nodes),
+            None,
+        )
+        .await
+        .expect("bound graph query should execute");
 
         let batch = &result.batches[0];
-        let fields: Vec<String> = batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().clone())
-            .collect();
+        let fields = column_names(batch);
         assert_eq!(fields, vec!["neighbor"]);
 
         let names = batch

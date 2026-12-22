@@ -2589,3 +2589,220 @@ async fn scoped_discovery_and_flight() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// The SQL table functions (`DOCUMENT_QUERY`, `GRAPH_QUERY`, `LOGS`,
+/// `METRICS`, `documents`), the AQL log source and a gRPC graph query that
+/// names no graph read the caller's own resources: the owner is served, and
+/// another tenant gets nothing — by the plain name, by the owner's storage key,
+/// or by naming nothing at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn table_functions_read_only_the_request_tenants_resources() {
+    use pv2::proxima_graph_service_client::ProximaGraphServiceClient;
+
+    let server = start_server().await.expect("server start");
+    let rest = Rest::new(server.rest_port);
+    let secret = |tenant: Option<&str>| format!("secret-of-{}", tenant.unwrap_or("default"));
+    let owners = [Some(GLOBEX), None];
+    for owner in owners {
+        let value = secret(owner);
+        for (path, body) in [
+            (
+                "/api/v2/document-collections/tf_docs/documents",
+                json!({ "id": "d1", "document": { "value": value } }),
+            ),
+            ("/api/v2/graphs", json!({ "graph_id": "tf_graph" })),
+            (
+                "/api/v2/graphs/tf_graph/nodes",
+                json!({ "node": { "id": "n1", "labels": ["L"], "properties": { "value": value } } }),
+            ),
+            (
+                "/api/v2/observability/namespaces",
+                json!({ "name": "tf_ns" }),
+            ),
+            (
+                "/api/v2/observability/namespaces/tf_ns/logs",
+                json!({ "message": value, "severity": "info" }),
+            ),
+            (
+                "/api/v2/observability/namespaces",
+                json!({ "name": "observability" }),
+            ),
+            (
+                "/api/v2/observability/namespaces/observability/logs",
+                json!({ "message": value, "severity": "info" }),
+            ),
+        ] {
+            let (status, body) = rest
+                .call(owner, reqwest::Method::POST, path, Some(body))
+                .await;
+            assert!(
+                status.is_success(),
+                "seed {owner:?} {path}: {status} {body}"
+            );
+        }
+    }
+
+    let mut telemetry = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    let mut check = |label: String, reader: Option<&str>, owns: bool, seen: String| {
+        for owner in owners {
+            let expected = owns && owner == reader;
+            if seen.contains(&secret(owner)) != expected {
+                failures.push(format!(
+                    "{label} as {reader:?}: {owner:?}'s value expected={expected}: {seen}"
+                ));
+            }
+        }
+    };
+
+    let sql = [
+        ("SELECT * FROM DOCUMENT_QUERY('tf_docs', '1=1')", true),
+        (
+            "SELECT * FROM DOCUMENT_QUERY('globex/tf_docs', '1=1')",
+            false,
+        ),
+        ("SELECT * FROM GRAPH_QUERY('MATCH (n) RETURN n')", true),
+        ("SELECT * FROM GRAPH_QUERY('MATCH (n:L) RETURN n')", true),
+        // Outside the supported subset: served by the label/all-nodes fallback.
+        (
+            "SELECT * FROM GRAPH_QUERY('MATCH (n:L)-->(m) RETURN n')",
+            true,
+        ),
+        (
+            "SELECT * FROM GRAPH_QUERY('MATCH (n) FROM tf_graph RETURN n')",
+            true,
+        ),
+        // The query stack does not share the REST log store (TD-OBSSTORE-1), so
+        // it serves nobody here; unit tests of the federated functions and of
+        // the AQL source cover an owner's read.
+        ("SELECT * FROM LOGS('tf_ns')", false),
+        ("SELECT * FROM LOGS('globex/tf_ns')", false),
+        ("SELECT * FROM LOGS('default/tf_ns')", false),
+    ];
+    for reader in [Some(ACME), Some(GLOBEX), None] {
+        for (query, owns) in sql {
+            for (route, body) in [
+                ("/api/v2/unified/federated", json!({ "query": query })),
+                (
+                    "/api/v2/query",
+                    json!({ "query": query, "language": "federated" }),
+                ),
+            ] {
+                let (status, body) = rest
+                    .call(reader, reqwest::Method::POST, route, Some(body))
+                    .await;
+                check(
+                    format!("{route} {query}"),
+                    reader,
+                    owns,
+                    format!("{status} {body}"),
+                );
+            }
+        }
+
+        // The AQL log source reads the namespace of its own name.
+        for (namespace, owns) in [("observability", false)] {
+            let (status, body) = rest
+                .call(
+                    reader,
+                    reqwest::Method::POST,
+                    "/api/v2/aql/execute",
+                    Some(json!({ "query": {
+                        "find": { "projections": [] },
+                        "from": { "Source": { "name": namespace, "alias": null } },
+                        "where_clause": { "predicate": null }
+                    } })),
+                )
+                .await;
+            check(
+                format!("AQL logs {namespace}"),
+                reader,
+                owns,
+                format!("{status} {body}"),
+            );
+        }
+
+        // The server's own query telemetry belongs to no tenant.
+        let (status, body) = rest
+            .call(
+                reader,
+                reqwest::Method::POST,
+                "/api/v2/unified/federated",
+                Some(json!({ "query": "SELECT * FROM METRICS('_proximadb_query')" })),
+            )
+            .await;
+        telemetry.push((reader, status, body));
+
+        let mut graph =
+            ProximaGraphServiceClient::connect(format!("http://127.0.0.1:{}", server.grpc_port))
+                .await
+                .expect("grpc connect");
+        // `documents(...)` over pgwire, joined to a materialized table.
+        let (pg, connection) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres dbname={} sslmode=disable",
+                server.pg_port,
+                reader.unwrap_or("default")
+            ),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .expect("pgwire connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let table = format!("tf_m_{}", reader.unwrap_or("default"));
+        for sql in [
+            format!("CREATE TABLE {table} (id INT PRIMARY KEY)"),
+            format!("INSERT INTO {table} (id) VALUES (1)"),
+            format!("ALTER TABLE {table} MATERIALIZE"),
+        ] {
+            pg.simple_query(&sql).await.expect("pgwire fixture");
+        }
+        for (name, owns) in [("tf_docs", true), ("globex/tf_docs", false)] {
+            let sql = format!("SELECT d.* FROM {table} JOIN documents('{name}') d ON true");
+            let seen = match pg.simple_query(&sql).await {
+                Ok(rows) => format!("{rows:?}"),
+                Err(error) => format!("{error}: {:?}", error.as_db_error()),
+            };
+            check(format!("pgwire documents('{name}')"), reader, owns, seen);
+        }
+
+        for (query, owns) in [
+            ("MATCH (n:L) RETURN n", true),
+            ("MATCH (n:L) FROM tf_graph RETURN n", true),
+        ] {
+            let message = pv2::ExecuteGraphQueryRequest {
+                graph_id: String::new(),
+                query: query.to_string(),
+                ..Default::default()
+            };
+            let request = match reader {
+                Some(tenant) => with_tenant(message, tenant),
+                None => tonic::Request::new(message),
+            };
+            let seen = format!("{:?}", graph.execute_query(request).await);
+            check(format!("gRPC {query}"), reader, owns, seen);
+        }
+        // Not a graph name. The federated function falls back to the caller's
+        // own graph, so only a reader without one shows that nothing leaks.
+        if reader == Some(ACME) {
+            let query = "SELECT * FROM GRAPH_QUERY('MATCH (n:L) FROM globex/tf_graph RETURN n')";
+            let (status, body) = rest
+                .call(
+                    reader,
+                    reqwest::Method::POST,
+                    "/api/v2/unified/federated",
+                    Some(json!({ "query": query })),
+                )
+                .await;
+            check(query.to_string(), reader, false, format!("{status} {body}"));
+        }
+    }
+    for (reader, status, body) in telemetry {
+        if status.is_success() {
+            failures.push(format!("server telemetry as {reader:?}: {status} {body}"));
+        }
+    }
+    assert!(failures.is_empty(), "\n  {}", failures.join("\n  "));
+}

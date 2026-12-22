@@ -1,0 +1,31 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-OBSSTORE-1: observability data written over REST is invisible to SQL, AQL and pgwire
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-22).
+| Priority | **MEDIUM** — wrong answers (missing data), no leak.
+| Component | `src/network/multi_server.rs`, `src/network/shared_services.rs`
+| Relates to | TD-FEDPATH-1, ADR-009 (the same split was closed for documents)
+|===
+
+== Problem
+
+The server builds two `ObservabilityService` instances over two storage roots.
+`SharedServices` builds one under the metadata URL; the federated SQL functions, the AQL
+`observability` source and pgwire use it. `multi_server.rs` builds another under
+`data_dir/observability` for the REST routes. A namespace created and filled over REST does not
+exist for the other surfaces: `SELECT * FROM LOGS('ns')` fails with "Namespace not found".
+
+Observed on 2026-12-22 by `table_functions_read_only_the_request_tenants_resources`
+(`tests/search_collection_tenant_scope_e2e.rs`), whose `LOGS` and AQL rows expect no data for the
+owner either.
+
+== Acceptance
+
+* REST uses `SharedServices::observability_service`, as the document routes use the shared
+  `DocumentService`.
+* Data under the old REST root is readable after the change, or the changelog documents the break.
+* The test named above expects the owner's log line from `LOGS` and from the AQL source.

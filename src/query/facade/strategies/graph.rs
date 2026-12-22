@@ -209,8 +209,27 @@ impl QueryStrategy for GraphStrategy {
             "Executing graph query"
         );
 
-        let request_target = request.target.as_deref();
-        let default_graph = discover_default_graph_id(self.graph_ops.as_ref()).await;
+        // A request target is the key its surface composed for the tenant.
+        // Without one the graph comes from the query text or the default, both
+        // of which are names within the request tenant.
+        let request_target = request
+            .target
+            .as_deref()
+            .filter(|target| !target.trim().is_empty());
+        let scoped;
+        let graphs: &dyn GraphQueryReadService = match request_target {
+            Some(_) => self.graph_ops.as_ref(),
+            None => {
+                scoped = crate::graph::RequestScopedGraphReads::for_current_request(
+                    self.graph_ops.as_ref(),
+                )?;
+                &scoped
+            }
+        };
+        let default_graph = match request_target {
+            Some(_) => None,
+            None => discover_default_graph_id(graphs).await,
+        };
         let graph_query =
             lower_supported_graph_query_expr(&query, request_target, default_graph.as_deref())?;
 
@@ -220,7 +239,7 @@ impl QueryStrategy for GraphStrategy {
             "Executing graph query through shared subset"
         );
 
-        let executed = execute_graph_query_expr(self.graph_ops.as_ref(), &graph_query).await?;
+        let executed = execute_graph_query_expr(graphs, &graph_query).await?;
         let execution_time_ms = start.elapsed().as_millis() as u64;
 
         info!(
