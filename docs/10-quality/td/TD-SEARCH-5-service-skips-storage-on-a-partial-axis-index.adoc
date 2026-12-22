@@ -24,9 +24,25 @@ When the replayed rows alone fill the pool, the engine is not called. The rebuil
 the flushed rows are absent from the answer, and a segment that has to be re-ingested (TD-QTIER-2)
 is not reported. Every later query with a full pool repeats this.
 
+== The same assumption in the engine's own check
+
+`ensure_axis_index_from_sst` also takes a count for coverage. A flush clears the index after it
+publishes its segment (`clear_collection_vectors` in `flush_materializer.rs`). If at least as many
+new unflushed ids as the segments' rows arrive before the next query, the count is met by other
+ids and the flushed rows are missed until the segments change. Since 2026-12-22 a remembered
+rebuild (`AxisCoverage`) asks for the live ids it left, not the rows, so over segments with
+superseded rows fewer new ids are enough. This needs a query between the publish and the clear, to
+record the rebuild, and none between the clear and the inserts.
+
+Two smaller notes on `AxisCoverage`: an entry of a dropped collection is never removed (one small
+entry per collection for the life of the process), and an asynchronous index update that fails
+after it has counted an id would be remembered. No path selects the asynchronous mode today.
+
 == Acceptance criteria
 
 1. Stage 3 skips storage only when the index is known to cover the durable segments.
 2. A test restarts a collection whose replayed rows fill the candidate pool and finds a flushed
    row that is nearer than all of them. It is observed failing before the fix.
-3. The coverage check adds no read to a warm query (TD-SEARCH-4).
+3. Coverage is decided by which segments the index was filled from, not by a count, and clearing
+   the index forgets it.
+4. The coverage check adds no read to a warm query (TD-SEARCH-4).

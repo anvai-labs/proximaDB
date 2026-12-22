@@ -508,6 +508,34 @@ fn axis_coverage() -> std::sync::MutexGuard<'static, std::collections::HashMap<S
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Whether the last completed rebuild covered these segments and the index still
+/// holds what it left.
+fn axis_rebuild_covers(collection_id: &str, listing: u64, registered: usize) -> bool {
+    axis_coverage()
+        .get(collection_id)
+        .is_some_and(|c| c.listing == listing && registered >= c.registered)
+}
+
+/// Remember a rebuild, but only when the index holds what was read: a failed
+/// listing reads as no rows (`None`), and an asynchronous index update may still
+/// be running.
+fn remember_axis_rebuild(
+    collection_id: &str,
+    listing: u64,
+    live_ids: Option<usize>,
+    registered: usize,
+) {
+    if live_ids.is_some_and(|ids| registered >= ids) {
+        axis_coverage().insert(
+            collection_id.to_string(),
+            AxisCoverage {
+                listing,
+                registered,
+            },
+        );
+    }
+}
+
 /// One value for a set of segments. A segment is immutable and its name unique,
 /// so the names identify the content.
 fn axis_segment_listing(files: &[DiscoveredSstFile]) -> u64 {
@@ -1375,8 +1403,7 @@ impl SstEngine {
         let registered = axis.registered_vector_count(collection_id).await;
         let listing = axis_segment_listing(&files);
         if registered > 0 {
-            let rebuilt = axis_coverage().get(collection_id).copied();
-            if rebuilt.is_some_and(|c| c.listing == listing && registered >= c.registered) {
+            if axis_rebuild_covers(collection_id, listing, registered) {
                 return Ok(());
             }
             // An unknown durable total rebuilds.
@@ -1398,18 +1425,7 @@ impl SstEngine {
                 {
                     Ok(live_ids) => {
                         let registered = axis.registered_vector_count(collection_id).await;
-                        // Remember it only when the index holds what was read: a
-                        // failed listing reads as no rows, and an asynchronous
-                        // index update may still be running.
-                        if live_ids.is_some_and(|ids| registered >= ids) {
-                            axis_coverage().insert(
-                                collection_id.to_string(),
-                                AxisCoverage {
-                                    listing,
-                                    registered,
-                                },
-                            );
-                        }
+                        remember_axis_rebuild(collection_id, listing, live_ids, registered);
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -5434,6 +5450,25 @@ mod tests {
                 .is_err(),
             "an index with fewer rows than the rebuild left is not covered"
         );
+    }
+
+    /// A rebuild that read nothing, or left the index short of what it read, is
+    /// not remembered: the next query has to try again.
+    #[test]
+    fn an_incomplete_index_rebuild_is_not_remembered() {
+        let cid = "axis_coverage_incomplete";
+        for (live_ids, registered, remembered) in
+            [(None, 5, false), (Some(5), 4, false), (Some(5), 5, true)]
+        {
+            remember_axis_rebuild(cid, 7, live_ids, registered);
+            assert_eq!(
+                axis_rebuild_covers(cid, 7, registered),
+                remembered,
+                "read {live_ids:?} live ids, the index holds {registered}"
+            );
+        }
+        assert!(!axis_rebuild_covers(cid, 8, 5), "other segments");
+        assert!(!axis_rebuild_covers(cid, 7, 4), "the index lost a row");
     }
 
     /// A rebuild whose query is cancelled leaves no outcome; the query waiting
