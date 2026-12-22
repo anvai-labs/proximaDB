@@ -5,6 +5,7 @@ duckdb_route_pgwire_e2e.rs
 external_table_s3_pgwire_e2e.rs
 flight_v2_bench.rs
 infrastructure_integration_test.rs
+quant_matrix_eval.rs
 sql_ast_golden.rs
 turboquant_e2e_propagation_test.rs
 turboquant_e2e_test.rs

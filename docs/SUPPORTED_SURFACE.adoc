@@ -2,7 +2,7 @@
 :toc: left
 :toclevels: 2
 :icons: font
-:last-updated: 2026-11-03
+:last-updated: 2026-12-18
 // status-as-of: 2026-11-01
 // The status-as-of tag above is checked by scripts/check_status_as_of.py (wired into
 // `make work-commit-check`): re-verify the support tiers against HEAD, then bump it.
@@ -431,8 +431,8 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 
 | SST
 | Supported
-| Supported engine (`StorageEngineStrategy::Sst`, factory `create_sst`); REST/gRPC creates that omit the engine are auto-routed to SST since v0.5.0 (TD-ENGSEL-1, P5a — pinned by `rest_v2_create_without_engine_defaults_to_sst`, itself on the ci_lane burn-down baseline until wired into a lane); before that they went to the Beta HELIX engine. Hybrid columnar OLTP/LSM over PAX blocks; serves the Supported vector surface.
-| The safe default for adoption and examples.
+| Supported engine (`StorageEngineStrategy::Sst`, factory `create_sst`); REST/gRPC creates that omit the engine are auto-routed to SST since v0.5.0 (TD-ENGSEL-1, P5a — pinned by `rest_v2_create_without_engine_defaults_to_sst`, itself on the ci_lane burn-down baseline until wired into a lane); before that they went to the Beta HELIX engine. Hybrid columnar OLTP/LSM over PAX blocks; serves the Supported vector surface. Vector search is the quantized cascade and it is on by default: RaBitQ 1-bit codes are written at flush with no index build or training, scanned in one ranged GET, reranked on a co-located SQ8 tier, and filtered before any vector is read (ADR-062, ADR-065, ADR-089). An exact-f32 tier is stored by default for exact point reads; the cascade does not read it. Per-collection codec override: `pax_vector_quant`.
+| The safe default for adoption and examples. Measured recall@10 on SIFT1M with 9 L0 segments (2026-12-18): 0.987, ledger entry `quant_matrix_default_cascade_sift1000000` in `BENCHMARK_EVIDENCE.toml`; the ratchet harness read 0.992 on 2026-06-30 on the layout of that build (`pax_rabitq_sq8_sift1m_recall_at_10`).
 
 | VIPER
 | Removed
@@ -481,7 +481,7 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 
 | UNIVERSAL
 | — (not an engine)
-| No variant. Shared distance-compute subsystem (PQ/INT8 kernels, progressive refinement) used by the engines.
+| No variant. Shared distance-compute subsystem (INT8 kernels, PQ kernels, progressive refinement) used by the engines. INT8 answers a real distance since TD-QTIER-7; the PQ encoder still assigns its codes by hashing, so PQ is not a usable codec until TD-QTIER-7's second part lands.
 | Listed to keep the inventory exhaustive; never present as an engine.
 
 | CHRONO
@@ -588,11 +588,13 @@ must not list them under "supported", "production", or "ready":
   at its first such republication; `PROXIMADB_MATERIALIZE_INCREMENTAL_DV=0` restores full rewrites. Rolling
   back to an older release after that is unsafe (older binaries ignore the vectors): disarm and
   re-MATERIALIZE first.
-* Columnar vector quantization (RaBitQ / SQ8) in PAX vector segments — _flag-gated, default OFF_.
-  Enabled with `PROXIMADB_PAX_VECTOR_SEGMENTS=1` plus `PROXIMADB_PAX_VECTOR_QUANT=rabitq|sq8|auto`
-  (deployment-level env selector; per-collection proto config is the productionization follow-up).
-  Reads are mixed-format-safe — existing ProximaBlocks segments still read back when the flag is on.
-  Codecs/kernels are tested; no per-collection policy or recall SLA is claimed.
+* Vector quantization beyond the default ladder — _experimental_.
+  RaBitQ tier-1, the SQ8 rerank tier, the exact-f32 storage tier and the filter-aware cascade are
+  Supported and on by default (see the SST row of the Storage Engine Matrix). Experimental:
+  **TurboQuant** — Cargo feature `experimental-turboquant`; an in-memory AXIS adapter with a `.tq`
+  sidecar, not a PAX segment codec (ADR-021, Proposed). **Product quantization** — placeholder
+  encoder and distance; not selectable (tracked by the quantization program, ADR-104). **AXIS HNSW/IVF** — in-memory indexes, opt-in
+  through `index_configs` (ADR-070). No recall SLA is claimed for any experimental path.
 * Arrow Flight / gRPC service multiplexing as a customer-facing transport.
 * Trino / Spark compute adapters — _scaffolded_ (Spark JNI bridge per TD-097; Trino Flight per TD-098). Structural contract gates land in 2026-05-30 connector sprint (`tests/connectors_flight_contract.rs`); end-to-end wire impl deferred.
 * Hadoop InputFormat / OutputFormat — _write-side wire-true_ (`ProximaRecordWriter::flush_now` posts spec-true `/api/v2/.../records/batch`); read-side unblocked: the records-scan endpoint pages by cursor (TD-099; the cursor-identity 400 fixed 2026-08).

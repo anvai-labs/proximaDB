@@ -167,3 +167,11 @@ through `sift_ivf2_probe_release_bakeoff_eval` until it is fixed". Both halves a
 now wrong: it is fixed, and the bakeoff eval is not a general substitute — it
 hard-asserts a full 1M corpus and exactly 100 queries and requires precomputed
 ground truth, reading neither `PROXIMADB_SIFT_N` nor `PROXIMADB_SIFT_QUERIES`.
+
+== Implementing record (2026-12-18)
+
+link:TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1] implements the
+design above as the first leg of the quantization program decided by
+link:../../12-design/adr/ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104]: the
+shared module, the `io-cost` subcommand and the JSON artifact. This TD stays Open until that
+lands and the guide points at the subcommand instead of `cargo test`.

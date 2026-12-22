@@ -493,6 +493,10 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 | Proposed (2026-12-17)
 | On acceptance, resolves ADR-102 D5 for DataFusion-planned and Frame fragments: scale up, then narrow fan-out on host-minted ScanUnits with host-certified coverage, then governed stage exchange through object storage with a commit marker per producer attempt; executors from a warm worker pool on Kubernetes (EKS, AKS, GKE), coordinated commercially; Ballista deferred behind a measured trigger. Proposes amending RFC-0003, ADR-052, ADR-054 §2.3 and §7.3–7.4, and the Ballista blueprint's Decision, P2 and P3; native operators stay under ADR-054 §7.2. TD-DIST-1 gates acceptance on evidence.
 
+| link:ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104]
+| Quantization ladder and evidence gates for the canonical vector path
+| Accepted (owner decision 2026-12-18)
+| Restates the training-free ladder the SST engine already runs (RaBitQ sign plane at flush, survivor pool, SQ8 rerank, filter-first, no in-memory index by default) and gates every change to it on one measured matrix. D2: the RaBitQ rotation becomes a structured Walsh–Hadamard transform whose kind is carried by the persisted seed, failing closed on old segments. D3: Region A header v2 carries plane and stride fields. D4: the shortlist is a policy (per-request, per-collection, then the legacy formula) and `index_policy.nprobe` becomes live. D5: an optional refinement plane is the multi-bit tier-1; amends ADR-062's "no new lossy encoding ships" to "opt-in and gated by the matrix" and converges TurboQuant onto it (ADR-021). D6: optional prefix scan. D7: three rerank-precision modes, reconciling TD-PAXPREC-1. D8: product quantization completes as a trained codec and the INT8 distance is fixed. D9: a transposed lossless tier is a spike only. D10: similarity in SQL keeps the exact scan as its floor. D11: reuse before new code. TD-QTIER-1 is the evidence track.
 | link:ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083]
 | Consolidated catalog identity model — the composite is the SOLE canonical identity; retire the global u64
 | Accepted — Revision 2 (2026-07-30)
