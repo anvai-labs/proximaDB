@@ -1331,10 +1331,10 @@ pub fn segment_batch_size(rows: usize, batch_size: usize) -> usize {
 ///
 /// This mirrors two expressions in `try_pax_cascade`
 /// (`src/storage/engines/sst/segment_format.rs`, the `survivors` match at the head of the
-/// Region-B stage): the filtered arm is
-/// `pax_rabitq_pool_for_top_k(k, allow.len().max(1)).max(k).min(allow.len().max(1))` and the
-/// unfiltered arm `pax_rabitq_pool_for_top_k(k, region.n_rows()).max(k)`. Change one and this
-/// must change with it: the engine exposes no accessor for the number it used, so a cell's
+/// Region-B stage), where the engine asks its `ShortlistPolicy`: `pool_for(k, allow.len().max(1))`
+/// in the filtered arm and `pool_for(k, region.n_rows())` in the unfiltered one. The harness
+/// names no shortlist multiplier, and `pool_for` is then `pax_rabitq_pool_for_top_k`, the
+/// function called here. Change one and this must change with it: the engine exposes no accessor for the number it used, so a cell's
 /// `pool_m` would drift silently and only its bytes would show it.
 ///
 /// Unfiltered, it is the engine's pool formula for a segment of `segment_rows`
