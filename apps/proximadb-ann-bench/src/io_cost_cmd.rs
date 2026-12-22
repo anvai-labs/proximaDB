@@ -293,7 +293,7 @@ pub async fn run(args: IoCostArgs) -> Result<()> {
         cell.emit()?;
         eprintln!(
             "io-cost ({cache}): {} rows x {} dims, {} queries, top-{}: recall {:.4}, \
-             {:.2} GETs/query, {:.2} MiB/query, p50/p95 {}/{} us, route {}, pool {}, \
+             {:.2} GETs/query, {:.2} MB/query, p50/p95 {}/{} us, route {}, pool {}, \
              flush {:.1} s",
             cell.corpus_n,
             cell.dim,

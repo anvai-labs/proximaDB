@@ -55,17 +55,23 @@ go/no-go questions of the format tracks.
 | `crates/modalities/proximadb-observability-engine/src/io_trace.rs` | `bf0c43bb313e1f457c296c2440f4957fccfa35f2`
 |===
 
-* **Amendment 2026-12-21, after the reviews of wave 1.** Six of the sources above changed
-  on the branches after the cells were measured, and the blob ids in the table are those
-  of the tree that produced the cells, not of a later one. `io_cost.rs`: a query's route is
-  now read over all of its recorded accesses (one per segment) instead of the first, the
-  count of hits outside the corpus moved into the pass that counts recall, and the
-  survivor-cache precondition the evals share moved here from `quant_matrix_eval.rs`, which
-  with `ann_quality_eval.rs` now calls it. `rotation.rs` and the block-format `reader.rs`:
-  the review fixes of the rotation and scalar-kernels changes, on an error path and a width
-  check. By reading, none of it is on a path a measured cell takes (every leg routes `ann`
-  throughout, returns rows of the corpus and matches widths); the cells were not
-  re-measured, and a leg re-run on a later tree that differs from its cell is a finding.
+* **Amendment 2026-12-22, after the reviews of wave 1.** Seven of the sources above
+  changed on the branches after the cells were measured. The blob ids in the table are
+  those of the tree that produced the cells, not of a later one, and the cells were not
+  re-measured.
+  ** *Harness:* `io_cost.rs`, `quant_matrix_eval.rs` and `ann_quality_eval.rs`. The count of
+     hits outside the corpus moved into the pass that counts recall, a neighbour returned
+     twice counts once, the survivor-cache precondition is shared, and the harness now
+     counts the segments the cascade answered.
+  ** *Off the measured path, by reading:* `rotation.rs` (seed validation and its error),
+     the block-format `reader.rs` (a width check) and `ranged.rs` (tests).
+  ** *On the measured path of one corpus:* `sq8.rs`. The cosine rerank computed its dot
+     product and norm with a scalar loop when the MiniLM cells were measured, and uses
+     NEON or AVX2 kernels on the later tree. TD-QTIER-7 records the same cosine top-10 on
+     200 SIFT queries before and after; the MiniLM cells themselves have not been re-run.
+  ** *What the route in a cell says:* the engine reports one route per search, and `ann`
+     once any segment's cascade answered. The matrix legs did not check that every segment
+     took the cascade. `ann_quality_eval.rs` now does, for the legs it runs.
 
 * **Datasets:** SIFT1M (TEXMEX `.fvecs`, 128-d, Euclidean, provided ground truth; the
   first N base vectors and the first 100 queries); Hacker News MiniLM
@@ -98,8 +104,8 @@ go/no-go questions of the format tracks.
   scale runs with the caches as shipped and is reported apart.
 * *Bytes are the local-disk profile.* Survivor ranges are planned for the backend's
   I/O size (`IopsBudget::for_path`), here the local profile of a `file://` store. On
-  object storage the same query is planned for that backend's target block size, so
-  bytes per query do not transfer. GET counts and recall do not depend on it.
+  object storage the same query is planned for that backend's target block size and
+  range limit, so neither bytes nor GETs per query transfer. Recall does not depend on it.
 * *Latency is indicative.* It comes from one shared development machine. Recall, GET
   counts and byte counts are what the cells are for.
 * `stage_us_per_query` carries the engine's stage accumulators per query (`search` is the

@@ -235,9 +235,10 @@ section above could not: the survivors kept from each segment pinned with
 Recall@10 by pool per segment. 100,000 rows: 1000 per segment keeps 0.9870; 50 per segment keeps 0.9480; 200 per segment keeps 0.9860. 1,000,000 rows: 1112 per segment keeps 0.9870; 50 per segment keeps 0.9110; 200 per segment keeps 0.9830; 1000 per segment keeps 0.9870.
 Ledger row `quant_matrix_shortlist_pinned_sweep`.
 
-* The pool is not oversized for quality. Recall is flat at the 1,000 floor and falls quickly
-  below it, at both scales. The O1 conclusion above stands and the reopened question is closed
-  in the same direction: do not shrink the default pool, and do not spend a bed on it again.
+* The pool is not oversized for quality at 1M: 200 per segment costs 0.004 of recall there,
+  and 0.001 at 100,000 rows, for fewer survivor bytes. At 50 recall falls by 0.076 and 0.039.
+  The default pool stays, because it is the arm that loses no recall; a caller that prefers
+  the bytes needs a per-request pool, not another default.
 * The filter-column region was measured off and on at three selectivities and three scales, both
   arms paying the same survivor fetch. Recall@10 is identical in every pair. Warm bytes per
   query at 1% selectivity, off → on: 10,000 rows 3.38 MB → 2.31 MB (-32%); 100,000 rows 29.60 MB → 18.77 MB (-37%); 1,000,000 rows 246.82 MB → 136.71 MB (-45%).

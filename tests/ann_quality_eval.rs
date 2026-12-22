@@ -101,7 +101,7 @@ async fn measure(
     name: &str,
     corpus: &Corpus,
     top_k: usize,
-) -> Result<(harness::CellAccumulator, harness::CellAccumulator)> {
+) -> Result<(harness::CellAccumulator, harness::CellAccumulator, usize)> {
     let dir = tempfile::TempDir::new()?;
     let flushed = corpus
         .flush(
@@ -120,16 +120,26 @@ async fn measure(
         cold.hits_outside_corpus(),
         warm.hits_outside_corpus()
     );
-    Ok((cold, warm))
+    Ok((cold, warm, flushed.l0_segments))
 }
 
-fn assert_routes(accumulator: &harness::CellAccumulator, what: &str) -> Result<()> {
+/// Every query took the ANN path, and in every one of its `segments`.
+fn assert_routes(
+    accumulator: &harness::CellAccumulator,
+    segments: usize,
+    what: &str,
+) -> Result<()> {
     let counts = accumulator.route_counts();
     let total: usize = counts.values().sum();
     let ann = counts.get("ann").copied().unwrap_or(0);
     ensure!(
         ann == total && ann > 0,
         "{what}: {ann} of {total} queries took the ANN path (routes: {counts:?})"
+    );
+    ensure!(
+        accumulator.fewest_cascades() == segments as u64,
+        "{what}: a query had {} segments answered by the cascade, of {segments}",
+        accumulator.fewest_cascades()
     );
     Ok(())
 }
@@ -145,7 +155,7 @@ async fn ann_quality_output_unfiltered_recall() -> Result<()> {
     };
     harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
     for (top_k, floor) in [(10usize, RECALL_AT_10_FLOOR), (100, RECALL_AT_100_FLOOR)] {
-        let (_cold, warm) = measure("ann_quality_unfiltered", &corpus, top_k).await?;
+        let (_cold, warm, _) = measure("ann_quality_unfiltered", &corpus, top_k).await?;
         let recall = warm.recall_at_k();
         eprintln!(
             "unfiltered recall@{top_k} = {recall:.4} over {} queries (floor {floor})",
@@ -170,7 +180,7 @@ async fn ann_quality_output_filtered_recall() -> Result<()> {
             eprintln!("skip: PROXIMADB_SIFT_DATASET_DIR is unset");
             return Ok(());
         };
-        let (cold, warm) = measure("ann_quality_filtered", &corpus, 10).await?;
+        let (cold, warm, _) = measure("ann_quality_filtered", &corpus, 10).await?;
         ensure!(
             warm.filter_violations() == 0 && cold.filter_violations() == 0,
             "a hit crossed the filter boundary at {partitions} partitions"
@@ -201,8 +211,8 @@ async fn ann_quality_trajectory_route_and_io() -> Result<()> {
         return Ok(());
     };
     let n = unfiltered.base.len();
-    let (cold, warm) = measure("ann_quality_trajectory", &unfiltered, 10).await?;
-    assert_routes(&warm, "unfiltered, warm")?;
+    let (cold, warm, segments) = measure("ann_quality_trajectory", &unfiltered, 10).await?;
+    assert_routes(&warm, segments, "unfiltered, warm")?;
     eprintln!(
         "unfiltered I/O per query: cold {:.0} GETs / {:.0} bytes, warm {:.1} GETs / {:.0} bytes",
         cold.gets_per_query(),
@@ -238,8 +248,8 @@ async fn ann_quality_trajectory_route_and_io() -> Result<()> {
     let Some(filtered) = corpus(Some(100))? else {
         return Ok(());
     };
-    let (cold, warm) = measure("ann_quality_trajectory_filtered", &filtered, 10).await?;
-    assert_routes(&warm, "filtered, warm")?;
+    let (cold, warm, segments) = measure("ann_quality_trajectory_filtered", &filtered, 10).await?;
+    assert_routes(&warm, segments, "filtered, warm")?;
     ensure!(
         warm.filter_violations() == 0,
         "a hit crossed the filter boundary"
@@ -308,7 +318,7 @@ async fn ann_quality_trajectory_shortlist_is_monotone() -> Result<()> {
     for pool in &pools {
         pin_pool(*pool);
         let warm = harness::measure_warm(&flushed, &corpus, &ground_truth, top_k, METRIC).await?;
-        assert_routes(&warm, &format!("pool {pool}"))?;
+        assert_routes(&warm, flushed.l0_segments, &format!("pool {pool}"))?;
         let recall = warm.recall_at_k();
         eprintln!(
             "shortlist {pool}: warm recall@10 = {recall:.4}, {:.1} GETs, {:.0} bytes per query",

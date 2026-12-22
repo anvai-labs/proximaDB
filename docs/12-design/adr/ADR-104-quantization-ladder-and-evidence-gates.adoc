@@ -25,7 +25,8 @@ The default vector path is a training-free ladder, and it is already what Proxim
 * A filter is evaluated first, as a row allow-set, and payload is read only for the winners
   (ADR-089). An exact-f32 tier is stored by default and is not read by the cascade. The
   in-memory AXIS HNSW/IVF indexes are opt-in (ADR-070).
-* Measured on SIFT1M: recall@10 0.992 for the cascade and 0.985 with 40 GETs per query on
+* Measured on SIFT1M: recall@10 0.992 for the cascade in June 2026, on another build and segment
+  layout (0.987 on the current default, `quant_matrix_default_cascade_sift1000000`), and 0.985 with 40 GETs per query on
   the production flush path (`pax_rabitq_sq8_sift1m_recall_at_10`,
   `coalesced_rabitq_noivf_decisive_sift1m` in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`).
 
@@ -47,8 +48,8 @@ checklist of what ProximaDB does not yet do, each verified against the tree:
 * **Final ordering.** ClickHouse's last stage is exact. The cascade takes top-k from SQ8
   scores, so a finer rerank tier cannot improve a result today.
 * **Codec menu.** Five codecs feed one plan there. Here TurboQuant is an in-memory
-  experiment, there is no multi-bit plane and no prefix scan, the INT8 distance returns 0.0
-  for every pair, and product-quantization codes are assigned by hashing.
+  experiment, there is no multi-bit plane and no prefix scan, the INT8 distance returned 0.0
+  for every pair (since fixed, D8), and product-quantization codes are assigned by hashing.
 * **SQL.** Similarity search is an ordinary query there. Over ProximaDB's relational tables
   it materializes every row and scores row by row (`src/services/dml/mod.rs`).
 

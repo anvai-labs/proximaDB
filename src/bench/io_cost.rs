@@ -536,14 +536,18 @@ pub struct MeasuredSearch {
     pub hits: Vec<MeasuredHit>,
     pub elapsed_us: u64,
     pub snapshot: IoTraceSnapshot,
+    /// Segments the cascade answered for this query: the engine adds one ANN
+    /// proof per segment served, and one more when centroid pruning drops files,
+    /// which the harness's pass-through pruning never does.
+    pub cascades: u64,
 }
 
 impl MeasuredSearch {
-    /// The physical path the engine reports for this query: `exact` when any
-    /// recorded access was an exact scan, `ann` when every access took the
-    /// cascade, `none` when no vector access was recorded. The engine records
-    /// one access per segment, so a later segment that fell back to the exact
-    /// scan is not hidden by an earlier one that took the cascade.
+    /// The physical path the engine reports for this query: `exact`, `ann`, or
+    /// `none` when no vector access was recorded. The engine records one access
+    /// per search and calls it `ann` as soon as one segment's cascade answered,
+    /// so a segment that fell back to the exact scan does not show here; compare
+    /// [`MeasuredSearch::cascades`] with the segment count for that.
     pub fn route(&self) -> &str {
         self.snapshot
             .vector_accesses
@@ -587,13 +591,14 @@ pub async fn measured_search(
             .with_context(|| format!("search on {}", collection.id))?;
         let snapshot =
             io_trace::snapshot().context("io_trace scope active during measured vector search")?;
-        Ok::<_, anyhow::Error>((results, snapshot))
+        Ok::<_, anyhow::Error>((results, snapshot, io_trace::vector_ann_proof_count()))
     })
     .await?;
     Ok(MeasuredSearch {
         hits: scoped.0.into_iter().map(MeasuredHit::from).collect(),
         elapsed_us: started.elapsed().as_micros() as u64,
         snapshot: scoped.1,
+        cascades: scoped.2,
     })
 }
 
@@ -769,6 +774,7 @@ pub struct CellAccumulator {
     filter_violations: u64,
     hits_outside_corpus: u64,
     routes: HashMap<String, usize>,
+    fewest_cascades: Option<u64>,
     tier_bytes: [u64; PAX_TIER_COUNT],
     stage_us: [u64; STAGE_LABELS.len()],
 }
@@ -822,8 +828,10 @@ impl CellAccumulator {
         ]) {
             *slot = slot.saturating_add(us);
         }
+        let mut found = HashSet::new();
         for hit in measured.hits.iter().take(k) {
-            if ground_truth.contains(&hit.id) {
+            // A neighbour returned twice is one neighbour found.
+            if ground_truth.contains(&hit.id) && found.insert(hit.id.as_str()) {
                 self.hits += 1;
             }
             if passes_filter.is_some_and(|check| !check(hit)) {
@@ -835,6 +843,10 @@ impl CellAccumulator {
         }
         self.gt_total += k as u64;
         *self.routes.entry(measured.route().to_string()).or_default() += 1;
+        self.fewest_cascades = Some(
+            self.fewest_cascades
+                .map_or(measured.cascades, |fewest| fewest.min(measured.cascades)),
+        );
     }
 
     pub fn queries(&self) -> usize {
@@ -862,6 +874,12 @@ impl CellAccumulator {
     /// How many recorded queries took each route (`exact`/`ann`/`none`).
     pub fn route_counts(&self) -> &HashMap<String, usize> {
         &self.routes
+    }
+
+    /// The fewest segments the cascade answered for any recorded query. Below
+    /// the segment count, some segment was scanned another way.
+    pub fn fewest_cascades(&self) -> u64 {
+        self.fewest_cascades.unwrap_or(0)
     }
 
     /// Physical GETs per recorded query.
@@ -1679,6 +1697,7 @@ mod tests {
             hits: vec![hit("v1"), hit("v9"), hit("v2")],
             elapsed_us: 10,
             snapshot: IoTraceSnapshot::default(),
+            cascades: 0,
         };
         let truth: HashSet<String> = ["v1", "v2", "v3"].map(String::from).into();
         let rows: HashMap<&str, usize> = [("v1", 0), ("v2", 1), ("v3", 2)].into_iter().collect();
@@ -1713,6 +1732,7 @@ mod tests {
             hits: vec![hit("v1"), hit("ghost"), hit("v2"), hit("ghost again")],
             elapsed_us: 10,
             snapshot: IoTraceSnapshot::default(),
+            cascades: 0,
         };
         let truth: HashSet<String> = ["v1", "v2"].map(String::from).into();
         let rows: HashMap<&str, usize> = [("v1", 0), ("v2", 1)].into_iter().collect();
@@ -1734,40 +1754,44 @@ mod tests {
         assert_eq!(accumulator.recall_at_k(), 0.5);
     }
 
-    /// The route of a query with its control: the engine records one access per
-    /// segment, and a later segment's exact scan must not read as `ann`.
+    /// The route rubric's second half, with its control: the engine calls a
+    /// search `ann` when one segment's cascade answered, so the query with the
+    /// fewest cascades decides whether every segment took it.
     #[test]
-    fn a_query_that_fell_back_on_one_segment_reports_the_exact_route() {
-        use crate::observability::io_trace::{
-            VectorAccessTrace, VectorCachePolicy, VectorSearchIntent, VectorStorageScope,
+    fn one_query_with_a_segment_scanned_another_way_lowers_the_fewest_cascades() {
+        let served = |cascades| MeasuredSearch {
+            hits: Vec::new(),
+            elapsed_us: 0,
+            snapshot: IoTraceSnapshot::default(),
+            cascades,
         };
-        let access = |actual_path| VectorAccessTrace {
-            engine: "sst".into(),
-            dimensions: 4,
-            top_k: 2,
-            has_filter: false,
-            requested_mode: VectorSearchIntent::Approximate,
-            actual_path,
-            storage_scope: VectorStorageScope::Local,
-            cache_policy: VectorCachePolicy::default(),
+        let (truth, rows) = (HashSet::new(), HashMap::new());
+        let mut accumulator = CellAccumulator::new();
+        assert_eq!(accumulator.fewest_cascades(), 0);
+        for (cascades, fewest) in [(9, 9), (8, 8), (9, 8)] {
+            accumulator.record(&served(cascades), &truth, 10, None, &rows);
+            assert_eq!(accumulator.fewest_cascades(), fewest);
+        }
+    }
+
+    /// Recall counts neighbours found, not rows returned.
+    #[test]
+    fn a_neighbour_returned_twice_counts_once() {
+        let hit = || MeasuredHit {
+            id: "v1".to_string(),
+            metadata: HashMap::new(),
         };
-        let route = |paths: &[VectorAccessPath]| {
-            let mut snapshot = IoTraceSnapshot::default();
-            snapshot.vector_accesses = paths.iter().map(|&path| access(path)).collect();
-            MeasuredSearch {
-                hits: Vec::new(),
-                elapsed_us: 0,
-                snapshot,
-            }
-            .route()
-            .to_string()
+        let measured = MeasuredSearch {
+            hits: vec![hit(), hit()],
+            elapsed_us: 0,
+            snapshot: IoTraceSnapshot::default(),
+            cascades: 1,
         };
-        use VectorAccessPath::{Ann, Exact};
-        assert_eq!(route(&[]), "none");
-        assert_eq!(route(&[Ann]), "ann");
-        assert_eq!(route(&[Ann, Ann]), "ann");
-        assert_eq!(route(&[Ann, Exact]), "exact");
-        assert_eq!(route(&[Exact, Ann]), "exact");
+        let truth: HashSet<String> = ["v1", "v2"].map(String::from).into();
+        let rows: HashMap<&str, usize> = [("v1", 0), ("v2", 1)].into_iter().collect();
+        let mut accumulator = CellAccumulator::new();
+        accumulator.record(&measured, &truth, 2, None, &rows);
+        assert_eq!(accumulator.recall_at_k(), 0.5);
     }
 
     /// The survivor-cache precondition refuses the state it was not asked for,

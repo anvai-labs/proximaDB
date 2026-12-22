@@ -161,8 +161,8 @@ fn emit_cell(header: CellHeader, accumulator: CellAccumulator) -> Result<IoCostC
     eprintln!(
         "{corpus} N={n} {metric} top-{top_k} [{cache}, selectivity {selectivity:?}, \
          filter region {region:?}, pool {pool:?}]: recall {recall:.4} over {queries} queries; \
-         {gets:.2} GETs/query, {mib:.2} MiB/query, p50/p95 {p50}/{p95} us, route {route}; \
-         MiB/query by tier {tiers:?}; {segments:?} L0 segments, flush {flush_s:.1} s",
+         {gets:.2} GETs/query, {mb:.2} MB/query, p50/p95 {p50}/{p95} us, route {route}; \
+         MB/query by tier {tiers:?}; {segments:?} L0 segments, flush {flush_s:.1} s",
         corpus = cell.corpus,
         n = cell.corpus_n,
         metric = cell.metric,
@@ -174,7 +174,7 @@ fn emit_cell(header: CellHeader, accumulator: CellAccumulator) -> Result<IoCostC
         recall = cell.recall_at_k,
         queries = cell.queries,
         gets = cell.gets_per_query,
-        mib = cell.bytes_per_query / 1e6,
+        mb = cell.bytes_per_query / 1e6,
         p50 = cell.p50_us,
         p95 = cell.p95_us,
         route = cell.route,

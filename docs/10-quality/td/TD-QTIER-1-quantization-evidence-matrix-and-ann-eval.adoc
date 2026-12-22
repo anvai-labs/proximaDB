@@ -97,8 +97,8 @@ instead of starting a second harness.
   whether a precision or a plane ranks better; the engine legs say what the cascade reads.
 * Bytes per query describe the local-disk profile. Survivor ranges are planned for the backend's
   I/O size (`IopsBudget::for_path`), and every cell here is a `file://` store. On object storage
-  the same query is planned for that backend's target block size. GET counts and recall do not
-  depend on it; bytes per query do not transfer.
+  the same query is planned for that backend's target block size and range limit, so neither
+  bytes nor GETs per query transfer. Recall does not depend on it.
 * What `cold` does and does not price. The engine arms its warm-tier caches by default
   (segment invariants 256 MB, survivors 1024 MB; TD-CACHE-4), and the writer seeds a flushed
   segment's control metadata and RaBitQ code region into the invariants cache
@@ -213,11 +213,12 @@ and on at three selectivities, and the rerank-tier gate as a negative control.
   polish), and the transposed-tier spike may start: its condition was that re-ranking from
   truncated f32 bit planes matches SQ8, which the top two bytes do. The spike works with a
   16-bit plane, never with one byte.
-* **G2: the shortlist is not oversized.** Recall is flat at the 1,000 floor and falls quickly
-  below it, at every scale. Shrinking the pool below the floor is not a lever, and a larger pool
-  per segment reads more survivor bytes for the same recall. The adaptive-pool part of the
-  shortlist-policy track has nothing to gain on recall from this corpus; its value is
-  per-request control.
+* **G2: a smaller shortlist trades a little recall for bytes, down to about 200 rows per
+  segment.** From the default pool to 200, recall@10 goes from 0.987 to 0.986 at 100,000 rows
+  and from 0.987 to 0.983 at 1M, for 11.45 instead of 14.47 MB and 39.14 instead of 67.13 MB
+  per query. At 50 it falls to 0.948 and 0.911. At 1M the default's 1,112 reads the recall of
+  1,000. The adaptive-pool part of the shortlist-policy track therefore has nothing to gain on
+  recall from this corpus; its value is per-request control of that trade.
 * **G3: a prefix of the code does not hold recall.** Below the first half of the code the
   shortlist loses most of the true neighbours, at every scale and shortlist measured. The
   prefix-scan track is not justified by this evidence and stays unstarted unless another corpus
@@ -254,7 +255,7 @@ Each row was checked in source before this TD was filed. Corrections are in the 
 | Claim found | What is true (how verified) | Correction
 | The support matrix said RaBitQ/SQ8 is flag-gated and default OFF | Flush defaults to RaBitQ: `resolve_pax_vector_quant` in `src/storage/engines/sst/flush/mod.rs`. The named flag no longer exists. | `docs/SUPPORTED_SURFACE.adoc` corrected
 | The shortlist sweep is moot | Its arms could not differ at top-10 (`pax_rabitq_pool_for_top_k`, `segment_format.rs`) | Dated note in TD-FPRUNE-1; re-measured here
-| INT8 distance works | It returns 0.0 for every pair (`calculate_int8_distance`, `crates/foundation/proximadb-distance-kernel/src/engine.rs`), reached from the `SelectedFormat::INT8` path | Fixed by the scalar-kernels track
+| INT8 distance works | It returned 0.0 for every pair (`calculate_int8_distance`, `crates/foundation/proximadb-distance-kernel/src/engine.rs`), reached from the `SelectedFormat::INT8` path | Fixed by the scalar-kernels track
 | Product quantization encodes with its codebook | Codes are assigned by hashing the subvector (`quantize_to_pq`); NOVA trains a codebook and then calls it | Completed by the product-quantization track
 | The cascade's SQ8 rerank is scalar (the program plan's premise) | It is not. The coalesced cascade reranks through the codec crate's fused SIMD kernel `sq8::l2_squared` (`rerank_sq8_distance` in `src/storage/engines/sst/segment_format.rs`). The scalar helper in `proximadb-block-format/src/reader.rs` serves the block-reader API, and `affine_u8.rs` in the distance kernel is an unwired second copy of the same L2 kernel | Plan corrected: the scalar-kernels track adds the missing dot and norm kernels beside `sq8::l2_squared` and fixes INT8; `affine_u8.rs` is a consolidation candidate, not a wiring target |
 | The rerank tier can be changed with `PROXIMADB_PAX_RERANK_QUANT` to measure gate G1 (the program plan's premise) | Not on the default layout. Region B, which the cascade reranks from, is always encoded as SQ8 (`finish_coalesced` in `crates/storage/proximadb-storage-common/src/pax_block.rs`); the gate reaches only an in-block stripe. Observed: with the survivor range cache disarmed, the three flushes read the same bytes per query and returned the same recall at every scale measured (the Negative control section of the evidence record) | Gate G1 is measured by the in-memory `quant_probe_truncated_rerank` probe; the engine leg `quant_matrix_rerank_tier_eval` reports whether the gate reaches the cascade. A finer rerank tier on the default path is writer and reader work for the rerank-precision track
