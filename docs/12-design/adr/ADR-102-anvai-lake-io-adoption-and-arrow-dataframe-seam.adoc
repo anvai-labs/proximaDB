@@ -7,7 +7,7 @@
 [cols="1,3"]
 |===
 |Status|Proposed (2026-12-17)
-|Adopts|pgdatalake module 06h, proposed, at https://github.com/anvai-labs/pgdatalake/blob/95a9d6426922f4087345a68af6467dad1fc59bdd/specs/lakehouse/modules/06h-lake-io-frame.md[`95a9d642692`] (pgdatalake #475). A change to 06h triggers re-reconciliation of this ADR.
+|Adopts|pgdatalake module 06h, proposed, at https://github.com/anvai-labs/pgdatalake/blob/c5cd26839545f2a8cc3a9a8b3c75104c17ba3192/specs/lakehouse/modules/06h-lake-io-frame.md[`c5cd2683954`] (pgdatalake #544). A change to 06h triggers re-reconciliation of this ADR.
 |Proposes amending|link:ADR-039-olap-engine-boundary-swappable-physical-backend.adoc[ADR-039] Decision invariant 1, Property 3 and "How to swap" steps 2 and 5 (D6); link:ADR-054-native-execution-engine-progressive-cutover.adoc[ADR-054] §2.3 and §11 seam statements, with §3 kept for the operator contracts (D6)
 |Relates to|ADR-084 D2 (commercial multi-node coordination), ADR-097 D0 and S1–S4 (managed-table write seams), D1 (single logical IR), D3 (single Iceberg writer) and S9 (ABAC in every scan provider), ADR-098 (metadata spine), ADR-099 (unified Iceberg projection), ADR-100 (provider request meter), ADR-086 (compaction memory admission), ADR-101 (native plan evidence, Proposed), ADR-103 (distribution substrate, Proposed), TD-OLAP-12 (morsel scheduler)
 |Amendment proposed by|link:ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103] (Proposed, 2026-12-17) would, on acceptance, resolve D5's deferral for DataFusion-planned and Frame fragments.
@@ -29,7 +29,7 @@ Observed at `f528e1788`:
 | SQL parse, bind, coercion, logical and physical optimization on that path | DataFusion (`src/datafusion/native_tiles/mod.rs` imports its physical optimizer rules and sets one target partition)
 | Expression and aggregate evaluation inside native operators | DataFusion `PhysicalExpr` and accumulators (`native_tiles/join.rs`, `reduce.rs`, `average.rs`)
 | Join, reduce, order and window operators | ProximaDB `native_tiles`, about 6k lines excluding tests, with its own pull scheduler over one partition (`scan.rs`, `schedule.rs`)
-| Pinned Iceberg scan on that path | Anvai Reader through `AnvaiReaderScan`, pgdatalake `4e6670fd3c3` at `f528e1788` (advanced to `9d1a0129ed3` by #2725, then `a25ef3f6f28` for shared inventory policy and `95a9d642692` for shared buffer ownership and read preferences), host features off, with its own S3 transport and per-attempt meter
+| Pinned Iceberg scan on that path | Anvai Reader through `AnvaiReaderScan`, pgdatalake `4e6670fd3c3` at `f528e1788` (advanced to `9d1a0129ed3` by #2725, then `a25ef3f6f28` for shared inventory policy and `95a9d642692` for shared buffer ownership and read preferences, then `c5cd2683954` for worker reservations), host features off, with its own S3 transport and per-attempt meter
 | Pinned Iceberg reads on the default server | `crates/storage/proximadb-iceberg-engine` and `src/datafusion/engine_adapters/pinned_iceberg.rs`
 | Python DataFrame | DataFusion. `to_arrow` and `collect` materialize. No `mapInArrow`, `foreach` or `foreachPartition`.
 | Engine results | `ExecutionPipelineResult` materializes rows. `execute_sql_stream` already streams `RelationalRow` with cancellation and a row limit; DataFusion overrides it. PGWire does not call it.
@@ -84,12 +84,18 @@ object-store stage exchange, Ballista deferred. Candidates include
 Ballista, which the link:../DATAFUSION_BALLISTA_DISTRIBUTED_EXECUTION_2026_06_05.adoc[Ballista blueprint] prefers, and a stage scheduler over
 `proximadb-execution-contracts` with Flight exchange. ScanUnits keep the
 choice open. Multi-node coordination stays under ADR-084 D2.
-The 06h register at pgdatalake #475 links ADR-103 and
-https://github.com/anvai-labs/pgdatalake/blob/95a9d6426922f4087345a68af6467dad1fc59bdd/specs/lakehouse/modules/06i-lake-compute-topology.md[06i].
+The 06h register at pgdatalake #544 links ADR-103 and
+https://github.com/anvai-labs/pgdatalake/blob/c5cd26839545f2a8cc3a9a8b3c75104c17ba3192/specs/lakehouse/modules/06i-lake-compute-topology.md[06i].
 PostgreSQL owns its writer and standby lifecycle. ProximaDB keeps D4
 authority over its own work. The adapter and SQL qualification host
 pin the same public revision and qualify their builds independently.
 This pin change leaves the distribution proposal open.
+A host can dedicate registered Reader workers to one live input group.
+Reservation is atomic per group. Cancellation is per input, and closing
+the pool signals every assigned job. The host drops siblings on failure.
+The conformance suite uses CtrlStep graph
+0.0.3 can sequence independent completed inputs in a host without
+introducing a workflow service, pooling authority or a SQL scheduler.
 . *D6 — Streaming seam.* Change the payload of the existing
 `execute_sql_stream` to Arrow record batches with typed errors, including
 cancellation and row limits, and wire PGWire to it. Row materialization

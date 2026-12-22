@@ -1,4 +1,6 @@
 #![cfg(target_os = "linux")]
+#[path = "published/workers.rs"]
+mod workers;
 use arrow_array::Int64Array;
 use arrow_schema::{DataType, Field, Schema};
 use futures::{StreamExt, TryStreamExt, executor::block_on, stream};

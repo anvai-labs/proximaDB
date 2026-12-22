@@ -26,6 +26,7 @@ use reader::published_reader::{
         RunReadOptions, RunStream, S3DataValidatorLimits, S3DataValidators,
     },
     s3_run::S3PublishedTable,
+    workers::{ReaderCompletion, ReaderWorkers, WorkerReservation},
 };
 use std::{
     fmt,
@@ -79,6 +80,7 @@ type Open = Box<dyn FnOnce(&mut NativeRun) -> Result<(), VisibleReadError> + Sen
 // Move the potentially large validator map and opener exactly once.
 // Neither is shared with another attempt via a host cache owner.
 struct Admission {
+    workers: Option<Arc<Mutex<WorkerReservation>>>,
     open: Open,
     evidence: DataEvidence,
 }
@@ -204,10 +206,42 @@ impl AnvaiReaderScan {
             outstanding,
             bytes,
             admission: Mutex::new(Some(Admission {
+                workers: None,
                 open,
                 evidence: DataEvidence::default(),
             })),
         }
+    }
+
+    /// Atomically reserve one host worker per simultaneously live input.
+    /// Call before moving the scans into pipelines. Failure leaves the slice
+    /// unchanged. Drop all remaining inputs on abandonment or dispatch failure.
+    /// Unused slots are returned when the last undispatched input is dropped.
+    pub fn reserve_inputs(
+        inputs: &mut [Self],
+        workers: &ReaderWorkers,
+    ) -> Result<(), ExecutionError> {
+        let admissions = inputs
+            .iter_mut()
+            .map(|input| {
+                input
+                    .admission
+                    .get_mut()
+                    .map_err(|_| failed())?
+                    .as_mut()
+                    .filter(|a| a.workers.is_none())
+                    .ok_or_else(failed)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let group = Arc::new(Mutex::new(
+            workers
+                .try_reserve(admissions.len())
+                .map_err(|_| failed())?,
+        ));
+        for admission in admissions {
+            admission.workers = Some(group.clone());
+        }
+        Ok(())
     }
 
     /// Set the physical decode target for this admitted source. A server or
@@ -506,6 +540,22 @@ impl NativeRun {
         self.serve(&mut reader)
     }
 
+    fn wait_for_pull(&self) -> Option<Reply> {
+        // Pool shutdown and external token cancellation need not drop the
+        // consumer's sender. Bound the idle wait even with no further pulls.
+        while !self.limits.cancellation.is_cancelled() {
+            match self
+                .requests
+                .recv_timeout(std::time::Duration::from_millis(25))
+            {
+                Ok(reply) => return Some(reply),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+        None
+    }
+
     fn check_demand(&self) -> Result<(), VisibleReadError> {
         if self.reply.as_ref().is_none_or(Reply::is_canceled)
             || self.limits.cancellation.is_cancelled()
@@ -561,12 +611,16 @@ impl NativeRun {
                 drop(retained);
                 self.deliver(batch)?;
             }
-            self.reply = self.requests.recv().ok();
+            self.reply = self.wait_for_pull();
         }
     }
 }
+type Start = Box<dyn FnOnce() -> Result<Option<ReaderCompletion<()>>, ExecutionError> + Send>;
 struct Pulls {
-    start: Option<Box<dyn FnOnce() -> Result<(), ExecutionError> + Send>>,
+    start: Option<Start>,
+    // Dropping the handle cancels a live job. Never await finish here:
+    // the reply sender may still be inside a synchronous consumer wake.
+    worker: Option<ReaderCompletion<()>>,
     completion: ScanCompletion,
     sender: mpsc::SyncSender<Reply>,
     cancel: ReadCancellation,
@@ -612,7 +666,11 @@ impl ExecutionOperator for AnvaiReaderScan {
             value?;
             return Err(ExecutionError::Execution("reader must be a source".into()));
         }
-        let Admission { open, evidence } = self
+        let Admission {
+            open,
+            evidence,
+            workers,
+        } = self
             .admission
             .lock()
             .map_err(|_| failed())?
@@ -639,23 +697,33 @@ impl ExecutionOperator for AnvaiReaderScan {
                 cancellation: cancel.clone(),
             },
         };
-        let start = Box::new(move || {
+        let start: Start = Box::new(move || {
+            let token = run.limits.cancellation.clone();
+            let job = move || {
+                run.reply = run.wait_for_pull();
+                if run.reply.is_none() || run.limits.cancellation.is_cancelled() {
+                    return;
+                }
+                // Keep provider errors and routes out of operator diagnostics.
+                let result = open(&mut run);
+                if let Some(reply) = run.reply.take() {
+                    let success = result.is_ok() && !run.limits.cancellation.is_cancelled();
+                    let _ = reply.send(run.terminal.reply(success, run.count));
+                }
+            };
+            if let Some(group) = workers {
+                return group
+                    .lock()
+                    .map_err(|_| failed())?
+                    .spawn(token, job)
+                    .map(Some)
+                    .map_err(|_| failed());
+            }
             thread::Builder::new()
                 .name("anvai-reader".into())
-                .spawn(move || {
-                    run.reply = run.requests.recv().ok();
-                    if run.reply.is_none() || run.limits.cancellation.is_cancelled() {
-                        return;
-                    }
-                    // Keep provider errors and routes out of operator diagnostics.
-                    let result = open(&mut run);
-                    if let Some(reply) = run.reply.take() {
-                        let success = result.is_ok() && !run.limits.cancellation.is_cancelled();
-                        let _ = reply.send(run.terminal.reply(success, run.count));
-                    }
-                })
+                .spawn(job)
                 .map_err(|_| failed())?;
-            Ok(())
+            Ok(None)
         });
         let output = stream::try_unfold(
             Pulls {
@@ -663,6 +731,7 @@ impl ExecutionOperator for AnvaiReaderScan {
                 cancel,
                 completion: self.completion.clone(),
                 start: Some(start),
+                worker: None,
                 pending_eof: None,
             },
             |mut state| async move {
@@ -670,7 +739,7 @@ impl ExecutionOperator for AnvaiReaderScan {
                     Delivery::End(observation, None)
                 } else {
                     if let Some(start) = state.start.take() {
-                        start()?;
+                        state.worker = start()?;
                     }
                     let (tx, rx) = oneshot::channel();
                     state.sender.try_send(tx).map_err(|_| failed())?;
