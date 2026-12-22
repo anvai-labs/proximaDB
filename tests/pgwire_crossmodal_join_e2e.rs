@@ -229,6 +229,51 @@ async fn vector_search_wrong_dimension_names_the_collection_as_the_statement_did
         !message.contains(&format!("'{object_id}'")),
         "the error must not name the object id '{object_id}': {message}"
     );
+
+    // The value is wrong, not the server: PostgreSQL's data exception, the
+    // code pgvector raises for "different vector dimensions" — on this route
+    // and on the two that serve `ORDER BY embedding <-> …`, a catalog table
+    // and a native collection.
+    let table = format!("vec_{}", server.pg_port);
+    for sql in [
+        format!("CREATE TABLE {table} (id TEXT PRIMARY KEY, embedding VECTOR(4))"),
+        format!("INSERT INTO {table} VALUES ('a', '[1,0,0,0]')"),
+    ] {
+        client
+            .simple_query(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", pg_server::db_err(&e)));
+    }
+    let nearest = |relation: &str, vector: &str| {
+        format!("SELECT id FROM {relation} ORDER BY embedding <-> '{vector}' LIMIT 1")
+    };
+    let mut answers = vec![("vector_search", error)];
+    for (route, relation) in [("table", table.as_str()), ("collection", coll.as_str())] {
+        // Control: a well-formed vector is answered.
+        let good = nearest(relation, "[1,0,0,0]");
+        client
+            .simple_query(&good)
+            .await
+            .unwrap_or_else(|e| panic!("{good}: {}", pg_server::db_err(&e)));
+        let bad = nearest(relation, "[1,0,0]");
+        let error = client
+            .simple_query(&bad)
+            .await
+            .expect_err("a wrong-dimension vector must be rejected");
+        answers.push((route, error));
+    }
+    let seen: Vec<_> = answers
+        .iter()
+        .map(|(route, error)| {
+            let db = error.as_db_error().expect("a server error");
+            (*route, db.code().code(), db.message())
+        })
+        .collect();
+    assert!(
+        seen.iter()
+            .all(|(_, code, message)| *code == "22000" && message.contains("dimension")),
+        "a wrong-dimension vector is 22000 on every route: {seen:#?}"
+    );
 }
 
 /// TD-XMODAL-6 (row visibility): data written through the REST v2 timeseries API under a tenant
