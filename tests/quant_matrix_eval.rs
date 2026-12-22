@@ -208,23 +208,6 @@ fn default_arm(header: CellHeader) -> CellHeader {
     }
 }
 
-/// Fail unless the engine's survivor range cache is in the state this leg
-/// needs (see the module doc). The cache is created once per process, so the
-/// check reads the gate the engine read, not a setting of this test.
-fn require_survivor_cache(armed: bool) -> Result<()> {
-    ensure!(
-        harness::survivor_cache_armed() == armed,
-        "this leg needs the engine's survivor range cache {}: run it with PROXIMADB_SURVIVOR_CACHE_BUDGET_MB={}",
-        if armed { "armed" } else { "disarmed" },
-        if armed {
-            "unset or a positive budget"
-        } else {
-            "0"
-        },
-    );
-    Ok(())
-}
-
 /// The opening every SIFT engine leg shares: the process-wide leg lock (taken
 /// before anything reads the environment), the survivor range cache in the state
 /// the leg requires, and the corpus with no partitions. `None` when no dataset is
@@ -233,7 +216,7 @@ fn begin_sift_leg(
     survivor_cache_armed: bool,
 ) -> Result<Option<(harness::SerialLeg, usize, Corpus)>> {
     let serial = harness::serial_leg();
-    require_survivor_cache(survivor_cache_armed)?;
+    harness::require_survivor_cache(survivor_cache_armed)?;
     let Some(corpus) = load_sift(None)? else {
         return Ok(None);
     };
@@ -423,7 +406,7 @@ async fn quant_matrix_rerank_tier_eval() -> Result<()> {
 #[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_selectivity_eval() -> Result<()> {
     let _serial = harness::serial_leg();
-    require_survivor_cache(false)?;
+    harness::require_survivor_cache(false)?;
     let top_k = top_k();
     harness::set_gate("PROXIMADB_PAX_RERANK_QUANT", Some("sq8"));
     harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
@@ -482,7 +465,7 @@ async fn quant_matrix_selectivity_eval() -> Result<()> {
 #[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_parquet_corpus_eval() -> Result<()> {
     let _serial = harness::serial_leg();
-    require_survivor_cache(true)?;
+    harness::require_survivor_cache(true)?;
     let Some(corpus) = load_parquet_corpus()? else {
         return Ok(());
     };

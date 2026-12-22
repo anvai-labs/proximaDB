@@ -34,7 +34,7 @@ use serde::Serialize;
 
 use crate::compute::distance_computation::DistanceMetric;
 use crate::core::search::{BlockPruneConfig, BlockPruneMode, SearchMode, SearchParams};
-use crate::observability::io_trace::{self, IoTraceSnapshot, PAX_TIER_COUNT};
+use crate::observability::io_trace::{self, IoTraceSnapshot, PAX_TIER_COUNT, VectorAccessPath};
 use crate::proto::proximadb_v1::{
     Collection, CollectionConfig, FilterableColumnSpec, SqlValue, StorageAssignment, StorageEngine,
     VectorRecord, sql_value,
@@ -539,14 +539,20 @@ pub struct MeasuredSearch {
 }
 
 impl MeasuredSearch {
-    /// The physical path the engine reports for this query (`exact`/`ann`), or
-    /// `none` when no vector access was recorded.
+    /// The physical path the engine reports for this query: `exact` when any
+    /// recorded access was an exact scan, `ann` when every access took the
+    /// cascade, `none` when no vector access was recorded. The engine records
+    /// one access per segment, so a later segment that fell back to the exact
+    /// scan is not hidden by an earlier one that took the cascade.
     pub fn route(&self) -> &str {
         self.snapshot
             .vector_accesses
-            .first()
-            .map(|access| access.actual_path.as_str())
-            .unwrap_or("none")
+            .iter()
+            .fold("none", |route, access| match (route, access.actual_path) {
+                (_, VectorAccessPath::Exact) => "exact",
+                ("none", VectorAccessPath::Ann) => "ann",
+                (kept, _) => kept,
+            })
     }
 }
 
@@ -700,6 +706,25 @@ pub fn survivor_cache_armed() -> bool {
         .is_none_or(|mb| mb > 0)
 }
 
+/// Fail unless the engine's survivor range cache is in the state a leg needs.
+/// The cache is created once per process, so this reads the gate the engine
+/// read, not a setting of the caller: a budget calibrated with the cache armed
+/// must not pass on a run where it was disarmed, nor one calibrated disarmed
+/// pass with it armed.
+pub fn require_survivor_cache(armed: bool) -> Result<()> {
+    ensure!(
+        survivor_cache_armed() == armed,
+        "this leg needs the engine's survivor range cache {}: run it with PROXIMADB_SURVIVOR_CACHE_BUDGET_MB={}",
+        if armed { "armed" } else { "disarmed" },
+        if armed {
+            "unset or a positive budget"
+        } else {
+            "0"
+        },
+    );
+    Ok(())
+}
+
 /// The engine's cascade cache tiers in trace-index order, so a cell can name
 /// the tier each byte belongs to. The length is pinned to the trace's own
 /// constant: adding a tier on the engine side must fail here, not be folded
@@ -763,13 +788,16 @@ impl CellAccumulator {
     }
 
     /// Record one query. `passes_filter` is `None` for an unfiltered leg; when
-    /// given, every returned hit that fails it counts as a violation.
+    /// given, every returned hit that fails it counts as a violation. A returned
+    /// hit whose id is not a key of `corpus_rows` counts as a hit outside the
+    /// corpus, in the same pass as recall so the two cannot come apart.
     pub fn record(
         &mut self,
         measured: &MeasuredSearch,
         ground_truth: &HashSet<String>,
         k: usize,
         passes_filter: Option<&dyn Fn(&MeasuredHit) -> bool>,
+        corpus_rows: &HashMap<&str, usize>,
     ) {
         self.elapsed_us.push(measured.elapsed_us);
         self.gets = self.gets.saturating_add(measured.snapshot.get_ops);
@@ -800,6 +828,9 @@ impl CellAccumulator {
             }
             if passes_filter.is_some_and(|check| !check(hit)) {
                 self.filter_violations += 1;
+            }
+            if !corpus_rows.contains_key(hit.id.as_str()) {
+                self.hits_outside_corpus = self.hits_outside_corpus.saturating_add(1);
             }
         }
         self.gt_total += k as u64;
@@ -1491,8 +1522,8 @@ async fn measure_queries(
             .map(|(index, id)| (id.as_str(), index))
             .collect(),
     );
-    // The filter closure below takes one handle of the row map; the check that
-    // every hit is a row of the corpus takes another.
+    // The filter closure below takes one handle of the row map; the count of
+    // hits outside the corpus, in `record`, takes the other.
     let corpus_rows = Arc::clone(&row_of);
     let mut accumulator = CellAccumulator::new();
     for query_index in queries {
@@ -1509,16 +1540,13 @@ async fn measure_queries(
             }
         });
         let check = passes.as_ref().map(|f| f as &dyn Fn(&MeasuredHit) -> bool);
-        accumulator.record(&measured, &ground_truth[query_index], top_k, check);
-        accumulator.hits_outside_corpus += u64::try_from(
-            measured
-                .hits
-                .iter()
-                .take(top_k)
-                .filter(|hit| !corpus_rows.contains_key(hit.id.as_str()))
-                .count(),
-        )
-        .unwrap_or(u64::MAX);
+        accumulator.record(
+            &measured,
+            &ground_truth[query_index],
+            top_k,
+            check,
+            &corpus_rows,
+        );
     }
     Ok(accumulator)
 }
@@ -1653,15 +1681,16 @@ mod tests {
             snapshot: IoTraceSnapshot::default(),
         };
         let truth: HashSet<String> = ["v1", "v2", "v3"].map(String::from).into();
+        let rows: HashMap<&str, usize> = [("v1", 0), ("v2", 1), ("v3", 2)].into_iter().collect();
         let mut accumulator = CellAccumulator::new();
         // top-2 is `v1` (a true neighbour) and `v9` (not one): 1 of 2.
-        accumulator.record(&measured, &truth, 2, None);
+        accumulator.record(&measured, &truth, 2, None, &rows);
         assert_eq!(accumulator.recall_at_k(), 0.5);
         assert_eq!(accumulator.queries(), 1);
         assert_eq!(accumulator.filter_violations(), 0);
         // A hit outside the filter is a violation even when it is a true neighbour.
         let only_v9 = |hit: &MeasuredHit| hit.id != "v1";
-        accumulator.record(&measured, &truth, 2, Some(&only_v9));
+        accumulator.record(&measured, &truth, 2, Some(&only_v9), &rows);
         assert_eq!(accumulator.filter_violations(), 1);
         // A snapshot with no vector access reports the route `none`.
         assert_eq!(accumulator.route_counts().get("none"), Some(&2));
@@ -1670,6 +1699,88 @@ mod tests {
         assert!(cell.tier_bytes_per_query.is_empty());
         assert!(cell.to_json_line()?.starts_with("IO_COST_JSON {"));
         Ok(())
+    }
+
+    /// The out-of-corpus counter, with its control: every leg asserts it is
+    /// zero, which says nothing if nothing can make it non-zero.
+    #[test]
+    fn a_hit_that_is_not_a_row_of_the_corpus_is_counted_in_the_top_k() {
+        let hit = |id: &str| MeasuredHit {
+            id: id.to_string(),
+            metadata: HashMap::new(),
+        };
+        let measured = MeasuredSearch {
+            hits: vec![hit("v1"), hit("ghost"), hit("v2"), hit("ghost again")],
+            elapsed_us: 10,
+            snapshot: IoTraceSnapshot::default(),
+        };
+        let truth: HashSet<String> = ["v1", "v2"].map(String::from).into();
+        let rows: HashMap<&str, usize> = [("v1", 0), ("v2", 1)].into_iter().collect();
+        let mut accumulator = CellAccumulator::new();
+        // top-3 holds one id that is not a row.
+        accumulator.record(&measured, &truth, 3, None, &rows);
+        assert_eq!(accumulator.hits_outside_corpus(), 1);
+        // top-4 holds a second, and the first is counted again for this query.
+        accumulator.record(&measured, &truth, 4, None, &rows);
+        assert_eq!(accumulator.hits_outside_corpus(), 3);
+        // Against a corpus that has every id: nothing outside, recall untouched.
+        let every_row: HashMap<&str, usize> = [("v1", 0), ("v2", 1), ("ghost", 2)]
+            .into_iter()
+            .chain([("ghost again", 3)])
+            .collect();
+        let mut accumulator = CellAccumulator::new();
+        accumulator.record(&measured, &truth, 4, None, &every_row);
+        assert_eq!(accumulator.hits_outside_corpus(), 0);
+        assert_eq!(accumulator.recall_at_k(), 0.5);
+    }
+
+    /// The route of a query with its control: the engine records one access per
+    /// segment, and a later segment's exact scan must not read as `ann`.
+    #[test]
+    fn a_query_that_fell_back_on_one_segment_reports_the_exact_route() {
+        use crate::observability::io_trace::{
+            VectorAccessTrace, VectorCachePolicy, VectorSearchIntent, VectorStorageScope,
+        };
+        let access = |actual_path| VectorAccessTrace {
+            engine: "sst".into(),
+            dimensions: 4,
+            top_k: 2,
+            has_filter: false,
+            requested_mode: VectorSearchIntent::Approximate,
+            actual_path,
+            storage_scope: VectorStorageScope::Local,
+            cache_policy: VectorCachePolicy::default(),
+        };
+        let route = |paths: &[VectorAccessPath]| {
+            let mut snapshot = IoTraceSnapshot::default();
+            snapshot.vector_accesses = paths.iter().map(|&path| access(path)).collect();
+            MeasuredSearch {
+                hits: Vec::new(),
+                elapsed_us: 0,
+                snapshot,
+            }
+            .route()
+            .to_string()
+        };
+        use VectorAccessPath::{Ann, Exact};
+        assert_eq!(route(&[]), "none");
+        assert_eq!(route(&[Ann]), "ann");
+        assert_eq!(route(&[Ann, Ann]), "ann");
+        assert_eq!(route(&[Ann, Exact]), "exact");
+        assert_eq!(route(&[Exact, Ann]), "exact");
+    }
+
+    /// The survivor-cache precondition refuses the state it was not asked for,
+    /// whatever this process's gate says.
+    #[test]
+    fn the_survivor_cache_precondition_refuses_the_other_state() {
+        let armed = survivor_cache_armed();
+        assert!(require_survivor_cache(armed).is_ok());
+        let refused = require_survivor_cache(!armed).unwrap_err().to_string();
+        assert!(
+            refused.starts_with("this leg needs the engine's survivor range cache"),
+            "{refused}"
+        );
     }
 
     #[test]

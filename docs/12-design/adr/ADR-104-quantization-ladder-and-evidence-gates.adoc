@@ -97,15 +97,19 @@ block is under 64 (96-d, 100-d), where nothing changes. The transform is not pad
 power of two, because that adds a third to the code bytes at 384, 768 and 1536-d.
 
 The kind is carried by the persisted seed. A new seed base selects the structured
-rotation; any unknown base fails closed with a re-ingest error, so a segment written with
-the old rotation is rejected instead of being mis-ranked. This is an accepted pre-GA break:
-segments written before it must be re-ingested, and mixed-version deploys across it are
-unsupported. Track record: link:../../10-quality/td/TD-QTIER-2-structured-hadamard-rotation.adoc[TD-QTIER-2], under
+rotation; any other base fails closed with a re-ingest error when its codes are read, and a
+search that would rank such a segment is refused with that error instead of falling back to
+another tier, dropping the segment or answering from records rebuilt without it: a segment
+written with the old rotation is rejected, never mis-ranked and never silently skipped. This
+is an accepted pre-GA break, confirmed by the owner on 2026-12-21: every writer moved to the
+new base unconditionally, segments written before it must be re-ingested, and mixed-version
+deploys across it are unsupported. Track record: link:../../10-quality/td/TD-QTIER-2-structured-hadamard-rotation.adoc[TD-QTIER-2], under
 link:../../10-quality/td/TD-FLUSH-5-flush-encode-single-threaded.adoc[TD-FLUSH-5], which
 already names the O(D²) rotation as the flush hotspot. Lands with this wave (2026-12-18, in the change stacked under this record): the review of
 that change also closed the record-rebuild path, where compaction takes the rows it
 writes, so a rejected stripe fails the rebuild instead of returning rows without
-embeddings.
+embeddings; the search path was closed by its review on 2026-12-21 (TD-QTIER-2,
+"Symptom").
 
 === D3. Region A header v2 carries planes and stride
 
@@ -168,8 +172,10 @@ trained codebook, one trainer, and an asymmetric distance computed from lookup t
 NOVA columnar path that trains a codebook and then hashes is corrected. It is advertised
 only after its evidence row is `measured`. A PAX-native product-quantization region is not
 authorized here: it would need a further ADR-062 amendment and must beat D5 on the same
-matrix. The INT8 distance that returns 0.0 for every pair is a defect, fixed with the
-existing affine-u8 kernels and tested against a dequantize-then-exact oracle.
+matrix. Until that change lands the encoder still assigns its codes by hashing, and the
+support table says so. The INT8 distance used to return 0.0 for every pair; the scalar-kernels
+change of this wave replaces it with a real asymmetric distance over the existing affine-u8
+kernels, tested against a dequantize-then-exact oracle (TD-QTIER-7).
 
 === D9. A transposed lossless tier is a spike, not a commitment
 

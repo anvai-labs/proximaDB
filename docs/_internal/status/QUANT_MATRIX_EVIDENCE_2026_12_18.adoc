@@ -55,6 +55,18 @@ go/no-go questions of the format tracks.
 | `crates/modalities/proximadb-observability-engine/src/io_trace.rs` | `bf0c43bb313e1f457c296c2440f4957fccfa35f2`
 |===
 
+* **Amendment 2026-12-21, after the reviews of wave 1.** Six of the sources above changed
+  on the branches after the cells were measured, and the blob ids in the table are those
+  of the tree that produced the cells, not of a later one. `io_cost.rs`: a query's route is
+  now read over all of its recorded accesses (one per segment) instead of the first, the
+  count of hits outside the corpus moved into the pass that counts recall, and the
+  survivor-cache precondition the evals share moved here from `quant_matrix_eval.rs`, which
+  with `ann_quality_eval.rs` now calls it. `rotation.rs` and the block-format `reader.rs`:
+  the review fixes of the rotation and scalar-kernels changes, on an error path and a width
+  check. By reading, none of it is on a path a measured cell takes (every leg routes `ann`
+  throughout, returns rows of the corpus and matches widths); the cells were not
+  re-measured, and a leg re-run on a later tree that differs from its cell is a finding.
+
 * **Datasets:** SIFT1M (TEXMEX `.fvecs`, 128-d, Euclidean, provided ground truth; the
   first N base vectors and the first 100 queries); Hacker News MiniLM
   (`hackernews_part_1_of_1.parquet`, 384-d, cosine: the first 300,000 usable rows,

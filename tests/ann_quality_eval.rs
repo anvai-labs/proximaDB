@@ -45,7 +45,10 @@ const FILTERED_RECALL_AT_10_FLOOR: f64 = 0.90;
 const WARM_GETS_PER_10K: f64 = 3.0;
 /// GETs for the first query after a flush. Measured: 3 unfiltered.
 const COLD_GETS_PER_10K: f64 = 4.0;
-/// Warm bytes per query, unfiltered, in bytes per 10k rows. Measured: 737,472.
+/// Warm bytes per query, unfiltered, in bytes per 10k rows, with the engine's
+/// survivor range cache armed. Measured: 737,472. With the cache disarmed every
+/// warm query pays its own survivor fetch and the same cell reads 1,961,536, so
+/// the trajectory leg requires the cache armed before it measures.
 const WARM_BYTES_PER_10K: f64 = 1_600_000.0;
 /// Warm bytes per query under a filter: the filter pass reads the row blocks.
 /// Measured: 2,072,944 at 1% selectivity. The budget leaves about a quarter
@@ -191,6 +194,8 @@ async fn ann_quality_output_filtered_recall() -> Result<()> {
 async fn ann_quality_trajectory_route_and_io() -> Result<()> {
     let _serial = harness::serial_leg();
     harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
+    // The warm budgets below were measured with the survivor range cache armed.
+    harness::require_survivor_cache(true)?;
     let Some(unfiltered) = corpus(None)? else {
         eprintln!("skip: PROXIMADB_SIFT_DATASET_DIR is unset");
         return Ok(());
