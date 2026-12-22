@@ -394,6 +394,7 @@ mod tests {
             hybrid_mode: crate::core::search::HybridSearchMode::default(),
             vector_weight: None,
             freshness_mode: None,
+            shortlist_multiplier: None,
         });
 
         let collection = Arc::new(crate::proto::proximadb_v1::Collection {

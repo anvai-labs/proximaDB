@@ -35,6 +35,7 @@ pub mod operations;
 pub mod optimizer;
 
 use crate::storage::engines::sst::segment_io::ResidentRangeRead as _;
+use crate::storage::engines::sst::shortlist_policy::{ShortlistOverride, ShortlistPolicy};
 use anyhow::Result;
 use futures::future::join_all;
 
@@ -401,6 +402,12 @@ use proximadb_index_traits::{
     IndexHybridQuery, IndexMetadataFilter, IndexSearchEffort, IndexVectorQuery,
 };
 
+/// Per-segment directory choices for one query, keyed by segment URL.
+type DirectoryChoices = std::collections::HashMap<
+    String,
+    std::sync::Arc<crate::storage::engines::sst::centroid_directory_reader::DirectoryChoice>,
+>;
+
 #[cfg(test)] // TD-SCANDEG-1 #4: test-only; production uses search_vectors_unified
 pub use coordinator::SearchCoordinator;
 pub use operations::SearchOperations;
@@ -667,6 +674,49 @@ fn f32_tier_exact_route_eligible(collection: &crate::proto::proximadb_v1::Collec
         || resolve_pax_f32_tier_decision(Some(collection), quant).explicitly_requested()
 }
 
+/// ADR-104 D4: what the collection's `IndexPolicy` names for the shortlist — its
+/// multiplier and its coarse-probe count. An absent policy, or a `0` on the wire, names
+/// nothing.
+fn collection_shortlist_override(
+    collection: &crate::proto::proximadb_v1::Collection,
+) -> ShortlistOverride {
+    let policy = collection
+        .config
+        .as_ref()
+        .and_then(|c| c.index_policy.as_ref());
+    ShortlistOverride::new(
+        policy.map_or(0, |p| p.shortlist_multiplier),
+        policy.map_or(0, |p| p.nprobe),
+    )
+}
+
+/// ADR-104 D4: what the request names for the shortlist. Its coarse-probe count rides the
+/// typed search mode, `SearchMode::Approximate { nprobe }`: the cascade reads that count
+/// where it used to ignore it.
+fn request_shortlist_override(params: &crate::core::search::SearchParams) -> ShortlistOverride {
+    let coarse_nprobe = match &params.search_mode {
+        crate::core::search::SearchMode::Approximate { nprobe } => nprobe
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(std::num::NonZeroU32::new),
+        _ => None,
+    };
+    ShortlistOverride {
+        multiplier: params
+            .shortlist_multiplier
+            .and_then(std::num::NonZeroU32::new),
+        coarse_nprobe,
+    }
+}
+
+/// The query's shortlist policy (ADR-104 D4): what the request names, else what the
+/// collection names, else the engine's own rules.
+fn shortlist_policy_for(ctx: &StorageQueryContext) -> ShortlistPolicy {
+    ShortlistPolicy::resolve(
+        request_shortlist_override(&ctx.search_params),
+        collection_shortlist_override(&ctx.collection),
+    )
+}
+
 impl SstEngine {
     /// TD-165: best-effort total vector count across a collection's segments, read
     /// cheaply from each segment header (8-byte prefix + the bincode header — no
@@ -926,6 +976,7 @@ impl SstEngine {
         snapshot_lsn: u64,
         known_size: Option<u64>,
         deferred: Option<&deferred::DeferredRehydrate>,
+        shortlist: ShortlistPolicy,
     ) -> anyhow::Result<Option<Vec<OptimizedSearchRecord>>> {
         // PR-D L4: one top-k block stash per segment cascade, shared by its
         // Region-D OID resolve and its rehydration (one block wave, not two).
@@ -940,6 +991,7 @@ impl SstEngine {
             snapshot_lsn,
             known_size,
             deferred,
+            shortlist,
         ))
         .await
     }
@@ -958,6 +1010,7 @@ impl SstEngine {
         snapshot_lsn: u64,
         known_size: Option<u64>,
         deferred: Option<&deferred::DeferredRehydrate>,
+        shortlist: ShortlistPolicy,
     ) -> anyhow::Result<Option<Vec<OptimizedSearchRecord>>> {
         // TD-RDSTRAT-13 PR-B: umbrella wall over the whole cascade — the four
         // stage timers (probe rank, Region-B, Region-D, rehydrate) decompose
@@ -1051,6 +1104,8 @@ impl SstEngine {
                     sstable_path,
                     query_vector,
                     k,
+                    // ADR-104 D4: the survivor pool is the query's shortlist policy.
+                    shortlist,
                     rank_metric,
                     self.segment_invariants_cache.as_deref(),
                     self.survivor_cache.as_deref(),
@@ -1943,6 +1998,7 @@ impl SstEngine {
         include_vectors: bool,
         include_metadata: bool,
     ) -> Result<Vec<OptimizedSearchRecord>> {
+        let shortlist = shortlist_policy_for(ctx);
         tracing::debug!(
             "[SST] Starting direct search for collection {}, storage_url: {}",
             collection_id,
@@ -2036,6 +2092,7 @@ impl SstEngine {
                 distance_metric,
                 filter_expression,
                 prune_config.force_exact,
+                shortlist_policy_for(ctx),
             )
             .await;
         let sstable_files: Vec<DiscoveredSstFile> = sstable_files
@@ -2117,37 +2174,27 @@ impl SstEngine {
                                 distance_metric,
                                 prune_config,
                             ) {
-                                match crate::storage::engines::sst::segment_format::scope_directory_cells(
-directory_choice,
-self.try_pax_cascade(
-                                        sstable_path,
-                                        query_vector,
-                                        filter_expression,
-                                        k,
-                                        distance_metric,
-                                        collection_id,
-                                        storage_url,
-                                        snapshot_lsn,
-                                        known_size,
-                                        deferred.as_deref(),
-),
-)
-.await
-                                {
-                                    Ok(Some(records)) => Some(records),
-                                    Ok(None) => None,
-                                    Err(e) if Self::scan_needs_reingest(&e) => {
-                                        return Err(format!("{sstable_path}: {e:#}"));
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            file = sstable_path,
-                                            error = %e,
-                                            "PAX cascade unavailable; falling back to generic scan"
-                                        );
-                                        None
-                                    }
-                                }
+                                Self::cascade_or_fallback(
+                                    crate::storage::engines::sst::segment_format::scope_directory_cells(
+                                        directory_choice,
+                                        self.try_pax_cascade(
+                                            sstable_path,
+                                            query_vector,
+                                            filter_expression,
+                                            k,
+                                            distance_metric,
+                                            collection_id,
+                                            storage_url,
+                                            snapshot_lsn,
+                                            known_size,
+                                            deferred.as_deref(),
+                                            shortlist,
+                                        ),
+                                    ),
+                                    sstable_path,
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?
                             } else {
                                 None
                             };
@@ -2245,6 +2292,7 @@ self.try_pax_cascade(
                                     snapshot_lsn,
                                     known_size,
                                     deferred.as_deref(),
+                                    shortlist,
                                 ),
                             ),
                             sstable_path,
@@ -2508,7 +2556,8 @@ self.try_pax_cascade(
     ) {
         use crate::core::search::SearchMode;
         use crate::observability::io_trace::{
-            VectorAccessTrace, VectorSearchIntent, VectorStorageScope,
+            VectorAccessPath, VectorAccessTrace, VectorSearchIntent, VectorShortlistTrace,
+            VectorStorageScope,
         };
 
         let requested_mode = match &ctx.search_params.search_mode {
@@ -2516,6 +2565,18 @@ self.try_pax_cascade(
             SearchMode::Approximate { .. } => VectorSearchIntent::Approximate,
             SearchMode::Adaptive { .. } => VectorSearchIntent::Adaptive,
         };
+        // ADR-104 D4: the shortlist an approximate access ran with — its pool and where
+        // that came from, and the probe's width — so a measured access says what it cost.
+        // An exact scan keeps no shortlist, whatever the policy named, and reports none:
+        // its cost cell must not split on a value it never used.
+        let shortlist = (actual_path == VectorAccessPath::Ann).then(|| {
+            let policy = shortlist_policy_for(ctx);
+            VectorShortlistTrace {
+                multiplier: policy.multiplier().map(std::num::NonZeroU32::get),
+                source: policy.source_for(top_k).to_string(),
+                coarse_nprobe: policy.coarse_nprobe().map(std::num::NonZeroU32::get),
+            }
+        });
         crate::observability::io_trace::record_vector_access(VectorAccessTrace {
             engine: "sst".to_string(),
             dimensions: dimensions as u64,
@@ -2525,6 +2586,7 @@ self.try_pax_cascade(
             actual_path,
             storage_scope: VectorStorageScope::from_storage_url(storage_url),
             cache_policy,
+            shortlist,
         });
     }
 
@@ -2558,6 +2620,7 @@ self.try_pax_cascade(
         use_vectorized: bool,
         known_size: Option<u64>,
         deferred: Option<&deferred::DeferredRehydrate>,
+        shortlist: ShortlistPolicy,
     ) -> Result<Vec<OptimizedSearchRecord>> {
         // TD-DELVEC-1 WI-4: capture the scan's snapshot LSN once per single-file
         // scan (the parallel/arc path's per-file entry) for merge-on-read filtering
@@ -2574,7 +2637,7 @@ self.try_pax_cascade(
         // PAX RaBitQ→SQ8 cascade first for `.pax` under a validated metric.
         let pax_cascade: Option<Vec<OptimizedSearchRecord>> =
             if Self::should_try_pax_cascade(sstable_path, distance_metric, prune_config) {
-                match Self::cascade_or_fallback(
+                Self::cascade_or_fallback(
                     self.try_pax_cascade(
                         sstable_path,
                         query_vector,
@@ -2586,14 +2649,11 @@ self.try_pax_cascade(
                         snapshot_lsn,
                         known_size,
                         deferred,
+                        shortlist,
                     ),
                     sstable_path,
                 )
                 .await?
-                {
-                    Some(records) => Some(records),
-                    None => None,
-                }
             } else {
                 None
             };
@@ -2708,10 +2768,10 @@ self.try_pax_cascade(
         proximadb_codec::functions::rotation::is_reingest_required(&format!("{error:#}"))
     }
 
-    /// The cascade's answer for one segment, for a caller that returns
-    /// `anyhow::Error`: a re-ingest error goes back to that caller, any other
-    /// error is logged and leaves the segment to the generic scan. One rule for
-    /// every such caller, so none can fall back on the one error it must return.
+    /// The cascade's answer for one segment: a re-ingest error goes back to the
+    /// caller, any other error is logged and leaves the segment to the generic
+    /// scan. One rule for every caller, so none can fall back on the one error it
+    /// must return.
     async fn cascade_or_fallback(
         cascade: impl std::future::Future<Output = anyhow::Result<Option<Vec<OptimizedSearchRecord>>>>
         + Send,
@@ -2771,10 +2831,8 @@ self.try_pax_cascade(
         distance_metric: DistanceMetric,
         filter_expression: Option<&FilterExpression>,
         force_exact: bool,
-    ) -> std::collections::HashMap<
-        String,
-        std::sync::Arc<crate::storage::engines::sst::centroid_directory_reader::DirectoryChoice>,
-    > {
+        shortlist: ShortlistPolicy,
+    ) -> DirectoryChoices {
         match filter_expression {
             Some(filter) => {
                 self.filtered_directory_choices(storage_url, files, filter)
@@ -2788,6 +2846,7 @@ self.try_pax_cascade(
                     k,
                     distance_metric,
                     force_exact,
+                    shortlist,
                 )
                 .await
             }
@@ -2807,10 +2866,7 @@ self.try_pax_cascade(
         storage_url: &str,
         files: &[DiscoveredSstFile],
         filter: &FilterExpression,
-    ) -> std::collections::HashMap<
-        String,
-        std::sync::Arc<crate::storage::engines::sst::centroid_directory_reader::DirectoryChoice>,
-    > {
+    ) -> DirectoryChoices {
         use crate::storage::engines::sst::centroid_directory_reader as reader;
         if !(reader::centroid_directory_read_enabled()
             && reader::directory_decode_keys_read_enabled()
@@ -2818,10 +2874,7 @@ self.try_pax_cascade(
         {
             return Default::default();
         }
-        let Ok(fs) = self.filesystem().get_filesystem(storage_url) else {
-            return Default::default();
-        };
-        let Some(dir) = reader::load_directory(fs.as_ref(), storage_url).await else {
+        let Some(dir) = self.loaded_centroid_directory(storage_url).await else {
             return Default::default();
         };
         let (choices, counts) = reader::plan_filtered_segments(
@@ -2848,6 +2901,18 @@ self.try_pax_cascade(
         choices
     }
 
+    /// The collection's centroid directory, when its storage can be opened and the
+    /// directory read.
+    async fn loaded_centroid_directory(
+        &self,
+        storage_url: &str,
+    ) -> Option<std::sync::Arc<proximadb_storage_common::centroid_directory::PaxCentroidDirectory>>
+    {
+        use crate::storage::engines::sst::centroid_directory_reader as reader;
+        let fs = self.filesystem().get_filesystem(storage_url).ok()?;
+        reader::load_directory(fs.as_ref(), storage_url).await
+    }
+
     /// TD-PAXDIR-1 D2: the collection centroid directory's per-segment A0
     /// cell choice for this query, keyed by segment URL (empty map = unused).
     ///
@@ -2856,8 +2921,9 @@ self.try_pax_cascade(
     /// gate is on; the query is unfiltered and not exact; its metric takes the
     /// PAX cascade (others scan exactly, and a skipped segment would lose
     /// rows); the coarse probe is enabled (its kill-switch means "scan every
-    /// cell"); and no explicit `PROXIMADB_PAX_READ_COARSE_NPROBE` is set (an
-    /// operator's per-segment probe count, including exhaustive mode).
+    /// cell"); and no per-segment probe count is named — neither the operator's
+    /// `PROXIMADB_PAX_READ_COARSE_NPROBE` nor one the query or its collection carries
+    /// (ADR-104 D4).
     pub(crate) async fn centroid_directory_cells(
         &self,
         storage_url: &str,
@@ -2866,23 +2932,20 @@ self.try_pax_cascade(
         k: usize,
         distance_metric: DistanceMetric,
         filtered_or_exact: bool,
-    ) -> std::collections::HashMap<
-        String,
-        std::sync::Arc<crate::storage::engines::sst::centroid_directory_reader::DirectoryChoice>,
-    > {
+        shortlist: ShortlistPolicy,
+    ) -> DirectoryChoices {
         use crate::storage::engines::sst::centroid_directory_reader as reader;
         if filtered_or_exact
             || !Self::is_pax_cascade_metric(distance_metric)
             || !reader::centroid_directory_read_enabled()
             || !crate::storage::engines::sst::segment_format::coarse_probe_enabled()
             || std::env::var_os("PROXIMADB_PAX_READ_COARSE_NPROBE").is_some()
+            // ADR-104 D4: a count the query names is a per-segment probe count too.
+            || shortlist.coarse_nprobe().is_some()
         {
             return Default::default();
         }
-        let Ok(fs) = self.filesystem().get_filesystem(storage_url) else {
-            return Default::default();
-        };
-        let Some(dir) = reader::load_directory(fs.as_ref(), storage_url).await else {
+        let Some(dir) = self.loaded_centroid_directory(storage_url).await else {
             return Default::default();
         };
         reader::plan_segments(
@@ -2892,6 +2955,7 @@ self.try_pax_cascade(
                 .map(|f| (f.url.as_str(), f.size_bytes, f.etag.as_deref())),
             query,
             k,
+            shortlist,
         )
         .unwrap_or_default()
     }
@@ -2963,6 +3027,7 @@ self.try_pax_cascade(
         include_metadata: bool,
         deferred: Option<std::sync::Arc<deferred::DeferredRehydrate>>,
     ) -> Result<Vec<OptimizedSearchRecord>> {
+        let shortlist = shortlist_policy_for(ctx);
         use crate::storage::engines::sst::segment_format::scope_directory_cells;
         // --- discover (mirrors fallback_to_direct_search) ---
         let search_mode = &ctx.search_params.search_mode;
@@ -3000,6 +3065,7 @@ self.try_pax_cascade(
                 distance_metric,
                 filter_expression,
                 prune_config.force_exact,
+                shortlist_policy_for(ctx),
             )
             .await;
         sstable_files.retain(|f| {
@@ -3095,6 +3161,7 @@ self.try_pax_cascade(
                                     use_vectorized,
                                     known_size,
                                     deferred.as_deref(),
+                                    shortlist,
                                 );
                                 let scan = bodies.scope(scope_directory_cells(cells, scan));
                                 if let Some(trace) = trace {
@@ -3153,6 +3220,7 @@ self.try_pax_cascade(
                             use_vectorized,
                             discovered.size_bytes,
                             deferred.as_deref(),
+                            shortlist,
                         );
                         let cells = directory_cells.get(&discovered.url).cloned();
                         match scope_directory_cells(cells, scan).await {
@@ -6223,6 +6291,91 @@ mod tests {
         };
         let (budget, _) = resolve_exact_budget(Some(&p));
         assert_eq!(budget, EXACT_SCAN_MAX_BYTES);
+    }
+
+    /// A collection whose `IndexPolicy` names a multiplier and a probe count (`0` for
+    /// either means it names none).
+    fn collection_with_shortlist(
+        multiplier: u32,
+        coarse_nprobe: u32,
+    ) -> std::sync::Arc<crate::proto::proximadb_v1::Collection> {
+        std::sync::Arc::new(crate::proto::proximadb_v1::Collection {
+            config: Some(crate::proto::proximadb_v1::CollectionConfig {
+                index_policy: Some(IndexPolicy {
+                    mode: "auto".to_string(),
+                    nprobe: coarse_nprobe,
+                    shortlist_multiplier: multiplier,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    fn query(
+        collection: std::sync::Arc<crate::proto::proximadb_v1::Collection>,
+        search_mode: crate::core::search::SearchMode,
+        shortlist_multiplier: Option<u32>,
+    ) -> StorageQueryContext {
+        StorageQueryContext::new(
+            std::sync::Arc::new(crate::core::search::SearchParams {
+                search_mode,
+                shortlist_multiplier,
+                ..Default::default()
+            }),
+            collection,
+        )
+    }
+
+    fn count(named: Option<std::num::NonZeroU32>) -> Option<u32> {
+        named.map(std::num::NonZeroU32::get)
+    }
+
+    #[test]
+    fn shortlist_policy_takes_the_request_then_the_collection_then_the_engine() {
+        use crate::core::search::SearchMode;
+        let named = collection_with_shortlist(20, 8);
+
+        let from_collection =
+            shortlist_policy_for(&query(named.clone(), SearchMode::default(), None));
+        assert_eq!(from_collection.source_for(10).to_string(), "collection");
+        assert_eq!(from_collection.pool_for(10, 20_000), 200);
+        assert_eq!(count(from_collection.coarse_nprobe()), Some(8));
+
+        let from_request = shortlist_policy_for(&query(named, SearchMode::default(), Some(5)));
+        assert_eq!(from_request.source_for(10).to_string(), "request");
+        assert_eq!(from_request.pool_for(10, 20_000), 50);
+        assert_eq!(
+            count(from_request.coarse_nprobe()),
+            Some(8),
+            "the collection's count stands when the request names none"
+        );
+    }
+
+    #[test]
+    fn a_wire_zero_names_nothing_and_the_approximate_mode_is_a_probe_count() {
+        use crate::core::search::SearchMode;
+        let bare = collection_with_shortlist(0, 0);
+
+        let zero = shortlist_policy_for(&query(bare.clone(), SearchMode::default(), Some(0)));
+        assert_eq!(zero, ShortlistPolicy::LEGACY);
+        assert!(
+            matches!(
+                zero.source_for(10),
+                crate::storage::engines::sst::shortlist_policy::ShortlistSource::Environment
+                    | crate::storage::engines::sst::shortlist_policy::ShortlistSource::Formula
+            ),
+            "an unnamed pool is the formula or an environment override of it"
+        );
+
+        let approximate = shortlist_policy_for(&query(
+            bare,
+            SearchMode::Approximate { nprobe: Some(16) },
+            None,
+        ));
+        assert_eq!(count(approximate.coarse_nprobe()), Some(16));
+        assert_eq!(approximate.multiplier(), None);
     }
 
     #[test]

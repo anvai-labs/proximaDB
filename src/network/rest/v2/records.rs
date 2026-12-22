@@ -1399,6 +1399,18 @@ pub struct TypedSearchRequest {
     /// Number of results to return
     #[schema(minimum = 1)]
     pub top_k: usize,
+    /// Shortlist multiplier for this query (ADR-104 D4): each segment keeps
+    /// `top_k × shortlist_multiplier` rows for the rerank. Omitted or 0 ⇒ the
+    /// collection's `index_policy.shortlist_multiplier`, and when that names none
+    /// the engine's formula. Never fewer than `top_k` rows and never more than a
+    /// segment (or the filter's matching rows) holds.
+    #[schema(minimum = 0)]
+    pub shortlist_multiplier: Option<u32>,
+    /// Coarse cells for this query's probe to read from each segment (ADR-104 D4).
+    /// Omitted or 0 ⇒ cost-derived. Naming a count selects the approximate cascade for
+    /// this query: it is the typed `SearchMode::Approximate { nprobe }`.
+    #[schema(minimum = 0)]
+    pub nprobe: Option<u32>,
     /// Typed filters with operator support
     pub filters: Option<Vec<TypedFilter>>,
     /// Whether to include TEXT fields in results (default: false)
@@ -1643,6 +1655,11 @@ pub async fn search_with_typed_filters(
         collection_id: collection.clone(),
         query_vector: request.vector.clone(),
         top_k: request.top_k as u32,
+        // ADR-104 D4: the wire's `0` means "unset" and is read as such where these are
+        // used — `request_nprobe_search_mode` for the count, `ShortlistOverride::new`
+        // for the multiplier — so an explicit `0` passes through like an omitted field.
+        shortlist_multiplier: request.shortlist_multiplier,
+        nprobe: request.nprobe,
         filters,
     };
 
@@ -1661,6 +1678,7 @@ pub async fn search_with_typed_filters(
         egress_bytes,
         object_store_gets,
         object_store_bytes_read,
+        shortlist,
     ) = crate::observability::io_trace::instrument_with_stable_tenant(
         Some(tenant.tenant_id.clone()),
         tenant.tenant_stable_id,
@@ -1703,10 +1721,19 @@ pub async fn search_with_typed_filters(
             // future completes). Flowed into the response SearchPlanTrace as
             // object_store_gets / object_store_bytes_read (the physical KRU
             // billing input, TD-IOTRACE-3). 0 when no I/O occurred.
-            let (egress_bytes, object_store_gets, object_store_bytes_read) =
+            // ADR-104 D4: the shortlist the engine reported for its last physical
+            // vector access — its pool, where that came from, and the probe's width —
+            // so EXPLAIN says what the query actually ran with.
+            let (egress_bytes, object_store_gets, object_store_bytes_read, shortlist) =
                 crate::observability::io_trace::snapshot()
-                    .map(|s| (s.egress_bytes, s.range_gets, s.bytes_read))
-                    .unwrap_or((0, 0, 0));
+                    .map(|s| {
+                        let shortlist = s
+                            .vector_accesses
+                            .last()
+                            .and_then(|access| access.shortlist.clone());
+                        (s.egress_bytes, s.range_gets, s.bytes_read, shortlist)
+                    })
+                    .unwrap_or((0, 0, 0, None));
             (
                 outcome,
                 downgraded,
@@ -1716,6 +1743,7 @@ pub async fn search_with_typed_filters(
                 egress_bytes,
                 object_store_gets,
                 object_store_bytes_read,
+                shortlist,
             )
         }),
     )
@@ -1942,6 +1970,7 @@ pub async fn search_with_typed_filters(
                         quantized_route_downgraded,
                         cold_stage1_only,
                         vector_bounds_pruned_blocks,
+                        shortlist: shortlist.as_ref(),
                     },
                 );
                 (Some(trace.clone()), Some(explain))

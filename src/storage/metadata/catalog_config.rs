@@ -78,6 +78,8 @@ struct StoredIndexPolicy {
     byte_budget: u64,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     nprobe: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    shortlist_multiplier: u32,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -151,6 +153,7 @@ fn to_stored_index_policy(config: &CollectionConfig) -> Option<StoredIndexPolicy
         rehydrate: p.rehydrate.clone(),
         byte_budget: p.byte_budget,
         nprobe: p.nprobe,
+        shortlist_multiplier: p.shortlist_multiplier,
     })
 }
 
@@ -160,6 +163,7 @@ fn from_stored_index_policy(s: StoredIndexPolicy) -> IndexPolicy {
         rehydrate: s.rehydrate,
         byte_budget: s.byte_budget,
         nprobe: s.nprobe,
+        shortlist_multiplier: s.shortlist_multiplier,
     }
 }
 
@@ -411,6 +415,29 @@ mod tests {
         assert!(index_configs_to_json(&config).expect("idx").is_none());
         assert!(quantization_to_json(&config).expect("quant").is_none());
         assert!(record_schema_to_json(&config).expect("schema").is_none());
+    }
+
+    #[test]
+    fn index_policy_round_trips_its_shortlist_multiplier() {
+        let mut config = CollectionConfig::default();
+        config.index_policy = Some(IndexPolicy {
+            mode: "auto".to_string(),
+            shortlist_multiplier: 20,
+            ..Default::default()
+        });
+        let json = index_policy_to_json(&config)
+            .expect("policy json")
+            .expect("some");
+        let back = index_policy_from_json(&json).expect("policy decodes");
+        assert_eq!(back, config.index_policy.expect("policy"));
+    }
+
+    #[test]
+    fn an_index_policy_stored_before_the_shortlist_multiplier_reads_as_unset() {
+        // A catalog row written before ADR-104 D4 carries no `shortlist_multiplier`.
+        let back = index_policy_from_json(r#"{"mode":"auto"}"#).expect("policy decodes");
+        assert_eq!(back.shortlist_multiplier, 0, "0 keeps the legacy formula");
+        assert_eq!(back.nprobe, 0);
     }
 
     #[test]

@@ -486,6 +486,7 @@ mod tests {
             actual_path: VectorAccessPath::Exact,
             storage_scope: crate::io_trace::VectorStorageScope::Local,
             cache_policy: VectorCachePolicy::Disabled,
+            shortlist: None,
         };
         let snap = IoTraceSnapshot {
             vector_accesses: vec![access.clone()],

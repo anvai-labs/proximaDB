@@ -26,17 +26,26 @@ class IndexPolicyInput:
                 "auto"/omitted ⇒ cost-derived. "exact" ⇒ always brute-force (no index).
                 The engine modes force the collection onto that engine/route.
             rehydrate (None | str | Unset): Cold-start index warming: "auto" (default) | "eager" | "lazy" | "never".
-                Index/auto modes only — rejected when `mode = "exact"`.
+                Index/auto modes only — rejected when `mode = "exact"`. Reserved: it is
+                stored and returned, and no component reads it yet.
             byte_budget (int | None | Unset): Exact-scan byte budget override (bytes). 0/omitted ⇒ cost-model default
                 for the storage class.
-            nprobe (int | None | Unset): nprobe override for index modes. 0/omitted ⇒ cost-derived. Rejected when
+            nprobe (int | None | Unset): Coarse cells probed. 0/omitted ⇒ cost-derived. On the SST cascade this is
+                the number of coarse cells each segment's probe reads. Rejected when
                 `mode = "exact"`.
+            shortlist_multiplier (int | None | Unset): Shortlist multiplier for the SST cascade (ADR-104 D4): each segment
+                keeps
+                `top_k × shortlist_multiplier` rows for the rerank, never fewer than
+                `top_k` and never more than the segment (or the filter's matching rows)
+                holds. 0/omitted ⇒ the legacy formula, `max(top_k × 100, 1% of the rows,
+                1000)`. Rejected when `mode = "exact"`.
     """
 
     mode: None | str | Unset = UNSET
     rehydrate: None | str | Unset = UNSET
     byte_budget: int | None | Unset = UNSET
     nprobe: int | None | Unset = UNSET
+    shortlist_multiplier: int | None | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         mode: None | str | Unset
@@ -63,6 +72,12 @@ class IndexPolicyInput:
         else:
             nprobe = self.nprobe
 
+        shortlist_multiplier: int | None | Unset
+        if isinstance(self.shortlist_multiplier, Unset):
+            shortlist_multiplier = UNSET
+        else:
+            shortlist_multiplier = self.shortlist_multiplier
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update({})
@@ -74,6 +89,8 @@ class IndexPolicyInput:
             field_dict["byte_budget"] = byte_budget
         if nprobe is not UNSET:
             field_dict["nprobe"] = nprobe
+        if shortlist_multiplier is not UNSET:
+            field_dict["shortlist_multiplier"] = shortlist_multiplier
 
         return field_dict
 
@@ -117,11 +134,23 @@ class IndexPolicyInput:
 
         nprobe = _parse_nprobe(d.pop("nprobe", UNSET))
 
+        def _parse_shortlist_multiplier(data: object) -> int | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(int | None | Unset, data)
+
+        shortlist_multiplier = _parse_shortlist_multiplier(
+            d.pop("shortlist_multiplier", UNSET)
+        )
+
         index_policy_input = cls(
             mode=mode,
             rehydrate=rehydrate,
             byte_budget=byte_budget,
             nprobe=nprobe,
+            shortlist_multiplier=shortlist_multiplier,
         )
 
         return index_policy_input

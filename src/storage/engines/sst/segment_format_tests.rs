@@ -3634,6 +3634,7 @@ async fn filtered_cascade_matches_filtered_bruteforce() {
         p,
         &query,
         K,
+        ShortlistPolicy::LEGACY,
         RankMetric::L2,
         None,
         None,
@@ -3675,6 +3676,7 @@ async fn filtered_cascade_matches_filtered_bruteforce() {
         p,
         &query,
         K,
+        ShortlistPolicy::LEGACY,
         RankMetric::L2,
         None,
         None,
@@ -3791,6 +3793,7 @@ async fn p1_evidence_filtered_exact_vs_cascade() {
             p,
             query,
             K,
+            ShortlistPolicy::LEGACY,
             RankMetric::L2,
             None,
             None,
@@ -5184,6 +5187,7 @@ async fn filtered_coarse_probe_holds_recall_and_cuts_bytes() {
         p,
         &query,
         K,
+        ShortlistPolicy::LEGACY,
         RankMetric::L2,
         None,
         None,
@@ -5235,6 +5239,7 @@ async fn filtered_coarse_probe_holds_recall_and_cuts_bytes() {
         p,
         &query,
         K,
+        ShortlistPolicy::LEGACY,
         RankMetric::L2,
         None,
         None,
@@ -5402,6 +5407,7 @@ async fn partition_layout_prunes_uncorrelated_tag() {
             p,
             query,
             k,
+            ShortlistPolicy::LEGACY,
             RankMetric::L2,
             None,
             None,
@@ -5631,6 +5637,7 @@ async fn filtered_stack_get_byte_breakdown() {
                 p,
                 &query,
                 K,
+                ShortlistPolicy::LEGACY,
                 RankMetric::L2,
                 None,
                 None,
@@ -6039,6 +6046,75 @@ async fn same_wave_rerank_serves_survivors_from_the_probe_wave() {
     );
 }
 
+/// ADR-104 D4: a multiplier the query names is the pool the evaluation harness
+/// pins with `PROXIMADB_PAX_RABITQ_POOL` — the same survivors, read in the same
+/// GETs. The G2 evidence was measured through the pin (TD-QTIER-1); the typed
+/// knob has to be that measurement, or its recall and bytes are not the table's.
+#[tokio::test]
+async fn a_named_multiplier_is_the_pinned_pool() {
+    use crate::storage::engines::sst::shortlist_policy::ShortlistOverride;
+    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
+    let (corpus, records) = same_wave_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let fs = LocalFileSystem::new(LocalConfig::default()).await.unwrap();
+    let path = write_same_wave_segment(dir.path(), "shortlist.pax", &records);
+    set_same_wave(false);
+
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("PROXIMADB_PAX_RABITQ_POOL", "200") };
+    drain_get_trace();
+    let pinned = rabitq_search_segment_coalesced_allowed(
+        &fs,
+        &path,
+        &corpus[7],
+        10,
+        ShortlistPolicy::LEGACY,
+        RankMetric::L2,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("pinned hits");
+    let pinned_trace = drain_get_trace();
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("PROXIMADB_PAX_RABITQ_POOL") };
+    assert!(
+        !pinned.is_empty(),
+        "the control must return hits for the comparison to mean anything"
+    );
+
+    drain_get_trace();
+    let named = rabitq_search_segment_coalesced_allowed(
+        &fs,
+        &path,
+        &corpus[7],
+        10,
+        ShortlistPolicy::resolve(ShortlistOverride::new(20, 0), ShortlistOverride::default()),
+        RankMetric::L2,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("named hits");
+    let named_trace = drain_get_trace();
+
+    assert_eq!(hit_summary(&named), hit_summary(&pinned));
+    assert_eq!(
+        named_trace, pinned_trace,
+        "top_k x 20 and a pinned 200 read the same bytes in the same tiers"
+    );
+    assert!(
+        tier_bytes(&named_trace, CacheTier::SurvivorPayload) > 0,
+        "the control must read survivor bytes: {named_trace:?}"
+    );
+}
+
 /// The wave's Region-B bytes populate the survivor-range cache exactly as a
 /// rerank fetch would, so a warm repeat issues no Region-B read either way.
 #[tokio::test]
@@ -6095,6 +6171,7 @@ async fn same_wave_rerank_skips_filtered_probes_and_survives_prefetch_errors() {
         &path,
         &corpus[7],
         5,
+        ShortlistPolicy::LEGACY,
         RankMetric::L2,
         None,
         None,
@@ -6491,6 +6568,7 @@ async fn failed_wide_query_body_keeps_the_ann_range_plan() {
         path,
         &corpus[0],
         3,
+        ShortlistPolicy::LEGACY,
         RankMetric::L2,
         None,
         None,
@@ -6508,6 +6586,7 @@ async fn failed_wide_query_body_keeps_the_ann_range_plan() {
             path,
             &corpus[0],
             3,
+            ShortlistPolicy::LEGACY,
             RankMetric::L2,
             None,
             None,

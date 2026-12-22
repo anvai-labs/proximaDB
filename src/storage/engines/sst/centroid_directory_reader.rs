@@ -48,9 +48,9 @@ use proximadb_storage_filesystem_types::{DirEntry, FileSystem};
 
 use crate::storage::engines::sst::centroid_directory_publisher::directory_objects_newest_first;
 use crate::storage::engines::sst::segment_format::{
-    SegmentInvariants, centroid_directory_nprobe_for, pax_rabitq_pool_for_top_k,
-    prefix_read_covers_segment,
+    SegmentInvariants, centroid_directory_nprobe_for, prefix_read_covers_segment,
 };
+use crate::storage::engines::sst::shortlist_policy::ShortlistPolicy;
 
 // READ gate: plan unfiltered ANN queries on the collection centroid directory.
 proximadb_config::env_kill_switch! {
@@ -369,12 +369,14 @@ fn object_name(url: &str) -> &str {
 /// Segments absent from the map keep the per-segment path. `files` are the
 /// discovered `(url, size, etag)` triples; a segment of unknown size is never
 /// usable (its stamp cannot be checked), and a key is used only for the
-/// object whose listed ETag it records.
+/// object whose listed ETag it records. The survivor pool each plan aims to fill is
+/// the query's shortlist policy (ADR-104 D4).
 pub(crate) fn plan_segments<'a>(
     dir: &Arc<PaxCentroidDirectory>,
     files: impl IntoIterator<Item = (&'a str, Option<u64>, Option<&'a str>)>,
     query: &[f32],
     k: usize,
+    shortlist: ShortlistPolicy,
 ) -> Option<HashMap<String, Arc<DirectoryChoice>>> {
     let mut url_by_name = HashMap::new();
     let mut etag_by_name: HashMap<String, Option<&str>> = HashMap::new();
@@ -412,7 +414,7 @@ pub(crate) fn plan_segments<'a>(
         },
         |rows| {
             let rows = usize::try_from(rows).unwrap_or(usize::MAX);
-            pax_rabitq_pool_for_top_k(k, rows) as u64
+            shortlist.pool_for(k, rows) as u64
         },
     )?;
     let decode_keys = directory_decode_keys_read_enabled();
@@ -504,8 +506,14 @@ mod tests {
         let size = dir.segments[0].size_bytes;
         let query = vec![0.5f32; 16];
         let decoded = |etag: Option<&'static str>| {
-            let plan = plan_segments(&dir, [(url.as_str(), Some(size), etag)], &query, 10)
-                .expect("the segment is planned");
+            let plan = plan_segments(
+                &dir,
+                [(url.as_str(), Some(size), etag)],
+                &query,
+                10,
+                ShortlistPolicy::LEGACY,
+            )
+            .expect("the segment is planned");
             let choice = &plan[&url];
             (
                 !choice.cells.is_empty(),

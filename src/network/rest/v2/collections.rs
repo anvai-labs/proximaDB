@@ -278,7 +278,9 @@ pub struct CreateCollectionV2Request {
     /// Per-collection cold/warm search routing policy (ADR-028). When omitted,
     /// the system decides cost-derived (`mode = "auto"`). Owners with hard SLAs
     /// override here; query-time precedence is per-query `search_mode` > this
-    /// policy > cost-model auto-default.
+    /// policy > cost-model auto-default. Its `shortlist_multiplier` and `nprobe`
+    /// size the SST cascade's shortlist and coarse probe for this collection
+    /// (ADR-104 D4).
     pub index_policy: Option<IndexPolicyInput>,
     /// Free-text description, persisted on the collection config.
     pub description: Option<String>,
@@ -325,22 +327,30 @@ pub struct IndexPolicyInput {
     /// The engine modes force the collection onto that engine/route.
     pub mode: Option<String>,
     /// Cold-start index warming: "auto" (default) | "eager" | "lazy" | "never".
-    /// Index/auto modes only — rejected when `mode = "exact"`.
+    /// Index/auto modes only — rejected when `mode = "exact"`. Reserved: it is
+    /// stored and returned, and no component reads it yet.
     pub rehydrate: Option<String>,
     /// Exact-scan byte budget override (bytes). 0/omitted ⇒ cost-model default
     /// for the storage class.
     pub byte_budget: Option<u64>,
-    /// nprobe override for index modes. 0/omitted ⇒ cost-derived. Rejected when
+    /// Coarse cells probed. 0/omitted ⇒ cost-derived. On the SST cascade this is
+    /// the number of coarse cells each segment's probe reads. Rejected when
     /// `mode = "exact"`.
     pub nprobe: Option<u32>,
+    /// Shortlist multiplier for the SST cascade (ADR-104 D4): each segment keeps
+    /// `top_k × shortlist_multiplier` rows for the rerank, never fewer than
+    /// `top_k` and never more than the segment (or the filter's matching rows)
+    /// holds. 0/omitted ⇒ the legacy formula, `max(top_k × 100, 1% of the rows,
+    /// 1000)`. Rejected when `mode = "exact"`.
+    pub shortlist_multiplier: Option<u32>,
 }
 
 /// ADR-028: validate a REST `IndexPolicyInput` and map it onto the proto
 /// `IndexPolicy`, fail-closed. Modes and rehydrate strings are checked against
-/// allowlists, and the validity matrix is enforced: `rehydrate`/`nprobe` are
-/// index/auto concepts and are rejected when `mode = "exact"` (exact builds no
-/// index). Strings are normalized to lowercase so downstream consumers match
-/// case-insensitively.
+/// allowlists, and the validity matrix is enforced: `rehydrate`, `nprobe` and
+/// `shortlist_multiplier` are index/auto concepts and are rejected when
+/// `mode = "exact"` (exact builds no index and keeps no shortlist). Strings are
+/// normalized to lowercase so downstream consumers match case-insensitively.
 fn build_index_policy(
     input: IndexPolicyInput,
 ) -> Result<crate::proto::proximadb_v1::IndexPolicy, ApiError> {
@@ -373,6 +383,7 @@ fn build_index_policy(
     }
 
     let nprobe = input.nprobe.unwrap_or(0);
+    let shortlist_multiplier = input.shortlist_multiplier.unwrap_or(0);
 
     // Validity matrix (fail-closed): exact builds no index, so index-only knobs
     // are contradictory with it.
@@ -388,6 +399,12 @@ fn build_index_policy(
                     .to_string(),
             ));
         }
+        if shortlist_multiplier != 0 {
+            return Err(ApiError::InvalidArgument(
+                "index_policy.shortlist_multiplier is invalid with mode='exact' (the exact scan keeps no shortlist)"
+                    .to_string(),
+            ));
+        }
     }
 
     Ok(crate::proto::proximadb_v1::IndexPolicy {
@@ -395,6 +412,7 @@ fn build_index_policy(
         rehydrate,
         byte_budget: input.byte_budget.unwrap_or(0),
         nprobe,
+        shortlist_multiplier,
     })
 }
 
@@ -5484,6 +5502,7 @@ mod tests {
             rehydrate: None,
             byte_budget: None,
             nprobe: None,
+            shortlist_multiplier: None,
         }
     }
 
@@ -5494,12 +5513,14 @@ mod tests {
             rehydrate: None,
             byte_budget: None,
             nprobe: None,
+            shortlist_multiplier: None,
         })
         .expect("auto policy is valid");
         assert_eq!(p.mode, "auto");
         assert_eq!(p.rehydrate, "auto");
         assert_eq!(p.byte_budget, 0);
         assert_eq!(p.nprobe, 0);
+        assert_eq!(p.shortlist_multiplier, 0);
     }
 
     #[test]
@@ -5528,6 +5549,7 @@ mod tests {
             rehydrate: Some("eager".into()),
             byte_budget: None,
             nprobe: None,
+            shortlist_multiplier: None,
         })
         .unwrap_err();
         assert!(matches!(err, ApiError::InvalidArgument(_)));
@@ -5540,6 +5562,34 @@ mod tests {
             rehydrate: None,
             byte_budget: None,
             nprobe: Some(16),
+            shortlist_multiplier: None,
+        })
+        .unwrap_err();
+        assert!(matches!(err, ApiError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn index_policy_keeps_a_shortlist_multiplier() {
+        let p = build_index_policy(IndexPolicyInput {
+            mode: Some("auto".into()),
+            rehydrate: None,
+            byte_budget: None,
+            nprobe: None,
+            shortlist_multiplier: Some(20),
+        })
+        .expect("auto + shortlist_multiplier is valid");
+        assert_eq!(p.shortlist_multiplier, 20);
+        assert_eq!(p.mode, "auto");
+    }
+
+    #[test]
+    fn index_policy_rejects_shortlist_multiplier_with_exact() {
+        let err = build_index_policy(IndexPolicyInput {
+            mode: Some("exact".into()),
+            rehydrate: None,
+            byte_budget: None,
+            nprobe: None,
+            shortlist_multiplier: Some(20),
         })
         .unwrap_err();
         assert!(matches!(err, ApiError::InvalidArgument(_)));
@@ -5554,6 +5604,7 @@ mod tests {
             rehydrate: None,
             byte_budget: Some(8 * 1024 * 1024),
             nprobe: None,
+            shortlist_multiplier: None,
         })
         .expect("exact + byte_budget is valid");
         assert_eq!(p.mode, "exact");
@@ -5567,6 +5618,7 @@ mod tests {
             rehydrate: Some("whenever".into()),
             byte_budget: None,
             nprobe: None,
+            shortlist_multiplier: None,
         })
         .unwrap_err();
         assert!(matches!(err, ApiError::InvalidArgument(_)));

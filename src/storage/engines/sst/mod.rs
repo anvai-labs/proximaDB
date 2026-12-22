@@ -312,6 +312,7 @@ mod query_body;
 pub mod search;
 pub mod segment_format; // P3 Phase A: mixed-format (ProximaBlocks/PAX) read primitives
 pub mod segment_io; // TD-TIER-1 SC4-4: whole-segment residency read seam
+pub mod shortlist_policy; // ADR-104 D4: the survivor pool is a per-query policy value
 
 /// `CompactionParameters.hints` key a compaction producer sets to `false` when
 /// its `collection_config` is synthesized rather than the catalog meta (no tags

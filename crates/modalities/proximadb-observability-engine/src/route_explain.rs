@@ -19,6 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::io_trace::VectorShortlistTrace;
 use crate::search_plan_trace::{
     CacheResult, FailureClass, FilterStrategy, IndexRoute, SearchPlanTrace,
 };
@@ -98,6 +99,10 @@ pub struct ExplainInputs<'a> {
     /// before their data blocks were read. 0 when nothing was pruned (the
     /// common case, or a non-L2 / filtered / kill-switched search).
     pub vector_bounds_pruned_blocks: u64,
+    /// ADR-104 D4: the shortlist the engine reported for the query — its pool, where
+    /// that number came from, and the coarse probe's width. `None` when no engine
+    /// reported one, and then there is no shortlist section.
+    pub shortlist: Option<&'a VectorShortlistTrace>,
 }
 
 /// Build the structured explain.
@@ -105,7 +110,7 @@ pub fn build(inputs: &ExplainInputs<'_>) -> RouteExplain {
     let trace = inputs.trace;
 
     let summary = build_summary(trace, inputs.corpus_gb);
-    let sections = vec![
+    let mut sections = vec![
         plan_section(
             trace,
             inputs.quantized_route_downgraded,
@@ -116,6 +121,9 @@ pub fn build(inputs: &ExplainInputs<'_>) -> RouteExplain {
         execution_section(trace, inputs.corpus_gb),
         repair_section(trace),
     ];
+    if let Some(shortlist) = inputs.shortlist {
+        sections.insert(1, shortlist_section(shortlist));
+    }
     let hints = build_hints(inputs);
 
     RouteExplain {
@@ -191,6 +199,33 @@ fn plan_section(
     ExplainSection {
         header: "Plan".to_string(),
         lines,
+    }
+}
+
+/// ADR-104 D4: the shortlist the query ran with — how many survivors each segment kept
+/// for the rerank, where that number came from, and how wide the coarse probe was.
+fn shortlist_section(shortlist: &VectorShortlistTrace) -> ExplainSection {
+    let pool = match shortlist.multiplier {
+        Some(multiplier) => format!(
+            "shortlist: top_k x {multiplier} survivors per segment ({})",
+            shortlist.source
+        ),
+        None if shortlist.source == "environment" => {
+            "shortlist: the engine's formula, overridden by the environment".to_string()
+        }
+        None => {
+            "shortlist: the engine's formula, max(top_k x 100, 1% of the rows, 1000)".to_string()
+        }
+    };
+    let probe = match shortlist.coarse_nprobe {
+        Some(coarse_nprobe) => format!(
+            "coarse probe: {coarse_nprobe} cells per segment, named by the query or its collection"
+        ),
+        None => "coarse probe: cost-derived cells per segment".to_string(),
+    };
+    ExplainSection {
+        header: "Shortlist".to_string(),
+        lines: vec![pool, probe],
     }
 }
 
@@ -421,7 +456,52 @@ mod tests {
             quantized_route_downgraded: false,
             cold_stage1_only: false,
             vector_bounds_pruned_blocks: 0,
+            shortlist: None,
         }
+    }
+
+    #[test]
+    fn shortlist_section_names_the_pool_and_its_source_only_when_reported() {
+        let trace = trace_template();
+        let without = build(&inputs(&trace, 0.0));
+        assert!(
+            without.sections.iter().all(|s| s.header != "Shortlist"),
+            "no reported shortlist, no section: every explain written before ADR-104 D4 reads as it did"
+        );
+
+        let named = VectorShortlistTrace {
+            multiplier: Some(20),
+            source: "collection".to_string(),
+            coarse_nprobe: Some(16),
+        };
+        let with = build(&ExplainInputs {
+            shortlist: Some(&named),
+            ..inputs(&trace, 0.0)
+        });
+        let section = &with.sections[1];
+        assert_eq!(section.header, "Shortlist");
+        assert_eq!(
+            section.lines,
+            vec![
+                "shortlist: top_k x 20 survivors per segment (collection)".to_string(),
+                "coarse probe: 16 cells per segment, named by the query or its collection"
+                    .to_string(),
+            ]
+        );
+
+        let formula = VectorShortlistTrace {
+            multiplier: None,
+            source: "formula".to_string(),
+            coarse_nprobe: None,
+        };
+        let legacy = build(&ExplainInputs {
+            shortlist: Some(&formula),
+            ..inputs(&trace, 0.0)
+        });
+        assert_eq!(
+            legacy.sections[1].lines[1],
+            "coarse probe: cost-derived cells per segment"
+        );
     }
 
     #[test]

@@ -118,6 +118,8 @@ fn request() -> RichSearchRequest {
         collection_id: COLLECTION.to_string(),
         query_vector: vec![1.0, 0.0, 0.0, 0.0],
         top_k: 10,
+        shortlist_multiplier: None,
+        nprobe: None,
         filters: vec![],
     }
 }

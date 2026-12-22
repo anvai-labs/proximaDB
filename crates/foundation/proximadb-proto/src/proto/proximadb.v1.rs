@@ -7037,9 +7037,16 @@ pub struct IndexPolicy {
     /// Exact-scan byte budget override. 0 => cost-model default for the storage class.
     #[prost(uint64, tag = "3")]
     pub byte_budget: u64,
-    /// nprobe override for index modes. 0 => cost-derived.
+    /// Coarse cells probed. 0 => cost-derived. On the SST cascade this is the
+    /// number of coarse cells each segment's probe reads (ADR-104 D4).
     #[prost(uint32, tag = "4")]
     pub nprobe: u32,
+    /// Shortlist multiplier for the SST cascade (ADR-104 D4): each segment keeps
+    /// top_k x shortlist_multiplier rows for the rerank, never fewer than top_k
+    /// and never more than the segment (or the filter's matching rows) holds.
+    /// 0 => the legacy formula, max(top_k x 100, 1% of the rows, 1000).
+    #[prost(uint32, tag = "5")]
+    pub shortlist_multiplier: u32,
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, ::prost::Message)]
 pub struct Collection {

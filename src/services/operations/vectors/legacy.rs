@@ -677,6 +677,197 @@ pub(crate) struct Stage1WalDeltaCapture {
     pub current_lsn: Option<u64>,
 }
 
+/// ADR-104 D4: a coarse-probe count named on a request is the typed approximate mode.
+/// `0` and `None` both mean "unset" and keep the cost-derived default; a `0` must not
+/// become `SearchMode::Approximate` (which would force a small collection off the exact
+/// scan the cost model chose).
+fn request_nprobe_search_mode(nprobe: Option<u32>) -> crate::core::search::SearchMode {
+    match nprobe {
+        Some(nprobe) if nprobe > 0 => crate::core::search::SearchMode::Approximate {
+            nprobe: Some(nprobe as usize),
+        },
+        _ => crate::core::search::SearchMode::default(),
+    }
+}
+
+/// What a request names beyond its vector, `k` and filter that changes its result
+/// (ADR-104 D4): its search mode and its shortlist multiplier. The query cache answers a
+/// request with the result of an earlier one, so this is part of the key — a request for a
+/// multiplier of 5 must never be answered with the result computed for 20. A request that
+/// names nothing beyond the default contributes nothing, so it shares an entry with a
+/// request that carries no configuration at all.
+fn request_scope(config: Option<&UnifiedSearchConfig>) -> String {
+    let Some(config) = config else {
+        return String::new();
+    };
+    let mut scope = String::new();
+    if config.search_mode != UnifiedSearchConfig::default().search_mode {
+        scope.push_str(&format!(";mode={:?}", config.search_mode));
+    }
+    if let Some(multiplier) = std::num::NonZeroU32::new(config.shortlist_multiplier.unwrap_or(0)) {
+        scope.push_str(&format!(";shortlist_multiplier={multiplier}"));
+    }
+    scope
+}
+
+/// What a request's configuration names for the search: its mode — the default when it
+/// carries none — and, outranking the collection's, its shortlist multiplier (ADR-104 D4).
+fn request_search_controls(
+    config: Option<&UnifiedSearchConfig>,
+) -> (crate::core::search::SearchMode, Option<u32>) {
+    match config {
+        Some(config) => (config.search_mode.clone(), config.shortlist_multiplier),
+        None => (crate::core::search::SearchMode::default(), None),
+    }
+}
+
+/// The query-cache key on the entry points whose key carries no metric of its own.
+fn query_cache_key(
+    collection_id: &str,
+    query_vector: &[f32],
+    k: usize,
+    filter: Option<&FilterExpression>,
+    config: Option<&UnifiedSearchConfig>,
+) -> QueryKey {
+    let filter_scope = cache_filter_scope(filter, config);
+    QueryKey::new(
+        collection_id.to_string(),
+        query_vector,
+        k as u32,
+        filter_scope.as_deref(),
+    )
+}
+
+/// The filter component of that key: the filter, then the request's scope. `None` only
+/// when the request names neither.
+fn cache_filter_scope(
+    filter: Option<&FilterExpression>,
+    config: Option<&UnifiedSearchConfig>,
+) -> Option<String> {
+    let scope = request_scope(config);
+    match (filter, scope.is_empty()) {
+        (Some(filter), _) => Some(format!("{filter:?}{scope}")),
+        (None, false) => Some(scope),
+        (None, true) => None,
+    }
+}
+
+#[cfg(test)]
+mod request_scope_tests {
+    use super::FilterExpression;
+    use super::UnifiedSearchConfig;
+    use super::cache_filter_scope;
+    use super::request_nprobe_search_mode;
+    use super::request_scope;
+    use super::request_search_controls;
+    use crate::core::search::ComparisonOperator;
+    use crate::core::search::SearchMode;
+
+    #[test]
+    fn an_unset_count_keeps_the_cost_derived_mode() {
+        for unset in [None, Some(0)] {
+            assert!(
+                matches!(
+                    request_nprobe_search_mode(unset),
+                    SearchMode::Adaptive { .. }
+                ),
+                "a count of {unset:?} must not force the approximate route"
+            );
+        }
+    }
+
+    fn configured(
+        search_mode: SearchMode,
+        shortlist_multiplier: Option<u32>,
+    ) -> UnifiedSearchConfig {
+        UnifiedSearchConfig {
+            search_mode,
+            shortlist_multiplier,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_request_that_names_nothing_shares_an_entry_with_an_unconfigured_one() {
+        assert_eq!(request_scope(None), "");
+        assert_eq!(request_scope(Some(&UnifiedSearchConfig::default())), "");
+        assert_eq!(
+            cache_filter_scope(None, Some(&UnifiedSearchConfig::default())),
+            None,
+            "no filter and no scope is the key every filterless request had before"
+        );
+        let zeroed = configured(SearchMode::default(), Some(0));
+        assert_eq!(request_scope(Some(&zeroed)), "");
+        assert_eq!(
+            cache_filter_scope(None, Some(&zeroed)),
+            None,
+            "a multiplier of 0 on the wire names nothing, in the key as in the pool"
+        );
+        let filter = FilterExpression::Comparison {
+            field: "category".to_string(),
+            operator: ComparisonOperator::Equals,
+            value: serde_json::json!("a"),
+        };
+        assert_eq!(
+            cache_filter_scope(Some(&filter), None),
+            Some(format!("{filter:?}")),
+            "a filter alone keeps the key it had"
+        );
+    }
+
+    #[test]
+    fn two_requests_that_differ_in_their_shortlist_are_different_queries() {
+        let twenty = configured(SearchMode::default(), Some(20));
+        let five = configured(SearchMode::default(), Some(5));
+        let unsets = configured(SearchMode::default(), None);
+        assert_ne!(request_scope(Some(&twenty)), request_scope(Some(&five)));
+        assert_ne!(request_scope(Some(&twenty)), request_scope(Some(&unsets)));
+        assert_eq!(request_scope(Some(&twenty)), ";shortlist_multiplier=20");
+        assert_ne!(
+            cache_filter_scope(None, Some(&twenty)),
+            cache_filter_scope(None, Some(&unsets)),
+            "the control: without the scope these two keys were identical"
+        );
+    }
+
+    #[test]
+    fn two_requests_that_differ_in_their_search_mode_are_different_queries() {
+        let adaptive = configured(SearchMode::default(), None);
+        let approximate = configured(SearchMode::Approximate { nprobe: Some(4) }, None);
+        let exact = configured(SearchMode::Exact, None);
+        assert_ne!(
+            request_scope(Some(&adaptive)),
+            request_scope(Some(&approximate))
+        );
+        assert_ne!(
+            request_scope(Some(&exact)),
+            request_scope(Some(&approximate))
+        );
+        assert!(request_scope(Some(&approximate)).starts_with(";mode=Approximate"));
+    }
+
+    #[test]
+    fn the_search_controls_come_from_the_request_configuration() {
+        let (mode, multiplier) = request_search_controls(None);
+        assert!(matches!(mode, SearchMode::Adaptive { .. }));
+        assert_eq!(multiplier, None);
+
+        let named = configured(SearchMode::Exact, Some(20));
+        assert_eq!(
+            request_search_controls(Some(&named)),
+            (SearchMode::Exact, Some(20))
+        );
+    }
+
+    #[test]
+    fn a_positive_count_is_the_typed_approximate_mode() {
+        assert!(matches!(
+            request_nprobe_search_mode(Some(4)),
+            SearchMode::Approximate { nprobe: Some(4) }
+        ));
+    }
+}
+
 impl VectorOperationsService {
     /// Install the FA-2 vector ABAC enforcer (default-OFF behind `abac-policy`).
     /// When set, `unified_search_native` enforces the subject's accessibility
@@ -999,6 +1190,8 @@ impl VectorOperationsService {
                 collection_id.clone(),
                 request.query_vector,
                 request.top_k as usize,
+                request.shortlist_multiplier,
+                request.nprobe,
                 false,
                 true,
                 filter,
@@ -1775,6 +1968,8 @@ impl VectorOperationsService {
             collection_id,
             query_vector,
             top_k,
+            None, // the v1 request carries neither a shortlist multiplier nor an nprobe
+            None,
             include_vectors,
             include_metadata,
             filter,
@@ -1799,6 +1994,8 @@ impl VectorOperationsService {
         collection_id: String,
         query_vector: Vec<f32>,
         top_k: usize,
+        shortlist_multiplier: Option<u32>,
+        nprobe: Option<u32>,
         include_vectors: bool,
         include_metadata: bool,
         filter: Option<FilterExpression>,
@@ -1822,8 +2019,10 @@ impl VectorOperationsService {
             include_vectors,
             include_metadata,
             scenario: None,
-            search_mode: crate::core::search::SearchMode::default(),
+            // ADR-104 D4: a count named on the request is the typed approximate mode.
+            search_mode: request_nprobe_search_mode(nprobe),
             freshness_mode: None,
+            shortlist_multiplier,
         });
 
         let results = self
@@ -2925,12 +3124,12 @@ impl VectorOperationsService {
         }
 
         // Create cache key for unified result caching
-        let filter_str = filter.as_ref().map(|f| format!("{:?}", f));
-        let cache_key = QueryKey::new(
-            collection_id.to_string(),
+        let cache_key = query_cache_key(
+            collection_id,
             &query_vector,
-            k as u32,
-            filter_str.as_deref(),
+            k,
+            filter.as_ref(),
+            config.as_ref(),
         );
 
         // Only non-Strong (StaleOk / BoundedStale) reads may use the query
@@ -3264,8 +3463,9 @@ impl VectorOperationsService {
         // Metric is query semantics and therefore part of result identity. A
         // cosine cache entry must never satisfy an L2/IP request.
         let filter_str = Some(format!(
-            "filter={:?};metric={distance_metric:?}",
-            filter.as_ref()
+            "filter={:?};metric={distance_metric:?}{}",
+            filter.as_ref(),
+            request_scope(config.as_ref())
         ));
         let cache_key = QueryKey::new(
             collection_id.to_string(),
@@ -3343,11 +3543,7 @@ impl VectorOperationsService {
             .map(|c| c.optimization_goal)
             .unwrap_or_default();
 
-        // Extract search_mode from config (defaults to Exact for 100% recall)
-        let search_mode = config
-            .as_ref()
-            .map(|c| c.search_mode.clone())
-            .unwrap_or_default();
+        let (search_mode, shortlist_multiplier) = request_search_controls(config.as_ref());
 
         // freshness_mode was extracted above (before the cache check) so the
         // Strong-bypass gate is correct. Keep clones of query_vector + filter
@@ -3378,6 +3574,7 @@ impl VectorOperationsService {
                 k,
                 filter,
                 search_mode,
+                shortlist_multiplier,
                 distance_metric,
             )
             .await?;
@@ -3586,11 +3783,7 @@ impl VectorOperationsService {
         let config = config.clone();
         let distance_metric = Self::effective_distance_metric(&collection, config.as_ref());
 
-        // Extract search_mode from config (defaults to Exact for 100% recall)
-        let search_mode = config
-            .as_ref()
-            .map(|c| c.search_mode.clone())
-            .unwrap_or_default();
+        let (search_mode, shortlist_multiplier) = request_search_controls(config.as_ref());
 
         // Plan context
         let context_start = Instant::now();
@@ -3633,6 +3826,7 @@ impl VectorOperationsService {
                 k,
                 filter,
                 search_mode.clone(),
+                shortlist_multiplier,
                 distance_metric,
             )
             .await?;
@@ -3837,12 +4031,12 @@ impl VectorOperationsService {
         SearchPlanHints,
     )> {
         // Reuse the same cache check to determine cache_hit
-        let filter_str = filter.as_ref().map(|f| format!("{:?}", f));
-        let cache_key = QueryKey::new(
-            collection_id.to_string(),
+        let cache_key = query_cache_key(
+            collection_id,
             &query_vector,
-            k as u32,
-            filter_str.as_deref(),
+            k,
+            filter.as_ref(),
+            config.as_ref(),
         );
         let mut hints = SearchPlanHints::default();
         // Strong reads bypass the query cache (read-after-write); only
@@ -4055,6 +4249,7 @@ impl VectorOperationsService {
                 top_k,
                 filter,
                 crate::core::search::SearchMode::default(), // Default to Exact for legacy paths
+                None, // no request to name a shortlist multiplier
                 distance_metric,
             )
             .await?;
@@ -4112,12 +4307,12 @@ impl VectorOperationsService {
         SearchPlanHints,
     )> {
         // Determine cache key and cache_hit similarly
-        let filter_str = filter.as_ref().map(|f| format!("{:?}", f));
-        let cache_key = QueryKey::new(
-            collection_id.to_string(),
+        let cache_key = query_cache_key(
+            collection_id,
             &query_vector,
-            k as u32,
-            filter_str.as_deref(),
+            k,
+            filter.as_ref(),
+            config.as_ref(),
         );
         let mut hints = SearchPlanHints::default();
         if let Some(cached) = self.query_cache.get_if_fresh_v1(&cache_key, 300).await {
@@ -4189,6 +4384,7 @@ impl VectorOperationsService {
         top_k: usize,
         filter: Option<FilterExpression>,
         search_mode: crate::core::search::SearchMode,
+        shortlist_multiplier: Option<u32>,
         distance_metric: crate::compute::distance_computation::DistanceMetric,
     ) -> Result<(
         Vec<crate::core::search::results::OptimizedSearchRecord>,
@@ -4254,6 +4450,7 @@ impl VectorOperationsService {
                             query_vector.clone(),
                             filter.clone(),
                             search_mode.clone(),
+                            shortlist_multiplier,
                             distance_metric,
                             &ann_filtering_mode,
                             ann_filtering_selectivity,
@@ -4308,6 +4505,7 @@ impl VectorOperationsService {
                             query_vector.clone(),
                             filter.clone(),
                             search_mode.clone(),
+                            shortlist_multiplier,
                             distance_metric,
                             &ann_filtering_mode,
                             ann_filtering_selectivity,
@@ -4497,6 +4695,7 @@ impl VectorOperationsService {
         query_vector: Vec<f32>,
         filter: Option<FilterExpression>,
         search_mode: crate::core::search::SearchMode,
+        shortlist_multiplier: Option<u32>,
         distance_metric: crate::compute::distance_computation::DistanceMetric,
         ann_filtering_mode: &Option<String>,
         ann_filtering_selectivity: Option<f64>,
@@ -4534,6 +4733,8 @@ impl VectorOperationsService {
             requires_ordering: Some(true),
             enable_progressive_search: Some(true),
             search_mode: search_mode.clone(), // Use passed search_mode for exact vs approximate search
+            // ADR-104 D4: the request's shortlist multiplier, when it named one.
+            shortlist_multiplier,
             ..Default::default()
         };
         let axis_search_params = search_params.clone();
