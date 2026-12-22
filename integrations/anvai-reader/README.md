@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at a25ef3f6f2869df6259cde96583d50e23cb480c8. It builds
+pins pgdatalake-core at 95a9d6426922f4087345a68af6467dad1fc59bdd. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -203,6 +203,30 @@ See [physical read ownership](PHYSICAL_READS.md) for the existing local,
 mapped and cached filesystem paths, the conditional range contract and
 the proposed Azure Blob and GCS adapters.
 
+## Repeat a Reader pin change
+
+Use the accepted adapter and the candidate on the same generated files.
+Run from the candidate adapter directory with Python 3.11+, PyArrow,
+avro-python3 and jsonschema. Supply a clean public checkout at the
+candidate SHA and the previous ProximaDB checkout's adapter directory.
+
+```sh
+python3 tests/fixture.py "$PGDATALAKE"     --rollback-adapter "$PREVIOUS/integrations/anvai-reader"
+```
+
+The control persists the zero-column and projected assignments separately
+with the public SQLite example. It discards the initial acknowledgements
+and reopens the records without a resolver. Each attempt runs the actual
+locked adapter tests in a new process with fresh grant checks. A revoked
+or cancelled count must expose no partial result or completion. A retry
+and the previous build must both match the same count and projected bag.
+Changed request bytes and damaged records must fail before dispatch.
+
+The local #473 → #475 → #473 run passed these checks with the previous
+adapter at ProximaDB `c461ab5e871`. This exercises local assignment recovery
+and reader rollback. Distributed retry arbitration, partial-count exchange
+and changes to SQL routing need independent evidence.
+
 ## Same-file failure controls
 
 From this adapter directory run `python3 tests/terminal.py /path/to/kit`
@@ -230,7 +254,7 @@ provider abort latency or safe replay of an already published result.
 
 ## Recovering a recorded S3 validator sidecar
 
-A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/a25ef3f6f2869df6259cde96583d50e23cb480c8/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/95a9d6426922f4087345a68af6467dad1fc59bdd/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
 on either REST or identified direct S3. On publication, persist the
 encoded bytes before committing their SHA-256 with the winning run and
 alias, principal, route, generation and policy in the trusted run store.
@@ -287,7 +311,7 @@ to a cache owner. Only an enrollment that enforces immutable keys can
 omit the requirement. Never infer that policy from an absent map.
 
 Use the reader's
-[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/a25ef3f6f2869df6259cde96583d50e23cb480c8/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
+[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/95a9d6426922f4087345a68af6467dad1fc59bdd/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
 The host authenticates the proof independently at publication, budgets
 its file map and keeps it across restarts. Never reconstruct it from a
 fresh HEAD or the cache. Bound acquisition and decoding before building

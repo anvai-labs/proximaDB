@@ -49,6 +49,7 @@ def pinned_checkout():
 parser = argparse.ArgumentParser()
 parser.add_argument("source", nargs="?", type=Path)
 parser.add_argument("--catalog-cache", action="store_true")
+parser.add_argument("--rollback-adapter", type=Path, help="previous adapter directory for pin review")
 args = parser.parse_args()
 root = args.source.resolve() if args.source else pinned_checkout()
 producer = root / "src/test/lakehouse/fixtures"
@@ -145,6 +146,11 @@ for generation in (vector, control, empty):
             check=True,
             env=dict(os.environ, NATIVE_READER_FIXTURE=str(table)),
         )
+
+        if args.rollback_adapter and generation is vector:
+            from repin import verify
+
+            verify(root, args.rollback_adapter.resolve(), table)
 
 # Exercise the catalog adapter against the very same Iceberg generator
 # and dependency pin as the local directory fixture.
