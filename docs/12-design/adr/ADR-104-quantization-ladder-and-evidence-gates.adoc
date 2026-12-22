@@ -207,7 +207,8 @@ only after its evidence row is `measured`. A PAX-native product-quantization reg
 authorized here: it would need a further ADR-062 amendment and must beat D5 on the same
 matrix. The encoder used to assign its codes by hashing; since that change they are the
 nearest centroid of a trained codebook, and the evidence row is measured (recall@10 0.440 to
-0.454 on its own at 100,000 rows). No collection setting selects it. The INT8 distance used to return 0.0 for every pair; the scalar-kernels
+0.454 on its own at 100,000 rows). REST accepts collection settings
+that name PQ; reading the code found no path from them to this codec. The INT8 distance used to return 0.0 for every pair; the scalar-kernels
 change of this wave replaces it with a real asymmetric distance over the existing affine-u8
 kernels, tested against a dequantize-then-exact oracle (TD-QTIER-7).
 

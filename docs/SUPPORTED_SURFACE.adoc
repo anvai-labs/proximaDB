@@ -481,7 +481,7 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 
 | UNIVERSAL
 | — (not an engine)
-| No variant. Shared distance-compute subsystem (INT8 kernels, PQ kernels, progressive refinement) used by the engines. INT8 answers a real distance since TD-QTIER-7; PQ codes are the nearest centroid of a trained codebook and score through one lookup-table kernel, but no collection setting selects PQ and a codebook does not survive a restart (TD-QTIER-7).
+| No variant. Shared distance-compute subsystem (INT8 kernels, PQ kernels, progressive refinement) used by the engines. INT8 answers a real distance since TD-QTIER-7; PQ codes are the nearest centroid of a trained codebook and score through one lookup-table kernel, but the collection settings that name PQ are accepted without reaching this codec, and a codebook does not survive a restart (TD-QTIER-7).
 | Listed to keep the inventory exhaustive; never present as an engine.
 
 | CHRONO
