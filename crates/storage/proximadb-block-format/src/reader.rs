@@ -124,8 +124,8 @@ pub fn score_rerank_row(
 /// kernels the coalesced cascade's rerank uses — so no decoded `Vec<f32>` is
 /// materialized per candidate. [`score_rerank_row`] is the scalar reference for
 /// this function (the tests compare them) and still serves FP16 rows. Fails
-/// closed when the query is narrower than the stored width, for either tier,
-/// instead of silently scoring a prefix.
+/// closed when the query is not exactly as wide as the stored codes, instead of
+/// silently scoring a prefix of either.
 fn score_sq8_row_fused(
     codes: &[u8],
     query: &[f32],
@@ -203,7 +203,9 @@ pub(crate) fn score_rerank_rows_from_stripe(
     // report it: FP16 rows are scored by the scalar reference, which zips the row
     // against the query and would score a prefix of a wider row as if it were the
     // whole one, returning a plausible distance for a comparison that never happened.
-    if query.len() < dim {
+    // The SQ8 kernels already refuse both directions; the shared check holds FP16
+    // to the same rule.
+    if query.len() != dim {
         bail!(
             "rerank width {dim} does not match the query width {}",
             query.len()
@@ -1975,24 +1977,28 @@ mod tests {
     }
 
     /// Score three rows of an eight-row `stripe` with a query one lane narrower
-    /// than the stored width, under every metric, and require the shared scorer to
-    /// refuse: a narrow query must never be scored against a truncated row.
-    fn assert_narrow_query_is_refused(entry: &crate::vparam::VectorParamEntry, stripe: &[u8]) {
+    /// than the stored width, then one lane wider, under every metric, and require
+    /// the shared scorer to refuse: a narrow query must never be scored against a
+    /// truncated row, nor a wide one with its extra lanes ignored.
+    fn assert_mismatched_query_is_refused(entry: &crate::vparam::VectorParamEntry, stripe: &[u8]) {
         let rows = [0usize, 3, 7];
-        let narrow_query = vec![0.5; entry.dim as usize - 1];
-        for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
-            let error =
-                score_rerank_rows_from_stripe(entry, None, stripe, 8, &narrow_query, &rows, metric)
-                    .expect_err("a query narrower than the stored width must not be scored");
-            assert!(
-                error.to_string().contains("does not match the query width"),
-                "{metric:?}: unexpected error: {error}"
-            );
+        for width in [entry.dim as usize - 1, entry.dim as usize + 1] {
+            let query = vec![0.5; width];
+            for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
+                let error =
+                    score_rerank_rows_from_stripe(entry, None, stripe, 8, &query, &rows, metric)
+                        .expect_err("a query not as wide as the stored width must not be scored");
+                assert!(
+                    error.to_string().contains("does not match the query width"),
+                    "{metric:?}, query width {width}: unexpected error: {error}"
+                );
+            }
         }
     }
 
     /// A query narrower than the stored dimension used to be scored against a
-    /// silently truncated row. It must fail closed.
+    /// silently truncated row, and a wider one against the same truncated row by
+    /// the kernels' own check. Both must fail closed.
     #[test]
     fn sq8_rerank_row_width_mismatch_fails_closed() -> Result<()> {
         const DIM: usize = 16;
@@ -2012,14 +2018,87 @@ mod tests {
             quant_kind: QUANT_SQ8,
             params,
         };
-        assert_narrow_query_is_refused(&entry, &stripe);
+        assert_mismatched_query_is_refused(&entry, &stripe);
         Ok(())
     }
 
-    /// The same fail-closed rule for the other rerank tier. The SQ8 path catches a
-    /// narrow query in its kernels; the FP16 path goes through the scalar reference,
-    /// which zips the row against the query and would score `dim` coordinates of a
-    /// longer row as if the row were `query.len()` wide.
+    /// The fused cosine path's zero guard, with its control. A zero row — every
+    /// code at the offset — and a zero query have no direction, so their cosine
+    /// distance is 1.0 (maximally dissimilar), exactly what the scalar reference
+    /// answers. Without the guard both score `0/0`: NaN, which is no distance.
+    #[test]
+    fn sq8_rerank_cosine_zero_row_and_zero_query_are_not_nan() -> Result<()> {
+        const DIM: usize = 16;
+        // value = code − 128, so a code of 128 is exactly zero on every kernel.
+        let params = proximadb_codec::Sq8Params {
+            scale: 1.0,
+            offset: -128.0,
+            vmin: -128.0,
+            vmax: 127.0,
+        };
+        let rows = 4usize;
+        let codes: Vec<Vec<u8>> = (0..rows)
+            .map(|row| {
+                if row == 0 {
+                    return vec![128u8; DIM];
+                }
+                (0..DIM)
+                    .map(|lane| if (row + lane) % 2 == 0 { 100 } else { 156 })
+                    .collect()
+            })
+            .collect();
+        let mut stripe = vec![0xffu8; rows.div_ceil(8)];
+        for code_row in &codes {
+            stripe.extend_from_slice(code_row);
+        }
+        let entry = crate::vparam::VectorParamEntry {
+            column_id: col_id::RERANK_BASE,
+            dim: DIM as u32,
+            quant_kind: QUANT_SQ8,
+            params,
+        };
+        let requested: Vec<usize> = (0..rows).collect();
+        let zero_query = vec![0.0; DIM];
+        let query = vec![0.25; DIM];
+        for (label, query, undirected) in [
+            ("zero row", &query, vec![0usize]),
+            ("zero query", &zero_query, requested.clone()),
+        ] {
+            let fused = score_rerank_rows_from_stripe(
+                &entry,
+                None,
+                &stripe,
+                rows,
+                query,
+                &requested,
+                RankMetric::Cosine,
+            )?;
+            assert_eq!(fused.len(), rows, "{label}: every row is scored");
+            for row in &undirected {
+                let fused_distance = fused
+                    .iter()
+                    .find(|(scored, _)| scored == row)
+                    .map(|(_, distance)| *distance)
+                    .ok_or_else(|| anyhow::anyhow!("{label}: row {row} was not scored"))?;
+                let scalar_distance = score_rerank_row(
+                    QUANT_SQ8,
+                    &params,
+                    &codes[*row],
+                    query,
+                    RankMetric::Cosine,
+                    &mut Vec::with_capacity(DIM),
+                );
+                assert_eq!(fused_distance, 1.0, "{label}: row {row}, fused");
+                assert_eq!(scalar_distance, 1.0, "{label}: row {row}, scalar");
+            }
+        }
+        Ok(())
+    }
+
+    /// The same fail-closed rule for the other rerank tier. The FP16 path goes
+    /// through the scalar reference, which zips the row against the query: it
+    /// would score `dim` coordinates of a longer row as if the row were
+    /// `query.len()` wide, and ignore a wider query's extra lanes.
     #[test]
     fn fp16_rerank_row_width_mismatch_fails_closed() -> Result<()> {
         const DIM: usize = 16;
@@ -2029,8 +2108,8 @@ mod tests {
             vmin: 0.0,
             vmax: 0.0,
         };
-        // `[validity bitmap][rows of dim halfs]`, all rows present.
-        let mut stripe = vec![0xffu8; DIM.div_ceil(8)];
+        // `[validity bitmap of eight rows][rows of dim halfs]`, all rows present.
+        let mut stripe = vec![0xffu8; 8usize.div_ceil(8)];
         for row in 0..8usize {
             for lane in 0..DIM {
                 let value = half::f16::from_f32((row * 3 + lane) as f32 * 0.25);
@@ -2043,7 +2122,7 @@ mod tests {
             quant_kind: QUANT_FP16,
             params,
         };
-        assert_narrow_query_is_refused(&entry, &stripe);
+        assert_mismatched_query_is_refused(&entry, &stripe);
         Ok(())
     }
 
