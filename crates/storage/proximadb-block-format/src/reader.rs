@@ -76,6 +76,10 @@ pub enum RankMetric {
 /// only the candidate rows it fetches via `BlockLayout::vector_row_range`, using
 /// the SAME math (byte-identical results). `row_bytes` is the row's stripe slice
 /// (SQ8: `dim` bytes; FP16: `2·dim`). Returns the metric distance (lower = nearer).
+///
+/// SQ8 rows on the rerank path are scored by the fused [`score_sq8_row_fused`]
+/// (no decoded `Vec<f32>` per candidate); this function stays the scalar
+/// reference for it and the path for FP16 rows.
 pub fn score_rerank_row(
     quant_kind: u8,
     params: &proximadb_codec::Sq8Params,
@@ -114,6 +118,44 @@ pub fn score_rerank_row(
         // Handles non-normalized vectors — no write-time normalization needed.
         RankMetric::DotProduct => -scratch.iter().zip(query).map(|(x, q)| x * q).sum::<f32>(),
     }
+}
+
+/// Score one SQ8 rerank row through the codec's fused kernels — the same
+/// kernels the coalesced cascade's rerank uses — so no decoded `Vec<f32>` is
+/// materialized per candidate. [`score_rerank_row`] is the scalar reference for
+/// this function (the tests compare them) and still serves FP16 rows. Fails
+/// closed when the query is not exactly as wide as the stored codes, instead of
+/// silently scoring a prefix of either.
+fn score_sq8_row_fused(
+    codes: &[u8],
+    query: &[f32],
+    params: &proximadb_codec::Sq8Params,
+    query_norm: f32,
+    metric: RankMetric,
+) -> Result<f32> {
+    let width_mismatch = || {
+        anyhow::anyhow!(
+            "SQ8 rerank row width {} does not match the query width {}",
+            codes.len(),
+            query.len()
+        )
+    };
+    Ok(match metric {
+        RankMetric::L2 => sq8::l2_squared(codes, query, params).ok_or_else(width_mismatch)?,
+        RankMetric::DotProduct => sq8::dot_product(codes, query, params)
+            .map(|dot| -dot)
+            .ok_or_else(width_mismatch)?,
+        RankMetric::Cosine => sq8::dot_and_norm_squared(codes, query, params)
+            .map(|(dot, norm_squared)| {
+                let norm_x = norm_squared.sqrt();
+                if norm_x > 0.0 && query_norm > 0.0 {
+                    1.0 - (dot / (norm_x * query_norm))
+                } else {
+                    1.0 // zero vector: maximally dissimilar
+                }
+            })
+            .ok_or_else(width_mismatch)?,
+    })
 }
 
 pub(crate) fn score_rerank_rows_from_stripe(
@@ -157,6 +199,18 @@ pub(crate) fn score_rerank_rows_from_stripe(
     };
 
     let dim = entry.dim as usize;
+    // Check the query width here, once, rather than relying on the SQ8 kernels to
+    // report it: FP16 rows are scored by the scalar reference, which zips the row
+    // against the query and would score a prefix of a wider row as if it were the
+    // whole one, returning a plausible distance for a comparison that never happened.
+    // The SQ8 kernels already refuse both directions; the shared check holds FP16
+    // to the same rule.
+    if query.len() != dim {
+        bail!(
+            "rerank width {dim} does not match the query width {}",
+            query.len()
+        );
+    }
     let stride = if entry.quant_kind == QUANT_FP16 {
         dim * 2
     } else {
@@ -164,6 +218,12 @@ pub(crate) fn score_rerank_rows_from_stripe(
     };
     let mut scored = Vec::with_capacity(valid_rows.len());
     let mut scratch = Vec::with_capacity(dim);
+    // The query's norm is identical for every row, so cosine computes it once.
+    let query_norm = if metric == RankMetric::Cosine {
+        query.iter().map(|value| value * value).sum::<f32>().sqrt()
+    } else {
+        0.0
+    };
     for (selected_index, &row) in valid_rows.iter().enumerate() {
         let row_bytes = if let Some(decoded) = &transformed_rows {
             decoded
@@ -184,14 +244,18 @@ pub(crate) fn score_rerank_rows_from_stripe(
         if row_bytes.len() != stride {
             bail!("rerank row has wrong decoded stride");
         }
-        let distance = score_rerank_row(
-            entry.quant_kind,
-            &entry.params,
-            row_bytes,
-            query,
-            metric,
-            &mut scratch,
-        );
+        let distance = if entry.quant_kind == QUANT_SQ8 {
+            score_sq8_row_fused(row_bytes, query, &entry.params, query_norm, metric)?
+        } else {
+            score_rerank_row(
+                entry.quant_kind,
+                &entry.params,
+                row_bytes,
+                query,
+                metric,
+                &mut scratch,
+            )
+        };
         scored.push((row, distance));
     }
     scored.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -662,8 +726,10 @@ impl<'a> PaxBlockReader<'a> {
     /// returning `(row, l2_distance)` sorted nearest-first. SQ8 is decoded for
     /// ONLY the candidate rows (4× footprint, no GET to an external f32 tier), so
     /// the precise pass is cheap. Null and out-of-range rows are skipped. Returns
-    /// `None` if the rerank column is absent or not SQ8-encoded — the caller then
-    /// falls back to the RaBitQ-coarse order (or a full-f32 tier, when present).
+    /// `None` if the rerank column is absent or not SQ8/FP16-encoded, or if the
+    /// query is not exactly as wide as the stored row (for either tier, neither is
+    /// ever scored from a prefix) — the caller then falls back to the RaBitQ-coarse
+    /// order (or a full-f32 tier, when present).
     pub fn rerank_rows(
         &self,
         emb_idx: usize,
@@ -1790,6 +1856,339 @@ mod tests {
         Ok(())
     }
 
+    /// XOR-shift noise source — deterministic, no rng dependency.
+    fn sq8_xorshift(state: &mut u32) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state
+    }
+
+    /// Assert that a fused rerank and the scalar reference describe the same
+    /// ranking: every score within the decode-then-score tolerance, the same
+    /// top-10 set, and no neighbouring inversion larger than that tolerance
+    /// (closer neighbours may swap on float noise — that is not a ranking
+    /// change). Both inputs are in nearest-first order.
+    fn assert_same_sq8_ranking(
+        fused: &[(usize, f32)],
+        oracle: &[(usize, f32)],
+        label: &str,
+    ) -> Result<()> {
+        assert_eq!(fused.len(), oracle.len(), "{label}: candidate count");
+        let oracle_score: std::collections::HashMap<usize, f32> = oracle.iter().copied().collect();
+        // Same tolerance as the codec's fused-versus-decode oracle: the SIMD
+        // lanes accumulate in a different order, so only the low bits differ.
+        let tolerance = |value: f32| f64::from(value.abs().max(1.0)) * 1e-5;
+        for (row, score) in fused {
+            let expected = oracle_score
+                .get(row)
+                .ok_or_else(|| anyhow::anyhow!("{label}: fused row {row} is not a candidate"))?;
+            assert!(
+                (f64::from(*score) - f64::from(*expected)).abs() <= tolerance(*expected),
+                "{label}: row {row} fused {score} vs scalar {expected}"
+            );
+        }
+        let top_set = |scores: &[(usize, f32)]| {
+            let mut top: Vec<usize> = scores.iter().take(10).map(|(row, _)| *row).collect();
+            top.sort_unstable();
+            top
+        };
+        assert_eq!(top_set(fused), top_set(oracle), "{label}: top-10 set");
+        for pair in fused.windows(2) {
+            let (left, right) = (pair[0].0, pair[1].0);
+            // Positive only when the two disagree about the order.
+            let inversion = f64::from(oracle_score[&left]) - f64::from(oracle_score[&right]);
+            assert!(
+                inversion <= tolerance(oracle_score[&right].max(oracle_score[&left])),
+                "{label}: fused puts {left} before {right} although the scalar ranking \
+                 disagrees by {inversion}"
+            );
+        }
+        Ok(())
+    }
+
+    /// SQ8 rows are scored through the codec's fused kernels; the scalar
+    /// `score_rerank_row` is the reference. Covers null rows, out-of-range
+    /// requests and widths that leave a SIMD tail.
+    #[test]
+    fn sq8_rerank_rows_match_scalar_oracle_for_every_metric() -> Result<()> {
+        let params = proximadb_codec::Sq8Params {
+            scale: 0.02,
+            offset: -2.5,
+            vmin: -2.5,
+            vmax: 2.58,
+        };
+        let mut state = 0x9e37_79b9u32;
+        for (dim, rows) in [(7usize, 40usize), (128, 300), (384, 300)] {
+            let null_rows = [3usize, rows - 2];
+            let mut bitmap = vec![0xffu8; rows.div_ceil(8)];
+            for null_row in null_rows {
+                bitmap[null_row / 8] &= !(1 << (null_row % 8));
+            }
+            let codes: Vec<Vec<u8>> = (0..rows)
+                .map(|_| (0..dim).map(|_| sq8_xorshift(&mut state) as u8).collect())
+                .collect();
+            let mut stripe = bitmap;
+            for row in &codes {
+                stripe.extend_from_slice(row);
+            }
+            let entry = crate::vparam::VectorParamEntry {
+                column_id: col_id::RERANK_BASE,
+                dim: dim as u32,
+                quant_kind: QUANT_SQ8,
+                params,
+            };
+            // Query components stay in [-0.5, 0.5): with a query orders of
+            // magnitude larger than the codes, squared distances overflow the
+            // resolution of f32 and the ranking degenerates into float noise.
+            let query: Vec<f32> = (0..dim)
+                .map(|_| (sq8_xorshift(&mut state) % 1001) as f32 / 1000.0 - 0.5)
+                .collect();
+            // Two out-of-range requests must be skipped, not scored.
+            let requested: Vec<usize> = (0..rows + 2).collect();
+            for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
+                let fused = score_rerank_rows_from_stripe(
+                    &entry, None, &stripe, rows, &query, &requested, metric,
+                )?;
+                let mut scratch = Vec::with_capacity(dim);
+                let mut oracle: Vec<(usize, f32)> = Vec::with_capacity(rows);
+                for (row, code_row) in codes.iter().enumerate() {
+                    if null_rows.contains(&row) {
+                        continue;
+                    }
+                    oracle.push((
+                        row,
+                        score_rerank_row(
+                            QUANT_SQ8,
+                            &params,
+                            code_row,
+                            &query,
+                            metric,
+                            &mut scratch,
+                        ),
+                    ));
+                }
+                oracle.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let label = format!("{metric:?} dim {dim}");
+                assert_same_sq8_ranking(&fused, &oracle, &label)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Score three rows of an eight-row `stripe` with a query one lane narrower
+    /// than the stored width, then one lane wider, under every metric, and require
+    /// the shared scorer to refuse: a narrow query must never be scored against a
+    /// truncated row, nor a wide one with its extra lanes ignored.
+    fn assert_mismatched_query_is_refused(entry: &crate::vparam::VectorParamEntry, stripe: &[u8]) {
+        let rows = [0usize, 3, 7];
+        for width in [entry.dim as usize - 1, entry.dim as usize + 1] {
+            let query = vec![0.5; width];
+            for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
+                let error =
+                    score_rerank_rows_from_stripe(entry, None, stripe, 8, &query, &rows, metric)
+                        .expect_err("a query not as wide as the stored width must not be scored");
+                assert!(
+                    error.to_string().contains("does not match the query width"),
+                    "{metric:?}, query width {width}: unexpected error: {error}"
+                );
+            }
+        }
+    }
+
+    /// A query narrower than the stored dimension used to be scored against a
+    /// silently truncated row, and a wider one against the same truncated row by
+    /// the kernels' own check. Both must fail closed.
+    #[test]
+    fn sq8_rerank_row_width_mismatch_fails_closed() -> Result<()> {
+        const DIM: usize = 16;
+        let params = proximadb_codec::Sq8Params {
+            scale: 0.02,
+            offset: -2.5,
+            vmin: -2.5,
+            vmax: 2.58,
+        };
+        let mut stripe = vec![0xffu8; 1];
+        for row in 0..8usize {
+            stripe.extend((0..DIM).map(|lane| (row * 7 + lane) as u8));
+        }
+        let entry = crate::vparam::VectorParamEntry {
+            column_id: col_id::RERANK_BASE,
+            dim: DIM as u32,
+            quant_kind: QUANT_SQ8,
+            params,
+        };
+        assert_mismatched_query_is_refused(&entry, &stripe);
+        Ok(())
+    }
+
+    /// The fused cosine path's zero guard, with its control. A zero row — every
+    /// code at the offset — and a zero query have no direction, so their cosine
+    /// distance is 1.0 (maximally dissimilar), exactly what the scalar reference
+    /// answers. Without the guard both score `0/0`: NaN, which is no distance.
+    #[test]
+    fn sq8_rerank_cosine_zero_row_and_zero_query_are_not_nan() -> Result<()> {
+        const DIM: usize = 16;
+        // value = code − 128, so a code of 128 is exactly zero on every kernel.
+        let params = proximadb_codec::Sq8Params {
+            scale: 1.0,
+            offset: -128.0,
+            vmin: -128.0,
+            vmax: 127.0,
+        };
+        let rows = 4usize;
+        let codes: Vec<Vec<u8>> = (0..rows)
+            .map(|row| {
+                if row == 0 {
+                    return vec![128u8; DIM];
+                }
+                (0..DIM)
+                    .map(|lane| if (row + lane) % 2 == 0 { 100 } else { 156 })
+                    .collect()
+            })
+            .collect();
+        let mut stripe = vec![0xffu8; rows.div_ceil(8)];
+        for code_row in &codes {
+            stripe.extend_from_slice(code_row);
+        }
+        let entry = crate::vparam::VectorParamEntry {
+            column_id: col_id::RERANK_BASE,
+            dim: DIM as u32,
+            quant_kind: QUANT_SQ8,
+            params,
+        };
+        let requested: Vec<usize> = (0..rows).collect();
+        let zero_query = vec![0.0; DIM];
+        let query = vec![0.25; DIM];
+        for (label, query, undirected) in [
+            ("zero row", &query, vec![0usize]),
+            ("zero query", &zero_query, requested.clone()),
+        ] {
+            let fused = score_rerank_rows_from_stripe(
+                &entry,
+                None,
+                &stripe,
+                rows,
+                query,
+                &requested,
+                RankMetric::Cosine,
+            )?;
+            assert_eq!(fused.len(), rows, "{label}: every row is scored");
+            for row in &undirected {
+                let fused_distance = fused
+                    .iter()
+                    .find(|(scored, _)| scored == row)
+                    .map(|(_, distance)| *distance)
+                    .ok_or_else(|| anyhow::anyhow!("{label}: row {row} was not scored"))?;
+                let scalar_distance = score_rerank_row(
+                    QUANT_SQ8,
+                    &params,
+                    &codes[*row],
+                    query,
+                    RankMetric::Cosine,
+                    &mut Vec::with_capacity(DIM),
+                );
+                assert_eq!(fused_distance, 1.0, "{label}: row {row}, fused");
+                assert_eq!(scalar_distance, 1.0, "{label}: row {row}, scalar");
+            }
+        }
+        Ok(())
+    }
+
+    /// The same fail-closed rule for the other rerank tier. The FP16 path goes
+    /// through the scalar reference, which zips the row against the query: it
+    /// would score `dim` coordinates of a longer row as if the row were
+    /// `query.len()` wide, and ignore a wider query's extra lanes.
+    #[test]
+    fn fp16_rerank_row_width_mismatch_fails_closed() -> Result<()> {
+        const DIM: usize = 16;
+        let params = proximadb_codec::Sq8Params {
+            scale: 0.0,
+            offset: 0.0,
+            vmin: 0.0,
+            vmax: 0.0,
+        };
+        // `[validity bitmap of eight rows][rows of dim halfs]`, all rows present.
+        let mut stripe = vec![0xffu8; 8usize.div_ceil(8)];
+        for row in 0..8usize {
+            for lane in 0..DIM {
+                let value = half::f16::from_f32((row * 3 + lane) as f32 * 0.25);
+                stripe.extend(value.to_le_bytes());
+            }
+        }
+        let entry = crate::vparam::VectorParamEntry {
+            column_id: col_id::RERANK_BASE,
+            dim: DIM as u32,
+            quant_kind: QUANT_FP16,
+            params,
+        };
+        assert_mismatched_query_is_refused(&entry, &stripe);
+        Ok(())
+    }
+
+    /// FP16 rerank rows keep the scalar path and score exactly as before.
+    #[test]
+    fn fp16_rerank_rows_still_use_the_scalar_path() -> Result<()> {
+        const DIM: usize = 24;
+        const ROWS: usize = 12;
+        let params = proximadb_codec::Sq8Params {
+            scale: 0.0,
+            offset: 0.0,
+            vmin: 0.0,
+            vmax: 0.0,
+        };
+        let vectors: Vec<Vec<f32>> = (0..ROWS)
+            .map(|row| {
+                (0..DIM)
+                    .map(|lane| ((row * 31 + lane * 17) % 97) as f32 / 24.0 - 2.0)
+                    .collect()
+            })
+            .collect();
+        let mut stripe = vec![0xffu8; ROWS.div_ceil(8)];
+        for vector in &vectors {
+            for value in vector {
+                stripe.extend_from_slice(&half::f16::from_f32(*value).to_le_bytes());
+            }
+        }
+        let entry = crate::vparam::VectorParamEntry {
+            column_id: col_id::RERANK_BASE,
+            dim: DIM as u32,
+            quant_kind: QUANT_FP16,
+            params,
+        };
+        let query: Vec<f32> = (0..DIM).map(|lane| lane as f32 * 0.01 - 0.12).collect();
+        let rows: Vec<usize> = (0..ROWS).collect();
+        for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
+            let actual =
+                score_rerank_rows_from_stripe(&entry, None, &stripe, ROWS, &query, &rows, metric)?;
+            let mut scratch = Vec::with_capacity(DIM);
+            let mut expected: Vec<(usize, f32)> = vectors
+                .iter()
+                .enumerate()
+                .map(|(row, vector)| {
+                    let mut row_bytes = Vec::with_capacity(DIM * 2);
+                    for value in vector {
+                        row_bytes.extend_from_slice(&half::f16::from_f32(*value).to_le_bytes());
+                    }
+                    (
+                        row,
+                        score_rerank_row(
+                            QUANT_FP16,
+                            &params,
+                            &row_bytes,
+                            &query,
+                            metric,
+                            &mut scratch,
+                        ),
+                    )
+                })
+                .collect();
+            expected.sort_by(|a, b| a.1.total_cmp(&b.1));
+            assert_eq!(actual, expected, "{metric:?}: FP16 rerank changed");
+        }
+        Ok(())
+    }
+
     #[test]
     fn clustered_sq8_rerank_is_metric_neutral() -> Result<()> {
         const ROWS_PER_CLUSTER: usize = 128;
@@ -2364,25 +2763,28 @@ mod tests {
         );
     }
 
-    /// Run the RaBitQ→SQ8 cold-scan cascade over `q` deterministic near-neighbor
-    /// queries against `corpus` (read back via `reader`), returning mean recall@k
-    /// vs the exact-f32 top-k. `refine` is the stage-1 RaBitQ candidate pool size.
-    fn cold_cascade_recall_mean(
+    /// Mean recall@k of the RaBitQ→SQ8 cascade over `q` deterministic near-neighbour
+    /// queries against `corpus` (read back through `reader`), against the exact top-k
+    /// under `exact`. `refine` is the stage-1 RaBitQ candidate pool size; both stages
+    /// rank by `metric`. Each query is a corpus vector plus 1% noise. Under cosine it
+    /// is also re-normalized, so that its true neighbours are well defined on the
+    /// unit sphere.
+    fn cascade_recall_mean(
         reader: &PaxBlockReader,
         corpus: &[Vec<f32>],
         q: usize,
         k: usize,
         refine: usize,
+        metric: RankMetric,
+        exact: impl Fn(&[f32], &[f32]) -> f32,
     ) -> f32 {
         let n = corpus.len();
         let dim = corpus[0].len();
-        let l2 =
-            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum() };
         let exact_topk = |qv: &[f32]| -> std::collections::HashSet<usize> {
             let mut idx: Vec<usize> = (0..n).collect();
             idx.sort_by(|&a, &b| {
-                l2(&corpus[a], qv)
-                    .partial_cmp(&l2(&corpus[b], qv))
+                exact(&corpus[a], qv)
+                    .partial_cmp(&exact(&corpus[b], qv))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
             idx.into_iter().take(k).collect()
@@ -2392,20 +2794,24 @@ mod tests {
         for qi in 0..q {
             let base = (qi * (n / q)) % n;
             let noise = lcg_vec((qi as u64).wrapping_add(7_000_000), dim);
-            let query: Vec<f32> = corpus[base]
+            let mut query: Vec<f32> = corpus[base]
                 .iter()
                 .zip(&noise)
                 .map(|(v, nn)| v + nn * 0.01)
                 .collect();
+            if matches!(metric, RankMetric::Cosine) {
+                let qnorm: f32 = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+                if qnorm > 0.0 {
+                    query = query.iter().map(|x| x / qnorm).collect();
+                }
+            }
 
             // Stage 1: RaBitQ candidate prefilter; Stage 2: SQ8 rerank over the pool.
             let cand = reader
-                .rabitq_rank(&query, refine, RankMetric::L2)
-                .unwrap()
-                .unwrap();
-            let reranked = reader
-                .rerank_rows(0, &query, &cand, RankMetric::L2)
-                .unwrap();
+                .rabitq_rank(&query, refine, metric)
+                .expect("the fixture is written with the current seed base")
+                .expect("EMBED_BASE is RaBitQ-coded");
+            let reranked = reader.rerank_rows(0, &query, &cand, metric).unwrap();
             let got: std::collections::HashSet<usize> =
                 reranked.into_iter().take(k).map(|(row, _)| row).collect();
 
@@ -2414,6 +2820,42 @@ mod tests {
             recalls.push(hits as f32 / k as f32);
         }
         recalls.iter().sum::<f32>() / recalls.len() as f32
+    }
+
+    /// The cold-scan cascade under squared L2, vs the exact-f32 top-k.
+    fn cold_cascade_recall_mean(
+        reader: &PaxBlockReader,
+        corpus: &[Vec<f32>],
+        q: usize,
+        k: usize,
+        refine: usize,
+    ) -> f32 {
+        cascade_recall_mean(reader, corpus, q, k, refine, RankMetric::L2, |a, b| {
+            a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+        })
+    }
+
+    /// Phase E — cosine analog of `cold_cascade_recall_mean`: stage-1
+    /// `RankMetric::Cosine` (RaBitQ `ip_rank_score`) → stage-2 exact cosine rerank,
+    /// scored vs the exact-cosine top-k. Query is a perturbed, re-normalized corpus
+    /// vector so its true cosine-NN is well-defined.
+    fn cold_cascade_recall_mean_cosine(
+        reader: &PaxBlockReader,
+        corpus: &[Vec<f32>],
+        q: usize,
+        k: usize,
+        refine: usize,
+    ) -> f32 {
+        cascade_recall_mean(reader, corpus, q, k, refine, RankMetric::Cosine, |a, b| {
+            let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+            let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if na > 0.0 && nb > 0.0 {
+                1.0 - dot / (na * nb)
+            } else {
+                1.0
+            }
+        })
     }
 
     /// Phase E — normalized-corpus variant of `build_cold_recall_corpus_and_block`:
@@ -2434,86 +2876,30 @@ mod tests {
         (corpus, block)
     }
 
-    /// Phase E — cosine analog of `cold_cascade_recall_mean`: stage-1
-    /// `RankMetric::Cosine` (RaBitQ `ip_rank_score`) → stage-2 exact cosine rerank,
-    /// scored vs the exact-cosine top-k. Query is a perturbed, re-normalized corpus
-    /// vector so its true cosine-NN is well-defined.
-    fn cold_cascade_recall_mean_cosine(
-        reader: &PaxBlockReader,
-        corpus: &[Vec<f32>],
-        q: usize,
-        k: usize,
-        refine: usize,
-    ) -> f32 {
-        let n = corpus.len();
-        let dim = corpus[0].len();
-        let cos_dist = |a: &[f32], b: &[f32]| -> f32 {
-            let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
-            let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-            let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if na > 0.0 && nb > 0.0 {
-                1.0 - dot / (na * nb)
-            } else {
-                1.0
-            }
-        };
-        let exact_topk = |qv: &[f32]| -> std::collections::HashSet<usize> {
-            let mut idx: Vec<usize> = (0..n).collect();
-            idx.sort_by(|&a, &b| {
-                cos_dist(&corpus[a], qv)
-                    .partial_cmp(&cos_dist(&corpus[b], qv))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            idx.into_iter().take(k).collect()
-        };
-        let mut recalls = Vec::with_capacity(q);
-        for qi in 0..q {
-            let base = (qi * (n / q)) % n;
-            let noise = lcg_vec((qi as u64).wrapping_add(7_000_000), dim);
-            let mut query: Vec<f32> = corpus[base]
-                .iter()
-                .zip(&noise)
-                .map(|(v, nn)| v + nn * 0.01)
-                .collect();
-            let qnorm: f32 = query.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if qnorm > 0.0 {
-                query = query.iter().map(|x| x / qnorm).collect();
-            }
-            let cand = reader
-                .rabitq_rank(&query, refine, RankMetric::Cosine)
-                .unwrap()
-                .expect("EMBED_BASE is RaBitQ-coded");
-            let reranked = reader
-                .rerank_rows(0, &query, &cand, RankMetric::Cosine)
-                .unwrap();
-            let got: std::collections::HashSet<usize> =
-                reranked.into_iter().take(k).map(|(row, _)| row).collect();
-            let truth = exact_topk(&query);
-            let hits = truth.iter().filter(|i| got.contains(i)).count();
-            recalls.push(hits as f32 / k as f32);
-        }
-        recalls.iter().sum::<f32>() / recalls.len() as f32
-    }
-
-    /// TD-RDSTRAT-3 S1b parity: the ranged Stage-2 scorer (`score_rerank_row`, which
-    /// the ranged reader calls on `vector_row_range`-fetched candidate rows) must
-    /// produce BYTE-IDENTICAL `(row, distance)` to the whole-block `rerank_rows` —
-    /// so the selective striped read returns the same top-k as the whole-segment
-    /// read (the S1b parity gate; the SIFT1M recall ratchet is the CI-time gate).
+    /// TD-RDSTRAT-3 S1b parity, as an independent oracle for the Stage-2
+    /// scorer. The rerank stripe is decoded here by hand (presence bitmap,
+    /// payload, per-row stride) and every candidate row is scored by the scalar
+    /// reference `score_rerank_row`. That must agree with `rerank_rows`, which
+    /// reads the same stripe and scores SQ8 rows with the fused SIMD kernels:
+    /// the same rows are kept, each distance agrees within the kernels'
+    /// tolerance (`max(|score|, 1) · 1e-5`), and both come out nearest first.
+    /// The two are not byte-identical, because the kernels sum in another
+    /// order. The two read paths themselves (whole block against ranged) are
+    /// compared by `ranged_rabitq_cascade_matches_whole_block`.
     #[test]
     fn ranged_rerank_scorer_matches_whole_rerank_rows() {
         const N: usize = 512;
         let (_corpus, block) = build_cold_recall_corpus_and_block(N);
         let reader = PaxBlockReader::open(&block).unwrap();
         let dim = reader.vector_params().get(col_id::EMBED_BASE).unwrap().dim as usize;
+        // Same tolerance as the codec's fused-versus-decode oracle.
+        let tolerance = |value: f32| f64::from(value.abs().max(1.0)) * 1e-5;
 
-        for metric in [RankMetric::L2, RankMetric::Cosine] {
+        for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
             let query = lcg_vec(42, dim);
             let cand = reader.rabitq_rank(&query, 64, metric).unwrap().unwrap();
             let whole = reader.rerank_rows(0, &query, &cand, metric).unwrap();
 
-            // Replicate Stage 2 as the ranged reader will: read the rerank stripe,
-            // then decode+score ONLY the candidate rows via the shared primitive.
             let rer = reader
                 .vector_params()
                 .get(crate::col_id::RERANK_BASE)
@@ -2530,7 +2916,7 @@ mod tests {
             };
             let present = |i: usize| bitmap[i / 8] & (1u8 << (i % 8)) != 0;
             let mut scratch: Vec<f32> = Vec::new();
-            let mut ranged: Vec<(usize, f32)> = Vec::new();
+            let mut scalar: Vec<(usize, f32)> = Vec::new();
             for &row in &cand {
                 if row >= n || !present(row) {
                     continue;
@@ -2547,14 +2933,36 @@ mod tests {
                     metric,
                     &mut scratch,
                 );
-                ranged.push((row, d));
+                scalar.push((row, d));
             }
-            ranged.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            scalar.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
+            let mut rows: Vec<usize> = scalar.iter().map(|(row, _)| *row).collect();
+            rows.sort_unstable();
+            let mut whole_rows: Vec<usize> = whole.iter().map(|(row, _)| *row).collect();
+            whole_rows.sort_unstable();
             assert_eq!(
-                ranged, whole,
-                "ranged Stage-2 scorer diverged from whole rerank_rows ({metric:?})"
+                rows, whole_rows,
+                "the hand-decoded stripe kept other rows than rerank_rows ({metric:?})"
             );
+            assert!(
+                whole.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+                "rerank_rows is not nearest first ({metric:?})"
+            );
+            // Compare each row's own distance, not the distance at the same index:
+            // the two lists are sorted by their own values, so a defect that moves
+            // row labels between distances (while keeping the distances) leaves the
+            // index-wise sequence identical and would pass unseen.
+            let by_row: std::collections::HashMap<usize, f32> = scalar.iter().copied().collect();
+            for (row, fused) in &whole {
+                let by_hand = by_row.get(row).unwrap_or_else(|| {
+                    panic!("row {row} scored by rerank_rows is absent from the hand-decoded stripe ({metric:?})")
+                });
+                assert!(
+                    (f64::from(*by_hand) - f64::from(*fused)).abs() <= tolerance(*fused),
+                    "row {row}: scalar {by_hand} against fused {fused} ({metric:?})"
+                );
+            }
         }
     }
 
