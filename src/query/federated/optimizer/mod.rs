@@ -2056,11 +2056,15 @@ impl JoinOrderOptimizer {
 // PLAN CACHE
 // ============================================================================
 
+/// The longest query text whose plan is cached.
+const MAX_CACHED_SQL_BYTES: usize = 16 * 1024;
+
 /// Cache key for query plans
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PlanCacheKey {
-    /// Normalized SQL (with literals replaced by placeholders)
-    normalized_sql: String,
+    /// The exact SQL text. A plan carries the literals of its query (vector,
+    /// limit, filter, Cypher), so queries that differ in one share nothing.
+    sql: String,
     /// Query type
     query_type: String,
     /// Involved collections/tables
@@ -2071,7 +2075,6 @@ impl PlanCacheKey {
     /// Create a cache key from a federated query
     pub fn from_query(query: &FederatedQuery) -> Self {
         use crate::query::federated::parser::SqlExtension;
-        let normalized_sql = Self::normalize_sql(&query.sql);
         let query_type = format!("{:?}", query.query_type);
         let mut targets: Vec<String> = query.targets.iter().map(|t| t.name.clone()).collect();
         // Also include collection names from SQL extensions
@@ -2089,38 +2092,10 @@ impl PlanCacheKey {
         targets.sort();
 
         Self {
-            normalized_sql,
+            sql: query.sql.clone(),
             query_type,
             targets,
         }
-    }
-
-    /// Normalize SQL by replacing literals with placeholders
-    fn normalize_sql(sql: &str) -> String {
-        let mut result = String::with_capacity(sql.len());
-        let mut in_string = false;
-        let mut in_number = false;
-        let mut string_char = '"';
-
-        for c in sql.chars() {
-            if !in_string && (c == '"' || c == '\'') {
-                in_string = true;
-                string_char = c;
-                result.push('?');
-            } else if in_string && c == string_char {
-                in_string = false;
-            } else if !in_string && !in_number && c.is_ascii_digit() {
-                in_number = true;
-                result.push('?');
-            } else if in_number && !c.is_ascii_digit() && c != '.' {
-                in_number = false;
-                result.push(c);
-            } else if !in_string && !in_number {
-                result.push(c);
-            }
-        }
-
-        result
     }
 }
 
@@ -2181,8 +2156,13 @@ impl PlanCache {
         None
     }
 
-    /// Cache a plan
+    /// Cache a plan. The key holds the whole query text, so a long one (an
+    /// inline vector, which rarely repeats) is not cached: this bounds what
+    /// `max_entries` can hold.
     pub fn put(&self, key: PlanCacheKey, plan: FederatedQueryPlan) {
+        if key.sql.len() > MAX_CACHED_SQL_BYTES {
+            return;
+        }
         let mut cache = self.cache.write();
 
         // Evict if at capacity
