@@ -5338,13 +5338,18 @@ mod tests {
         }
     }
 
-    /// TD-QTIER-2, a collection served by an in-memory index: after a restart
-    /// the index holds what the WAL replayed and is rebuilt from the segments.
-    /// When a segment cannot be rebuilt the search says so; it used to answer
-    /// with the replayed rows only.
+    /// A collection as a restart leaves it: 240 rows in one in-block segment, and
+    /// an in-memory index that holds the 20 the WAL replayed. With its records
+    /// and an approximate search that uses the index.
     #[cfg(feature = "axis")]
-    #[tokio::test]
-    async fn a_legacy_rotation_is_refused_when_the_in_memory_index_is_rebuilt() {
+    async fn collection_with_a_partial_index(
+        cid: &str,
+    ) -> (
+        SstEngine,
+        std::path::PathBuf,
+        Vec<proximadb_records::ProximaRecord>,
+        crate::storage::traits::StorageQueryContext,
+    ) {
         in_block_rabitq_with_f32_tier();
         crate::storage::engines::sst::core::set_sst_axis_manager(Arc::new(
             crate::index::axis::management::manager::AxisManager::new(
@@ -5354,11 +5359,9 @@ mod tests {
             .expect("an index manager"),
         ));
         let dim = 16usize;
-        let cid = "legacy_rotation_axis";
         let records = legacy_rotation_records(240, dim, 11);
         let (engine, collection, segment, query) =
             flushed_rotation_collection(cid, dim, records.clone()).await;
-        assert!(reseed_as_legacy(&segment) >= 1, "the block stores its seed");
         engine
             .axis_manager()
             .expect("an index manager")
@@ -5367,6 +5370,19 @@ mod tests {
             .expect("seed the index as the WAL replay does");
         let mut ctx = approximate_ctx(cid, &collection, &query, 10, None);
         ctx.metadata.use_axis_indexes = true;
+        (engine, segment, records, ctx)
+    }
+
+    /// TD-QTIER-2, a collection served by an in-memory index: after a restart
+    /// the index holds what the WAL replayed and is rebuilt from the segments.
+    /// When a segment cannot be rebuilt the search says so; it used to answer
+    /// with the replayed rows only.
+    #[cfg(feature = "axis")]
+    #[tokio::test]
+    async fn a_legacy_rotation_is_refused_when_the_in_memory_index_is_rebuilt() {
+        let (engine, segment, _, ctx) =
+            collection_with_a_partial_index("legacy_rotation_axis").await;
+        assert!(reseed_as_legacy(&segment) >= 1, "the block stores its seed");
         // Together, so that all but one arrive while the rebuild runs: a query
         // that finds one running gets its outcome, not the replayed rows.
         let answers =
@@ -5390,26 +5406,14 @@ mod tests {
     #[cfg(feature = "axis")]
     #[tokio::test]
     async fn an_index_rebuilt_over_superseded_rows_is_not_rebuilt_again() {
-        in_block_rabitq_with_f32_tier();
-        crate::storage::engines::sst::core::set_sst_axis_manager(Arc::new(
-            crate::index::axis::management::manager::AxisManager::new(
-                proximadb_index_types::AxisConfig::default(),
-            )
-            .await
-            .expect("an index manager"),
-        ));
-        let dim = 16usize;
         let cid = "axis_coverage_superseded";
-        let records = legacy_rotation_records(240, dim, 11);
-        let (engine, collection, _, query) =
-            flushed_rotation_collection(cid, dim, records.clone()).await;
-        flush_into(&engine, cid, &collection, records[..40].to_vec()).await;
+        let (engine, _, records, ctx) = collection_with_a_partial_index(cid).await;
+        flush_into(&engine, cid, &ctx.collection, records[..40].to_vec()).await;
         let axis = engine.axis_manager().expect("an index manager");
-        axis.handle_flushed_vectors(cid, records[..20].to_vec(), Vec::new())
-            .await
-            .expect("seed the index as the WAL replay does");
-        let mut ctx = approximate_ctx(cid, &collection, &query, 10, None);
-        ctx.metadata.use_axis_indexes = true;
+        assert!(
+            axis.registered_vector_count(cid).await < 240,
+            "the index starts partial"
+        );
         assert_eq!(engine.search_vectors_unified(&ctx).await.unwrap().len(), 10);
         assert_eq!(
             axis.registered_vector_count(cid).await,
@@ -5425,7 +5429,7 @@ mod tests {
         let covered = tokio::time::timeout(patience, engine.search_vectors_unified(&ctx)).await;
         assert!(covered.is_ok(), "a covered index is searched at once");
 
-        flush_into(&engine, cid, &collection, records[..10].to_vec()).await;
+        flush_into(&engine, cid, &ctx.collection, records[..10].to_vec()).await;
         let mut changed = Box::pin(engine.search_vectors_unified(&ctx));
         assert!(
             tokio::time::timeout(patience, changed.as_mut())
