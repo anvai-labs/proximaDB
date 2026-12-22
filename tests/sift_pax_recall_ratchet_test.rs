@@ -2187,8 +2187,13 @@ fn partition_tag(i: u32) -> String {
     format!("p{}", i % FILTERED_PARTITIONS)
 }
 
-async fn run_sift_filtered_cascade_ratchet() {
-    use proximadb::proto::proximadb_v1::sql_value;
+async fn run_sift_filtered_cascade_ratchet(declare_filterable: bool) {
+    use proximadb::bench::io_cost::{QuerySpec, measured_search};
+    use proximadb::proto::proximadb_v1::{FilterableColumnSpec, sql_value};
+    use proximadb::storage::engines::sst::metrics::STAGE_F_REGION_E;
+    use proximadb::storage::engines::sst::segment_format::{
+        CacheTier, filter_region_read_enabled, filter_region_write_enabled,
+    };
     let base_path = match dataset_path("sift_base.fvecs") {
         Some(p) => p,
         None => {
@@ -2217,7 +2222,15 @@ async fn run_sift_filtered_cascade_ratchet() {
     let engine = SstEngine::new().await.unwrap();
     let tmp = TempDir::new().unwrap();
     let storage_base = format!("file://{}", tmp.path().join("sift_filtered").display());
-    let collection = collection("sift_filtered_ratchet", storage_base);
+    let mut collection = collection("sift_filtered_ratchet", storage_base);
+    if declare_filterable {
+        let config = collection.config.as_mut().expect("collection config");
+        config.enable_proxima_record = Some(true);
+        config.filterable_columns = vec![FilterableColumnSpec {
+            name: "partition".into(),
+            ..Default::default()
+        }];
+    }
 
     // Ingest with a deterministic partition tag in metadata (→ record props).
     let base = read_vec_records_f32(&base_path, Some(n_filter)).expect("read sift_base.fvecs");
@@ -2242,6 +2255,29 @@ async fn run_sift_filtered_cascade_ratchet() {
         flush_batch(&engine, &collection, batch).await;
     }
     eprintln!("filtered ratchet: flushed {n} tagged base vectors");
+    if declare_filterable {
+        let storage_url =
+            get_counts_query_ctx(&collection, vec![0.0; DIMENSION], SearchMode::Exact)
+                .collection_storage_path()
+                .expect("collection storage path");
+        let listing = engine
+            .filesystem()
+            .list(&storage_url)
+            .await
+            .expect("list segments");
+        let mut segment_bytes: Vec<_> = listing
+            .iter()
+            .filter(|entry| entry.name.ends_with(".pax"))
+            .map(|entry| entry.metadata.size)
+            .collect();
+        segment_bytes.sort_unstable();
+        assert_eq!(
+            segment_bytes.len(),
+            n.div_ceil(BATCH_SIZE),
+            "one PAX object per flush"
+        );
+        eprintln!("filtered ratchet: PAX segment bytes = {segment_bytes:?}");
+    }
 
     let query_path = dataset_path("sift_query.fvecs").expect("query corpus");
     let queries: Vec<Vec<f32>> =
@@ -2249,6 +2285,10 @@ async fn run_sift_filtered_cascade_ratchet() {
 
     let mut recall_sum = 0.0f64;
     let mut measured = 0usize;
+    let region_e_before = STAGE_F_REGION_E.get();
+    let mut gets = 0;
+    let mut stage_f_bytes = 0;
+    let mut first_query_gets = 0;
     for (qi, query) in queries.iter().enumerate() {
         let p = partition_tag(qi as u32);
         // Filtered brute-force GT: top-TOP_K among ONLY partition-p rows.
@@ -2274,9 +2314,10 @@ async fn run_sift_filtered_cascade_ratchet() {
 
         // The REAL dispatch, with the filter the gate keys on. The shared
         // harness builds the context (pass-through block prune, as always here).
-        let ctx = proximadb::bench::io_cost::query_context(
+        let search = measured_search(
+            &engine,
             &collection,
-            proximadb::bench::io_cost::QuerySpec::new(
+            QuerySpec::new(
                 query.clone(),
                 TOP_K,
                 DistanceMetric::Euclidean,
@@ -2288,11 +2329,14 @@ async fn run_sift_filtered_cascade_ratchet() {
                 value: serde_json::json!(p),
             })),
         )
-        .expect("a valid query context");
-        let results = engine
-            .search_vectors_unified(&ctx)
-            .await
-            .expect("filtered search through the unified dispatch must succeed");
+        .await
+        .expect("filtered search through the unified dispatch must succeed");
+        if qi == 0 {
+            first_query_gets = search.snapshot.get_ops;
+        }
+        gets += search.snapshot.get_ops;
+        stage_f_bytes += search.snapshot.tier_get_bytes[CacheTier::FilterRowAllow as usize];
+        let results = search.hits;
         assert!(!results.is_empty(), "partition {p} must yield hits");
         // Result-count contract: a partition holds ~N/partitions ≫ TOP_K rows,
         // so a filtered query must return a FULL top-k — a short result means
@@ -2334,6 +2378,19 @@ async fn run_sift_filtered_cascade_ratchet() {
         recall_sum += hits_in_gt as f64 / TOP_K as f64;
         measured += 1;
     }
+    if declare_filterable {
+        let region_e_calls = STAGE_F_REGION_E.get() - region_e_before;
+        let expect_region_e = filter_region_write_enabled() && filter_region_read_enabled();
+        assert_eq!(
+            region_e_calls > 0,
+            expect_region_e,
+            "Stage F Region E engagement"
+        );
+        eprintln!(
+            "filtered ratchet: first-query GETs={first_query_gets}, total GETs={gets}, \
+             total Stage F bytes={stage_f_bytes}, Region E calls={region_e_calls}"
+        );
+    }
     let recall = recall_sum / measured.max(1) as f64;
     eprintln!(
         "SIFT FILTERED cascade recall@10 = {recall:.4} over {measured} queries \
@@ -2362,7 +2419,7 @@ async fn sift_pax_filtered_cascade_recall_ratchet() {
         // is pinned so the write side carries the shred field map.
         std::env::set_var("PROXIMADB_PAX_FOOTER_STATS", "1");
     }
-    run_sift_filtered_cascade_ratchet().await;
+    run_sift_filtered_cascade_ratchet(false).await;
     unsafe {
         std::env::remove_var("PROXIMADB_PAX_FOOTER_STATS");
     }
@@ -2370,8 +2427,8 @@ async fn sift_pax_filtered_cascade_recall_ratchet() {
 
 /// The filtered leg at the SHIPPED write defaults: footer stats stay at their
 /// default (OFF), so no footer-resident stats or shred field map is written
-/// unless another default carries it. The leg above pins FOOTER_STATS=1 and so
-/// never measured what production writes; this one does.
+/// unless another default carries it. Declare the filtered column so this leg
+/// exercises Region E when the writer gate is enabled.
 #[tokio::test]
 async fn sift_pax_filtered_cascade_recall_ratchet_shipped_defaults() {
     unsafe {
@@ -2384,7 +2441,7 @@ async fn sift_pax_filtered_cascade_recall_ratchet_shipped_defaults() {
     // Like the sibling leg, this relies on nextest's process-per-test
     // isolation for the env writes above (the repo test standard); the vars
     // set here are the same geometry the sibling pins, so no cleanup is needed.
-    run_sift_filtered_cascade_ratchet().await;
+    run_sift_filtered_cascade_ratchet(true).await;
 }
 
 // ---------------------------------------------------------------------------

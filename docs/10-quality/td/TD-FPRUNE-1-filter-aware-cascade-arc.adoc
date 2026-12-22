@@ -252,3 +252,17 @@ open item that Region-E codes are held in RAM until a segment finishes.
 
 Evidence record: link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[Quantization
 evidence matrix, 2026-12-18].
+
+== Region E spill and bake (2026-12-21)
+
+The open spill item is closed. A locally spilled segment appends Region E
+column codes to scratch and streams the packed region back through scratch. The in-memory
+and local-spill writers produce identical segment bytes, verified by
+`filter_region_is_written_between_d_and_footer_by_both_twins`.
+
+link:TD-QTIER-4-rerank-precision-exact-polish-and-region-e.adoc[TD-QTIER-4]
+records the paired ratchet runs and the gate decision.
+
+Mean Stage F bytes/query fell from 65,269,128 to 38,050 (99.94% less). First-query GETs fell from 48 to 28 and mean GETs/query fell from 37.109 to 17.109. Recall@10 was 0.9907 in both arms. The five PAX objects grew from 81,489,098 to 81,527,403 bytes, or 7,661 bytes per segment.
+
+Keep the writer opt-in. The paired runs preserved recall and exceeded the ratchet's configured 0.90 floor. The observed 0.9907 at this scale is below the 0.996 bake target. TD-FPRUNE-1 originally reported 0.996 as an observed result at 10K rows and 100 queries.

@@ -307,6 +307,7 @@ pub mod oid_resolve; // TD-DELVEC-1 WI-3c-1c: resolve_oid_positions + read_resol
 #[cfg(feature = "cold-deletion-vectors")]
 pub use proximadb_storage_common::oid_resolver_cache;
 pub mod cache_policy;
+pub mod exact_polish; // ADR-104 D7, mode 3: the exact final polish of the merged top c·k
 pub mod pca_manager; // PCA caching for Z-Order spatial encoding
 mod query_body;
 pub mod search;

@@ -185,6 +185,18 @@ layout. That gate selects an in-block stripe; Region B, which the cascade rerank
 always SQ8. A finer rerank tier on the default path is therefore new writer and reader work
 in the rerank-precision track, measured first by the in-memory truncated-rerank probe.
 
+==== Amendment (2026-12-21)
+
+Mode 3 is opt-in for Euclidean and cosine SST ANN through `pax_rerank_polish:<c>`. The cascade
+ranks from SQ8, then deferred rehydration re-scores its best `c·k` merged
+candidates from Region C. It reads the exact rows in a separate wave before
+rehydration. Once re-scoring determines the winners, the next wave rehydrates
+only those `k` rows. A combined wave would have to rehydrate all `c·k` candidates.
+Mode 2 remains the default.
+
+link:../../10-quality/td/TD-QTIER-4-rerank-precision-exact-polish-and-region-e.adoc[TD-QTIER-4]
+records the measured engine costs and the Region E bake decision.
+
 === D8. Product quantization completes; INT8 is fixed
 
 Product quantization becomes a real trained codec: nearest-centroid encoding against the
@@ -280,7 +292,7 @@ tracks never collide.
 | Scalar kernels and INT8 | SIMD rerank wired, real INT8 distance | —
 | SQL surface | Fixes for link:../../10-quality/td/TD-PGVEC-1-projected-vector-distance-returns-wrong-result.adoc[TD-PGVEC-1] and link:../../10-quality/td/TD-FEDVEC-1-federated-vector-search-returns-stale-rows.adoc[TD-FEDVEC-1], the TD-XMODAL-4 design record, `vector_distance` | —
 | Shortlist policy (link:../../10-quality/td/TD-QTIER-3-shortlist-policy.adoc[TD-QTIER-3]) | D4 | Evidence (gate G2)
-| Rerank precision and the filter-column region | D7 if gate G1 is met; the Region E bake criterion for link:../../10-quality/td/TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1] | Evidence (gate G1)
+| Rerank precision and the filter-column region (link:../../10-quality/td/TD-QTIER-4-rerank-precision-exact-polish-and-region-e.adoc[TD-QTIER-4]) | D7 if gate G1 is met; the Region E bake criterion for link:../../10-quality/td/TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1] | Evidence (gate G1)
 | Product quantization | D8 | Evidence, scalar kernels
 | Refinement plane | D5, TurboQuant convergence | Rotation, shortlist policy, evidence
 | Prefix scan | D6 | Refinement plane (header framing), evidence (gate G3)

@@ -590,7 +590,10 @@ must not list them under "supported", "production", or "ready":
   re-MATERIALIZE first.
 * Vector quantization beyond the default ladder — _experimental_.
   RaBitQ tier-1, the SQ8 rerank tier, the exact-f32 storage tier and the filter-aware cascade are
-  Supported and on by default (see the SST row of the Storage Engine Matrix). Experimental:
+  Supported and on by default (see the SST row of the Storage Engine Matrix).
+  SST collections can opt into exact final polish of the deferred Euclidean or cosine ANN shortlist with
+  `pax_rerank_polish:<c>`. Writing Region E filter columns remains opt-in with
+  `PROXIMADB_PAX_WRITE_FILTER_REGION=1`. Experimental:
   **TurboQuant** — Cargo feature `experimental-turboquant`; an in-memory AXIS adapter with a `.tq`
   sidecar, not a PAX segment codec (ADR-021, Proposed). **Product quantization** — placeholder
   encoder and distance; not selectable (tracked by the quantization program, ADR-104). **AXIS HNSW/IVF** — in-memory indexes, opt-in

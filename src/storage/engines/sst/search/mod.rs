@@ -980,19 +980,28 @@ impl SstEngine {
     ) -> anyhow::Result<Option<Vec<OptimizedSearchRecord>>> {
         // PR-D L4: one top-k block stash per segment cascade, shared by its
         // Region-D OID resolve and its rehydration (one block wave, not two).
-        crate::storage::engines::sst::segment_format::scope_topk_stash(self.try_pax_cascade_scoped(
-            sstable_path,
-            query_vector,
-            filter_expression,
-            k,
-            distance_metric,
-            collection_id,
-            collection_root,
-            snapshot_lsn,
-            known_size,
-            deferred,
-            shortlist,
-        ))
+        let return_factor = deferred
+            .and_then(deferred::DeferredRehydrate::polish_factor)
+            .unwrap_or(1);
+        crate::storage::engines::sst::segment_format::scope_topk_stash(
+            return_factor,
+            // On the heap: held by value, this future sits in every frame up to
+            // the search's entry, which then needs more than a thread's default
+            // 2 MiB stack in a debug build.
+            Box::pin(self.try_pax_cascade_scoped(
+                sstable_path,
+                query_vector,
+                filter_expression,
+                k,
+                distance_metric,
+                collection_id,
+                collection_root,
+                snapshot_lsn,
+                known_size,
+                deferred,
+                shortlist,
+            )),
+        )
         .await
     }
 
@@ -1957,7 +1966,13 @@ impl SstEngine {
     ) -> Result<Vec<OptimizedSearchRecord>> {
         // O1 (as in `fallback_to_direct_search_arc`): rehydrate only the
         // merged winners; an unresolvable winner re-runs per segment.
-        let mut deferred = deferred::maybe_new(collection_id, k);
+        let mut deferred = deferred::maybe_new(
+            collection_id,
+            k,
+            &ctx.collection,
+            query_vector,
+            distance_metric,
+        );
         loop {
             let retryable = deferred.is_some();
             // Boxed: the scan future is large and this loop may run it twice.
@@ -2444,7 +2459,8 @@ impl SstEngine {
 
         // Use bounded priority queue for efficient top-k selection
         let merge_start = std::time::Instant::now();
-        let mut priority_queue = BoundedPriorityQueue::new(k);
+        let mut priority_queue =
+            BoundedPriorityQueue::new(deferred::merge_capacity(deferred.as_deref(), k));
 
         // Insert all candidates into bounded queue
         for candidate in all_candidates {
@@ -2985,7 +3001,13 @@ impl SstEngine {
         // cannot be resolved re-runs the search on the per-segment path (the
         // second pass takes no deferred table), so a deferred placeholder
         // never reaches the caller.
-        let mut deferred = deferred::maybe_new(collection_id, k);
+        let mut deferred = deferred::maybe_new(
+            collection_id,
+            k,
+            &ctx.collection,
+            query_vector,
+            distance_metric,
+        );
         loop {
             let retryable = deferred.is_some();
             // Boxed: the scan future is large and this loop may run it twice.
@@ -3239,7 +3261,8 @@ impl SstEngine {
         }
 
         // --- merge + finalize (mirrors fallback_to_direct_search) ---
-        let mut priority_queue = BoundedPriorityQueue::new(k);
+        let mut priority_queue =
+            BoundedPriorityQueue::new(deferred::merge_capacity(deferred.as_deref(), k));
         for candidate in all_candidates {
             priority_queue.try_insert(candidate);
         }
@@ -5741,6 +5764,164 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// ADR-104 D7, mode 3. SQ8 keeps one affine scale per segment, so rows one
+    /// step apart reconstruct to points that invert their true order: on an
+    /// axis spanning 0..=1000 the step is about 3.92, `r0` (500.5) and ten
+    /// decoys (501.4 to 501.6) quantize to 501.96, and `r1` (504) to 505.88. A
+    /// query at 503 is nearest to `r1` as it is, and SQ8 ranks ten decoys ahead
+    /// of it. An untagged collection therefore never sees `r1`; a collection
+    /// tagged `pax_rerank_polish:4` keeps its best 4·k, re-scores them from the
+    /// exact tier and returns the brute-force top-10 — reading the exact rows
+    /// under the polish's own tier and rehydrating only the winners.
+    #[tokio::test]
+    async fn an_exact_polish_returns_the_exact_order_from_the_best_c_times_k() {
+        use crate::storage::engines::sst::segment_format::CacheTier;
+
+        let dim = 16usize;
+        let cid = "exact_polish";
+        let (engine, mut polished) = file_backed_test_engine(cid, dim, Some("pax")).await;
+        let on_axis = |first: f32, second: f32| -> Vec<f32> {
+            let mut vector = vec![0.0; dim];
+            vector[0] = first;
+            vector[1] = second;
+            vector
+        };
+        // (row, vector): the pair SQ8 inverts, the range-setter, the decoys,
+        // and rows whose codes and distances are all distinct.
+        let mut rows: Vec<(usize, Vec<f32>)> = vec![
+            (0, on_axis(500.5, 0.0)),
+            (1, on_axis(504.0, 0.0)),
+            (2, vec![1000.0; dim]),
+        ];
+        for decoy in 0..10usize {
+            rows.push((3 + decoy, on_axis(501.6 - 0.02 * decoy as f32, 0.0)));
+        }
+        for step in 0..23usize {
+            rows.push((
+                13 + step,
+                on_axis(
+                    30.0 + 10.0 * step as f32,
+                    if step % 3 == 0 { 30.0 } else { 0.0 },
+                ),
+            ));
+        }
+        for step in 0..22usize {
+            rows.push((36 + step, on_axis(560.0 + 20.0 * step as f32, 0.0)));
+        }
+        let records: Vec<proximadb_records::ProximaRecord> = rows
+            .iter()
+            .map(|&(row, ref vector)| half_tagged_record(row, dim, 1, vector.clone()))
+            .collect();
+        flush_into(&engine, cid, &polished, records).await;
+        let query = on_axis(503.0, 0.0);
+
+        // The oracle: the exact top-10 by squared L2, ties by row.
+        let brute_force = || -> Vec<String> {
+            let mut order: Vec<(usize, f32)> = rows
+                .iter()
+                .map(|&(row, ref vector)| {
+                    let distance: f32 = vector
+                        .iter()
+                        .zip(&query)
+                        .map(|(a, b)| (a - b) * (a - b))
+                        .sum();
+                    (row, distance)
+                })
+                .collect();
+            order.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            order
+                .into_iter()
+                .take(10)
+                .map(|(row, _)| format!("r{row}"))
+                .collect()
+        };
+        assert_eq!(
+            brute_force()[..3],
+            ["r1", "r3", "r4"],
+            "the exact order starts with r1 and the nearest decoys"
+        );
+
+        async fn top(
+            engine: &SstEngine,
+            cid: &str,
+            collection: &crate::proto::proximadb_v1::Collection,
+            query: &[f32],
+            metric: DistanceMetric,
+        ) -> (
+            Vec<String>,
+            [u64; crate::observability::io_trace::PAX_TIER_COUNT],
+        ) {
+            let mut ctx = approximate_ctx(cid, collection, query, 10, None);
+            std::sync::Arc::make_mut(&mut ctx.search_params).distance_metric = Some(metric);
+            ctx.metadata.distance_metric = metric;
+            crate::observability::io_trace::scope(async {
+                let results = engine.search_vectors_unified(&ctx).await.unwrap();
+                let trace = crate::observability::io_trace::snapshot().expect("io_trace scope");
+                (
+                    results.into_iter().map(|record| record.id).collect(),
+                    trace.tier_get_ops,
+                )
+            })
+            .await
+        }
+
+        // The control: SQ8's order. `r0` (which ties with the decoys as SQ8
+        // sees them) and the decoys, rows 3 to 12, fill the top ten; `r1`
+        // never reaches it.
+        let (sq8, sq8_tiers) =
+            top(&engine, cid, &polished, &query, DistanceMetric::Euclidean).await;
+        assert_eq!(sq8.len(), 10, "{sq8:?}");
+        let row_of = |id: &String| id.trim_start_matches('r').parse::<usize>().ok();
+        assert!(
+            sq8.iter()
+                .all(|id| row_of(id).is_some_and(|row| row == 0 || (3..13).contains(&row))),
+            "the control is the SQ8 order, r0 and the decoys ahead of r1: {sq8:?}"
+        );
+        assert!(
+            sq8.iter().filter(|id| id.as_str() != "r0").count() >= 9,
+            "at least nine decoys: {sq8:?}"
+        );
+        assert_eq!(sq8_tiers[CacheTier::Polish as usize], 0);
+
+        let (dot, dot_tiers) =
+            top(&engine, cid, &polished, &query, DistanceMetric::DotProduct).await;
+        assert!(dot_tiers[CacheTier::Rehydrate as usize] > 0);
+        polished
+            .config
+            .as_mut()
+            .expect("collection config")
+            .tags
+            .push("pax_rerank_polish:4".to_string());
+        let (exact, exact_tiers) =
+            top(&engine, cid, &polished, &query, DistanceMetric::Euclidean).await;
+        assert_eq!(
+            exact,
+            brute_force(),
+            "the polished order is the exact order"
+        );
+        assert!(
+            exact_tiers[CacheTier::Polish as usize] > 0,
+            "the polish reads its rows under its own tier: {exact_tiers:?}"
+        );
+        assert_eq!(
+            exact_tiers[CacheTier::ResultPayload as usize],
+            0,
+            "a polished query still defers the OID resolve: {exact_tiers:?}"
+        );
+        assert!(
+            exact_tiers[CacheTier::Rehydrate as usize] > 0,
+            "the winners are rehydrated: {exact_tiers:?}"
+        );
+
+        let (tagged_dot, tagged_dot_tiers) =
+            top(&engine, cid, &polished, &query, DistanceMetric::DotProduct).await;
+        assert_eq!(
+            tagged_dot, dot,
+            "dot product uses the same ordering with the tag"
+        );
+        assert_eq!(tagged_dot_tiers[CacheTier::Polish as usize], 0);
     }
 
     /// ADR-030 / TD-158: the SST `ComputeMsGuard` records elapsed compute to the

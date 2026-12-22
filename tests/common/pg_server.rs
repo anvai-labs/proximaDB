@@ -358,3 +358,25 @@ pub async fn pipe_rows(client: &tokio_postgres::Client, sql: &str) -> Vec<String
         })
         .collect()
 }
+
+/// Insert one REST vector batch and report the response body on failure.
+pub async fn post_record_batch(
+    http: &reqwest::Client,
+    base: &str,
+    name: &str,
+    batch: usize,
+    records: Vec<serde_json::Value>,
+) -> anyhow::Result<()> {
+    let response = http
+        .post(format!("{base}/api/v2/collections/{name}/records/batch"))
+        .json(&serde_json::json!({ "records": records }))
+        .send()
+        .await?;
+    let status = response.status();
+    anyhow::ensure!(
+        status.is_success(),
+        "insert batch {batch}: {status} {}",
+        response.text().await.unwrap_or_default()
+    );
+    Ok(())
+}

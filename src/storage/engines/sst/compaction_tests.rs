@@ -73,6 +73,22 @@ async fn assert_listing_refreshes_then_hits(
     Ok(())
 }
 
+/// The compaction published `output` in place of `inputs`: the output exists,
+/// every input is gone and discovery lists the output at once. Its bytes.
+async fn output_replaced_inputs(
+    engine: &crate::storage::engines::sst::SstEngine,
+    directory: &str,
+    output: &PathBuf,
+    inputs: &[PathBuf],
+) -> anyhow::Result<Vec<u8>> {
+    assert!(output.exists(), "the compacted segment exists");
+    for input in inputs {
+        assert!(!input.exists(), "{input:?} was replaced by the compaction");
+    }
+    assert_listing_refreshes_then_hits(engine, directory, std::slice::from_ref(output)).await?;
+    Ok(std::fs::read(output)?)
+}
+
 /// Inspect the actual durable publication before the executor can retire any
 /// input. Filling the listing here independently exercises retirement's later
 /// invalidation; its exit guard cannot mask a missing publication invalidation.
@@ -1358,12 +1374,13 @@ async fn check_canonical_compaction_listing(
 
     assert_eq!(stats.base_stats.files_merged, 2);
     assert_eq!(stats.merged_vectors.len(), 4);
-    assert!(output.exists());
-    assert!(!input_a.exists());
-    assert!(!input_b.exists());
-    assert_listing_refreshes_then_hits(&engine, &directory, std::slice::from_ref(&output)).await?;
-
-    let output_bytes = std::fs::read(&output)?;
+    let output_bytes = output_replaced_inputs(
+        &engine,
+        &directory,
+        &output,
+        &[input_a.clone(), input_b.clone()],
+    )
+    .await?;
     let output_records = read_segment_records(&output_bytes, &[], &[], None)?;
     assert_eq!(output_records.len(), 4);
     assert!(
@@ -1404,36 +1421,38 @@ async fn check_local_spill_compaction_listing(
         CompactionExecutionMode, CompactionResourceUsage, plan_compaction_resources,
     };
     use crate::storage::engines::sst::segment_format::{
-        read_segment_records, write_pax_segment_compacted,
+        read_segment_records, write_pax_segment_compacted_shredded_with_fingerprint,
     };
-    use proximadb_block_format::VectorQuant;
+    use proximadb_block_format::{ShredColumn, VectorQuant, col_id};
     use proximadb_hardware::MemorySnapshot;
     use proximadb_records::{EmbeddingCell, ProximaRecord};
     use tempfile::tempdir;
 
     const MIB: u64 = 1024 * 1024;
-    struct RecordVersionGate(Option<std::ffi::OsString>);
-    impl RecordVersionGate {
-        fn enable() -> Self {
-            let previous = std::env::var_os("PROXIMADB_PAX_RECORD_VERSION");
+    struct WriteGate(&'static str, Option<std::ffi::OsString>);
+    impl WriteGate {
+        fn enable(name: &'static str) -> Self {
+            let previous = std::env::var_os(name);
             // SAFETY: CI runs each test in an isolated nextest process. This
             // test is the only code in that process touching this unique gate.
-            unsafe { std::env::set_var("PROXIMADB_PAX_RECORD_VERSION", "1") };
-            Self(previous)
+            unsafe { std::env::set_var(name, "1") };
+            Self(name, previous)
         }
     }
-    impl Drop for RecordVersionGate {
+    impl Drop for WriteGate {
         fn drop(&mut self) {
             // SAFETY: paired restoration in the same isolated test process.
             unsafe {
-                match self.0.take() {
-                    Some(previous) => std::env::set_var("PROXIMADB_PAX_RECORD_VERSION", previous),
-                    None => std::env::remove_var("PROXIMADB_PAX_RECORD_VERSION"),
+                match self.1.take() {
+                    Some(previous) => std::env::set_var(self.0, previous),
+                    None => std::env::remove_var(self.0),
                 }
             }
         }
     }
     let _listing_cache = ListingCacheTestGuard::enable();
+    let _filter_region_gate = WriteGate::enable("PROXIMADB_PAX_WRITE_FILTER_REGION");
+    let shred_spec = [ShredColumn::untyped("partition", col_id::USER_BASE)];
     let root = tempdir()?;
     let scratch = root.path().join("spill");
     let input_a = root.path().join("segment_L0_a.pax");
@@ -1455,34 +1474,36 @@ async fn check_local_spill_compaction_listing(
                         .map(|dimension| row as f32 + dimension as f32 * 0.01 + value_offset)
                         .collect(),
                 )],
+                props: [(
+                    "partition".into(),
+                    proximadb_records::ProximaTreeNode::Value(
+                        proximadb_records::ProximaValue::Int64(((row as u64 + version) % 2) as i64),
+                    ),
+                )]
+                .into_iter()
+                .collect(),
                 ..ProximaRecord::default()
             })
             .collect::<Vec<_>>()
     };
     {
-        let _record_version_gate = RecordVersionGate::enable();
-        write_pax_segment_compacted(
-            &input_a,
-            &records(1, 0.0),
-            "7",
-            1,
-            VectorQuant::RaBitQ,
-            VectorQuant::Sq8,
-            false,
-            Some(1_024),
-            None,
-        )?;
-        write_pax_segment_compacted(
-            &input_b,
-            &records(2, 100.0),
-            "7",
-            1,
-            VectorQuant::RaBitQ,
-            VectorQuant::Sq8,
-            false,
-            Some(1_024),
-            None,
-        )?;
+        let _record_version_gate = WriteGate::enable("PROXIMADB_PAX_RECORD_VERSION");
+        for (input, version, offset) in [(&input_a, 1, 0.0), (&input_b, 2, 100.0)] {
+            write_pax_segment_compacted_shredded_with_fingerprint(
+                input,
+                &records(version, offset),
+                "7",
+                0,
+                1,
+                VectorQuant::RaBitQ,
+                VectorQuant::Sq8,
+                false,
+                Some(1_024),
+                &shred_spec,
+                None,
+                None,
+            )?;
+        }
     }
     let input_bytes = std::fs::metadata(&input_a)?.len() + std::fs::metadata(&input_b)?.len();
 
@@ -1694,11 +1715,32 @@ async fn check_local_spill_compaction_listing(
 
     assert_eq!(stats.files_merged, 2);
     assert!(stats.bytes_written > 0);
-    assert!(output.exists());
-    assert!(!input_a.exists());
-    assert!(!input_b.exists());
-    assert_listing_refreshes_then_hits(&engine, &directory, std::slice::from_ref(&output)).await?;
-    let output_records = read_segment_records(&std::fs::read(&output)?, &[], &[], None)?;
+    let output_bytes = output_replaced_inputs(
+        &engine,
+        &directory,
+        &output,
+        &[input_a.clone(), input_b.clone()],
+    )
+    .await?;
+    let footer =
+        crate::storage::engines::sst::segment_format::checked_complete_footer(&output_bytes)?
+            .expect("compacted PAX footer");
+    let (offset, length) = footer
+        .filter_region
+        .expect("spill compaction must emit Region E for the input shred spec")
+        .column("partition")
+        .expect("compacted filter column");
+    let column = proximadb_storage_common::filter_region::FilterColumn::parse(
+        &output_bytes[offset as usize..(offset + length) as usize],
+    )?;
+    let output_records = read_segment_records(&output_bytes, &[], &[], None)?;
+    for (row, record) in output_records.iter().enumerate() {
+        let index: i64 = record.oid.trim_start_matches("oid-").parse()?;
+        assert_eq!(
+            column.literal(row)?,
+            Some(&serde_json::json!((index + 2) % 2))
+        );
+    }
     assert_eq!(output_records.len(), 128);
     assert!(
         output_records

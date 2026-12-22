@@ -63,6 +63,7 @@ fn cache_tier_discriminant_matches_tier_counter_contract() {
     assert_eq!(CacheTier::ResultPayload as usize, 5);
     assert_eq!(CacheTier::FilterRowAllow as usize, 6);
     assert_eq!(CacheTier::Rehydrate as usize, 7);
+    assert_eq!(CacheTier::Polish as usize, 8);
     let labels = crate::storage::engines::sst::metrics::TIER_LABELS;
     let tiers = [
         CacheTier::InvariantIndex,
@@ -73,6 +74,7 @@ fn cache_tier_discriminant_matches_tier_counter_contract() {
         CacheTier::ResultPayload,
         CacheTier::FilterRowAllow,
         CacheTier::Rehydrate,
+        CacheTier::Polish,
     ];
     assert_eq!(tiers.len(), crate::observability::io_trace::PAX_TIER_COUNT);
     assert_eq!(labels.len(), tiers.len());
@@ -5997,6 +5999,16 @@ fn tier_bytes(trace: &[(CacheTier, u64)], tier: CacheTier) -> u64 {
         .sum()
 }
 
+async fn local_segment_scratch() -> (
+    tempfile::TempDir,
+    crate::storage::persistence::filesystem::local::LocalFileSystem,
+) {
+    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
+    let dir = tempfile::tempdir().unwrap();
+    let fs = LocalFileSystem::new(LocalConfig::default()).await.unwrap();
+    (dir, fs)
+}
+
 /// TD-PAXDIR-1 D5: with `PROXIMADB_PAX_READ_SAME_WAVE_RERANK` the probed
 /// cells' SQ8 extents ride the coarse probe's Region-A wave, so the rerank
 /// issues no wave of its own. The GET trace records the footer's tier after
@@ -6004,10 +6016,8 @@ fn tier_bytes(trace: &[(CacheTier, u64)], tier: CacheTier) -> u64 {
 /// before it; without the gate the rerank's Region-B read follows it.
 #[tokio::test]
 async fn same_wave_rerank_serves_survivors_from_the_probe_wave() {
-    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
     let (corpus, records) = same_wave_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let fs = LocalFileSystem::new(LocalConfig::default()).await.unwrap();
+    let (dir, fs) = local_segment_scratch().await;
     let mut results = Vec::new();
     for (name, on) in [("off.pax", false), ("on.pax", true)] {
         let path = write_same_wave_segment(dir.path(), name, &records);
@@ -6053,10 +6063,8 @@ async fn same_wave_rerank_serves_survivors_from_the_probe_wave() {
 #[tokio::test]
 async fn a_named_multiplier_is_the_pinned_pool() {
     use crate::storage::engines::sst::shortlist_policy::ShortlistOverride;
-    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
     let (corpus, records) = same_wave_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let fs = LocalFileSystem::new(LocalConfig::default()).await.unwrap();
+    let (dir, fs) = local_segment_scratch().await;
     let path = write_same_wave_segment(dir.path(), "shortlist.pax", &records);
     set_same_wave(false);
 
@@ -6119,10 +6127,8 @@ async fn a_named_multiplier_is_the_pinned_pool() {
 /// rerank fetch would, so a warm repeat issues no Region-B read either way.
 #[tokio::test]
 async fn same_wave_rerank_warms_the_survivor_cache_like_a_rerank_fetch() {
-    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
     let (corpus, records) = same_wave_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let fs = LocalFileSystem::new(LocalConfig::default()).await.unwrap();
+    let (dir, fs) = local_segment_scratch().await;
     for (name, on) in [("off.pax", false), ("on.pax", true)] {
         let path = write_same_wave_segment(dir.path(), name, &records);
         set_same_wave(on);
@@ -6358,8 +6364,7 @@ async fn small_rabitq_segment(
     std::path::PathBuf,
     crate::storage::persistence::filesystem::local::LocalFileSystem,
 ) {
-    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, fs) = local_segment_scratch().await;
     let path = dir.path().join("seg.pax");
     write_pax_segment(
         &path,
@@ -6371,9 +6376,6 @@ async fn small_rabitq_segment(
         None,
     )
     .unwrap();
-    let fs = LocalFileSystem::new_with_encryption(LocalConfig::default(), None)
-        .await
-        .unwrap();
     (dir, path, fs)
 }
 
@@ -6763,5 +6765,236 @@ async fn compaction_fingerprint_resolution_uses_bounded_reads_and_never_stamps_s
     assert_eq!(
         conflicted, 0,
         "conflicting evolved inputs must not stamp stale fp_a"
+    );
+}
+
+/// ADR-104 D7, mode 3: the exact tier's ranged reader returns, for any in-range
+/// position, the f32 vector the whole-object reader materializes for that
+/// position, and `None` out of range; every GET it issues is recorded under the
+/// polish's own tier. A segment written without the tier answers `None`
+/// everywhere after reading the header and footer.
+#[tokio::test]
+#[serial]
+async fn exact_rows_read_by_position_match_the_whole_object_reader() {
+    use crate::storage::engines::sst::exact_polish::read_exact_rows_by_positions;
+    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
+    use proximadb_storage_common::segment_layout::SegmentHeaderPrefix;
+
+    enable_coalesced_rabitq();
+    let dim = 12usize;
+    let rows = 300usize;
+    let dir = tempfile::tempdir().unwrap();
+    let fs = LocalFileSystem::new(LocalConfig::default()).await.unwrap();
+    let vector = |row: usize| {
+        (0..dim)
+            .map(|d| ((row * 31 + d * 7) % 251) as f32 * 0.01 - 1.25)
+            .collect::<Vec<f32>>()
+    };
+    let records: Vec<ProximaRecord> = (0..rows)
+        .map(|row| rec(&format!("r{row}"), row as i64, vector(row)))
+        .collect();
+    // In range (twice, and unordered), then one past the end and far past it.
+    let positions: Vec<u32> = vec![7, 0, 299, 150, 7, rows as u32, u32::MAX];
+    for (tier, label) in [
+        (true, "with the exact tier"),
+        (false, "without the exact tier"),
+    ] {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("PROXIMADB_TRACE_GETS", "1") };
+        let seg = dir.path().join(format!("exact-{tier}.pax"));
+        write_pax_segment_with_f32_tier(
+            &seg,
+            &records,
+            "col",
+            1,
+            VectorQuant::RaBitQ,
+            tier,
+            Some(64),
+            None,
+        )
+        .unwrap();
+        let path = seg.to_string_lossy().to_string();
+        let bytes = std::fs::read(&seg).unwrap();
+        let header = SegmentHeaderPrefix::parse(&bytes).unwrap();
+        assert_eq!(
+            header.c_len > 0,
+            tier,
+            "{label}: the row-group layout hoists the exact tier to Region C"
+        );
+        // The writer clusters rows (TD-RDSTRAT-5 S1), so a position is not the
+        // row's insertion index: the oracle is the whole-object reader, by position.
+        let whole = read_segment_records(&bytes, &[], &[], None).unwrap();
+        assert_eq!(whole.len(), rows);
+
+        drain_get_trace();
+        let exact = read_exact_rows_by_positions(&fs, &path, &positions, None, None)
+            .await
+            .unwrap();
+        let trace = drain_get_trace();
+        assert_eq!(exact.len(), positions.len(), "{label}: index-aligned");
+        for (slot, position) in positions.iter().enumerate() {
+            // Without the tier the whole-object reader materializes lossy
+            // rows; the ranged reader of the exact tier has nothing to return.
+            let expected = (tier && (*position as usize) < rows).then(|| {
+                whole[*position as usize].embeddings[0]
+                    .values
+                    .as_fp32_slice()
+                    .expect("materialized as f32")
+                    .to_vec()
+            });
+            assert_eq!(exact[slot], expected, "{label}: position {position}");
+        }
+        assert!(
+            trace.iter().all(|(read, _)| *read == CacheTier::Polish),
+            "{label}: nothing else is read: {trace:?}"
+        );
+        // The layout is read first (here uncached): the header prefix and the
+        // footer. Without the tier that is the whole cost — nothing of the
+        // rows is read; with it, the rows are.
+        let layout = SEG_HEADER_PREFIX_LEN as u64 + header.footer_len;
+        let read = tier_bytes(&trace, CacheTier::Polish);
+        if tier {
+            assert!(read > layout, "{label}: the rows are read: {trace:?}");
+        } else {
+            assert_eq!(read, layout, "{label}: only the layout is read: {trace:?}");
+        }
+    }
+
+    // A row whose validity bit is clear has no exact vector to score. Clearing
+    // row 150's bit in a copy of the tiered segment: the reader returns `None`
+    // for that row and its neighbours' vectors.
+    let mut cleared = std::fs::read(dir.path().join("exact-true.pax")).unwrap();
+    let header = SegmentHeaderPrefix::parse(&cleared).unwrap();
+    let validity = header.c_off as usize + 8 + 150 / 8;
+    assert_eq!(
+        cleared[validity] >> (150 % 8) & 1,
+        1,
+        "row 150 was written present"
+    );
+    cleared[validity] &= !(1 << (150 % 8));
+    let cleared_seg = dir.path().join("exact-cleared.pax");
+    std::fs::write(&cleared_seg, &cleared).unwrap();
+    let exact = read_exact_rows_by_positions(
+        &fs,
+        &cleared_seg.to_string_lossy(),
+        &[150, 149, 151],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exact.len(), 3);
+    assert!(exact[0].is_none(), "a clear validity bit: {exact:?}");
+    assert!(
+        exact[1].is_some() && exact[2].is_some(),
+        "the neighbours are read: {exact:?}"
+    );
+
+    let mut bad_prefix = cleared.clone();
+    let start = header.c_off as usize;
+    bad_prefix[start..start + 4].copy_from_slice(&299u32.to_le_bytes());
+    let bad_prefix_seg = dir.path().join("exact-invalid-prefix.pax");
+    std::fs::write(&bad_prefix_seg, &bad_prefix).unwrap();
+    let error =
+        read_exact_rows_by_positions(&fs, &bad_prefix_seg.to_string_lossy(), &[150], None, None)
+            .await
+            .expect_err("a mismatched Region C row count must be rejected");
+    assert!(error.to_string().contains("prefix disagrees"), "{error}");
+
+    let mut invalid_header = header;
+    invalid_header.c_off -= 1;
+    let prefix = invalid_header.to_bytes();
+    cleared[..prefix.len()].copy_from_slice(&prefix);
+    let bad_mirror_seg = dir.path().join("exact-invalid-mirror.pax");
+    std::fs::write(&bad_mirror_seg, &cleared).unwrap();
+    let error =
+        read_exact_rows_by_positions(&fs, &bad_mirror_seg.to_string_lossy(), &[150], None, None)
+            .await
+            .expect_err("the extent must agree with the footer mirror");
+    assert!(error.to_string().contains("extent disagrees"), "{error}");
+    invalid_header.c_off = u64::MAX - invalid_header.c_len + 1;
+    let prefix = invalid_header.to_bytes();
+    cleared[..prefix.len()].copy_from_slice(&prefix);
+    let invalid_seg = dir.path().join("exact-invalid-extent.pax");
+    std::fs::write(&invalid_seg, &cleared).unwrap();
+    let error =
+        read_exact_rows_by_positions(&fs, &invalid_seg.to_string_lossy(), &[150], None, None)
+            .await
+            .expect_err("an overflowing Region C extent must be rejected before reading rows");
+    assert!(error.to_string().contains("Region C extent"), "{error}");
+
+    let zero_budget = std::sync::atomic::AtomicU64::new(0);
+    let error = read_exact_rows_by_positions(
+        &fs,
+        &cleared_seg.to_string_lossy(),
+        &[149],
+        None,
+        Some(&zero_budget),
+    )
+    .await
+    .expect_err("an exhausted read budget must abort the exact wave");
+    assert!(
+        error.to_string().contains("byte budget exceeded"),
+        "{error}"
+    );
+}
+
+/// ADR-104 D7, mode 3: under a return factor of `c` a deferred cascade returns
+/// its best `c·k` rows — the same ranking, only longer — and reads exactly what
+/// it reads for `k`: the survivor pool is unchanged.
+#[tokio::test]
+#[serial]
+async fn a_deferred_cascade_returns_c_times_k_rows_and_reads_what_it_reads_for_k() {
+    let (corpus, records) = same_wave_fixture();
+    let (dir, fs) = local_segment_scratch().await;
+    let path = write_same_wave_segment(dir.path(), "return-factor.pax", &records);
+    set_same_wave(false);
+    let k = 5usize;
+    let cascade = |factor: u32| {
+        let fs = &fs;
+        let path = &path;
+        scope_rerank_return_factor(
+            factor,
+            rabitq_search_segment_coalesced_allowed(
+                fs,
+                path,
+                &corpus[7],
+                k,
+                ShortlistPolicy::LEGACY,
+                RankMetric::L2,
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+    };
+    let (plain, plain_trace) = scope_deferred_topk_oids(async {
+        drain_get_trace();
+        let plain = cascade(1).await.unwrap().expect("hits");
+        (plain, drain_get_trace())
+    })
+    .await;
+    let (widened, widened_trace) = scope_deferred_topk_oids(async {
+        drain_get_trace();
+        let widened = cascade(4).await.unwrap().expect("hits");
+        (widened, drain_get_trace())
+    })
+    .await;
+
+    assert_eq!(plain.len(), k);
+    assert!(
+        plain.iter().all(|hit| hit.oid.is_empty()),
+        "the deferred arm returns positions, not OIDs"
+    );
+    assert_eq!(widened.len(), 4 * k);
+    assert_eq!(
+        hit_summary(&widened)[..k],
+        hit_summary(&plain),
+        "the first k of the widened ranking are the ranking"
+    );
+    assert_eq!(
+        widened_trace, plain_trace,
+        "a wider return reads no more: the pool is the same"
     );
 }
