@@ -4,6 +4,9 @@
 //!   cargo test --test wal_truncator_test
 
 use anyhow::Result;
+use proximadb::catalog::{
+    CatalogColumn, CatalogManager, CatalogStorageLayout, CatalogTableSchema, TableIdentifier,
+};
 use proximadb::services::branch_base_store::{BranchBaseStore, BranchBases, MergeBase};
 use proximadb::services::canonical_wal::TenantCollection;
 use proximadb::services::canonical_wal::WalHistoryTruncated;
@@ -12,7 +15,8 @@ use proximadb::services::record_store::{
 };
 use proximadb::services::wal_truncator::{
     self, BranchMergeBase, ChangeFeedRetention, FunctionCheckpoint, PublishedSnapshotFloor,
-    RankProfileCheckpoint, RecordTierFloor, TruncationRun, WalFloorSource,
+    RankProfileCheckpoint, RecordTierFloor, TableWalPin, TruncationRun, WalFloorSource,
+    WalSourceFloor,
 };
 use proximadb::services::{
     CanonicalWalFunctionStore, CanonicalWalRankProfileStore, FramedTableWalAppender, FunctionStore,
@@ -128,6 +132,12 @@ async fn the_floor_is_the_minimum_and_one_refusal_stops_the_run() -> Result<()> 
 
 /// An appending source (a checkpoint) that counts how often it is asked.
 struct CountingCheckpoint(std::sync::atomic::AtomicUsize);
+
+impl CountingCheckpoint {
+    fn calls(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
 
 #[async_trait::async_trait]
 impl WalFloorSource for CountingCheckpoint {
@@ -456,5 +466,275 @@ async fn a_branch_fence_refusal_is_reported_as_a_refusal() -> Result<()> {
         "{run:?}"
     );
     assert_eq!(wal.retained_from(), 0, "nothing deleted");
+    Ok(())
+}
+
+async fn catalog_with_snapshot_tables(
+    dir: &TempDir,
+    tables: &[(&str, Option<&str>, Option<&str>)],
+) -> Result<Arc<CatalogManager>> {
+    let manager = Arc::new(CatalogManager::new());
+    let metadata_url = format!("file://{}", dir.path().join("catalog").display());
+    let catalog = manager
+        .create_native_catalog("default", &metadata_url)
+        .await?;
+    let mut created_namespaces = std::collections::HashSet::new();
+    for (name, tenant_id, snapshot_lsn) in tables {
+        let namespace = match tenant_id {
+            Some(tenant) => vec![(*tenant).to_string(), "public".to_string()],
+            None => vec!["public".to_string()],
+        };
+        if created_namespaces.insert(namespace.clone()) {
+            catalog
+                .create_namespace_for_tenant(
+                    &namespace,
+                    std::collections::HashMap::new(),
+                    *tenant_id,
+                )
+                .await?;
+        }
+        let mut schema = CatalogTableSchema::new(*name).with_column(CatalogColumn::new(
+            1,
+            "id",
+            ProximaType::Int64,
+        ));
+        if let Some(lsn) = snapshot_lsn {
+            let mut layout = CatalogStorageLayout {
+                name: "parquet-snapshot".to_string(),
+                ..Default::default()
+            };
+            layout
+                .properties
+                .insert("snapshot_lsn".to_string(), (*lsn).to_string());
+            schema.storage_layouts.push(layout);
+        }
+        catalog
+            .create_table(&TableIdentifier::new(namespace, *name), schema)
+            .await?;
+    }
+    Ok(manager)
+}
+
+async fn rotating_wal_with_records(
+    dir: &TempDir,
+    count: usize,
+) -> Result<Arc<FramedTableWalAppender>> {
+    let wal = rotating_wal(dir).await?;
+    for i in 1..=count {
+        wal.append_operations(vec![upsert(&format!("r{i}"), None)], None)
+            .await?;
+    }
+    Ok(wal)
+}
+
+#[tokio::test]
+async fn malformed_snapshot_lsn_refuses_truncation_fail_closed() -> Result<()> {
+    for bad_value in ["not-a-number", "", " 42 ", "-1", "18446744073709551616"] {
+        let dir = TempDir::new()?;
+        let wal = rotating_wal_with_records(&dir, 5).await?;
+        let manager = catalog_with_snapshot_tables(
+            &dir,
+            &[
+                ("healthy", Some("acme"), Some("4")),
+                ("corrupt_tbl", Some("globex"), Some(bad_value)),
+            ],
+        )
+        .await?;
+
+        let source = Arc::new(PublishedSnapshotFloor(manager));
+        let (run, audit) = wal_truncator::run_once_audited(
+            &wal,
+            &[
+                Arc::new(ChangeFeedRetention(0)),
+                source.clone() as Arc<dyn WalFloorSource>,
+            ],
+        )
+        .await?;
+        assert!(
+            matches!(
+                &run,
+                TruncationRun::Refused { source, reason }
+                    if source == "published-snapshots"
+                        && reason.contains("corrupt_tbl")
+                        && reason.contains("globex")
+                        && reason.contains(&format!("{bad_value:?}"))
+            ),
+            "malformed snapshot_lsn {bad_value:?} must refuse fail-closed: {run:?}"
+        );
+        assert_eq!(audit.pinning_source.as_deref(), Some("published-snapshots"));
+        assert_eq!(wal.retained_from(), 0, "no WAL segments may be deleted");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshot_pins_are_sorted_lowest_floor_first_with_accurate_lag() -> Result<()> {
+    let dir = TempDir::new()?;
+    let manager = catalog_with_snapshot_tables(
+        &dir,
+        &[
+            ("fresh", Some("acme"), Some("90")),
+            ("orders", Some("globex"), Some("10")),
+            ("orders", Some("acme"), Some("10")),
+            ("unpublished", Some("acme"), None),
+            ("middle", None, Some("45")),
+        ],
+    )
+    .await?;
+
+    let source = PublishedSnapshotFloor(manager);
+    let pins = source.snapshot_pins(100).await?;
+    assert_eq!(
+        pins,
+        vec![
+            TableWalPin {
+                tenant_id: Some("acme".to_string()),
+                table_name: "orders".to_string(),
+                snapshot_lsn: 10,
+                required_floor: 11,
+                lag_entries: 90,
+            },
+            TableWalPin {
+                tenant_id: Some("globex".to_string()),
+                table_name: "orders".to_string(),
+                snapshot_lsn: 10,
+                required_floor: 11,
+                lag_entries: 90,
+            },
+            TableWalPin {
+                tenant_id: None,
+                table_name: "middle".to_string(),
+                snapshot_lsn: 45,
+                required_floor: 46,
+                lag_entries: 55,
+            },
+            TableWalPin {
+                tenant_id: Some("acme".to_string()),
+                table_name: "fresh".to_string(),
+                snapshot_lsn: 90,
+                required_floor: 91,
+                lag_entries: 10,
+            },
+        ]
+    );
+    assert_eq!(source.floor(100).await?, Some(11));
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_once_audited_reports_pinning_source_and_skips_appenders_when_idle() -> Result<()> {
+    let dir = TempDir::new()?;
+    let wal = rotating_wal_with_records(&dir, 8).await?;
+    let checkpoint = Arc::new(CountingCheckpoint(Default::default()));
+
+    // Reader pins at 1 -> NothingToDo, appending checkpoint is skipped.
+    let (run, audit) = wal_truncator::run_once_audited(
+        &wal,
+        &[
+            checkpoint.clone() as Arc<dyn WalFloorSource>,
+            Arc::new(Fixed("open", Ok(None))),
+            Arc::new(Fixed("reader-pin", Ok(Some(1)))),
+            Arc::new(Fixed("higher-reader", Ok(Some(6)))),
+        ],
+    )
+    .await?;
+    assert_eq!(run, TruncationRun::NothingToDo { floor: 1 });
+    assert_eq!(
+        checkpoint.calls(),
+        0,
+        "appenders must not run when readers pin the WAL"
+    );
+    assert_eq!(audit.head, 8);
+    assert_eq!(audit.retained_from, 0);
+    assert_eq!(audit.effective_floor, 1);
+    assert_eq!(audit.pinning_source.as_deref(), Some("reader-pin"));
+    assert_eq!(
+        audit.source_floors,
+        vec![
+            WalSourceFloor {
+                source: "open".to_string(),
+                floor: None,
+            },
+            WalSourceFloor {
+                source: "reader-pin".to_string(),
+                floor: Some(1),
+            },
+            WalSourceFloor {
+                source: "higher-reader".to_string(),
+                floor: Some(6),
+            },
+        ]
+    );
+
+    // Truncation succeeds: lowest-floor source is reported as pinning_source,
+    // and the appending checkpoint runs and appears in source_floors.
+    let (run, audit) = wal_truncator::run_once_audited(
+        &wal,
+        &[
+            checkpoint.clone() as Arc<dyn WalFloorSource>,
+            Arc::new(Fixed("higher-reader", Ok(Some(7)))),
+            Arc::new(Fixed("snapshot-pin", Ok(Some(5)))),
+            Arc::new(Fixed("open", Ok(None))),
+        ],
+    )
+    .await?;
+    assert!(
+        matches!(run, TruncationRun::Truncated { floor: 5, .. }),
+        "{run:?}"
+    );
+    assert_eq!(checkpoint.calls(), 1);
+    assert_eq!(audit.head, 8);
+    assert_eq!(audit.retained_from, 0);
+    assert_eq!(audit.effective_floor, 5);
+    assert_eq!(audit.pinning_source.as_deref(), Some("snapshot-pin"));
+    assert_eq!(
+        audit.source_floors,
+        vec![
+            WalSourceFloor {
+                source: "higher-reader".to_string(),
+                floor: Some(7),
+            },
+            WalSourceFloor {
+                source: "snapshot-pin".to_string(),
+                floor: Some(5),
+            },
+            WalSourceFloor {
+                source: "open".to_string(),
+                floor: None,
+            },
+            WalSourceFloor {
+                source: "counting-checkpoint".to_string(),
+                floor: Some(9),
+            },
+        ]
+    );
+    assert_eq!(wal.retained_from(), 5);
+
+    // Tie at Some(5): first constraining source wins.
+    let (_run, tie_audit) = wal_truncator::run_once_audited(
+        &wal,
+        &[
+            Arc::new(Fixed("first-pin", Ok(Some(5)))),
+            Arc::new(Fixed("second-pin", Ok(Some(5)))),
+        ],
+    )
+    .await?;
+    assert_eq!(tie_audit.effective_floor, 5);
+    assert_eq!(tie_audit.pinning_source.as_deref(), Some("first-pin"));
+
+    // Sources returning None or >= head + 1 do not pin below head + 1.
+    let head = wal.last_sequence();
+    let (_run, unconstrained_audit) = wal_truncator::run_once_audited(
+        &wal,
+        &[
+            Arc::new(Fixed("open", Ok(None))),
+            Arc::new(Fixed("caught-up", Ok(Some(head + 1)))),
+            Arc::new(Fixed("ahead", Ok(Some(head + 10)))),
+        ],
+    )
+    .await?;
+    assert_eq!(unconstrained_audit.effective_floor, head + 1);
+    assert_eq!(unconstrained_audit.pinning_source, None);
+
     Ok(())
 }
