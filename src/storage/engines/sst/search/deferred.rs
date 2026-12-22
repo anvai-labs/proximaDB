@@ -405,6 +405,7 @@ fn take_polished_winners(
     candidates.sort_by(|(a, a_distance), (b, b_distance)| {
         // The bounded public score may round two distinct distances to the same
         // value. Prefer the closer exact row at the cut, then keep merge order.
+        // A row without an exact distance loses such a tie to one that has it.
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)

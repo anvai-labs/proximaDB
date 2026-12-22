@@ -102,10 +102,11 @@ gaps between coalesced candidates. Survivor ranges dominate bytes at SIFT
   address calculations. The ranged reader checks the stored shape and any
   mirrored extent before using the payload.
 * A query with more than 4,096 merged candidates or 32 MiB of exact coordinates
-  uses ordinary SQ8. The exact wave also has a cumulative 64 MiB range budget,
+  uses ordinary SQ8, and neither the answer nor the retry counter says so. The exact wave also has a cumulative 64 MiB range budget,
   including coalesced gaps. Exceeding it uses the existing per-segment retry.
 * *The reads have their own tier*, `CacheTier::Polish` (`Polsh`), the ninth;
   the per-tier arrays widen from eight and still read snapshots of six or eight.
+* A row without an exact distance loses a tie at the cut to a row that has one.
 * A row is re-scored only where an exact row exists: a segment without Region C
   (the legacy in-block layout), a segment with more than one embedding column,
   and a row whose validity bit is clear keep the SQ8 score.
