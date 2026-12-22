@@ -55,7 +55,7 @@ dependencies = [
 [[package]]
 name = "anvai-io-plan"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=95a9d6426922f4087345a68af6467dad1fc59bdd#95a9d6426922f4087345a68af6467dad1fc59bdd"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=c5cd26839545f2a8cc3a9a8b3c75104c17ba3192#c5cd26839545f2a8cc3a9a8b3c75104c17ba3192"
 
 [[package]]
 name = "anyhow"
@@ -609,6 +609,12 @@ checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
 ]
+
+[[package]]
+name = "ctrlstep-graph"
+version = "0.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ba95a859edbead56f9d3a968558954111f888e15af2f4fab9f66c510cea08b0"
 
 [[package]]
 name = "dary_heap"
@@ -1710,7 +1716,7 @@ dependencies = [
 [[package]]
 name = "pgdatalake-core"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=95a9d6426922f4087345a68af6467dad1fc59bdd#95a9d6426922f4087345a68af6467dad1fc59bdd"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=c5cd26839545f2a8cc3a9a8b3c75104c17ba3192#c5cd26839545f2a8cc3a9a8b3c75104c17ba3192"
 dependencies = [
  "anvai-io-plan",
  "apache-avro",
@@ -1720,6 +1726,7 @@ dependencies = [
  "bytes",
  "flate2",
  "futures-util",
+ "http-body",
  "object_store",
  "parquet",
  "reqwest 0.12.28",
@@ -1874,6 +1881,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "async-trait",
+ "ctrlstep-graph",
  "futures",
  "pgdatalake-core",
  "proximadb-data-model",

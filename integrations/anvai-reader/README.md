@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 95a9d6426922f4087345a68af6467dad1fc59bdd. It builds
+pins pgdatalake-core at c5cd26839545f2a8cc3a9a8b3c75104c17ba3192. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -160,7 +160,7 @@ the input record or the fixture JSON.
 ```bash
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --lib --test controls
+cargo test --locked --lib --test controls --test published
 python3 tests/fixture.py
 python3 tests/garage.py "$SNAPSHOT_INVENTORY" "$GARAGE_LOOPBACK_PORT" ss_quantity
 python3 tests/garage.py "$SNAPSHOT_INVENTORY" "$GARAGE_LOOPBACK_PORT" ss_ticket_number
@@ -206,7 +206,7 @@ the proposed Azure Blob and GCS adapters.
 ## Repeat a Reader pin change
 
 Use the accepted adapter and the candidate on the same generated files.
-Run from the candidate adapter directory with Python 3.11+, PyArrow,
+Run from the candidate adapter directory with Python 3.12+, PyArrow,
 avro-python3 and jsonschema. Supply a clean public checkout at the
 candidate SHA and the previous ProximaDB checkout's adapter directory.
 
@@ -254,7 +254,7 @@ provider abort latency or safe replay of an already published result.
 
 ## Recovering a recorded S3 validator sidecar
 
-A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/95a9d6426922f4087345a68af6467dad1fc59bdd/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/c5cd26839545f2a8cc3a9a8b3c75104c17ba3192/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
 on either REST or identified direct S3. On publication, persist the
 encoded bytes before committing their SHA-256 with the winning run and
 alias, principal, route, generation and policy in the trusted run store.
@@ -311,7 +311,7 @@ to a cache owner. Only an enrollment that enforces immutable keys can
 omit the requirement. Never infer that policy from an absent map.
 
 Use the reader's
-[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/95a9d6426922f4087345a68af6467dad1fc59bdd/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
+[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/c5cd26839545f2a8cc3a9a8b3c75104c17ba3192/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
 The host authenticates the proof independently at publication, budgets
 its file map and keeps it across restarts. Never reconstruct it from a
 fresh HEAD or the cache. Bound acquisition and decoding before building
@@ -518,3 +518,36 @@ retained window budgets and fallback. The preference is independent of
 Arrow batch rows, manifest overlap, range caching and grant checks. An
 explicit `Off` must survive any future change to the inherited default.
 See the [five-mode comparison](qualification/native-sql/READ_WINDOWS.md).
+
+## Host execution contract
+
+Assemble the live sources and call
+`AnvaiReaderScan::reserve_inputs(&mut scans, &workers)` before moving any
+of them into pipelines. Each host thread registers via `ReaderWorkers::serve`.
+Wait for registration before admitting a group. A refusal leaves the
+slice unchanged. Abort that attempt. A successful group keeps its unused
+slots until the last undispatched scan or unpolled cursor starts or drops.
+Close the pool before joining threads. Close signals all assigned jobs
+and rejects late starts. The adapter checks a parked token every 25 ms.
+In-flight reads and host callbacks still require cooperative cancellation.
+
+The two locked workspaces pin pgdatalake #544. The local #475 → #544 →
+#475 recovery check used ProximaDB `fd7a38c814b` as the rollback target.
+The Linux Iceberg fixture uses `ctrlstep-graph = "=0.0.3"` as a test-only
+dependency to release a join after both consumers accept EOF. Neither the
+workflow service nor a global thread pool is required.
+
+The default dedicated thread and an explicitly reserved host worker run
+the same pull loop. Reserve all simultaneous inputs before dispatch. A
+busy, closed or partially started group must fail without fallback or
+implicit replay. If a later dispatch fails, the host drops the sibling
+cursors. A parked reader owns its worker until cancellation or close.
+A token raised during an idle pull wait must release the worker even if
+the consumer keeps its cursor. Worker shutdown and joining belong to
+the host. Use a fresh scan and grant on a retry.
+
+A projected batch transfers at handoff. A count requires a closed read.
+Only consumer acceptance of successful EOF publishes proof. Keep worker
+availability separate from data validity. Never wait for the worker to
+exit while a synchronous consumer wake can still hold it. Keep physical
+worker admission, retained Arrow credit and object I/O budgets independent.
