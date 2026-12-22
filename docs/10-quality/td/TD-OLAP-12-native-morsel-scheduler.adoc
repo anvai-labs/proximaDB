@@ -8,7 +8,7 @@
 | Status | **Partial: Phase 4.0 shipped (#838, `PROXIMADB_NATIVE_MORSEL` default OFF); open: partial/final aggregation, Phase 4.1 (NUMA pinning on dedicated workers), and ledger-gated promotion.** Phase 4.0 IMPLEMENTED + measured (2026-07-10). `TokioMorselScheduler` (`src/query/execution/morsel_scheduler.rs`) fills the `MorselScheduler::schedule` contract (`crates/query/proximadb-execution-contracts/src/lib.rs`, Phase 0 #755). It splits a splittable SOURCE via the new `ExecutionOperator::split_parallel(n)` seam — `ParquetScanOperator` implements it as row-group lanes (`% n == lane_id`) — decodes lanes concurrently on the Tokio pool, fans-in via a bounded channel, and runs downstream operators serially over the merged stream. Gated `PROXIMADB_NATIVE_MORSEL` (default OFF); non-splittable source → serial. **Measured (100M ClickBench, shadow):** q04 `AVG(UserID)` 346ms→**191ms** (1.8×, now BEATS DataFusion 256ms); q03 `SUM,COUNT,AVG` 359ms→**261ms** (1.4×, from 1.9×→1.4× vs DataFusion). Sub-linear (decode-only parallelism + fan-in overhead) — full linear scaling needs partial/final aggregation + Phase 4.1. Design filed 2026-07-09.
 | Priority | **P3 — strategic throughput multiplier, non-gating.** Parallelism is the multiplier *after* the operator set + join prove parity single-threaded; it does not itself close the measured Q3/Q14 compute gap (that is TD-OLAP-11). Do not build ahead of ledger evidence that a parallel scheduler moves a cost term (ADR-052 mandate #11).
 | Severity | Medium — throughput/scale lever (per-core parallelism + NUMA/cache locality), not a correctness or point-latency lever. The single-node ceiling ADR-054 §7.1 targets (99.97% of queries fit one node) is reached with per-core parallelism, so this is the last single-node performance phase before the multimodal wedge (TD-OLAP-13).
-| Component | Impl of `MorselScheduler` (contract at `crates/query/proximadb-execution-contracts/src/lib.rs:124`); *new* `src/query/execution/morsel_scheduler.rs`; wired into `native_engine.rs` (`try_vectorized_stream`) behind `native_morsel_scheduler_enabled()` (`PROXIMADB_NATIVE_MORSEL`, default OFF); NUMA pinning via the `core_affinity` crate on dedicated worker threads — **NOT** Tokio's default work-stealing pool (ADR-054 §9(b)).
+| Component | `TokioMorselScheduler` in `src/query/execution/morsel_scheduler.rs` implements `MorselScheduler` from `crates/query/proximadb-execution-contracts/src/lib.rs`. The call site is `run_native_over_parquet` in `native_engine.rs`. NUMA pinning remains a Phase 4.1 proposal.
 | Governs | link:../../12-design/adr/ADR-054-native-execution-engine-progressive-cutover.adoc[ADR-054] §8 Phase 4 row, §3.2 (`MorselScheduler` contract), §4.2 (morsel-driven parallelism), §9(b) (NUMA blind spot).
 | Relates to | TD-OLAP-10 (Phase 2 — the `ExecutionOperator`/`Pipeline` the scheduler drives), TD-OLAP-11 (Phase 3 — the join ships a *local* build+probe scheduler this phase generalizes; the concurrent-build risk is shared), TD-OLAP-4 (the ledger that gates promotion), ADR-052 invariant 4 (measured, not asserted) + invariant 5 (single-node first). Native *distributed* execution is explicitly out of scope (ADR-054 §7.2 — its own future ADR).
 |===
@@ -77,8 +77,8 @@ The operator contract is **async stream-based** (Tokio `BoxStream`), by the ADR-
 fix. NUMA pinning (ADR-054 §9(b)) wants **dedicated, core-pinned OS threads**, which is in
 tension with Tokio's NUMA-oblivious work-stealing pool. Resolve in two gated stages:
 
-* **Phase 4.0 — parallelism without pinning (MVP).** Spawn one Tokio task per morsel lane on a
-  **bounded** runtime (`num_cpus - 2`, matching the repo's build-jobs discipline). This buys
+* **Phase 4.0 — parallelism without pinning (MVP).** Spawn one task per lane on the
+  caller's Tokio runtime. Request `available_parallelism() - 2` lanes with a minimum of one. This buys
   the multi-core speedup with zero new threading primitives and composes with the existing
   async operators unchanged. Honest limit: no NUMA locality; cross-socket morsel routing is
   left to the OS scheduler.
@@ -95,11 +95,17 @@ hook (ADR-054 §12 Q3, ratified).
 
 == Wire gate + fallback
 
-`try_vectorized_stream` uses the scheduler only when `native_morsel_scheduler_enabled()`
-(`PROXIMADB_NATIVE_MORSEL`, default OFF — distinct from `PROXIMADB_NATIVE_VECTORIZED` and
-`PROXIMADB_NATIVE_JOIN`). When off, `Pipeline::execute` runs serially (today's behavior). Any
-unsupported shape (e.g. an operator that opts out of parallel scheduling) falls back to serial
-execution — the scheduler is additive, never a correctness dependency.
+`run_native_over_parquet` selects the scheduler when `PROXIMADB_NATIVE_MORSEL`
+(default OFF) is enabled and the plan has neither a build pipeline nor a limit.
+If the source declines to split, `Pipeline::execute` runs serially.
+
+For a split source, the merged stream owns the tasks. Successful EOF requires a
+drained batch channel and a successful join for every lane. A source open or pull
+error, a cancelled worker or an unwinding panic ends the stream with an error.
+The caller discards any partial results. Dropping the stream or observing an error
+requests cancellation of outstanding tasks. Cancellation is cooperative and does
+not confirm that provider I/O stopped. A panic still terminates the process in
+profiles with `panic = "abort"`.
 
 == Motivating evidence (TD-OLAP-4 shadow, 2026-07-10)
 
