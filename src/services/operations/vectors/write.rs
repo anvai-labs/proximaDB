@@ -3,11 +3,11 @@
 //!
 //! Owns the lowest layer of the insert write stack: routing a batch to the
 //! bulk lane vs the standard WAL path, and persisting records through the WAL
-//! manager (with optional insert-only conflict semantics + ingestion-time
-//! pseudo-query enrichment). `VectorOperationsService` keeps its public surface
-//! (`bulk_write`) and the private `insert_vectors_via_wal*` helpers (internal
-//! callers in the delete + batch paths) as thin delegators over a cheap
-//! on-demand `VectorWriteCoordinator`.
+//! manager (with optional insert-only conflict semantics).
+//! `VectorOperationsService` keeps its public surface (`bulk_write`) and the
+//! private `insert_vectors_via_wal*` helpers (internal callers in the delete +
+//! batch paths) as thin delegators over a cheap on-demand
+//! `VectorWriteCoordinator`.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -21,7 +21,6 @@ use crate::services::operations::{BatchOperationResult, BulkWriteRouter, Operati
 use crate::storage::persistence::write_ahead_log::WriteAheadLogManager;
 
 use super::resolver::CollectionResolver;
-use super::validation::{PseudoQueryGenerator, apply_pseudo_query_metadata};
 
 /// Stamp each record with the request tenant, rejecting any record that already
 /// carries a *different* tenant_id (cross-tenant write attempt). Pure helper.
@@ -105,14 +104,13 @@ pub(crate) fn insert_only_lock_key(collection_id: &str, tenant_id: Option<&str>)
     }
 }
 
-/// Owns the handles needed to persist a record batch durably: the WAL manager,
-/// the bulk-vs-standard routing policy, and the ingestion-time pseudo-query
-/// enricher. Holds only `Arc`/cheap-`Clone` handles; constructed on demand by
+/// Owns the handles needed to persist a record batch durably: the WAL manager
+/// and the bulk-vs-standard routing policy. Holds only `Arc`/cheap-`Clone`
+/// handles; constructed on demand by
 /// `VectorOperationsService::write_coordinator`.
 pub(crate) struct VectorWriteCoordinator {
     wal_manager: Arc<WriteAheadLogManager>,
     bulk_write_router: BulkWriteRouter,
-    pseudo_query_generator: Arc<dyn PseudoQueryGenerator>,
     resolver: CollectionResolver,
 }
 
@@ -120,13 +118,11 @@ impl VectorWriteCoordinator {
     pub(crate) fn new(
         wal_manager: Arc<WriteAheadLogManager>,
         bulk_write_router: BulkWriteRouter,
-        pseudo_query_generator: Arc<dyn PseudoQueryGenerator>,
         resolver: CollectionResolver,
     ) -> Self {
         Self {
             wal_manager,
             bulk_write_router,
-            pseudo_query_generator,
             resolver,
         }
     }
@@ -149,17 +145,14 @@ impl VectorWriteCoordinator {
         }
     }
 
-    /// Insert a batch of canonical records with smart routing: enrich with
-    /// pseudo-query metadata, validate against the collection schema, then
-    /// route to the bulk lane or the standard WAL path per the router decision.
+    /// Insert a batch of canonical records with smart routing: validate against
+    /// the collection schema, then route to the bulk lane or the standard WAL
+    /// path per the router decision.
     pub(crate) async fn insert_batch_internal(
         &self,
         collection_id: &str,
         vectors: Vec<ProximaRecord>,
     ) -> Result<BatchOperationResult> {
-        let mut vectors = vectors;
-        apply_pseudo_query_metadata(&mut vectors, &*self.pseudo_query_generator);
-
         self.validate_records_for_insert(collection_id, &vectors)
             .await
             .map_err(crate::services::record_store::rejected_before_append)?;
@@ -335,9 +328,6 @@ impl VectorWriteCoordinator {
         vectors: Vec<ProximaRecord>,
         insert_only: bool,
     ) -> Result<(BatchOperationResult, Vec<u64>)> {
-        let mut vectors = vectors;
-        apply_pseudo_query_metadata(&mut vectors, &*self.pseudo_query_generator);
-
         let start_time = std::time::Instant::now();
         let vector_count = vectors.len();
         let vector_ids: Vec<String> = vectors.iter().map(|v| v.oid.clone()).collect();

@@ -23,7 +23,6 @@
 //!
 //! - **config.rs**: Configuration types (`UnifiedSearchConfig`, `SearchPlanHints`)
 //! - **hybrid/**: Hybrid query construction for vector+metadata filtering
-//! - **validation/**: Metadata validation and pseudo-query generation
 //! - **search/**: Search operations and progressive pipeline utilities
 //! - **legacy.rs**: Main service implementation (being decomposed)
 //!
@@ -41,9 +40,6 @@ pub mod hybrid;
 
 // Search operations and progressive pipeline
 pub mod search;
-
-// Metadata validation and pseudo-query generation
-pub mod validation;
 
 // Diagnostics / metrics collaborator (Phase 2.1 decomposition)
 mod diagnostics;
@@ -85,9 +81,6 @@ pub use search::{
     executor::{VectorSearchExecutorResult, proto_results_to_vector_records},
     pipeline::{ProgressiveSearchPipeline, StageResult, default_progressive_stages},
 };
-pub use validation::{
-    DefaultPseudoQueryGenerator, PseudoQueryGenerator, apply_pseudo_query_metadata,
-};
 
 #[cfg(test)]
 mod tests {
@@ -98,7 +91,6 @@ mod tests {
         // Verify module exports are accessible
         let _config = UnifiedSearchConfig::default();
         let _hints = SearchPlanHints::default();
-        let _generator = DefaultPseudoQueryGenerator;
         let _stages = default_progressive_stages();
     }
 }

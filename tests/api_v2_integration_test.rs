@@ -945,6 +945,53 @@ async fn test_insert_records_with_text_fields() {
     harness.cleanup().await;
 }
 
+/// The server stores the properties the client sent and adds none of its own,
+/// whatever the text is. It used to derive `proximadb.pseudo_query` from fields
+/// such as `content` and cut it at byte 512, which is inside a character here:
+/// every `あ` is three bytes.
+#[tokio::test]
+async fn test_insert_long_multibyte_content_adds_no_derived_properties() {
+    let harness = V2ApiTestHarness::new().await.expect("server");
+    harness
+        .create_basic_collection()
+        .await
+        .expect("create collection");
+
+    let content = "あ".repeat(300);
+    let vector = vec![0.5_f32; TEST_DIMENSION as usize];
+    harness
+        .send_ok(
+            "insert a long multibyte content",
+            harness
+                .http_client
+                .post(harness.collection_url(&harness.test_collection_name, "/records/batch"))
+                .json(&json!({
+                    "records": [{
+                        "id": "multibyte",
+                        "vector": vector.clone(),
+                        "props": { "content": content }
+                    }]
+                })),
+        )
+        .await
+        .expect("insert");
+
+    let found = harness
+        .search_after_write(vector, 1, None, None, None)
+        .await;
+    let body = found.to_string();
+    assert!(
+        body.contains(&content),
+        "the content must come back whole: {body}"
+    );
+    assert!(
+        !body.contains("pseudo_query"),
+        "the server must not add properties the client did not send: {body}"
+    );
+
+    harness.cleanup().await;
+}
+
 /// Test: Insert fails with empty vector
 #[tokio::test]
 async fn test_insert_records_empty_vector() {
