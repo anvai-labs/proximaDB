@@ -198,6 +198,28 @@ pub(crate) fn score_rerank_rows_from_stripe(
     Ok(scored)
 }
 
+/// Stage-1 ranking of decoded RaBitQ codes: rotate `query` with the column's
+/// rotation and rank by the estimator. The one implementation, shared by the
+/// whole-block reader and the ranged layout reader (so the two cannot drift).
+/// Fails when the seed names a rotation this build does not apply, or when the
+/// query is shorter than the column.
+pub(crate) fn rank_codes(
+    params: &RaBitQParams,
+    codes: &[Option<RaBitQCode>],
+    query: &[f32],
+    pool: usize,
+    metric: RankMetric,
+) -> Result<Vec<usize>> {
+    let rotation = rabitq::build_rotation_cached(params.dim, params.seed)?;
+    let q_rotated = rabitq::rotate_query(query, params, &rotation)?;
+    Ok(match metric {
+        RankMetric::L2 => rabitq::rank_candidates(&q_rotated, codes, pool),
+        RankMetric::Cosine | RankMetric::DotProduct => {
+            rabitq::rank_candidates_ip(&q_rotated, codes, pool)
+        }
+    })
+}
+
 impl<'a> PaxBlockReader<'a> {
     /// Parse the block header and footer from `data`.
     ///
@@ -546,17 +568,50 @@ impl<'a> PaxBlockReader<'a> {
     /// v2 vector stripes are fixed-stride (`[validity bitmap][payload]`); the
     /// dimension, quant kind, and SQ8 params come from the block's
     /// [`VectorParamBlock`]. SQ8 stripes reconstruct lossily (within `scale/2`).
+    ///
+    /// `None` means the column is absent OR present and not decodable. A caller
+    /// that writes what it reads must use [`Self::decode_f32_vec_stripe_strict`],
+    /// which tells the two apart.
     pub fn decode_f32_vec_stripe(&self, column_id: i32) -> Option<Vec<Option<Vec<f32>>>> {
-        let raw = self.read_stripe_raw(column_id)?;
+        self.decode_f32_vec_stripe_strict(column_id).ok().flatten()
+    }
+
+    /// [`Self::decode_f32_vec_stripe`] with `None` meaning exactly "this column
+    /// is absent": a stripe that is present and cannot be decoded is an error.
+    ///
+    /// The record-rebuild path reads its rows through this, and compaction
+    /// writes what it rebuilds. Reading an undecodable stripe as absent there
+    /// would persist rows whose embeddings were never read. A RaBitQ stripe
+    /// written with a rotation this build cannot reproduce is such a stripe:
+    /// the error carries the re-ingest instruction.
+    pub fn decode_f32_vec_stripe_strict(
+        &self,
+        column_id: i32,
+    ) -> Result<Option<Vec<Option<Vec<f32>>>>> {
+        let Some(raw) = self.read_stripe_raw(column_id) else {
+            return Ok(None);
+        };
         let n = self.row_count() as usize;
-        let entry = self.vparams.get(column_id)?;
-        if entry.quant_kind == QUANT_RABITQ {
+        let Some(entry) = self.vparams.get(column_id) else {
+            return Ok(None);
+        };
+        let decoded = if entry.quant_kind == QUANT_RABITQ {
             // RaBitQ is a search representation; reconstruction is coarse (direction
             // preserved, magnitude approximate). Exact rerank uses a full-f32 tier.
-            let col = self.vparams.rabitq_column(column_id)?;
-            return decode_rabitq_reconstruct(raw, n, entry, col).ok();
-        }
-        decode_f32_vec_v2(raw, n, entry, self.vparams.transform(column_id)).ok()
+            let col = self.vparams.rabitq_column(column_id).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "vector column {column_id} is RaBitQ-encoded but declares no RaBitQ column"
+                )
+            })?;
+            decode_rabitq_reconstruct(raw, n, entry, col)
+        } else {
+            decode_f32_vec_v2(raw, n, entry, self.vparams.transform(column_id))
+        };
+        decoded.map(Some).map_err(|cause| {
+            // The whole chain, in the message an operator reads: the cause is
+            // the re-ingest instruction for a seed this build cannot reproduce.
+            anyhow::anyhow!("vector column {column_id} cannot be decoded: {cause:#}")
+        })
     }
 
     /// Return the per-row RaBitQ codes for a binary-quantized vector column,
@@ -585,25 +640,21 @@ impl<'a> PaxBlockReader<'a> {
 
     /// Stage-1 RaBitQ candidate ranking for this block's `EMBED_BASE` column: decode the
     /// codes, rotate the query once, and return up to `pool` row indices ordered
-    /// nearest-first (the approximate prefilter). Returns `None` if the column isn't
-    /// RaBitQ-quantized. The caller reranks the returned rows against the full-precision
-    /// source (decoupled rerank) before taking the final top-k — this is the seam Phase C
-    /// wires into the cold scan.
+    /// nearest-first (the approximate prefilter). Returns `Ok(None)` if the column isn't
+    /// RaBitQ-quantized. Errors when the stripe's seed names a rotation this build does
+    /// not apply: such a block must be re-ingested, not ranked. The caller reranks the
+    /// returned rows against the full-precision source (decoupled rerank) before taking
+    /// the final top-k — this is the seam Phase C wires into the cold scan.
     pub fn rabitq_rank(
         &self,
         query: &[f32],
         pool: usize,
         metric: RankMetric,
-    ) -> Option<Vec<usize>> {
-        let (params, codes) = self.decode_rabitq_codes(crate::col_id::EMBED_BASE)?;
-        let rotation = rabitq::build_rotation_cached(params.dim, params.seed);
-        let q_rotated = rabitq::rotate_query(query, &params, &rotation);
-        Some(match metric {
-            RankMetric::L2 => rabitq::rank_candidates(&q_rotated, &codes, pool),
-            RankMetric::Cosine | RankMetric::DotProduct => {
-                rabitq::rank_candidates_ip(&q_rotated, &codes, pool)
-            }
-        })
+    ) -> Result<Option<Vec<usize>>> {
+        let Some((params, codes)) = self.decode_rabitq_codes(crate::col_id::EMBED_BASE) else {
+            return Ok(None);
+        };
+        Ok(Some(rank_codes(&params, &codes, query, pool, metric)?))
     }
 
     /// Stage-2 of the cascade: rerank a RaBitQ candidate `rows` set for embedding
@@ -1159,11 +1210,14 @@ fn decode_rabitq_reconstruct(
         seed: col.seed,
         centroid: col.centroid.clone(),
     };
-    let rotation = rabitq::build_rotation(dim, col.seed);
-    Ok(codes
+    let rotation = rabitq::build_rotation(dim, col.seed)?;
+    codes
         .into_iter()
-        .map(|c| c.map(|code| rabitq::reconstruct(&code, &params, &rotation)))
-        .collect())
+        .map(|c| {
+            c.map(|code| rabitq::reconstruct(&code, &params, &rotation))
+                .transpose()
+        })
+        .collect()
 }
 
 pub(crate) fn decode_f32_vec_v2(
@@ -1830,7 +1884,8 @@ mod tests {
         }
         let vals: Vec<Option<&[f32]>> = vec![Some(near.as_slice()), None, Some(far.as_slice())];
 
-        let (stripe, col) = crate::writer::encode_f32_vec_rabitq(&vals, dim, col_id::EMBED_BASE);
+        let (stripe, col) =
+            crate::writer::encode_f32_vec_rabitq(&vals, dim, col_id::EMBED_BASE).unwrap();
         let codes = parse_rabitq_codes(&stripe, vals.len(), dimu).unwrap();
         assert!(codes[0].is_some() && codes[1].is_none() && codes[2].is_some());
 
@@ -1839,10 +1894,10 @@ mod tests {
             seed: col.seed,
             centroid: col.centroid.clone(),
         };
-        let rotation = rabitq::build_rotation(dimu, col.seed);
+        let rotation = rabitq::build_rotation(dimu, col.seed).unwrap();
 
         // Estimator: query == near ⇒ near scores lower (closer) than far.
-        let q = rabitq::rotate_query(&near, &params, &rotation);
+        let q = rabitq::rotate_query(&near, &params, &rotation).unwrap();
         let near_score = codes[0].as_ref().unwrap().l2_rank_score(&q);
         let far_score = codes[2].as_ref().unwrap().l2_rank_score(&q);
         assert!(
@@ -1851,7 +1906,7 @@ mod tests {
         );
 
         // Coarse reconstruction preserves direction (positive cosine).
-        let recon = rabitq::reconstruct(codes[0].as_ref().unwrap(), &params, &rotation);
+        let recon = rabitq::reconstruct(codes[0].as_ref().unwrap(), &params, &rotation).unwrap();
         let dot: f32 = recon.iter().zip(near.iter()).map(|(a, b)| a * b).sum();
         let nr: f32 = recon.iter().map(|x| x * x).sum::<f32>().sqrt();
         let nn: f32 = near.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -1891,14 +1946,14 @@ mod tests {
         // Encode the corpus to a RaBitQ stripe, then decode the codes back.
         let refs: Vec<Option<&[f32]>> = corpus.iter().map(|v| Some(v.as_slice())).collect();
         let (stripe, col) =
-            crate::writer::encode_f32_vec_rabitq(&refs, DIM as u32, col_id::EMBED_BASE);
+            crate::writer::encode_f32_vec_rabitq(&refs, DIM as u32, col_id::EMBED_BASE).unwrap();
         let codes = parse_rabitq_codes(&stripe, N, DIM).unwrap();
         let params = RaBitQParams {
             dim: DIM,
             seed: col.seed,
             centroid: col.centroid.clone(),
         };
-        let rotation = rabitq::build_rotation(DIM, col.seed);
+        let rotation = rabitq::build_rotation(DIM, col.seed).unwrap();
 
         // ~Compression: RaBitQ stride (8 + ceil(dim/8)) vs raw f32 (dim*4).
         let stride = 8 + DIM.div_ceil(8);
@@ -1934,7 +1989,7 @@ mod tests {
 
             // Stage 1: rank candidates by the binary estimator over codes — via the
             // public `rank_candidates` primitive that Phase C wires into the cold scan.
-            let q_rot = rabitq::rotate_query(&query, &params, &rotation);
+            let q_rot = rabitq::rotate_query(&query, &params, &rotation).unwrap();
             let mut refine = rabitq::rank_candidates(&q_rot, &codes, REFINE);
 
             // Stage 2: f32 rerank the top-REFINE candidates → final top-K.
@@ -1971,15 +2026,10 @@ mod tests {
             .collect()
     }
 
-    /// Build a deterministic corpus of `n` DIM=64 vectors and a REAL two-column
-    /// PAX block: RaBitQ codes (`EMBED_BASE`) + co-located SQ8 rerank column
-    /// (`RERANK_BASE`). Shared by the N=1k and N=100k cold-recall harnesses so the
-    /// gate runs at small-N (brute-force-dominated) AND at production scale (where
-    /// the RaBitQ→SQ8 cascade is the actual serving path).
-    fn build_cold_recall_corpus_and_block(n: usize) -> (Vec<Vec<f32>>, Vec<u8>) {
-        const DIM: usize = 64;
-        let corpus: Vec<Vec<f32>> = (0..n).map(|i| lcg_vec(i as u64, DIM)).collect();
-
+    /// One PAX block holding `corpus` as the production default writes it: RaBitQ
+    /// codes in `EMBED_BASE` with the co-located SQ8 rerank column, one record per
+    /// vector (`r{i}`, tenant `t`).
+    fn rabitq_block_of(corpus: &[Vec<f32>]) -> Vec<u8> {
         let mut writer = PaxBlockWriter::new(BlockMode::Pax, BlockCompression::None, "col", 0, 1)
             .with_quant(crate::writer::VectorQuant::RaBitQ);
         for (i, v) in corpus.iter().enumerate() {
@@ -1992,7 +2042,100 @@ mod tests {
                 ))
                 .unwrap();
         }
-        (corpus, writer.flush().unwrap())
+        writer.flush().unwrap()
+    }
+
+    /// Build a deterministic corpus of `n` DIM=64 vectors and a REAL two-column
+    /// PAX block: RaBitQ codes (`EMBED_BASE`) + co-located SQ8 rerank column
+    /// (`RERANK_BASE`). Shared by the N=1k and N=100k cold-recall harnesses so the
+    /// gate runs at small-N (brute-force-dominated) AND at production scale (where
+    /// the RaBitQ→SQ8 cascade is the actual serving path).
+    fn build_cold_recall_corpus_and_block(n: usize) -> (Vec<Vec<f32>>, Vec<u8>) {
+        const DIM: usize = 64;
+        let corpus: Vec<Vec<f32>> = (0..n).map(|i| lcg_vec(i as u64, DIM)).collect();
+
+        let block = rabitq_block_of(&corpus);
+        (corpus, block)
+    }
+
+    /// A block written before the structured rotation: `block` with the stored
+    /// seed of its one RaBitQ column replaced by the legacy seed base, and the
+    /// block checksum refreshed. Well-formed apart from its seed.
+    fn block_with_legacy_seed(block: &[u8]) -> Vec<u8> {
+        use proximadb_codec::functions::rotation::{RABITQ_SEED_BASE_V1, RABITQ_SEED_BASE_V2};
+
+        let current = RABITQ_SEED_BASE_V2 ^ col_id::EMBED_BASE as u64;
+        let needle = current.to_le_bytes();
+        let occurrences = block.windows(needle.len()).filter(|w| *w == needle).count();
+        assert_eq!(occurrences, 1, "the seed is stored once per RaBitQ column");
+        let offset = block
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("the seed is present");
+        let legacy = RABITQ_SEED_BASE_V1 ^ col_id::EMBED_BASE as u64;
+        let mut stale = block.to_vec();
+        stale[offset..offset + 8].copy_from_slice(&legacy.to_le_bytes());
+        // The block body is CRC32-checked (checksum at header bytes 18..22), so
+        // refresh it: the stale block must be well-formed apart from its seed.
+        let block_size = BlockHeader::from_bytes(&stale[..HEADER_SIZE])
+            .unwrap()
+            .block_size as usize;
+        let mut hasher = Crc32::new();
+        hasher.update(&stale[HEADER_SIZE..block_size]);
+        stale[18..22].copy_from_slice(&hasher.finalize().to_le_bytes());
+        stale
+    }
+
+    /// An in-block RaBitQ stripe written before the structured rotation carries
+    /// the legacy seed base in its `VectorParamBlock` trailer. It must be
+    /// rejected — with a re-ingest instruction — rather than ranked with a
+    /// rotation its codes were not written with.
+    #[test]
+    fn in_block_stripe_with_the_legacy_seed_base_is_rejected() {
+        // A real RaBitQ block: one 64-d embedding column, codes in `EMBED_BASE`.
+        let (corpus, block) = build_cold_recall_corpus_and_block(16);
+        let query = &corpus[0];
+
+        // The writer stores the current (structured) seed base, and the block ranks.
+        let reader = PaxBlockReader::open(&block).unwrap();
+        assert!(
+            reader
+                .rabitq_rank(query, 2, RankMetric::L2)
+                .unwrap()
+                .is_some()
+        );
+
+        let stale = block_with_legacy_seed(&block);
+        let reader = PaxBlockReader::open(&stale).unwrap();
+        let ranked = reader
+            .rabitq_rank(query, 2, RankMetric::L2)
+            .expect_err("a legacy seed must not be ranked");
+        assert!(ranked.to_string().contains("re-ingest"), "{ranked}");
+        // Reconstructing those codes is refused as well (no coarse stand-in).
+        assert!(reader.decode_f32_vec_stripe(col_id::EMBED_BASE).is_none());
+    }
+
+    /// The record-rebuild path reads its input rows through the block reader,
+    /// and compaction writes what it rebuilds. A RaBitQ stripe this build
+    /// cannot reconstruct must stop the rebuild there: read as "column absent"
+    /// it would return rows with no embeddings, and compaction would persist
+    /// them without an error.
+    #[test]
+    fn record_rebuild_refuses_a_rabitq_stripe_it_cannot_reconstruct() {
+        use crate::record::FlatRow;
+        let (_corpus, block) = build_cold_recall_corpus_and_block(16);
+
+        let current = PaxBlockReader::open(&block).unwrap();
+        let rows = FlatRow::from_block_reader(&current).unwrap();
+        assert!(
+            rows.iter().all(|row| !row.embeddings.is_empty()),
+            "the control block must rebuild rows with their embeddings"
+        );
+
+        let stale = block_with_legacy_seed(&block);
+        let error = FlatRow::from_block_reader(&PaxBlockReader::open(&stale).unwrap())
+            .expect_err("a stripe with the legacy seed base must not be rebuilt into rows");
+        assert!(error.to_string().contains("re-ingest"), "{error}");
     }
 
     /// P3 Phase D f32 tier: with `with_f32_tier(true)` + RaBitQ, the block ALSO
@@ -2200,7 +2343,10 @@ mod tests {
                 .map(|(v, nn)| v + nn * 0.01)
                 .collect();
             // Stage 1 RaBitQ prefilter → stage 2.5 EXACT f32 rerank.
-            let cand = reader.rabitq_rank(&query, REFINE, RankMetric::L2).unwrap();
+            let cand = reader
+                .rabitq_rank(&query, REFINE, RankMetric::L2)
+                .unwrap()
+                .unwrap();
             let reranked = reader
                 .rerank_rows_f32_exact(0, &query, &cand, RankMetric::L2)
                 .expect("f32 tier serves exact rerank");
@@ -2253,7 +2399,10 @@ mod tests {
                 .collect();
 
             // Stage 1: RaBitQ candidate prefilter; Stage 2: SQ8 rerank over the pool.
-            let cand = reader.rabitq_rank(&query, refine, RankMetric::L2).unwrap();
+            let cand = reader
+                .rabitq_rank(&query, refine, RankMetric::L2)
+                .unwrap()
+                .unwrap();
             let reranked = reader
                 .rerank_rows(0, &query, &cand, RankMetric::L2)
                 .unwrap();
@@ -2281,19 +2430,8 @@ mod tests {
             }
         };
         let corpus: Vec<Vec<f32>> = (0..n).map(|i| normalize(lcg_vec(i as u64, DIM))).collect();
-        let mut writer = PaxBlockWriter::new(BlockMode::Pax, BlockCompression::None, "col", 0, 1)
-            .with_quant(crate::writer::VectorQuant::RaBitQ);
-        for (i, v) in corpus.iter().enumerate() {
-            writer
-                .add_record(&make_record_with_embedding(
-                    &format!("r{i}"),
-                    "t",
-                    1000 + i as i64,
-                    v.clone(),
-                ))
-                .unwrap();
-        }
-        (corpus, writer.flush().unwrap())
+        let block = rabitq_block_of(&corpus);
+        (corpus, block)
     }
 
     /// Phase E — cosine analog of `cold_cascade_recall_mean`: stage-1
@@ -2343,7 +2481,8 @@ mod tests {
             }
             let cand = reader
                 .rabitq_rank(&query, refine, RankMetric::Cosine)
-                .unwrap();
+                .unwrap()
+                .expect("EMBED_BASE is RaBitQ-coded");
             let reranked = reader
                 .rerank_rows(0, &query, &cand, RankMetric::Cosine)
                 .unwrap();
@@ -2370,7 +2509,7 @@ mod tests {
 
         for metric in [RankMetric::L2, RankMetric::Cosine] {
             let query = lcg_vec(42, dim);
-            let cand = reader.rabitq_rank(&query, 64, metric).unwrap();
+            let cand = reader.rabitq_rank(&query, 64, metric).unwrap().unwrap();
             let whole = reader.rerank_rows(0, &query, &cand, metric).unwrap();
 
             // Replicate Stage 2 as the ranged reader will: read the rerank stripe,

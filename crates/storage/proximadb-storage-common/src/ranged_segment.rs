@@ -423,7 +423,10 @@ impl<'b> RangedSegmentReader<'b> {
                 continue;
             };
             let codes = self.fetch(off + cr.start, cr.end - cr.start).await?;
-            let Some(cand) = layout.rabitq_rank(query, pool, metric, &codes) else {
+            let Some(cand) = layout
+                .rabitq_rank(query, pool, metric, &codes)
+                .map_err(|e| fs_err("rabitq rank", e))?
+            else {
                 continue; // EMBED_BASE not RaBitQ-coded — skip (mixed-read-safe)
             };
             any_rabitq = true;

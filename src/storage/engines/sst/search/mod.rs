@@ -406,43 +406,145 @@ pub use coordinator::SearchCoordinator;
 pub use operations::SearchOperations;
 pub use optimizer::SearchOptimizer;
 
-/// TD-112: per-(process, collection) in-flight guard so lazy rebuild-from-SST
-/// does not stampede when several cold queries race. It is not a completion
-/// cache; `registered_vector_count` is the durable warm signal. A rebuild permit
-/// clears this set on drop so cancellation/panic cannot leave a stale guard.
-static AXIS_REBUILD_GUARD: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashSet<String>>,
+/// What a finished rebuild tells the queries that waited for it: the text of the
+/// one error the rebuild returns, if it returned one.
+type AxisRebuildOutcome = std::result::Result<(), String>;
+type AxisRebuildReceiver = tokio::sync::watch::Receiver<Option<AxisRebuildOutcome>>;
+
+/// TD-112: the lazy rebuilds in flight in this process, by collection, so that
+/// several cold queries racing for one collection run one rebuild and share its
+/// outcome. A finished rebuild is remembered in [`AxisCoverage`], not here. A
+/// permit removes its entry on drop, so a cancelled or
+/// panicking rebuild cannot leave a stale one.
+static AXIS_REBUILDS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, AxisRebuildReceiver>>,
 > = std::sync::OnceLock::new();
 
-fn axis_rebuild_guard() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    AXIS_REBUILD_GUARD.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+fn axis_rebuilds()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<String, AxisRebuildReceiver>> {
+    AXIS_REBUILDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 struct AxisRebuildPermit {
     collection_id: String,
+    outcome: tokio::sync::watch::Sender<Option<AxisRebuildOutcome>>,
+}
+
+impl AxisRebuildPermit {
+    /// Hand the outcome to the queries waiting for this rebuild.
+    fn finish(self, result: &Result<()>) {
+        let outcome = result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
+        self.outcome.send_replace(Some(outcome));
+    }
 }
 
 impl Drop for AxisRebuildPermit {
     fn drop(&mut self) {
-        if let Some(guard) = AXIS_REBUILD_GUARD.get() {
-            let mut in_flight = guard
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            in_flight.remove(&self.collection_id);
+        axis_rebuilds().remove(&self.collection_id);
+    }
+}
+
+enum AxisRebuildTurn {
+    /// This query runs the rebuild.
+    Run(AxisRebuildPermit),
+    /// Another query ran it while this one waited.
+    Finished(AxisRebuildOutcome),
+}
+
+/// Take the collection's rebuild, or wait for the one in flight. An index that
+/// is being rebuilt holds only part of the collection, so a query must not
+/// search it meanwhile. When the running rebuild is dropped before it finishes
+/// (its query was cancelled), one of the waiting queries takes over.
+async fn axis_rebuild_turn(collection_id: &str) -> AxisRebuildTurn {
+    loop {
+        let mut running = {
+            let mut in_flight = axis_rebuilds();
+            match in_flight.get(collection_id) {
+                Some(running) => running.clone(),
+                None => {
+                    let (outcome, receiver) = tokio::sync::watch::channel(None);
+                    in_flight.insert(collection_id.to_string(), receiver);
+                    return AxisRebuildTurn::Run(AxisRebuildPermit {
+                        collection_id: collection_id.to_string(),
+                        outcome,
+                    });
+                }
+            }
+        };
+        if let Ok(finished) = running.wait_for(Option::is_some).await
+            && let Some(outcome) = finished.as_ref()
+        {
+            return AxisRebuildTurn::Finished(outcome.clone());
         }
     }
 }
 
-fn try_begin_axis_rebuild(collection_id: &str) -> Option<AxisRebuildPermit> {
-    let mut in_flight = axis_rebuild_guard()
+/// What the last completed rebuild of a collection covered. The index counts
+/// live ids and a segment counts rows, so over segments that hold superseded
+/// versions or tombstones the index never holds as many as they do, and the
+/// count alone would rebuild it, and make concurrent queries wait, on every
+/// query until compaction.
+#[derive(Clone, Copy)]
+struct AxisCoverage {
+    /// The segments it read ([`axis_segment_listing`]).
+    listing: u64,
+    /// What the index held afterwards. Fewer now means that it was dropped or
+    /// lost rows since, so the rebuild runs again.
+    registered: usize,
+}
+
+static AXIS_COVERAGE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, AxisCoverage>>,
+> = std::sync::OnceLock::new();
+
+fn axis_coverage() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, AxisCoverage>>
+{
+    AXIS_COVERAGE
+        .get_or_init(Default::default)
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !in_flight.insert(collection_id.to_string()) {
-        return None;
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether the last completed rebuild covered these segments and the index still
+/// holds what it left.
+fn axis_rebuild_covers(collection_id: &str, listing: u64, registered: usize) -> bool {
+    axis_coverage()
+        .get(collection_id)
+        .is_some_and(|c| c.listing == listing && registered >= c.registered)
+}
+
+/// Remember a rebuild, but only when the index holds what was read: a failed
+/// listing reads as no rows (`None`), and an asynchronous index update may still
+/// be running.
+fn remember_axis_rebuild(
+    collection_id: &str,
+    listing: u64,
+    live_ids: Option<usize>,
+    registered: usize,
+) {
+    if live_ids.is_some_and(|ids| registered >= ids) {
+        axis_coverage().insert(
+            collection_id.to_string(),
+            AxisCoverage {
+                listing,
+                registered,
+            },
+        );
     }
-    Some(AxisRebuildPermit {
-        collection_id: collection_id.to_string(),
-    })
+}
+
+/// One value for a set of segments. A segment is immutable and its name unique,
+/// so the names identify the content.
+fn axis_segment_listing(files: &[DiscoveredSstFile]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut urls: Vec<&str> = files.iter().map(|f| f.url.as_str()).collect();
+    urls.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    urls.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// ADR-030 / TD-158: attribute an SST vector-search query's compute time to KRU
@@ -1214,7 +1316,7 @@ impl SstEngine {
             // searching, so post-flush recall does not silently degrade to a
             // brute-force segment scan.
             self.ensure_axis_index_from_sst(collection_id, &storage_url)
-                .await;
+                .await?;
         }
 
         let result = if use_orchestration {
@@ -1267,11 +1369,18 @@ impl SstEngine {
     /// This reads the flushed records back from the segments and re-indexes them
     /// through the same `handle_flushed_vectors` hook the flush path uses,
     /// covering every index type (unlike the IVF-only persist+cold-load path).
-    /// Best-effort and guarded so at most one potentially expensive rebuild runs
-    /// for a collection at a time.
-    async fn ensure_axis_index_from_sst(&self, collection_id: &str, storage_url: &str) {
+    /// Best-effort, and at most one potentially expensive rebuild runs for a
+    /// collection at a time: a query that arrives meanwhile waits for it and
+    /// shares its outcome. The one error it returns is a segment that
+    /// has to be re-ingested (TD-QTIER-2): the index would then answer with the
+    /// other segments' rows and nothing would say that some are missing.
+    async fn ensure_axis_index_from_sst(
+        &self,
+        collection_id: &str,
+        storage_url: &str,
+    ) -> Result<()> {
         let Some(axis) = self.axis_manager() else {
-            return;
+            return Ok(());
         };
         // Already COVERED by the AXIS store (warm / cold-loaded / rebuilt)?
         // Nothing to do. (We key on the store rather than HNSW/IVF presence,
@@ -1286,37 +1395,58 @@ impl SstEngine {
         // Rebuild whenever the durable segments hold more records than the
         // store; when the durable total is uncountable (unknown format),
         // rebuild anyway — an extra rebuild is cheap, invisible data is not.
-        let registered = axis.registered_vector_count(collection_id).await;
-        if registered > 0 {
-            let covered = match self.discover_sstable_files(storage_url).await {
-                Ok(files) if !files.is_empty() => {
-                    match self
-                        .durable_vector_count_for_rebuild(storage_url, &files)
-                        .await
-                    {
-                        Some(durable) => registered as u64 >= durable,
-                        None => false, // unknown → rebuild
-                    }
-                }
-                // No durable segments (or unlistable): nothing to rebuild from.
-                _ => true,
-            };
-            if covered {
-                return;
-            }
-        }
-        // Attempt at most one rebuild per collection concurrently. Attempts are
-        // not sticky; the permit drop removes them so a later query can retry
-        // after transient filesystem/index errors or explicit AXIS drops.
-        let Some(_rebuild_permit) = try_begin_axis_rebuild(collection_id) else {
-            return;
-        };
-
         let files = match self.discover_sstable_files(storage_url).await {
             Ok(files) if !files.is_empty() => files,
-            _ => return,
+            // No durable segments (or unlistable): nothing to rebuild from.
+            _ => return Ok(()),
         };
+        let registered = axis.registered_vector_count(collection_id).await;
+        let listing = axis_segment_listing(&files);
+        if registered > 0 {
+            if axis_rebuild_covers(collection_id, listing, registered) {
+                return Ok(());
+            }
+            // An unknown durable total rebuilds.
+            if let Some(durable) = self
+                .durable_vector_count_for_rebuild(storage_url, &files)
+                .await
+                && registered as u64 >= durable
+            {
+                return Ok(());
+            }
+        }
+        // At most one rebuild per collection runs at a time. A failure is not
+        // sticky: only the queries that waited see it, and a later query retries.
+        match axis_rebuild_turn(collection_id).await {
+            AxisRebuildTurn::Run(permit) => {
+                let result = match self
+                    .rebuild_axis_index_from_sst(axis.as_ref(), collection_id, storage_url, &files)
+                    .await
+                {
+                    Ok(live_ids) => {
+                        let registered = axis.registered_vector_count(collection_id).await;
+                        remember_axis_rebuild(collection_id, listing, live_ids, registered);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                permit.finish(&result);
+                result
+            }
+            AxisRebuildTurn::Finished(outcome) => outcome.map_err(anyhow::Error::msg),
+        }
+    }
 
+    /// The rebuild itself; [`Self::ensure_axis_index_from_sst`] decides when.
+    /// Returns how many live ids the index should now hold, or `None` when the
+    /// rebuild could not run to its end and a later query has to retry.
+    async fn rebuild_axis_index_from_sst(
+        &self,
+        axis: &dyn proximadb_index_traits::IndexEngine,
+        collection_id: &str,
+        storage_url: &str,
+        files: &[DiscoveredSstFile],
+    ) -> Result<Option<usize>> {
         // M1-3 cold-read recall: if EVERY durable segment is a RaBitQ-PAX segment
         // WITHOUT an f32 tier (the default write format), rebuilding AXIS from it
         // would index COARSE RaBitQ-reconstructed vectors (block-format reader.rs:
@@ -1329,7 +1459,7 @@ impl SstEngine {
         // `all()` check and rebuilds normally (exact AXIS). See
         // `pax_segment_is_coarse_rabitq_without_f32_tier`.
         if self
-            .all_segments_coarse_rabitq_pax_without_f32_tier(storage_url, &files)
+            .all_segments_coarse_rabitq_pax_without_f32_tier(storage_url, files)
             .await
         {
             tracing::info!(
@@ -1337,7 +1467,7 @@ impl SstEngine {
                  — skipping coarse AXIS rebuild; cold reads use the RaBitQ cascade",
                 files.len()
             );
-            return;
+            return Ok(Some(0));
         }
 
         // Read all records from the durable SST segments via the storage trait's
@@ -1351,18 +1481,30 @@ impl SstEngine {
             .await
         {
             Ok(r) => r,
+            Err(e) if Self::scan_needs_reingest(&e) => {
+                return Err(anyhow::anyhow!(
+                    "collection '{collection_id}' cannot be indexed: {e:#}"
+                ));
+            }
             Err(e) => {
                 tracing::warn!(
                     "TD-112 rebuild: read_all_records failed for '{collection_id}': {e}"
                 );
-                return;
+                return Ok(None);
             }
         };
         if records.is_empty() {
-            return;
+            return Ok(None);
         }
 
         let count = records.len();
+        let now_ns = proximadb_kernel::time::now_unix_ns();
+        let live_ids = records
+            .iter()
+            .filter(|r| !r.is_dead(now_ns))
+            .map(|r| &r.oid)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         match axis
             .handle_flushed_vectors(
                 collection_id,
@@ -1376,10 +1518,14 @@ impl SstEngine {
                     "TD-112: rebuilt AXIS index for '{collection_id}' from {count} vectors across {} segments",
                     files.len()
                 );
+                Ok(Some(live_ids))
             }
-            Err(e) => tracing::warn!(
-                "TD-112 rebuild: AXIS rebuild-from-SST failed for '{collection_id}': {e}"
-            ),
+            Err(e) => {
+                tracing::warn!(
+                    "TD-112 rebuild: AXIS rebuild-from-SST failed for '{collection_id}': {e}"
+                );
+                Ok(None)
+            }
         }
     }
 
@@ -1990,6 +2136,9 @@ self.try_pax_cascade(
                                 {
                                     Ok(Some(records)) => Some(records),
                                     Ok(None) => None,
+                                    Err(e) if Self::scan_needs_reingest(&e) => {
+                                        return Err(format!("{sstable_path}: {e:#}"));
+                                    }
                                     Err(e) => {
                                         warn!(
                                             file = sstable_path,
@@ -2082,24 +2231,27 @@ self.try_pax_cascade(
                 // (not-PAX / no RaBitQ / error) — so this is additive and mixed-read-safe.
                 let pax_cascade: Option<Vec<OptimizedSearchRecord>> =
                     if Self::should_try_pax_cascade(sstable_path, distance_metric, prune_config) {
-                        match crate::storage::engines::sst::segment_format::scope_directory_cells(
-                            directory_cells.get(sstable_path).cloned(),
-                            self.try_pax_cascade(
-                                sstable_path,
-                                query_vector,
-                                filter_expression,
-                                k,
-                                distance_metric,
-                                collection_id,
-                                storage_url,
-                                snapshot_lsn,
-                                known_size,
-                                deferred.as_deref(),
+                        match Self::cascade_or_fallback(
+                            crate::storage::engines::sst::segment_format::scope_directory_cells(
+                                directory_cells.get(sstable_path).cloned(),
+                                self.try_pax_cascade(
+                                    sstable_path,
+                                    query_vector,
+                                    filter_expression,
+                                    k,
+                                    distance_metric,
+                                    collection_id,
+                                    storage_url,
+                                    snapshot_lsn,
+                                    known_size,
+                                    deferred.as_deref(),
+                                ),
                             ),
+                            sstable_path,
                         )
-                        .await
+                        .await?
                         {
-                            Ok(Some(records)) => {
+                            Some(records) => {
                                 debug!(
                                     file = %sstable_path,
                                     n = records.len(),
@@ -2107,15 +2259,7 @@ self.try_pax_cascade(
                                 );
                                 Some(records)
                             }
-                            Ok(None) => None,
-                            Err(e) => {
-                                warn!(
-                                    file = %sstable_path,
-                                    error = %e,
-                                    "PAX cascade unavailable; falling back to generic scan"
-                                );
-                                None
-                            }
+                            None => None,
                         }
                     } else {
                         None
@@ -2430,8 +2574,8 @@ self.try_pax_cascade(
         // PAX RaBitQ→SQ8 cascade first for `.pax` under a validated metric.
         let pax_cascade: Option<Vec<OptimizedSearchRecord>> =
             if Self::should_try_pax_cascade(sstable_path, distance_metric, prune_config) {
-                match self
-                    .try_pax_cascade(
+                match Self::cascade_or_fallback(
+                    self.try_pax_cascade(
                         sstable_path,
                         query_vector,
                         filter_expression,
@@ -2442,19 +2586,13 @@ self.try_pax_cascade(
                         snapshot_lsn,
                         known_size,
                         deferred,
-                    )
-                    .await
+                    ),
+                    sstable_path,
+                )
+                .await?
                 {
-                    Ok(Some(records)) => Some(records),
-                    Ok(None) => None,
-                    Err(e) => {
-                        warn!(
-                            file = sstable_path,
-                            error = %e,
-                            "PAX cascade unavailable; falling back to generic scan"
-                        );
-                        None
-                    }
+                    Some(records) => Some(records),
+                    None => None,
                 }
             } else {
                 None
@@ -2558,6 +2696,45 @@ self.try_pax_cascade(
         )
     }
 
+    /// Whether a scan error is a condition of the data rather than of this
+    /// read: the segment's RaBitQ codes were written by a rotation this build
+    /// does not apply (TD-QTIER-2). No fallback ranks such a segment — the
+    /// generic scan would rank it from another tier, or rebuild records the
+    /// rebuild refuses — so every search mode returns it to the caller, with
+    /// the re-ingest instruction, instead of falling back or dropping the
+    /// segment. The whole chain is read, so context added on the way up does
+    /// not hide the cause.
+    fn scan_needs_reingest(error: &dyn std::fmt::Display) -> bool {
+        proximadb_codec::functions::rotation::is_reingest_required(&format!("{error:#}"))
+    }
+
+    /// The cascade's answer for one segment, for a caller that returns
+    /// `anyhow::Error`: a re-ingest error goes back to that caller, any other
+    /// error is logged and leaves the segment to the generic scan. One rule for
+    /// every such caller, so none can fall back on the one error it must return.
+    async fn cascade_or_fallback(
+        cascade: impl std::future::Future<Output = anyhow::Result<Option<Vec<OptimizedSearchRecord>>>>
+        + Send,
+        sstable_path: &str,
+    ) -> anyhow::Result<Option<Vec<OptimizedSearchRecord>>> {
+        match cascade.await {
+            Err(error) if Self::scan_needs_reingest(&error) => {
+                // One message, not a context: the surfaces print an error
+                // without its chain, and the instruction must reach the caller.
+                Err(anyhow::anyhow!("segment {sstable_path}: {error:#}"))
+            }
+            Err(error) => {
+                warn!(
+                    file = %sstable_path,
+                    error = %error,
+                    "PAX cascade unavailable; falling back to generic scan"
+                );
+                Ok(None)
+            }
+            answered => answered,
+        }
+    }
+
     /// Preserve the caller's completeness contract at the per-file boundary.
     /// Approximate scans retain the historical best-effort behavior, but an
     /// exact scan cannot silently omit an unreadable or semantically ineligible
@@ -2567,6 +2744,9 @@ self.try_pax_cascade(
         error: &dyn std::fmt::Display,
         require_complete_scan: bool,
     ) -> Result<()> {
+        if Self::scan_needs_reingest(error) {
+            anyhow::bail!("SST search cannot rank segment '{sstable_path}': {error:#}");
+        }
         if require_complete_scan {
             anyhow::bail!("SST exact scan failed for segment '{sstable_path}': {error}");
         }
@@ -3083,7 +3263,7 @@ self.try_pax_cascade(
         let use_orchestration = self.use_orchestrated_search(ctx);
         if use_orchestration {
             self.ensure_axis_index_from_sst(collection_id, &storage_url)
-                .await;
+                .await?;
         }
         let result = if use_orchestration {
             self.execute_orchestrated_search(
@@ -3789,6 +3969,17 @@ self.try_pax_cascade(
                 &bytes,
             )
         {
+            // A segment that has to be re-ingested cannot be decoded, with an
+            // exact tier or without; say that, not that a setting would help.
+            if let Err(e) = crate::storage::engines::sst::segment_format::read_segment_records(
+                &bytes,
+                &[],
+                &[],
+                None,
+            ) && Self::scan_needs_reingest(&e)
+            {
+                anyhow::bail!("decode pax segment {pax_path}: {e:#}");
+            }
             anyhow::bail!(
                 "exact vector search requires authoritative raw-f32 values, but PAX segment \
                  '{pax_path}' is lossy; enable the collection's pax_f32_tier or use \
@@ -4825,6 +5016,567 @@ mod tests {
         assert!(
             total_sequential > total_spawned,
             "survivor reads on the sequential Arc branch must be attributed as well"
+        );
+    }
+
+    /// Every `.pax` file below `dir`, in a stable order.
+    fn pax_files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "pax") {
+                    found.push(path);
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Rewrite every RaBitQ seed stored in `bytes` to the legacy seed base and
+    /// return how many there were. The two bases differ in bit 63 of the seed
+    /// and a column id occupies the low 32 bits, so a seed is any eight bytes
+    /// whose high 32 bits are the current base's.
+    fn reseed_window(bytes: &mut [u8]) -> usize {
+        use proximadb_block_format::coalesced_rabitq::RABITQ_SEED_BASE;
+        let mut rewritten = 0;
+        for offset in 0..bytes.len().saturating_sub(7) {
+            let seed = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("8 bytes"));
+            if (seed ^ RABITQ_SEED_BASE) >> 32 == 0 {
+                bytes[offset..offset + 8].copy_from_slice(&(seed ^ (1u64 << 63)).to_le_bytes());
+                rewritten += 1;
+            }
+        }
+        rewritten
+    }
+
+    /// Turn the segment at `path` into the file a build before the structured
+    /// rotation leaves, as far as a reader can tell: every stored seed carries
+    /// the legacy base, and what verifies the bytes still verifies them. An
+    /// in-block segment checks each block's body, so each block's checksum is
+    /// stamped again; a coalesced segment's Region A header is not inside a
+    /// checksummed block. Returns how many seeds were rewritten.
+    fn reseed_as_legacy(path: &std::path::Path) -> usize {
+        use proximadb_block_format::{BLOCK_MAGIC, BlockHeader, HEADER_SIZE};
+        let mut bytes = std::fs::read(path).expect("read the segment");
+        let mut rewritten = 0;
+        let mut offset = 0usize;
+        while bytes.len() >= offset + HEADER_SIZE
+            && bytes[offset..offset + BLOCK_MAGIC.len()] == BLOCK_MAGIC[..]
+        {
+            let Ok(header) = BlockHeader::from_bytes(&bytes[offset..offset + HEADER_SIZE]) else {
+                break;
+            };
+            let end = offset + header.block_size as usize;
+            if end > bytes.len() {
+                break;
+            }
+            let seeds = reseed_window(&mut bytes[offset..end]);
+            if seeds > 0 {
+                // The checksum covers the block body and sits at header bytes
+                // 18..22; stamp it again over the reseeded body.
+                let mut crc = crc32fast::Hasher::new();
+                crc.update(&bytes[offset + HEADER_SIZE..end]);
+                bytes[offset + 18..offset + 22].copy_from_slice(&crc.finalize().to_le_bytes());
+            }
+            rewritten += seeds;
+            offset = end;
+        }
+        if offset == 0 {
+            rewritten += reseed_window(&mut bytes[..]);
+        }
+        std::fs::write(path, &bytes).expect("rewrite the segment");
+        rewritten
+    }
+
+    /// Search `cid` by `metric`: approximately, or exactly when `exact` is set.
+    async fn search_rotation_collection(
+        engine: &SstEngine,
+        cid: &str,
+        collection: &crate::proto::proximadb_v1::Collection,
+        query: &[f32],
+        metric: DistanceMetric,
+        exact: bool,
+    ) -> anyhow::Result<Vec<OptimizedSearchRecord>> {
+        let mut ctx = approximate_ctx(cid, collection, query, 10, None);
+        if exact {
+            std::sync::Arc::make_mut(&mut ctx.search_params).search_mode =
+                proximadb_search_types::search_params::SearchMode::Exact;
+        }
+        std::sync::Arc::make_mut(&mut ctx.search_params).distance_metric = Some(metric);
+        ctx.metadata.distance_metric = metric;
+        engine.search_vectors_unified(&ctx).await
+    }
+
+    /// The collection's flushed segments.
+    fn flushed_segments(
+        collection: &crate::proto::proximadb_v1::Collection,
+    ) -> Vec<std::path::PathBuf> {
+        use crate::storage::engines::sst::staged_write::StagedSegmentWrite;
+        let assignment = collection.storage_assignment.as_ref();
+        let root = &assignment.expect("storage assignment").primary_path;
+        let root = StagedSegmentWrite::local_path_of(root).expect("a local collection");
+        pax_files_under(std::path::Path::new(root))
+    }
+
+    /// The collection's one flushed segment: its path and its file name.
+    fn flushed_segment(
+        collection: &crate::proto::proximadb_v1::Collection,
+    ) -> (std::path::PathBuf, String) {
+        let segments = flushed_segments(collection);
+        assert_eq!(segments.len(), 1, "one flushed segment: {segments:?}");
+        let name = segments[0]
+            .file_name()
+            .expect("a file name")
+            .to_string_lossy()
+            .into_owned();
+        (segments[0].clone(), name)
+    }
+
+    /// Records for the legacy-rotation tests: `count` tagged vectors of `dim`.
+    fn legacy_rotation_records(
+        count: usize,
+        dim: usize,
+        stride: usize,
+    ) -> Vec<proximadb_records::ProximaRecord> {
+        (0..count)
+            .map(|idx| {
+                let vector = (0..dim)
+                    .map(|d| ((idx * stride + d * 3) % 97) as f32 * 0.01)
+                    .collect();
+                half_tagged_record(idx, dim, 1 + (idx % 3) as u64, vector)
+            })
+            .collect()
+    }
+
+    /// Flush `records` into a fresh collection `cid` and return the engine, the
+    /// collection, its one segment and the query.
+    async fn flushed_rotation_collection(
+        cid: &str,
+        dim: usize,
+        records: Vec<proximadb_records::ProximaRecord>,
+    ) -> (
+        SstEngine,
+        crate::proto::proximadb_v1::Collection,
+        std::path::PathBuf,
+        Vec<f32>,
+    ) {
+        let (engine, collection) = file_backed_test_engine(cid, dim, Some("pax")).await;
+        flush_into(&engine, cid, &collection, records).await;
+        let (segment, _) = flushed_segment(&collection);
+        let query: Vec<f32> = (0..dim).map(|d| (d * 5 % 97) as f32 * 0.01).collect();
+        (engine, collection, segment, query)
+    }
+
+    /// What a search over the collection answers, as text: its row count, or
+    /// the error as the network surfaces print it, without its chain.
+    async fn search_outcome(
+        engine: &SstEngine,
+        cid: &str,
+        collection: &crate::proto::proximadb_v1::Collection,
+        query: &[f32],
+        metric: DistanceMetric,
+        exact: bool,
+    ) -> String {
+        match search_rotation_collection(engine, cid, collection, query, metric, exact).await {
+            Ok(records) => format!("{} rows", records.len()),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// An approximate search by each of two metrics: the one the cascade ranks
+    /// with, and one it declines so the generic scan answers. With what a segment
+    /// this build wrote answers.
+    const BOTH_METRICS: [(DistanceMetric, &str); 2] = [
+        (DistanceMetric::Euclidean, "10 rows"),
+        (DistanceMetric::Manhattan, "10 rows"),
+    ];
+
+    /// TD-QTIER-2, the coalesced layout. A segment whose codes carry the legacy
+    /// rotation is refused by a search that would rank those codes, and still
+    /// answers a search that reads none: an exact request ranks the stored f32
+    /// vectors, and a metric the cascade does not rank with is answered by the
+    /// generic scan from the same vectors. The seed is rewritten before any
+    /// search reads the segment, as when a pre-change segment is first opened;
+    /// the same rows, unrewritten, answer through the same engine build.
+    #[tokio::test]
+    async fn a_legacy_rotation_is_refused_by_approximate_search_in_the_coalesced_layout() {
+        let dim = 16usize;
+        let records = legacy_rotation_records(240, dim, 7);
+        let (control, control_collection, control_segment, query) =
+            flushed_rotation_collection("legacy_rotation_control", dim, records.clone()).await;
+        assert_eq!(
+            std::fs::read(&control_segment).expect("read the segment")[..4],
+            b"PXH1"[..],
+            "the flushed segment is coalesced"
+        );
+        for (metric, wanted) in BOTH_METRICS {
+            assert_eq!(
+                search_outcome(
+                    &control,
+                    "legacy_rotation_control",
+                    &control_collection,
+                    &query,
+                    metric,
+                    false
+                )
+                .await,
+                wanted,
+                "{metric:?}, control"
+            );
+        }
+
+        let cid = "legacy_rotation_coalesced";
+        let (legacy, legacy_collection, legacy_segment, _) =
+            flushed_rotation_collection(cid, dim, records).await;
+        let rewritten = reseed_as_legacy(&legacy_segment);
+        assert!(rewritten >= 1, "the segment stores its seed");
+        for (metric, exact, wanted) in [
+            (DistanceMetric::Euclidean, true, "10 rows"),
+            (DistanceMetric::Manhattan, false, "10 rows"),
+        ] {
+            assert_eq!(
+                search_outcome(&legacy, cid, &legacy_collection, &query, metric, exact).await,
+                wanted,
+                "{metric:?}, exact = {exact}"
+            );
+        }
+        let outcome = search_outcome(
+            &legacy,
+            cid,
+            &legacy_collection,
+            &query,
+            DistanceMetric::Euclidean,
+            false,
+        )
+        .await;
+        assert!(outcome.contains("re-ingest required"), "{outcome}");
+        assert!(
+            outcome.contains(
+                legacy_segment
+                    .file_name()
+                    .expect("name")
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            "the error names the segment: {outcome}"
+        );
+    }
+
+    /// TD-QTIER-2, a collection of which only one segment is legacy: the other
+    /// two answer, so a dropped segment would leave a plausible partial result.
+    /// Refused by the scan that runs the segments one after another, by the one
+    /// that runs them concurrently, on both engine entries, filtered or not.
+    #[tokio::test]
+    async fn a_legacy_rotation_in_one_of_three_segments_refuses_the_search() {
+        let dim = 16usize;
+        for (cid, reseeded) in [
+            ("legacy_rotation_mixed_control", false),
+            ("legacy_rotation_mixed", true),
+        ] {
+            // Its own engine: a search caches a segment's control data, and the
+            // segment has to be rewritten before anything reads it.
+            let (engine, collection) = file_backed_test_engine(cid, dim, Some("pax")).await;
+            for batch in legacy_rotation_records(720, dim, 7).chunks(240) {
+                flush_into(&engine, cid, &collection, batch.to_vec()).await;
+            }
+            let engine = Arc::new(engine);
+            let segments = flushed_segments(&collection);
+            assert_eq!(segments.len(), 3, "{segments:?}");
+            let query: Vec<f32> = (0..dim).map(|d| (d * 5 % 97) as f32 * 0.01).collect();
+            let legacy = segments[1]
+                .file_name()
+                .expect("a file name")
+                .to_string_lossy()
+                .into_owned();
+
+            if reseeded {
+                assert!(reseed_as_legacy(&segments[1]) >= 1);
+            }
+            for degree in ["1", "4"] {
+                // SAFETY: nextest runs each test in its own process.
+                unsafe { std::env::set_var("PROXIMADB_SEARCH_PARALLEL_FILES", degree) };
+                for filter in [None, Some(half_is_one())] {
+                    let ctx = approximate_ctx(cid, &collection, &query, 10, filter.clone());
+                    for (entry, answer) in [
+                        ("unified", engine.search_vectors_unified(&ctx).await),
+                        ("arc", engine.clone().search_vectors_unified_arc(&ctx).await),
+                    ] {
+                        let case = format!(
+                            "{entry}, degree {degree}, filtered {}, reseeded {reseeded}",
+                            filter.is_some()
+                        );
+                        match answer {
+                            Ok(rows) => {
+                                assert!(!reseeded, "{case}: answered {} rows", rows.len());
+                                assert_eq!(rows.len(), 10, "{case}");
+                            }
+                            Err(error) => {
+                                let error = error.to_string();
+                                assert!(
+                                    reseeded
+                                        && error.contains("re-ingest required")
+                                        && error.contains(&legacy),
+                                    "{case}: {error}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A collection as a restart leaves it: 240 rows in one in-block segment, and
+    /// an in-memory index that holds the 20 the WAL replayed. With its records
+    /// and an approximate search that uses the index.
+    #[cfg(feature = "axis")]
+    async fn collection_with_a_partial_index(
+        cid: &str,
+    ) -> (
+        SstEngine,
+        std::path::PathBuf,
+        Vec<proximadb_records::ProximaRecord>,
+        crate::storage::traits::StorageQueryContext,
+    ) {
+        in_block_rabitq_with_f32_tier();
+        crate::storage::engines::sst::core::set_sst_axis_manager(Arc::new(
+            crate::index::axis::management::manager::AxisManager::new(
+                proximadb_index_types::AxisConfig::default(),
+            )
+            .await
+            .expect("an index manager"),
+        ));
+        let dim = 16usize;
+        let records = legacy_rotation_records(240, dim, 11);
+        let (engine, collection, segment, query) =
+            flushed_rotation_collection(cid, dim, records.clone()).await;
+        engine
+            .axis_manager()
+            .expect("an index manager")
+            .handle_flushed_vectors(cid, records[..20].to_vec(), Vec::new())
+            .await
+            .expect("seed the index as the WAL replay does");
+        let mut ctx = approximate_ctx(cid, &collection, &query, 10, None);
+        ctx.metadata.use_axis_indexes = true;
+        (engine, segment, records, ctx)
+    }
+
+    /// TD-QTIER-2, a collection served by an in-memory index: after a restart
+    /// the index holds what the WAL replayed and is rebuilt from the segments.
+    /// When a segment cannot be rebuilt the search says so; it used to answer
+    /// with the replayed rows only.
+    #[cfg(feature = "axis")]
+    #[tokio::test]
+    async fn a_legacy_rotation_is_refused_when_the_in_memory_index_is_rebuilt() {
+        let (engine, segment, _, ctx) =
+            collection_with_a_partial_index("legacy_rotation_axis").await;
+        assert!(reseed_as_legacy(&segment) >= 1, "the block stores its seed");
+        // Together, so that all but one arrive while the rebuild runs: a query
+        // that finds one running gets its outcome, not the replayed rows.
+        let answers =
+            futures::future::join_all((0..8).map(|_| engine.search_vectors_unified(&ctx))).await;
+        for (n, answer) in answers.into_iter().enumerate() {
+            let outcome = match answer {
+                Ok(rows) => format!("{} rows", rows.len()),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                outcome.contains("cannot be indexed") && outcome.contains("re-ingest required"),
+                "query {n}: {outcome}"
+            );
+        }
+    }
+
+    /// Segments that hold superseded versions count more rows than the index
+    /// counts ids. The index is rebuilt over them once; after that a query
+    /// neither rebuilds it nor waits for a rebuild, until the segments change or
+    /// the index loses rows.
+    #[cfg(feature = "axis")]
+    #[tokio::test]
+    async fn an_index_rebuilt_over_superseded_rows_is_not_rebuilt_again() {
+        let cid = "axis_coverage_superseded";
+        let (engine, _, records, ctx) = collection_with_a_partial_index(cid).await;
+        flush_into(&engine, cid, &ctx.collection, records[..40].to_vec()).await;
+        let axis = engine.axis_manager().expect("an index manager");
+        assert!(
+            axis.registered_vector_count(cid).await < 240,
+            "the index starts partial"
+        );
+        assert_eq!(engine.search_vectors_unified(&ctx).await.unwrap().len(), 10);
+        assert_eq!(
+            axis.registered_vector_count(cid).await,
+            240,
+            "the rebuild indexed every id once; the segments hold 280 rows"
+        );
+
+        // With a rebuild held open, a query that wants one is still waiting.
+        let AxisRebuildTurn::Run(held) = axis_rebuild_turn(cid).await else {
+            panic!("no rebuild is running");
+        };
+        let patience = std::time::Duration::from_secs(5);
+        let covered = tokio::time::timeout(patience, engine.search_vectors_unified(&ctx)).await;
+        assert!(covered.is_ok(), "a covered index is searched at once");
+
+        flush_into(&engine, cid, &ctx.collection, records[..10].to_vec()).await;
+        let mut changed = Box::pin(engine.search_vectors_unified(&ctx));
+        assert!(
+            tokio::time::timeout(patience, changed.as_mut())
+                .await
+                .is_err(),
+            "new segments are not covered by the old rebuild"
+        );
+        drop(held);
+        assert_eq!(changed.await.unwrap().len(), 10);
+
+        // An index that lost rows is rebuilt over the same segments.
+        axis_coverage()
+            .get_mut(cid)
+            .expect("the rebuild was recorded")
+            .registered += 1;
+        let AxisRebuildTurn::Run(_held) = axis_rebuild_turn(cid).await else {
+            panic!("no rebuild is running");
+        };
+        assert!(
+            tokio::time::timeout(patience, engine.search_vectors_unified(&ctx))
+                .await
+                .is_err(),
+            "an index with fewer rows than the rebuild left is not covered"
+        );
+    }
+
+    /// A rebuild that read nothing, or left the index short of what it read, is
+    /// not remembered: the next query has to try again.
+    #[test]
+    fn an_incomplete_index_rebuild_is_not_remembered() {
+        let cid = "axis_coverage_incomplete";
+        for (live_ids, registered, remembered) in
+            [(None, 5, false), (Some(5), 4, false), (Some(5), 5, true)]
+        {
+            remember_axis_rebuild(cid, 7, live_ids, registered);
+            assert_eq!(
+                axis_rebuild_covers(cid, 7, registered),
+                remembered,
+                "read {live_ids:?} live ids, the index holds {registered}"
+            );
+        }
+        assert!(!axis_rebuild_covers(cid, 8, 5), "other segments");
+        assert!(!axis_rebuild_covers(cid, 7, 4), "the index lost a row");
+    }
+
+    /// A rebuild whose query is cancelled leaves no outcome; the query waiting
+    /// for it takes the rebuild over instead of waiting for ever or searching
+    /// the partial index.
+    #[tokio::test]
+    async fn a_waiting_query_takes_over_a_cancelled_index_rebuild() {
+        let cid = "axis_rebuild_takeover";
+        let AxisRebuildTurn::Run(first) = axis_rebuild_turn(cid).await else {
+            panic!("nothing else rebuilds this collection");
+        };
+        let mut waiting = Box::pin(axis_rebuild_turn(cid));
+        assert!(
+            futures::poll!(waiting.as_mut()).is_pending(),
+            "a second query waits while the rebuild runs"
+        );
+        drop(first);
+        let AxisRebuildTurn::Run(second) = waiting.await else {
+            panic!("a cancelled rebuild has no outcome to share");
+        };
+        let mut waiting = Box::pin(axis_rebuild_turn(cid));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        second.finish(&Ok(()));
+        assert!(matches!(waiting.await, AxisRebuildTurn::Finished(Ok(()))));
+        assert!(
+            matches!(axis_rebuild_turn(cid).await, AxisRebuildTurn::Run(_)),
+            "an outcome is not remembered: the next query may rebuild"
+        );
+    }
+
+    /// Write segments in the legacy in-block layout, with an exact tier.
+    fn in_block_rabitq_with_f32_tier() {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe {
+            std::env::set_var("PROXIMADB_PAX_COALESCED_RABITQ", "0");
+            std::env::set_var("PROXIMADB_PAX_VECTOR_QUANT", "rabitq");
+            std::env::set_var("PROXIMADB_PAX_F32_TIER", "1");
+        }
+    }
+
+    /// TD-QTIER-2, the legacy in-block layout. The cascade declines it, so every
+    /// approximate search takes the generic scan, which cannot rebuild these
+    /// records and returns that to the caller. The search used to drop the
+    /// segment and answer with no row.
+    #[tokio::test]
+    async fn a_legacy_rotation_is_refused_by_approximate_search_in_the_in_block_layout() {
+        in_block_rabitq_with_f32_tier();
+        let dim = 16usize;
+        let records = legacy_rotation_records(240, dim, 11);
+        let (control, control_collection, control_segment, query) =
+            flushed_rotation_collection("legacy_rotation_control_in_block", dim, records.clone())
+                .await;
+        assert_eq!(
+            std::fs::read(&control_segment).expect("read the segment")[..4],
+            b"PBLK"[..],
+            "the flushed segment uses the in-block layout"
+        );
+        for (metric, wanted) in BOTH_METRICS {
+            assert_eq!(
+                search_outcome(
+                    &control,
+                    "legacy_rotation_control_in_block",
+                    &control_collection,
+                    &query,
+                    metric,
+                    false
+                )
+                .await,
+                wanted,
+                "{metric:?}, control"
+            );
+        }
+
+        let cid = "legacy_rotation_in_block";
+        let (legacy, legacy_collection, legacy_segment, _) =
+            flushed_rotation_collection(cid, dim, records).await;
+        let rewritten = reseed_as_legacy(&legacy_segment);
+        assert!(rewritten >= 1, "the block stores its seed");
+        for (metric, _) in BOTH_METRICS {
+            let outcome =
+                search_outcome(&legacy, cid, &legacy_collection, &query, metric, false).await;
+            assert!(
+                outcome.contains("re-ingest required"),
+                "{metric:?}: {outcome}"
+            );
+            assert!(
+                outcome.contains(
+                    legacy_segment
+                        .file_name()
+                        .expect("name")
+                        .to_string_lossy()
+                        .as_ref()
+                ),
+                "{metric:?}, the error names the segment: {outcome}"
+            );
+        }
+        let exact = search_outcome(
+            &legacy,
+            cid,
+            &legacy_collection,
+            &query,
+            DistanceMetric::Euclidean,
+            true,
+        )
+        .await;
+        assert!(
+            exact.contains("re-ingest required") && !exact.contains("pax_f32_tier"),
+            "an exact request is told what to do, not to enable a tier: {exact}"
         );
     }
 
