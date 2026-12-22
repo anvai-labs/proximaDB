@@ -75,7 +75,7 @@ def objects(core, tmp, *, wide=False, bounded=False):
     return vector, base, other
 
 
-def exercise(core, tmp, policy):
+def exercise(core, tmp, policy, *, hosted=False):
     shared = policy == "shared"
     native = shared or policy == "pinned-native"
     pinned = native or policy == "pinned-rest"
@@ -355,6 +355,9 @@ def exercise(core, tmp, policy):
         try:
             test = ("shared::competing_grants" if shared else
                     "independent_operators_revalidate_cached_files")
+            if hosted:
+                assert shared
+                test = "shared::hosted_competing_grants"
             summary = subprocess.run(
                 command + [test],
                 check=True, stdout=subprocess.PIPE, text=True, env=environment,
@@ -475,3 +478,6 @@ if __name__ == "__main__":
     for policy in ["shared"] if "--shared" in sys.argv else policies:
         with tempfile.TemporaryDirectory() as tmp:
             exercise(Path(sys.argv[1]).resolve(), Path(tmp), policy)
+        if policy == "shared":
+            with tempfile.TemporaryDirectory() as tmp:
+                exercise(Path(sys.argv[1]).resolve(), Path(tmp), policy, hosted=True)
