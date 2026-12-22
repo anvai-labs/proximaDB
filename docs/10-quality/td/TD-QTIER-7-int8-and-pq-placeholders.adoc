@@ -220,8 +220,8 @@ x86_64 runner).
   per-stage time, so none was claimed here. The quantization evidence matrix
   measured afterwards (the evidence PR, whose harness records the engine's
   stage accumulators) puts Region B, the survivor ranges fetched and re-ranked
-  together, at no more than 6% of a query's wall time on SIFT at 10k, 100k and
-  1M rows, so the rerank's own share is lower still. The kernels are a
+  together, at no more than 9% of a query's wall time on SIFT at 10k, 100k and
+  1M rows (4.2 of 45.4 ms at 1M), so the rerank's own share is lower still. The kernels are a
   correctness and completeness matter for the cosine and dot metrics, not a
   latency lever; no performance claim is made for them.
 

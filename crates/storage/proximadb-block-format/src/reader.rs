@@ -727,8 +727,8 @@ impl<'a> PaxBlockReader<'a> {
     /// ONLY the candidate rows (4× footprint, no GET to an external f32 tier), so
     /// the precise pass is cheap. Null and out-of-range rows are skipped. Returns
     /// `None` if the rerank column is absent or not SQ8/FP16-encoded, or if the
-    /// query is narrower than the stored width (for either tier, a row is never
-    /// scored from a prefix) — the caller then falls back to the RaBitQ-coarse
+    /// query is not exactly as wide as the stored row (for either tier, neither is
+    /// ever scored from a prefix) — the caller then falls back to the RaBitQ-coarse
     /// order (or a full-f32 tier, when present).
     pub fn rerank_rows(
         &self,
