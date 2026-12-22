@@ -1214,7 +1214,7 @@ impl SstEngine {
             // searching, so post-flush recall does not silently degrade to a
             // brute-force segment scan.
             self.ensure_axis_index_from_sst(collection_id, &storage_url)
-                .await;
+                .await?;
         }
 
         let result = if use_orchestration {
@@ -1268,10 +1268,16 @@ impl SstEngine {
     /// through the same `handle_flushed_vectors` hook the flush path uses,
     /// covering every index type (unlike the IVF-only persist+cold-load path).
     /// Best-effort and guarded so at most one potentially expensive rebuild runs
-    /// for a collection at a time.
-    async fn ensure_axis_index_from_sst(&self, collection_id: &str, storage_url: &str) {
+    /// for a collection at a time. The one error it returns is a segment that
+    /// has to be re-ingested (TD-QTIER-2): the index would then answer with the
+    /// other segments' rows and nothing would say that some are missing.
+    async fn ensure_axis_index_from_sst(
+        &self,
+        collection_id: &str,
+        storage_url: &str,
+    ) -> Result<()> {
         let Some(axis) = self.axis_manager() else {
-            return;
+            return Ok(());
         };
         // Already COVERED by the AXIS store (warm / cold-loaded / rebuilt)?
         // Nothing to do. (We key on the store rather than HNSW/IVF presence,
@@ -1302,19 +1308,19 @@ impl SstEngine {
                 _ => true,
             };
             if covered {
-                return;
+                return Ok(());
             }
         }
         // Attempt at most one rebuild per collection concurrently. Attempts are
         // not sticky; the permit drop removes them so a later query can retry
         // after transient filesystem/index errors or explicit AXIS drops.
         let Some(_rebuild_permit) = try_begin_axis_rebuild(collection_id) else {
-            return;
+            return Ok(());
         };
 
         let files = match self.discover_sstable_files(storage_url).await {
             Ok(files) if !files.is_empty() => files,
-            _ => return,
+            _ => return Ok(()),
         };
 
         // M1-3 cold-read recall: if EVERY durable segment is a RaBitQ-PAX segment
@@ -1337,7 +1343,7 @@ impl SstEngine {
                  — skipping coarse AXIS rebuild; cold reads use the RaBitQ cascade",
                 files.len()
             );
-            return;
+            return Ok(());
         }
 
         // Read all records from the durable SST segments via the storage trait's
@@ -1351,15 +1357,20 @@ impl SstEngine {
             .await
         {
             Ok(r) => r,
+            Err(e) if Self::scan_needs_reingest(&e) => {
+                return Err(anyhow::anyhow!(
+                    "collection '{collection_id}' cannot be indexed: {e:#}"
+                ));
+            }
             Err(e) => {
                 tracing::warn!(
                     "TD-112 rebuild: read_all_records failed for '{collection_id}': {e}"
                 );
-                return;
+                return Ok(());
             }
         };
         if records.is_empty() {
-            return;
+            return Ok(());
         }
 
         let count = records.len();
@@ -1381,6 +1392,7 @@ impl SstEngine {
                 "TD-112 rebuild: AXIS rebuild-from-SST failed for '{collection_id}': {e}"
             ),
         }
+        Ok(())
     }
 
     /// True iff EVERY file in `files` is a `.pax` segment whose `EMBED_BASE` is
@@ -1991,7 +2003,7 @@ self.try_pax_cascade(
                                     Ok(Some(records)) => Some(records),
                                     Ok(None) => None,
                                     Err(e) if Self::scan_needs_reingest(&e) => {
-                                        return Err(format!("{sstable_path}: {e}"));
+                                        return Err(format!("{sstable_path}: {e:#}"));
                                     }
                                     Err(e) => {
                                         warn!(
@@ -2556,9 +2568,10 @@ self.try_pax_cascade(
     /// generic scan would rank it from another tier, or rebuild records the
     /// rebuild refuses — so every search mode returns it to the caller, with
     /// the re-ingest instruction, instead of falling back or dropping the
-    /// segment.
+    /// segment. The whole chain is read, so context added on the way up does
+    /// not hide the cause.
     fn scan_needs_reingest(error: &dyn std::fmt::Display) -> bool {
-        proximadb_codec::functions::rotation::is_reingest_required(&error.to_string())
+        proximadb_codec::functions::rotation::is_reingest_required(&format!("{error:#}"))
     }
 
     /// The cascade's answer for one segment, for a caller that returns
@@ -2572,7 +2585,9 @@ self.try_pax_cascade(
     ) -> anyhow::Result<Option<Vec<OptimizedSearchRecord>>> {
         match cascade.await {
             Err(error) if Self::scan_needs_reingest(&error) => {
-                Err(error.context(format!("segment {sstable_path}")))
+                // One message, not a context: the surfaces print an error
+                // without its chain, and the instruction must reach the caller.
+                Err(anyhow::anyhow!("segment {sstable_path}: {error:#}"))
             }
             Err(error) => {
                 warn!(
@@ -2596,7 +2611,7 @@ self.try_pax_cascade(
         require_complete_scan: bool,
     ) -> Result<()> {
         if Self::scan_needs_reingest(error) {
-            anyhow::bail!("SST search cannot rank segment '{sstable_path}': {error}");
+            anyhow::bail!("SST search cannot rank segment '{sstable_path}': {error:#}");
         }
         if require_complete_scan {
             anyhow::bail!("SST exact scan failed for segment '{sstable_path}': {error}");
@@ -3114,7 +3129,7 @@ self.try_pax_cascade(
         let use_orchestration = self.use_orchestrated_search(ctx);
         if use_orchestration {
             self.ensure_axis_index_from_sst(collection_id, &storage_url)
-                .await;
+                .await?;
         }
         let result = if use_orchestration {
             self.execute_orchestrated_search(
@@ -5012,7 +5027,7 @@ mod tests {
     }
 
     /// What a search over the collection answers, as text: its row count, or
-    /// the error.
+    /// the error as the network surfaces print it, without its chain.
     async fn search_outcome(
         engine: &SstEngine,
         cid: &str,
@@ -5023,7 +5038,7 @@ mod tests {
     ) -> String {
         match search_rotation_collection(engine, cid, collection, query, metric, exact).await {
             Ok(records) => format!("{} rows", records.len()),
-            Err(error) => format!("{error:#}"),
+            Err(error) => error.to_string(),
         }
     }
 
@@ -5106,21 +5121,134 @@ mod tests {
         );
     }
 
-    /// TD-QTIER-2, the legacy in-block layout. The rank call refuses the stripe,
-    /// and both approximate paths return that to the caller: the cascade's, which
-    /// used to drop the segment, and the generic scan's, which a metric the
-    /// cascade does not rank with takes and which cannot rebuild these records.
-    /// Either way the search used to answer with no row. An exact request is not
-    /// this layout's path: the segment is lossy, and an exact request is refused
-    /// for want of raw-f32 authority before any code is read.
+    /// TD-QTIER-2, a collection of which only one segment is legacy: the other
+    /// two answer, so a dropped segment would leave a plausible partial result.
+    /// Refused by the scan that runs the segments one after another, by the one
+    /// that runs them concurrently, on both engine entries, filtered or not.
     #[tokio::test]
-    async fn a_legacy_rotation_is_refused_by_approximate_search_in_the_in_block_layout() {
+    async fn a_legacy_rotation_in_one_of_three_segments_refuses_the_search() {
+        let dim = 16usize;
+        for (cid, reseeded) in [
+            ("legacy_rotation_mixed_control", false),
+            ("legacy_rotation_mixed", true),
+        ] {
+            // Its own engine: a search caches a segment's control data, and the
+            // segment has to be rewritten before anything reads it.
+            let (engine, collection) = file_backed_test_engine(cid, dim, Some("pax")).await;
+            for batch in legacy_rotation_records(720, dim, 7).chunks(240) {
+                flush_into(&engine, cid, &collection, batch.to_vec()).await;
+            }
+            let engine = Arc::new(engine);
+            let root = collection
+                .storage_assignment
+                .as_ref()
+                .expect("storage assignment")
+                .primary_path
+                .clone();
+            let segments = pax_files_under(std::path::Path::new(
+                root.strip_prefix("file://").unwrap_or(&root),
+            ));
+            assert_eq!(segments.len(), 3, "{segments:?}");
+            let query: Vec<f32> = (0..dim).map(|d| (d * 5 % 97) as f32 * 0.01).collect();
+            let legacy = segments[1]
+                .file_name()
+                .expect("a file name")
+                .to_string_lossy()
+                .into_owned();
+
+            if reseeded {
+                assert!(reseed_as_legacy(&segments[1]) >= 1);
+            }
+            for degree in ["1", "4"] {
+                // SAFETY: nextest runs each test in its own process.
+                unsafe { std::env::set_var("PROXIMADB_SEARCH_PARALLEL_FILES", degree) };
+                for filter in [None, Some(half_is_one())] {
+                    let ctx = approximate_ctx(cid, &collection, &query, 10, filter.clone());
+                    for (entry, answer) in [
+                        ("unified", engine.search_vectors_unified(&ctx).await),
+                        ("arc", engine.clone().search_vectors_unified_arc(&ctx).await),
+                    ] {
+                        let case = format!(
+                            "{entry}, degree {degree}, filtered {}, reseeded {reseeded}",
+                            filter.is_some()
+                        );
+                        match answer {
+                            Ok(rows) => {
+                                assert!(!reseeded, "{case}: answered {} rows", rows.len());
+                                assert_eq!(rows.len(), 10, "{case}");
+                            }
+                            Err(error) => {
+                                let error = error.to_string();
+                                assert!(
+                                    reseeded
+                                        && error.contains("re-ingest required")
+                                        && error.contains(&legacy),
+                                    "{case}: {error}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// TD-QTIER-2, a collection served by an in-memory index: after a restart
+    /// the index holds what the WAL replayed and is rebuilt from the segments.
+    /// When a segment cannot be rebuilt the search says so; it used to answer
+    /// with the replayed rows only.
+    #[cfg(feature = "axis")]
+    #[tokio::test]
+    async fn a_legacy_rotation_is_refused_when_the_in_memory_index_is_rebuilt() {
+        in_block_rabitq_with_f32_tier();
+        crate::storage::engines::sst::core::set_sst_axis_manager(Arc::new(
+            crate::index::axis::management::manager::AxisManager::new(
+                proximadb_index_types::AxisConfig::default(),
+            )
+            .await
+            .expect("an index manager"),
+        ));
+        let dim = 16usize;
+        let cid = "legacy_rotation_axis";
+        let records = legacy_rotation_records(240, dim, 11);
+        let (engine, collection, segment, query) =
+            flushed_rotation_collection(cid, dim, records.clone()).await;
+        assert!(reseed_as_legacy(&segment) >= 1, "the block stores its seed");
+        engine
+            .axis_manager()
+            .expect("an index manager")
+            .handle_flushed_vectors(cid, records[..20].to_vec(), Vec::new())
+            .await
+            .expect("seed the index as the WAL replay does");
+        let mut ctx = approximate_ctx(cid, &collection, &query, 10, None);
+        ctx.metadata.use_axis_indexes = true;
+        let outcome = match engine.search_vectors_unified(&ctx).await {
+            Ok(rows) => format!("{} rows", rows.len()),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            outcome.contains("cannot be indexed") && outcome.contains("re-ingest required"),
+            "{outcome}"
+        );
+    }
+
+    /// Write segments in the legacy in-block layout, with an exact tier.
+    fn in_block_rabitq_with_f32_tier() {
         // SAFETY: nextest runs each test in its own process.
         unsafe {
             std::env::set_var("PROXIMADB_PAX_COALESCED_RABITQ", "0");
             std::env::set_var("PROXIMADB_PAX_VECTOR_QUANT", "rabitq");
             std::env::set_var("PROXIMADB_PAX_F32_TIER", "1");
         }
+    }
+
+    /// TD-QTIER-2, the legacy in-block layout. The cascade declines it, so every
+    /// approximate search takes the generic scan, which cannot rebuild these
+    /// records and returns that to the caller. The search used to drop the
+    /// segment and answer with no row.
+    #[tokio::test]
+    async fn a_legacy_rotation_is_refused_by_approximate_search_in_the_in_block_layout() {
+        in_block_rabitq_with_f32_tier();
         let dim = 16usize;
         let records = legacy_rotation_records(240, dim, 11);
         let (control, control_collection, control_segment, query) =

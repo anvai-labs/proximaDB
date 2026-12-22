@@ -88,7 +88,11 @@ data, so the search path does not substitute for it: the PAX cascade handlers
 return it where they fall back to the generic scan on any other error, and the
 per-file boundary returns it where an approximate request drops a segment. The
 codec marks the message (`UnsupportedRotationSeed`, `is_reingest_required`), so
-the check is on the error and not on where it was raised.
+the check is on the error and not on where it was raised, and the message carries
+the instruction itself, because the network surfaces print an error without its
+chain. A collection served by an in-memory AXIS index gets the same error when the
+index has to be rebuilt from a segment whose records cannot be: the index would
+otherwise answer with the rows the WAL replayed and nothing else.
 
 == Breaking change (accepted pre-GA, 2026-12-18; confirmed by the owner 2026-12-21)
 
@@ -101,27 +105,28 @@ unconditionally, with no per-collection opt-in and no environment gate; a
 collection written by an earlier build has to be re-ingested; and a rollback
 across this change is unsupported. There is no dual reader for v1 codes.
 
-Symptom:: Reading such a segment fails closed, and a search that would rank its
-codes says so. An approximate search by Euclidean, cosine or dot distance over a
-segment whose codes carry another rotation base is refused with the error above,
-naming the segment, in either layout. It does not fall back to the generic scan,
-drop the segment and answer with the other segments' rows, or answer with no row.
-Until 2026-12-21 it did: the cascade handlers fell back on any error and the
-per-file boundary dropped the segment for an approximate request, so such a
-collection answered plausible, partial or empty results with a warning in the
-log. Two regression tests hold the rule,
-`a_legacy_rotation_is_refused_by_approximate_search_in_the_coalesced_layout` and
-`…_in_the_in_block_layout`; with the four guards removed, the coalesced one
-answers ten rows through the fallback and the in-block one answers with no row,
-the segment dropped.
-A search that ranks no code still answers, from the stored vectors: an exact
-request over a coalesced segment (from the exact tier), and, in either layout, a
-metric the cascade does not rank with, which the generic scan answers. In the
-in-block layout the generic scan has to rebuild the records, a legacy stripe
-cannot be rebuilt, and that search is refused as well. Over an in-block RaBitQ
-segment an exact request is refused for want of raw-f32 authority, as it is for a
-segment this build writes: that check runs before any record is read and does not
-look at the seed (observed 2026-12-21).
+Symptom:: Reading such a segment fails closed, and a search that has to rank its
+codes, or to rebuild its records from them, is refused with the error above. The
+error names the segment, or the collection when an index is being rebuilt. The
+search does not drop the segment and answer with the other segments' rows, or
+with no row. Until 2026-12-21 it did, with only a warning in the log.
+* _Coalesced layout (the default)._ An approximate search by Euclidean, cosine or
+  dot distance is refused when the cascade parses the segment's codes. A search
+  that reads no code answers from the stored vectors: an exact request, a metric
+  the cascade does not rank with, or a segment the directory rules out.
+* _In-block layout (written by older builds or with the kill switch)._ The cascade
+  declines this layout and the generic scan rebuilds the records, which a legacy
+  stripe does not allow, so an approximate search by any metric is refused. An
+  exact request is refused as well, for want of an exact copy of the vectors.
++
+Regression tests in `src/storage/engines/sst/search/mod.rs`, all named
+`a_legacy_rotation_…`: each layout alone, one legacy segment among three (scanned
+in turn and concurrently, filtered or not), and the index rebuild.
+
+Known limit:: Not specific to this change. The index rebuild is skipped when every
+segment is in-block RaBitQ with no exact tier, and when another query is already
+rebuilding. An index that then holds only replayed rows answers with those.
+
 Reconstructing those codes is an error. Rebuilding a block's records, which is how
 compaction reads its input, fails with the same error instead of returning rows
 whose embeddings were never read. No code is ever ranked with a rotation it was
