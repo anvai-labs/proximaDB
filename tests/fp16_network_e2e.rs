@@ -1,40 +1,45 @@
 //! End-to-end fp16 collection validation through the **real network
 //! server**, not the in-process embedded shortcut.
 //!
-//! Boots an in-process `ProximaDB::new(config)` with random free ports
-//! for REST/gRPC, waits for the server to be ready, then exercises:
+//! Boots the shared in-process server (`tests/common/pg_server.rs`) with
+//! random free ports, waits for it to be ready, then exercises:
 //!
-//! 1. **REST** `POST /v1/collections` with
-//!    `canonical_embedding_precision: "EMBEDDING_PRECISION_FP16"`,
-//!    `GET /v1/collections/{name}` to verify the field round-trips
+//! 1. **REST v2** `POST /api/v2/collections` with
+//!    `canonical_embedding_precision: "fp16"`, then
+//!    `GET /api/v2/collections/{name}` to verify the field round-trips
 //! 2. **REST** `GET /metrics/prometheus` to scrape the
-//!    `proximadb_embedding_precision_canonical_bytes` family — the
+//!    `proximadb_embedding_ingested_bytes_total` family — the
 //!    actual content the production endpoint emits
-//! 3. **gRPC** `CreateCollection(CollectionConfig {
-//!    canonical_embedding_precision: Fp16 })` via tonic to prove the
-//!    proto path also persists the field
+//! 3. **REST v2** record batch ingest into an fp16 collection, then the
+//!    ingested-bytes series found by the collection's name and tenant
 //!
 //! What this proves over the in-process embedded test:
-//! - Axum router actually serves `/v1/collections` with the new field
+//! - Axum router actually serves `/api/v2/collections` with the new field
 //! - serde-json round-trip of `EmbeddingPrecision` (kebab-case enum) works
 //! - Prometheus exporter responds on the real TCP port
-//! - tonic-generated `CollectionConfig` carries the new field byte-faithfully
+//!
+//! gRPC has no surface for this field: the v1 `CollectionService` that
+//! carried `canonical_embedding_precision` is not registered by the server,
+//! and the v2 proto has no collection service. (A test that called the v1
+//! RPC used to sit here; it failed at the call, not at the property.)
 //!
 //! What this doesn't yet cover (separate tests in this file or
 //! follow-ups):
 //! - pgwire SQL DDL (needs grammar extension)
 //! - AQL / UQL (need their own DDL surfaces)
 //! - Arrow Flight DoPut (needs the schema-with-precision setup)
-//! - Full ingest+flush+metric loop (this test focuses on the
-//!   create-collection and gRPC reachability; the metric scrape
-//!   asserts the endpoint surfaces the gauge family, the ingest
-//!   loop is covered by `fp16_canonical_bytes_metric_e2e`)
+//! - Flush + recovery (the ingest loop here asserts the metric after the
+//!   write; `fp16_canonical_bytes_metric_e2e` in the embedded crate covers
+//!   it through the flush)
 
 use std::time::Duration;
 
+#[path = "common/metrics_scrape.rs"]
+mod metrics_scrape;
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
+use metrics_scrape::{INGESTED_BYTES, samples};
 use pg_server::TestPgServer;
 
 /// The shared in-process server with this file's env gate set before it boots.
@@ -185,27 +190,19 @@ async fn rest_metrics_prometheus_endpoint_serves_precision_gauge_family() {
     );
     let body = resp.text().await.expect("body");
     assert!(
-        body.contains("proximadb_embedding_precision_canonical_bytes"),
-        "metrics scrape must include the canonical_bytes family; sample: {}",
+        body.contains(INGESTED_BYTES),
+        "metrics scrape must include the ingested-bytes family; sample: {}",
         &body[..body.len().min(500)]
     );
 }
 
 /// Full end-to-end through the real network: create fp16 collection
-/// via REST → insert records via REST `/api/v1/vectors/batch` → scrape
-/// `/metrics/prometheus` → assert canonical_bytes for the collection
-/// reflects the inserted data with `precision="fp16"`.
+/// via REST → insert records via REST `/api/v2/collections/{name}/records/batch`
+/// → scrape `/metrics/prometheus` → the collection's ingested bytes are the
+/// inserted data's, with `precision="fp16"`.
 ///
-/// Network-level equivalent of the embedded
-/// `fp16_canonical_bytes_metric_e2e` — proves the metric pipeline
-/// works through the production HTTP path (REST handler → bridge →
-/// canonical_precision coercion → WAL flush → metric increment),
-/// not just the in-process embedded shortcut.
-///
-/// Sync mode defaults to `PerBatch` (see
-/// `src/storage/persistence/write_ahead_log/config.rs:133`), so each
-/// REST insert triggers an immediate WAL flush + canonical_bytes
-/// accumulation — no explicit flush endpoint needed.
+/// The insert is counted before it is answered, so one scrape right after it
+/// is enough. The caller finds the series by the name it used.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
     let server = start_server().await.expect("server start");
@@ -278,12 +275,7 @@ async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
         "insert failed: {insert_status} {insert_body_text}"
     );
 
-    // 3. Brief settling window — PerBatch sync mode flushes inside the
-    // insert but the metric write may be on a different task.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // 4. Scrape /metrics/prometheus and assert canonical_bytes for the
-    // collection under precision="fp16".
+    // 3. Scrape /metrics/prometheus.
     let metrics_resp = client
         .get(format!("{}/metrics/prometheus", server.rest_url()))
         .send()
@@ -296,71 +288,81 @@ async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
     // = 25 × 16 × 2 = 800 bytes
     let expected_bytes: i64 = (num_records as i64) * (dim as i64) * 2;
 
-    let metric_prefix = "proximadb_embedding_precision_canonical_bytes";
-    let coll_fragment = format!(r#"collection="{}""#, collection_name);
-    let mut observed: Option<i64> = None;
-    for line in scrape.lines() {
-        if !line.starts_with(metric_prefix) {
-            continue;
-        }
-        if !line.contains(&coll_fragment) || !line.contains(r#"precision="fp16""#) {
-            continue;
-        }
-        if let Some((_, tail)) = line.split_once('}')
-            && let Ok(value) = tail.trim().parse::<i64>()
-        {
-            observed = Some(value);
-            break;
-        }
-    }
     assert_eq!(
-        observed,
-        Some(expected_bytes),
-        "canonical_bytes{{collection={collection_name},precision=fp16}} = {observed:?}, \
-         expected {expected_bytes} (= {num_records} × {dim} × 2 B/fp16). Scrape:\n{scrape}"
+        samples(&scrape, INGESTED_BYTES, &[("collection", &collection_name)]),
+        [expected_bytes],
+        "one series for {collection_name}, {num_records} × {dim} × 2 B/fp16. Scrape:\n{scrape}"
+    );
+    assert_eq!(
+        samples(
+            &scrape,
+            INGESTED_BYTES,
+            &[
+                ("collection", &collection_name),
+                ("tenant_id", "default"),
+                ("precision", "fp16"),
+            ],
+        ),
+        [expected_bytes],
+        "labelled with the tenant and the precision. Scrape:\n{scrape}"
     );
 }
 
+/// Collection names are unique only within a tenant: two tenants writing to
+/// their own `docs` keep their own figures.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn grpc_create_fp16_collection_persists_canonical_precision() {
+async fn same_named_collections_of_two_tenants_are_counted_apart() {
     let server = start_server().await.expect("server start");
-
-    let channel = tonic::transport::Channel::from_shared(server.grpc_endpoint())
-        .expect("valid grpc URL")
-        .connect()
-        .await
-        .expect("grpc connect");
-    let mut client =
-        proximadb::proto::proximadb_v1::collection_service_client::CollectionServiceClient::new(
-            channel,
-        );
-
-    let collection_name = format!(
-        "grpc_fp16_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-
-    let config = proximadb::proto::proximadb_v1::CollectionConfig {
-        name: collection_name.clone(),
-        dimension: 64,
-        canonical_embedding_precision: Some(
-            proximadb::proto::proximadb_v1::EmbeddingPrecision::Fp16 as i32,
-        ),
-        ..Default::default()
+    let (client, base_url) = server.rest_client().expect("REST client");
+    let post = |tenant: &'static str, path: &'static str, body: serde_json::Value| {
+        let request = client
+            .post(format!("{base_url}/api/v2/collections{path}"))
+            .header("X-Tenant-ID", tenant)
+            .json(&body);
+        async move {
+            let response = request.send().await.expect("request sent");
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            assert!(status.is_success(), "{tenant} {path}: {status} {text}");
+        }
     };
-
-    let response = client
-        .create_collection(tonic::Request::new(config))
+    for (tenant, records) in [("acme", 3), ("globex", 5)] {
+        post(
+            tenant,
+            "",
+            serde_json::json!({
+                "name": "docs", "dimension": 4, "canonical_embedding_precision": "fp16"
+            }),
+        )
+        .await;
+        let records: Vec<_> = (0..records)
+            .map(|i| serde_json::json!({ "id": format!("r{i}"), "vector": [1.0, 0.5, 0.25, i] }))
+            .collect();
+        post(
+            tenant,
+            "/docs/records/batch",
+            serde_json::json!({ "records": records }),
+        )
+        .await;
+    }
+    let scrape = client
+        .get(format!("{base_url}/metrics/prometheus"))
+        .send()
         .await
-        .expect("grpc CreateCollection");
-    let collection = response.into_inner();
-    let returned_cfg = collection.config.expect("returned Collection has config");
-    assert_eq!(
-        returned_cfg.canonical_embedding_precision,
-        Some(proximadb::proto::proximadb_v1::EmbeddingPrecision::Fp16 as i32),
-        "gRPC must persist + return Fp16 canonical precision"
-    );
+        .expect("scrape")
+        .text()
+        .await
+        .expect("body");
+    // records × 4 dimensions × 2 bytes
+    for (tenant, bytes) in [("acme", 24), ("globex", 40)] {
+        assert_eq!(
+            samples(
+                &scrape,
+                INGESTED_BYTES,
+                &[("tenant_id", tenant), ("collection", "docs")],
+            ),
+            [bytes],
+            "{tenant}'s own docs. Scrape:\n{scrape}"
+        );
+    }
 }

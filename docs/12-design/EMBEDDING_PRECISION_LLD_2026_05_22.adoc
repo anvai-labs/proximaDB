@@ -689,9 +689,9 @@ New metrics under `proximadb_embedding_precision_*`:
 | Gauge
 | Number of segments per precision per collection.
 
-| `proximadb_embedding_precision_canonical_bytes{collection,precision}`
-| Gauge
-| Total bytes of canonical embedding data per precision per collection.
+| `proximadb_embedding_ingested_bytes_total{tenant_id,collection,collection_id,precision}`
+| Counter
+| Canonical embedding bytes accepted by the vector WAL or, for tables stored as rows (a JSON column beside the vector, or a declared `oltp`/`olap`/`htap` workload), the canonical record WAL, since process start. Replaces the gauge `proximadb_embedding_precision_canonical_bytes{collection,precision}` (2026-12), which only ever grew, was emitted twice for a request write, and merged or hid collections depending on which emission one read. Bounded to 200 collections; the rest share `other`.
 
 | `proximadb_embedding_precision_derived_bytes{collection,level}`
 | Gauge
@@ -699,7 +699,7 @@ New metrics under `proximadb_embedding_precision_*`:
 
 | `proximadb_embedding_precision_overhead_ratio{collection}`
 | Gauge
-| `(canonical_bytes + derived_bytes) / canonical_bytes` per collection. Should stay below the policy's `max_overhead_ratio`.
+| `(canonical + derived) / canonical` bytes per collection. Should stay below the policy's `max_overhead_ratio`.
 
 | `proximadb_embedding_precision_migration_progress_ratio{collection}`
 | Gauge
@@ -819,7 +819,7 @@ future PAX-native path (see link:../history/planning/EMBEDDING_PRECISION_INT3_FO
 
 *Shipped (INT-4):* an fp16 collection works end to end across REST, gRPC, pgwire
 (`CREATE TABLE WITH (canonical_embedding_precision='fp16')`), Arrow Flight and the SDKs. Evidence: the
-canonical-bytes gauge e2e (`tests/fp16_canonical_bytes_metric_e2e.rs`) and the byte-halving assertion
+ingested-bytes counter e2e (`tests/fp16_canonical_bytes_metric_e2e.rs`) and the byte-halving assertion
 (`arrow_block::writer::tests::fp16_file_is_approximately_half_the_fp32_size`).
 
 *Open (restored 2026-10-15; no such test exists on develop):* the second integration test from the original plan —

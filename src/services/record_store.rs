@@ -1475,6 +1475,39 @@ fn wal_collection_id(table_schema: &CatalogTableSchema, object_id_keying: bool) 
     table_schema.name.clone()
 }
 
+/// Count rows the canonical record WAL has accepted in `ingested_bytes_total`:
+/// this WAL's one emission, as `count_ingested_bytes` is the vector WAL's. A
+/// table's rows go to one of the two, so no write is counted twice. A graph
+/// branch merge appends to this WAL directly and is not counted: its records
+/// are nodes and edges, not a collection's.
+fn count_ingested_rows(
+    table_schema: &CatalogTableSchema,
+    tenant_scope: &str,
+    actions: &[(TableRecordMutationKind, ProximaRecord)],
+) {
+    let Some(metrics) = crate::observability::precision_metrics::metrics() else {
+        return;
+    };
+    let tenant = if tenant_scope.is_empty() {
+        proximadb_tenant::DEFAULT_TENANT
+    } else {
+        tenant_scope
+    };
+    // A table without a stable id is identified by its tenant and name.
+    let id = table_schema.object_id.map_or_else(
+        || format!("{tenant}/{}", table_schema.name),
+        |id| id.to_string(),
+    );
+    metrics.add_ingested_bytes(
+        &id,
+        Some((tenant, &table_schema.name)),
+        actions
+            .iter()
+            .filter(|(kind, _)| *kind != TableRecordMutationKind::Delete)
+            .flat_map(|(_, record)| &record.embeddings),
+    );
+}
+
 /// ADR-031 O3: the in-memory record partition / index key(s) for a table, kept in
 /// LOCKSTEP with the WAL `collection_id` (same gate) so recovery — which routes
 /// replayed entries by their stamped `collection_id` — lands records in the same
@@ -3983,6 +4016,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
             .append_operations(operations, tenant_id)
             .await
             .map_err(|error| self.classify_wal_append_error(error))?;
+        count_ingested_rows(table_schema, &tenant_scope, &storage_actions);
         // Defensive, not decorative: a future appender that reorders or coalesces
         // would make the positional mapping silently wrong — and a wrong LSN here
         // becomes a wrong truncation point later, i.e. data loss. Mismatched
@@ -4168,6 +4202,11 @@ impl TableRecordStore for DirectWalTableRecordStore {
         let mut results = Vec::with_capacity(planned.len());
         let mut offset = 0usize;
         for batch in planned {
+            count_ingested_rows(
+                &batch.table_schema,
+                &batch.index_key.0,
+                &batch.storage_actions,
+            );
             let count = batch.storage_actions.len();
             let batch_lsns = &lsns[offset..offset + count];
             offset += count;

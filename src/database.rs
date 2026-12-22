@@ -200,7 +200,7 @@ impl ProximaDB {
         // dedicated registry. Idempotent (OnceLock-backed). The
         // `/metrics/prometheus` endpoint appends this registry's text
         // to the legacy exporter output, so the
-        // `proximadb_embedding_precision_canonical_bytes` family
+        // `proximadb_embedding_ingested_bytes_total` family
         // surfaces on every scrape. Without this call, the family
         // exists in code but is invisible to operators.
         crate::observability::precision_metrics::init_precision_metrics();

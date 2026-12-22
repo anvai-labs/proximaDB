@@ -23,6 +23,8 @@
 
 use std::time::Duration;
 
+#[path = "common/metrics_scrape.rs"]
+mod metrics_scrape;
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
@@ -146,4 +148,86 @@ async fn pgwire_create_table_with_canonical_embedding_precision_fp16() {
         "pgwire CREATE TABLE WITH (canonical_embedding_precision='fp16') \
          must persist as Fp16 in the catalog row; REST GET returned: {precision:?}"
     );
+}
+
+/// Embedding bytes written over pgwire are counted once, under the session's
+/// tenant, on every route a vector table can take: a table with a JSON column
+/// writes to the canonical record WAL, one without to the vector WAL. A
+/// transaction on the first is replayed statement by statement, or, with
+/// atomic commit on, appended as one group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgwire_inserts_are_counted_once_on_every_vector_table_route() {
+    const ATOMIC_COMMIT: &str = "PROXIMADB_OLTP_ATOMIC_COMMIT";
+    let server = start_server().await.expect("server start");
+    // `connect` retries until the pgwire listener is up; a plain connect would
+    // race it on a loaded runner.
+    drop(server.connect().await.expect("pgwire listener"));
+    // The database is the tenant.
+    let conn_str = server.conn_str().replace("dbname=proximadb", "dbname=acme");
+    let (client, connection) = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls)
+        .await
+        .expect("pgwire connect");
+    tokio::spawn(connection);
+    let run = async |sql: String| {
+        client
+            .simple_query(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", pg_server::db_err(&e)));
+    };
+    let with_json = server.unique_name("ingest_json");
+    let vector_only = server.unique_name("ingest_vec");
+    let insert = |id: &str| {
+        format!(
+            "INSERT INTO {with_json} (id, embedding, payload) \
+             VALUES ('{id}', '[1,0,0,0]'::vector, '{{}}'::jsonb)"
+        )
+    };
+
+    run(format!(
+        "CREATE TABLE {with_json} (id VARCHAR PRIMARY KEY, embedding VECTOR(4), payload JSONB)"
+    ))
+    .await;
+    run(insert("autocommit")).await;
+    for (id, atomic) in [("replayed", "0"), ("atomic", "1")] {
+        // SAFETY: set between awaited statements, with no request in flight,
+        // and this file's tests run one at a time (`--test-threads=1` in CI,
+        // a process each under nextest).
+        unsafe { std::env::set_var(ATOMIC_COMMIT, atomic) };
+        run("BEGIN".to_string()).await;
+        run(insert(id)).await;
+        run("COMMIT".to_string()).await;
+    }
+    // SAFETY: as above.
+    unsafe { std::env::remove_var(ATOMIC_COMMIT) };
+    run(format!(
+        "CREATE TABLE {vector_only} (id VARCHAR PRIMARY KEY, embedding VECTOR(4))"
+    ))
+    .await;
+    run(format!(
+        "INSERT INTO {vector_only} (id, embedding) VALUES ('a', '[1,0,0,0]'::vector)"
+    ))
+    .await;
+
+    let (http, base_url) = server.rest_client().expect("REST client");
+    let scrape = http
+        .get(format!("{base_url}/metrics/prometheus"))
+        .send()
+        .await
+        .expect("scrape")
+        .text()
+        .await
+        .expect("body");
+    let counted = [&with_json, &vector_only].map(|table| {
+        metrics_scrape::samples(
+            &scrape,
+            metrics_scrape::INGESTED_BYTES,
+            &[
+                ("tenant_id", "acme"),
+                ("collection", table),
+                ("precision", "fp32"),
+            ],
+        )
+    });
+    // rows × 4 dimensions × 4 bytes
+    assert_eq!(counted, [vec![3 * 16], vec![16]], "Scrape:\n{scrape}");
 }

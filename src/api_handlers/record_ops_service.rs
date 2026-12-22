@@ -38,8 +38,7 @@
 //! - collection-id resolution incl. the TTL cache (`resolve_collection_id_internal`),
 //! - the WAL-lane gate ([`enforce_wal_lane_for_record_batch`] → `WAL_LANE_REJECTED`),
 //! - schema validation (`SCHEMA_VALIDATION_FAILED`),
-//! - canonical-precision coercion + the per-precision `canonical_bytes` metric
-//!   (TD-080/TD-082),
+//! - canonical-precision coercion (TD-080/TD-082),
 //! - DML row-count stat bumps (+n insert / -n delete),
 //! - `NOT_FOUND` / `RECORD_INSERT_FAILED` error shapes.
 
@@ -312,15 +311,14 @@ impl RecordOpsService {
     // ---- precision coercion (TD-080/TD-082) ----
 
     /// Coerce every embedding cell on every record to the collection's canonical
-    /// precision **in place**, then emit the per-precision `canonical_bytes`
-    /// metric. Single source of truth for the v2 precision-coercion contract
-    /// across the insert-only (Arrow Flight) and upsert (REST/gRPC v2) paths
-    /// (TD-082 closure). The precision comes from the collection the request
-    /// tenant resolved (review F2) — never from a re-derived catalog key.
+    /// precision **in place**. Single source of truth for the v2 precision-coercion
+    /// contract across the insert-only (Arrow Flight) and upsert (REST/gRPC v2)
+    /// paths (TD-082 closure). The precision comes from the collection the request
+    /// tenant resolved (review F2) — never from a re-derived catalog key. The WAL
+    /// counts the bytes it accepts (`ingested_bytes_total`), for every writer.
     pub(crate) async fn coerce_records_to_canonical_precision(
         &self,
         records: &mut [proximadb_records::ProximaRecord],
-        collection_id: &str,
         target_precision: Option<proximadb_records::EmbeddingScalarType>,
     ) {
         if let Some(target_precision) = target_precision
@@ -330,25 +328,6 @@ impl RecordOpsService {
                 for cell in &mut record.embeddings {
                     cell.coerce_to_precision(target_precision);
                 }
-            }
-        }
-        if let Some(pm) = crate::observability::precision_metrics::metrics() {
-            let mut per_precision: std::collections::HashMap<
-                proximadb_records::EmbeddingScalarType,
-                i64,
-            > = std::collections::HashMap::new();
-            for record in records.iter() {
-                for cell in &record.embeddings {
-                    *per_precision.entry(cell.precision).or_insert(0) +=
-                        cell.values_byte_size() as i64;
-                }
-            }
-            for (precision, delta) in per_precision {
-                pm.add_canonical_bytes(
-                    collection_id,
-                    crate::observability::precision_metrics::precision_label(precision),
-                    delta,
-                );
             }
         }
     }
@@ -624,12 +603,8 @@ impl RecordOpsService {
         }
 
         let mut records = request.records;
-        self.coerce_records_to_canonical_precision(
-            &mut records,
-            &collection_id,
-            canonical_precision,
-        )
-        .await;
+        self.coerce_records_to_canonical_precision(&mut records, canonical_precision)
+            .await;
 
         Ok(self
             .map_insert_batch_result(
@@ -677,12 +652,8 @@ impl RecordOpsService {
             return Ok(failure);
         }
         let mut records = request.records;
-        self.coerce_records_to_canonical_precision(
-            &mut records,
-            &collection_id,
-            canonical_precision,
-        )
-        .await;
+        self.coerce_records_to_canonical_precision(&mut records, canonical_precision)
+            .await;
         Ok(self
             .map_insert_batch_result(
                 tenant_id,
@@ -1265,19 +1236,15 @@ mod precision_resolution_tests {
         // Coercion follows the resolved precision (positive shape), and no
         // precision leaves the records untouched (negative control).
         let mut records = fp32_records();
-        ops.coerce_records_to_canonical_precision(
-            &mut records,
-            &acme_id,
-            Some(EmbeddingScalarType::Fp16),
-        )
-        .await;
+        ops.coerce_records_to_canonical_precision(&mut records, Some(EmbeddingScalarType::Fp16))
+            .await;
         assert_eq!(
             records[0].embeddings[0].precision,
             EmbeddingScalarType::Fp16
         );
 
         let mut untouched = fp32_records();
-        ops.coerce_records_to_canonical_precision(&mut untouched, &acme_id, None)
+        ops.coerce_records_to_canonical_precision(&mut untouched, None)
             .await;
         assert_eq!(
             untouched[0].embeddings[0].precision,

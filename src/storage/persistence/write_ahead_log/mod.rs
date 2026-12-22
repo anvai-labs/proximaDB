@@ -1125,6 +1125,38 @@ pub(crate) async fn collection_owner_by_id(collection_id: &str) -> Option<String
     proximadb_tenant::effective_owner(&meta.collection)
 }
 
+/// Count a batch this WAL has accepted in `ingested_bytes_total`: the one
+/// emission for vector collections, whoever writes them (REST, gRPC, Flight,
+/// pgwire, the drainer, the embedded library). A second one upstream would
+/// count those writes twice. Tables whose rows go to the canonical record WAL
+/// are counted there (`DirectWalTableRecordStore`). The owner is looked up on
+/// a collection's first counted write, not per batch.
+async fn count_ingested_bytes(collection_id: &str, records: &[proximadb_records::ProximaRecord]) {
+    let Some(metrics) = crate::observability::precision_metrics::metrics() else {
+        return;
+    };
+    if records.iter().all(|record| record.embeddings.is_empty()) {
+        return;
+    }
+    let owner = if metrics.ingest_owner_needed(collection_id) {
+        resolve_collection_meta_by_id_from_catalog(collection_id)
+            .await
+            .and_then(|meta| {
+                let tenant = proximadb_tenant::effective_owner(&meta.collection)?;
+                Some((tenant, meta.collection.config?.name))
+            })
+    } else {
+        None
+    };
+    metrics.add_ingested_bytes(
+        collection_id,
+        owner
+            .as_ref()
+            .map(|(tenant, name)| (tenant.as_str(), name.as_str())),
+        records.iter().flat_map(|record| &record.embeddings),
+    );
+}
+
 /// Resolve ONE collection, by its WAL collection id, for a flush trigger.
 ///
 /// Uses the catalog's by-id lookup (`Catalog::get_table_by_collection_id`, the
@@ -1921,9 +1953,10 @@ impl WriteAheadLogManager {
             + (record.props.len() * 50)
             + 256;
 
+        let records = Arc::new(vec![record]);
         let batch = WALVectorBatch {
             batch_id,
-            vector_records: Arc::new(vec![record]),
+            vector_records: records.clone(),
             timestamp: std::time::SystemTime::now(),
             total_size_bytes,
             is_flushed: false,
@@ -1933,6 +1966,7 @@ impl WriteAheadLogManager {
         // Use shared WAL behavior for batch operations
         let wal_behavior = self.default_wal_behavior();
         let sequences = wal_behavior.add_vector_batch(&collection_id, batch).await?;
+        count_ingested_bytes(&collection_id, &records).await;
         let duration = start_time.elapsed();
 
         // Return the first (and only) sequence from the batch
@@ -2383,43 +2417,6 @@ impl WriteAheadLogManager {
                 }
             };
 
-            // Per-precision canonical_bytes accumulation. Mirrors the
-            // accumulator at bincode_serialization_strategy.rs:236-254;
-            // this codepath is the WriteAheadLogManager fallback sync,
-            // which the strategy-level path bypasses, so the metric
-            // needs its own increment here to stay accurate across
-            // both routes.
-            //
-            // Note (TD-080): for v2 record writes that go through
-            // `UnifiedHandlers::coerce_records_to_canonical_precision`,
-            // the canonical label-set is already emitted at the handler
-            // boundary using the user-facing collection name. This block
-            // continues to fire so non-handler writers (queue drainer,
-            // bulk loader) get coverage too, but it labels by the
-            // internal `collection_id` (typically a UUID). Operators
-            // dashboarding on `proximadb_embedding_precision_canonical_bytes`
-            // should prefer the handler-emitted series; the WAL-emitted
-            // series is a secondary signal during incident triage.
-            if let Some(pm) = crate::observability::precision_metrics::metrics() {
-                let mut per_precision: std::collections::HashMap<
-                    proximadb_records::EmbeddingScalarType,
-                    i64,
-                > = std::collections::HashMap::new();
-                for record in native_batch.vector_records.iter() {
-                    for cell in &record.embeddings {
-                        *per_precision.entry(cell.precision).or_insert(0) +=
-                            cell.values_byte_size() as i64;
-                    }
-                }
-                for (precision, delta) in per_precision {
-                    pm.add_canonical_bytes(
-                        collection_id,
-                        crate::observability::precision_metrics::precision_label(precision),
-                        delta,
-                    );
-                }
-            }
-
             // Determine if we should sync based on sync mode
             let should_sync = matches!(
                 self.config.performance.sync_mode,
@@ -2502,6 +2499,8 @@ impl WriteAheadLogManager {
                 native_batch.vector_records.len()
             );
         }
+
+        count_ingested_bytes(collection_id, &native_batch.vector_records).await;
 
         // Return the durable per-batch `global_lsn` (broadcast one-per-record) when
         // the batch was synced + the manifest allocated one; otherwise the ephemeral
@@ -2634,6 +2633,7 @@ impl WriteAheadLogManager {
             );
         }
 
+        count_ingested_bytes(&collection_id, &batch.vector_records).await;
         Ok(sequences)
     }
 

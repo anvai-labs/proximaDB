@@ -1017,7 +1017,7 @@ impl SharedServices {
         // catalog as the manager's default so `catalog_manager.default_catalog()`
         // returns Ok at boot. Without this, `ProximaDB::new` at `database.rs:159`
         // never wires `precision_resolver` into RequestHandlers, and fp16
-        // collections emit canonical_bytes under `precision="fp32"` even
+        // collections count ingested bytes under `precision="fp32"` even
         // for direct REST/gRPC INSERT. The bug surfaced in test harnesses
         // (the metric test stayed #[ignore]'d) but was also latent in
         // production — every startup logged the degraded-boot warning at
