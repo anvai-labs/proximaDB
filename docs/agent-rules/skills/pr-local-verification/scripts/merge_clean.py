@@ -23,14 +23,17 @@ Conditions, all required:
      less than a day old at its base and changes no cross-cutting seam. A merge that
      is clean is merged, not rebased (owner policy, 2026-11-02); a PR that changes a
      seam is rebased whenever develop moved under it (CLAUDE.md mandate 20);
-  5. the PR body's last `Review verdict:` line outside a code block is
-     `CLEAR at <that head>`;
+  5. the last line of the PR body that mentions a review verdict is
+     `Review verdict: CLEAR at <that head>`, and is not quoted, hidden or in code;
   6. the last review or comment posted on the PR is a CLEAR for that head: its first
      line is exactly `Adversarial review verdict at <head> — CLEAR` (a review that
      approved the head counts too). Anything posted after it — a finding, a request
      for changes, a note — blocks until a CLEAR is posted after that. No other
      wording is read as a verdict, so no wording can be mistaken for one;
-  7. no other open PR into `develop` has its head inside this one.
+  7. no other open PR into `develop` has its head inside this one, or the same head.
+
+The PR, its checks and its posts are read last, after the fetches, so what blocks a
+merge has only the moment before the merge call to arrive unseen.
 
 `--admin` carries the merge past `develop`'s required review and is used for this
 case only; any other use needs the owner's explicit word for that PR.
@@ -39,9 +42,12 @@ case only; any other use needs the owner's explicit word for that PR.
 import contextlib
 import io
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 BASE = "develop"
@@ -61,7 +67,7 @@ POSTED_CLEAR = re.compile(
 )
 # The one line of a PR body that states the final verdict (condition 5).
 BODY_VERDICT = re.compile(
-    r"\s*(?:[-*]\s+)?\**\s*review verdict\**\s*:(.*)", re.IGNORECASE | re.DOTALL
+    r" {0,3}(?:[-*]\s+)?\**review verdict\**\s*:(.*)", re.IGNORECASE
 )
 BODY_CLEAR = re.compile(
     r"\s*clear\s+at\s+`?(?P<head>[0-9a-f]{8,40})`?[.!]?\s*\**\s*", re.IGNORECASE
@@ -69,8 +75,9 @@ BODY_CLEAR = re.compile(
 # Paths a change to which can break consumers that still merge cleanly (mandate 20:
 # proto definitions, port traits, workflow outputs, generated clients).
 SEAM = re.compile(
-    r"(?:^|/)proto/|\.github/workflows/|docs/openapi/|proximadb\.v1\.rs$"
-    r"|[a-z_]*ports?\.rs$|(?:^|/)proximadb-[a-z-]+-ports/|^src/storage/traits/"
+    r"(?:^|/)proto/|\.github/(?:workflows|actions)/|docs/openapi/|proximadb\.v1\.rs$"
+    r"|(?:^|[/_])(?:ports?|traits?)\.rs$|(?:^|/)(?:ports|traits)/"
+    r"|(?:^|/)proximadb-(?:[a-z-]+-)?(?:ports|traits|contracts)/"
     r"|_generated/|(?:^|/)generated/"
 )
 
@@ -153,8 +160,9 @@ def clears_line(line, head):
 def posts(reviews, comments):
     """Every review and comment as (when, kind, state, first line, commit), oldest first.
 
-    A review counts when it was submitted and a comment when it was last edited, so
-    an old post cannot be moved after a later one by being edited.
+    A review counts when it was submitted. A comment counts when it was last edited,
+    because the edit can add a finding; but one that reads as a verdict line counts
+    when it was created, so editing an old CLEAR cannot move it past a later finding.
     """
     items = []
     for review in reviews:
@@ -171,12 +179,16 @@ def posts(reviews, comments):
             )
         )
     for comment in comments:
+        line = first_line(comment.get("body"))
+        when = comment.get("created_at") or ""
+        if not POSTED_CLEAR.fullmatch(line):
+            when = max(when, comment.get("updated_at") or "")
         items.append(
             (
-                max(comment.get("created_at") or "", comment.get("updated_at") or ""),
+                when,
                 "a comment",
                 None,
-                first_line(comment.get("body")),
+                line,
                 None,
             )
         )
@@ -184,10 +196,15 @@ def posts(reviews, comments):
 
 
 def is_clear(post, head):
-    """Whether a post is a CLEAR for `head`: the line, or an approval made on it."""
+    """Whether a post is a CLEAR for `head`: the line, or an approval made on it.
+
+    An approval whose first line speaks of a verdict in any other form is not one.
+    """
     _, kind, state, line, commit = post
     if clears_line(line, head):
-        return kind == "a comment" or state != "DISMISSED"
+        return kind == "a comment" or state in ("COMMENTED", "APPROVED")
+    if re.search(r"clear|block|verdict", line, re.IGNORECASE):
+        return False
     return kind == "a review" and state == "APPROVED" and commit == head
 
 
@@ -217,18 +234,29 @@ def latest_word(items, head):
 
 
 def body_head(body):
-    """The head the PR body's last `Review verdict:` line clears, or None.
+    """The head cleared by the body's last line that mentions a review verdict, or None.
 
-    A line inside a fenced code block is not the body's own word.
+    Any wording but the exact line, and that line in a code block or an HTML comment,
+    clears nothing: a later mention always replaces an earlier CLEAR.
     """
-    stated, fence = None, False
+    stated, fence, hidden = None, None, False
     for line in (body or "").splitlines():
-        if line.lstrip().startswith("```"):
-            fence = not fence
-            continue
-        if not fence and BODY_VERDICT.fullmatch(line):
-            stated = BODY_VERDICT.fullmatch(line).group(1)
-    found = BODY_CLEAR.fullmatch(stated) if stated is not None else None
+        mark = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        in_code = fence is not None
+        if mark and fence is None:
+            fence = mark.group(1)
+        elif mark and mark.group(1).startswith(fence) and not mark.group(2).strip():
+            fence = None
+        was_hidden = hidden
+        if not in_code:
+            opened, closed = line.rfind("<!--"), line.rfind("-->")
+            if opened != closed:
+                hidden = opened > closed
+        if "review verdict" in re.sub(r"[*_`]", "", line).lower():
+            quoted = in_code or was_hidden or hidden
+            exact = None if quoted else BODY_VERDICT.fullmatch(line)
+            stated = exact.group(1) if exact else ""
+    found = BODY_CLEAR.fullmatch(stated) if stated else None
     return found.group("head").lower() if found else None
 
 
@@ -237,7 +265,7 @@ def feature_list(rev, path):
     shown = run(["git", "show", f"{rev}:{path}"], f"read {path} at {rev[:9]}", True)
     inside, section = False, []
     for line in shown.stdout.splitlines():
-        text = line.strip()
+        text = line.split("#")[0].strip()
         if text.startswith("["):
             inside = text.lower() == "[features]"
         elif inside and text:
@@ -339,7 +367,10 @@ def check_not_stale(pr, head, fetch):
     # young and changes no seam; otherwise the merge result was never built.
     base = out(["git", "merge-base", head, develop], "find the PR's base")
     behind = out(["git", "rev-list", "--count", f"{head}..{develop}"], "count commits")
-    changed = out(["git", "diff", "--name-only", base, head], "list the PR's files")
+    changed = out(
+        ["git", "diff", "--name-only", "--no-renames", base, head],
+        "list the PR's files",
+    )
     seams = [path for path in changed.splitlines() if seam_changed(base, head, path)]
     age = time.time() - int(
         out(["git", "show", "-s", "--format=%ct", base], "date the base")
@@ -382,7 +413,7 @@ def check_contained(pr, head, fetch):
     )
     if len(others) >= MAX_OPEN_PRS:
         raise Refused(f"more than {MAX_OPEN_PRS} PRs are open into {BASE}")
-    others = [other for other in others if other["headRefOid"] != head]
+    others = [other for other in others if str(other["number"]) != pr]
     if not others:
         return 0
     fetch(
@@ -418,20 +449,8 @@ def merge_clean(pr, want, do_merge):
     """Check every condition on the PR's current head; merge only with `do_merge`."""
     want = head_prefix(want)
     pr = pr_number(pr)
-    repo, view = check_pr(pr)
+    _, view = check_pr(pr)
     head = check_head(view, want)
-    checks = check_ci(pr)
-    named = body_head(view.get("body"))
-    if named is None or not head.startswith(named):
-        raise Refused(
-            'the PR body\'s last "Review verdict:" line is not "CLEAR at '
-            f'<head>" naming {head[:9]}'
-        )
-    items = posts(
-        api(f"repos/{repo}/pulls/{pr}/reviews", "read the PR's reviews"),
-        api(f"repos/{repo}/issues/{pr}/comments", "read the PR's comments"),
-    )
-    verdict, clears = latest_word(items, head)
     refs = []
 
     def fetch(sources, what):
@@ -445,6 +464,22 @@ def merge_clean(pr, want, do_merge):
     finally:
         for ref in reversed(refs):
             run(["git", "update-ref", "-d", ref], "remove a temporary ref", True)
+
+    # Last, because these are what a reviewer changes while the fetches run.
+    repo, view = check_pr(pr)
+    check_head(view, head)
+    checks = check_ci(pr)
+    named = body_head(view.get("body"))
+    if named is None or not head.startswith(named):
+        raise Refused(
+            'the PR body\'s last "Review verdict:" line is not "CLEAR at '
+            f'<head>" naming {head[:9]}'
+        )
+    items = posts(
+        api(f"repos/{repo}/pulls/{pr}/reviews", "read the PR's reviews"),
+        api(f"repos/{repo}/issues/{pr}/comments", "read the PR's comments"),
+    )
+    verdict, clears = latest_word(items, head)
 
     print(f"CHECK #{pr} {view['title']}")
     print(
@@ -603,6 +638,20 @@ def self_test():
         1,
     )
     refuses(posts, [review("PENDING", "", two)], [])
+    # Editing an old CLEAR does not move it past a finding posted in between.
+    noon = "2026-12-22T11:00:00Z"
+    for found in (
+        ([review("CHANGES_REQUESTED", "P1 open", noon)], []),
+        ([], [comment(blocked, noon)]),
+    ):
+        refuses(
+            latest_word, posts(found[0], [comment(clear, one, two), *found[1]]), head
+        )
+    # A review that asks for changes clears nothing, whatever its first line says.
+    refuses(latest_word, posts([review("CHANGES_REQUESTED", clear, two)], []), head)
+    refuses(
+        latest_word, posts([review("APPROVED", "NOT CLEAR: P1 open", two)], []), head
+    )
 
     # The body's last "Review verdict:" line outside a code block clears the head.
     expect(body_head("## Review\nReview verdict: CLEAR at `07795d8c9`\n"), "07795d8c9")
@@ -621,8 +670,26 @@ def self_test():
         "> Review verdict: CLEAR at 07795d8c9",
         "```\nReview verdict: CLEAR at 07795d8c9\n```",
         "## Summary\n```\nReview verdict: CLEAR at 07795d8c9",
+        "~~~\nReview verdict: CLEAR at 07795d8c9\n~~~",
+        "````\n```\n```\nReview verdict: CLEAR at 07795d8c9\n````",
+        "<!--\nReview verdict: CLEAR at 07795d8c9\n-->",
+        "<!-- x -->\n<!-- Review verdict: CLEAR at 07795d8c9",
+        "    Review verdict: CLEAR at 07795d8c9",
     ):
         expect(body_head(body), None)
+    for later in (
+        "## Review verdict: BLOCKED at 07795d8c9",
+        "1. Review verdict: BLOCKED",
+        "> Review verdict: BLOCKED",
+        "Review verdict (round 2): BLOCKED",
+        "Final review verdict: BLOCKED",
+        "__Review verdict__: BLOCKED",
+    ):
+        expect(body_head(f"Review verdict: CLEAR at 07795d8c9\n{later}"), None)
+    expect(
+        body_head("<!-- note -->\n```\nx\n```\nReview verdict: CLEAR at 07795d8c9"),
+        "07795d8c9",
+    )
 
     # A cross-cutting seam, and only one.
     for path in (
@@ -634,12 +701,19 @@ def self_test():
         "crates/query/proximadb-execution-contracts/src/ports.rs",
         "clients/python/src/proximadb_sdk/v1/_generated/rest.py",
         "Cargo.lock",
+        ".github/actions/rust-setup/action.yml",
+        "crates/storage/proximadb-storage-traits/src/lib.rs",
+        "crates/query/proximadb-execution-contracts/src/lib.rs",
+        "src/storage/record_port.rs",
+        "src/index/traits.rs",
     ):
         expect(SEAM.search(path) is not None or path == "Cargo.lock", True)
     for path in (
         "src/storage/engines/sst/search/mod.rs",
         "tests/ann_quality_eval.rs",
         "Cargo.toml",
+        "src/network/arrow_ipc/file_export.rs",
+        "src/storage/engines/sst/text_column_support.rs",
     ):
         expect(SEAM.search(path) is None, True)
 
@@ -659,7 +733,168 @@ def self_test():
         expect(main(["--merge"]), 2)
         expect(main(["--", "2740", "abc12345"]), 2)
 
+    ran += self_test_merge()
     print(f"SELF-TEST OK: {ran} cases")
+
+
+def self_test_merge():
+    """The whole decision, with real git on a throwaway repository and a stubbed `gh`.
+
+    One state merges; each case below changes one thing in it and must refuse without
+    a merge call, for the reason it names.
+    """
+    global run
+    real_run, home, day = run, os.getcwd(), 24 * 3600
+    shelf = tempfile.TemporaryDirectory()
+    ident = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    ident += ["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+
+    def git(*args, age=0):
+        stamp = f"{int(time.time()) - age} +0000"
+        env = {**os.environ, "GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}
+        return subprocess.run(
+            ["git", *ident, *args], check=True, capture_output=True, text=True, env=env
+        ).stdout.strip()
+
+    def commit(path, text, age=0):
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as file:
+            file.write(text)
+        git("add", "-A")
+        git("commit", "-qm", path, age=age)
+        return git("rev-parse", "HEAD")
+
+    def template(age):
+        """A repository with its base commit made `age` seconds ago, built once."""
+        root = os.path.join(shelf.name, str(age))
+        if not os.path.isdir(root):
+            os.makedirs(root)
+            os.chdir(root)
+            git("init", "-q", "-b", BASE)
+            git("remote", "add", "origin", ".")
+            commit("proto/a.proto", "a\n" * 20)
+            commit("Cargo.toml", "[features] # list\na = []\n", age=age)
+            git("checkout", "-qb", "work")
+        return root
+
+    def scenario(change, base_age=0, moved=False, rename=None, **state):
+        """Build the repository and answer (merge calls, refusal or None)."""
+        with tempfile.TemporaryDirectory() as root:
+            try:
+                shutil.copytree(template(base_age), root, dirs_exist_ok=True)
+                os.chdir(root)
+                if rename:
+                    git("mv", *rename)
+                mid = commit("src/first.rs", "1")
+                head = commit(*change)
+                git("update-ref", "refs/pull/1/head", head)
+                git("update-ref", "refs/pull/2/head", mid)
+                git("update-ref", "refs/pull/3/head", head)
+                git("checkout", "-q", BASE)
+                if moved:
+                    commit("docs/other.md", "x")
+                return decide(head, state)
+            finally:
+                os.chdir(home)
+
+    def decide(head, state):
+        global run
+        merges, reads = [], []
+        clear = f"Adversarial review verdict at {head[:9]} — CLEAR"
+
+        def fake(args, what, allow_failure=False):
+            if args[0] != "gh":
+                return real_run(args, what, allow_failure)
+            verb = " ".join(args[1:3])
+            if verb == "pr merge":
+                merges.append(args)
+                answer = None
+            elif verb == "repo view":
+                answer = {"nameWithOwner": "o/r"}
+            elif verb == "pr view":
+                reads.append(args)
+                answer = {
+                    "state": "MERGED" if merges else "OPEN",
+                    "isDraft": False,
+                    "baseRefName": BASE,
+                    "headRefOid": head,
+                    "mergeable": "MERGEABLE",
+                    "title": "t",
+                    "body": f"Review verdict: CLEAR at {head[:9]}",
+                    **(state.get("view", {}) if not merges else {}),
+                }
+                if len(reads) > 1 and not merges:
+                    answer.update(state.get("second_view", {}))
+            elif verb == "pr checks":
+                answer = state.get("checks", [{"name": CI_CHECK, "bucket": "pass"}])
+            elif verb == "pr list":
+                same = {"number": 1, "headRefOid": head}
+                others = state.get("others", [])
+                # No head given: the same head as the PR's own.
+                answer = [
+                    same,
+                    *({**o, "headRefOid": o["headRefOid"] or head} for o in others),
+                ]
+            elif args[-1].endswith("/comments"):
+                posted = {"body": clear, "created_at": "2026-12-22T10:00:00Z"}
+                answer = [[posted], state.get("later", [])]
+            else:
+                answer = [[]]
+            return subprocess.CompletedProcess(args, 0, json.dumps(answer), "")
+
+        run = fake
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                merge_clean("1", head, not state.get("dry"))
+            left = real_run(["git", "for-each-ref", REF_PREFIX], "list refs").stdout
+            return merges, f"left {left}" if left else None
+        except Refused as reason:
+            return merges, str(reason)
+        finally:
+            run = real_run
+
+    plain, ran = ("src/second.rs", "2"), 0
+    for want, args in (
+        (True, {}),
+        (True, {"moved": True}),
+        (False, {"dry": True}),
+    ):
+        merges, reason = scenario(plain, **args)
+        ran += 1
+        if reason is not None or len(merges) != int(want):
+            raise AssertionError(f"{args}: {len(merges)} merge(s), {reason}")
+        if want and merges[0][4:7] != ["--merge", "--admin", "--match-head-commit"]:
+            raise AssertionError(f"merged with {merges[0]}")
+    stale = {"moved": True}
+    green = {"name": CI_CHECK, "bucket": "pass"}
+    note = {"body": "P1 open", "created_at": "2026-12-22T11:00:00Z"}
+    seam = "cross-cutting"
+    for expected, change, args in (
+        (seam, ("proto/a.proto", "b"), stale),
+        (seam, ("Cargo.toml", "[features] # list\na = []\nb = []\n"), stale),
+        (seam, plain, {**stale, "rename": ("proto/a.proto", "gone.txt")}),
+        ("hours old", plain, {**stale, "base_age": 2 * day}),
+        ("still open", plain, {"others": [{"number": 2, "headRefOid": "x"}]}),
+        ("still open", plain, {"others": [{"number": 3, "headRefOid": None}]}),
+        ("not pass", plain, {"checks": [{"name": CI_CHECK, "bucket": "pending"}]}),
+        ("not pass", plain, {"checks": [{"name": "Lint", "bucket": "pass"}]}),
+        ("not settled", plain, {"checks": [green, {"name": "x", "bucket": "fail"}]}),
+        ("reports none", plain, {"checks": []}),
+        ("is a draft", plain, {"view": {"isDraft": True}}),
+        ("base is main", plain, {"view": {"baseRefName": "main"}}),
+        ("CONFLICTING", plain, {"view": {"mergeable": "CONFLICTING"}}),
+        ("PR body", plain, {"view": {"body": "no word"}}),
+        ("posted after", plain, {"later": [note]}),
+        # What arrives while the fetches run is still seen.
+        ("PR body", plain, {"second_view": {"body": "Review verdict: BLOCKED"}}),
+        ("not the verified", plain, {"second_view": {"headRefOid": "0" * 40}}),
+    ):
+        merges, reason = scenario(change, **args)
+        ran += 1
+        if merges or expected not in (reason or ""):
+            raise AssertionError(f"{expected!r}: {len(merges)} merge(s), {reason}")
+    shelf.cleanup()
+    return ran
 
 
 def main(argv):

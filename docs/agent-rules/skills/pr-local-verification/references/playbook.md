@@ -180,7 +180,7 @@ scripts/worktree.sh new <type/topic> feat/<program>-waveN-stack
 ## 9. Merge when green and clean
 
 ```bash
-scripts/merge_clean.sh --self-test                    # the readers' 83 cases
+scripts/merge_clean.sh --self-test                    # the readers, and the whole decision against a stub
 scripts/merge_clean.sh <pr> <verified head>           # check only: the verdict, nothing merged
 scripts/merge_clean.sh <pr> <verified head> --merge   # merge commit, --admin, this head only
 ```
@@ -196,9 +196,9 @@ checks seven things on the PR's *current* head and refuses at the first that fai
 | 2 | the remote head starts with the verified head (8–40 hex digits); GitHub reports `MERGEABLE` | `… is not the verified head …: it moved after verification, or the verified head was never pushed`; `GitHub reports the PR as …` |
 | 3 | `CI Success` passed; no check failed, pending or cancelled | `CI Success is …`; `checks that are not settled: …` |
 | 4 | not stale (below) | `… changes a cross-cutting seam (…)`, or `… past the rebase-daily window …`: rebase, re-verify, push with a lease, wait for CI |
-| 5 | the PR body's last `Review verdict:` line outside a code block is `CLEAR at <that head>` | `the PR body's last "Review verdict:" line is not …` |
+| 5 | the PR body's last line that mentions a review verdict is `Review verdict: CLEAR at <that head>`, not quoted, commented out or in code | `the PR body's last "Review verdict:" line is not …` |
 | 6 | the last review or comment on the PR is a CLEAR for that head (below) | `no review verdict is posted …`; `no CLEAR for <head> is posted …`; `posted after the latest CLEAR for this head: …`; `an unsubmitted review is pending` |
-| 7 | no other open PR into `develop` has its head inside this one | `it contains #N, which is still open: merge that one first` |
+| 7 | no other open PR into `develop` has its head inside this one, or the same head | `it contains #N, which is still open: merge that one first` |
 
 The PR must also be the one fetched (`refs/pull/N/head is X, not the PR head Y` refuses), and
 there may be no more than 1,000 open PRs into `develop` to compare with. A command that fails
@@ -216,8 +216,9 @@ a review that approved the head counts too. Nothing else is read as a verdict, s
 be mistaken for one: a finding, a `BLOCKED`, a request for changes, a note, a CLEAR for another
 head — anything posted after the CLEAR blocks the merge until a CLEAR for the current head is
 posted after it. A first round that said NOT CLEAR is settled by the delta review's CLEAR, not
-by editing the first comment (a comment counts at its last edit; GitHub reports no edit of a
-review). The guard cannot tell the author's post from the reviewer's — every session posts as
+by editing the first comment: a comment counts at its last edit, except one that reads as a
+CLEAR, which counts when it was created (GitHub reports no edit of a review). The PR, its
+checks and its posts are read after the fetches, just before the merge. The guard cannot tell the author's post from the reviewer's — every session posts as
 the owner — so post a CLEAR only as the verdict of a review that ran.
 
 **Not stale.** CI runs on the merge of the PR's head with `develop` as it was when the run
@@ -225,7 +226,7 @@ started. So: the head contains `develop`'s tip — nothing moved. Or `develop` m
 is still inside a day at its base and changes no cross-cutting seam — the merge is clean and
 was built by that run, so it is merged, not rebased (owner policy, 2026-11-02: a rebase would
 burn a runner cycle for nothing). Otherwise it is stale: a PR that changes a seam — proto
-definitions, the `proximadb.v1.rs` mirrors, port traits, a `[features]` list, a workflow, the
+definitions, the `proximadb.v1.rs` mirrors, port traits and contract crates, a `[features]` list, a workflow or action, the
 OpenAPI spec, generated clients, `Cargo.lock` — is rebased whenever `develop` moved under it,
 because such changes break consumers with no textual conflict (mandate 20), and so is a PR
 whose base is more than a day old. One restack per landing: rebase, re-run `local_gates.sh`
