@@ -6069,11 +6069,20 @@ impl PostgresProtocol {
     }
 
     /// Execute a query against a vector collection
-    async fn execute_collection_query(
-        &mut self,
-        collection_name: &str,
-        _query: &str,
-    ) -> Result<()> {
+    async fn execute_collection_query(&mut self, collection_name: &str, query: &str) -> Result<()> {
+        // This path answers with facts about the collection, whatever the
+        // statement projects. A distance needs a search, and the search a
+        // nearest-neighbour ordering (TD-PGVEC-1).
+        if super::relational_pipeline::projects_pgvector_distance(query) {
+            return self
+                .send_error(
+                    "ERROR",
+                    "0A000",
+                    "a projected vector distance requires ORDER BY that distance, by its \
+                     operator, alias or position, on a vector collection",
+                )
+                .await;
+        }
         // TD-064 S3 (read-side): scope collection resolution by the connection's
         // catalog/tenant so a plain `SELECT * FROM <collection>` cannot reveal
         // another tenant's collection metadata (name/dimension/vector_count).

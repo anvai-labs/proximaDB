@@ -132,9 +132,10 @@ fn lower_pgvector_select(sql: &str) -> Result<Option<PgVectorSelectPlan>, String
     let [Statement::Query(query)] = statements.as_slice() else {
         return Ok(None);
     };
-    let Some(metric) = pgvector_ordering_metric(query)? else {
+    let Some(ordering) = pgvector_ordering(query)? else {
         return Ok(None);
     };
+    let metric = ordering.metric;
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err("pgvector operators require a simple SELECT body".to_string());
     };
@@ -160,34 +161,13 @@ fn lower_pgvector_select(sql: &str) -> Result<Option<PgVectorSelectPlan>, String
         return Err("table hints are not supported for pgvector search".to_string());
     }
 
-    let Some(order_by) = query.order_by.as_ref() else {
-        return Err("pgvector nearest-neighbour SELECT requires ORDER BY".to_string());
-    };
-    let OrderByKind::Expressions(order_exprs) = &order_by.kind else {
-        return Err("ORDER BY ALL is not valid for pgvector search".to_string());
-    };
-    let [order] = order_exprs.as_slice() else {
-        return Err(
-            "pgvector search requires exactly one distance expression in ORDER BY".to_string(),
-        );
-    };
     if !matches!(
-        order.options.sort,
+        ordering.options.sort,
         None | Some(sqlparser::ast::OrderBySort::Asc)
     ) {
         return Err("pgvector nearest-neighbour ORDER BY must be ascending".to_string());
     }
-
-    let SqlExpr::BinaryOp { left, op, right } = &order.expr else {
-        return Err("ORDER BY must contain a pgvector distance operator".to_string());
-    };
-    debug_assert_eq!(pgvector_metric(op), Some(metric));
-    let vector_column = sql_column_name(left)
-        .ok_or_else(|| "pgvector distance left operand must be a vector column".to_string())?;
-    let query_vector = parse_vector_expr(right)?;
-    if query_vector.is_empty() {
-        return Err("pgvector query vector must not be empty".to_string());
-    }
+    let (vector_column, query_vector) = pgvector_operands(ordering.left, ordering.right)?;
 
     let top_k = match query.limit_clause.as_ref() {
         None => 10,
@@ -211,7 +191,7 @@ fn lower_pgvector_select(sql: &str) -> Result<Option<PgVectorSelectPlan>, String
         .as_ref()
         .map(lower_vector_filter)
         .transpose()?;
-    let output = lower_pgvector_projection(&select.projection, metric)?;
+    let output = lower_pgvector_projection(&select.projection, &ordering)?;
 
     Ok(Some(PgVectorSelectPlan {
         search: VectorSearchExpr {
@@ -228,34 +208,122 @@ fn lower_pgvector_select(sql: &str) -> Result<Option<PgVectorSelectPlan>, String
     }))
 }
 
-/// Return the metric only when the parsed query's ordering expression is a
-/// pgvector operator. Literal/comment text is deliberately irrelevant to this
+/// The pgvector distance a query orders by.
+struct PgVectorOrdering<'a> {
+    metric: proximadb_distance_types::DistanceMetric,
+    left: &'a SqlExpr,
+    right: &'a SqlExpr,
+    options: &'a sqlparser::ast::OrderByOptions,
+}
+
+/// The distance the query orders by, written as the operator itself or, as
+/// PostgreSQL reads a bare name or number in ORDER BY, as the alias or the
+/// position of a projected distance. `None` when no ordering expression is a
+/// pgvector distance. Literal/comment text is deliberately irrelevant to this
 /// routing decision.
-fn pgvector_ordering_metric(
-    query: &SqlQuery,
-) -> Result<Option<proximadb_distance_types::DistanceMetric>, String> {
+fn pgvector_ordering(query: &SqlQuery) -> Result<Option<PgVectorOrdering<'_>>, String> {
     let Some(order_by) = query.order_by.as_ref() else {
         return Ok(None);
     };
     let OrderByKind::Expressions(order_exprs) = &order_by.kind else {
         return Ok(None);
     };
-    let metrics = order_exprs
-        .iter()
-        .filter_map(|order| match &order.expr {
-            SqlExpr::BinaryOp { op, .. } => pgvector_metric(op),
-            _ => None,
+    let projection = match query.body.as_ref() {
+        SetExpr::Select(select) => select.projection.as_slice(),
+        _ => &[],
+    };
+    let mut orderings = order_exprs.iter().filter_map(|order| {
+        let (metric, left, right) =
+            pgvector_distance_expr(ordered_output(&order.expr, projection))?;
+        Some(PgVectorOrdering {
+            metric,
+            left,
+            right,
+            options: &order.options,
         })
-        .collect::<Vec<_>>();
-    if metrics.is_empty() {
+    });
+    let Some(ordering) = orderings.next() else {
         return Ok(None);
-    }
-    if order_exprs.len() != 1 || metrics.len() != 1 {
+    };
+    if order_exprs.len() != 1 {
         return Err(
             "pgvector search requires exactly one distance expression in ORDER BY".to_string(),
         );
     }
-    Ok(metrics.first().copied())
+    Ok(Some(ordering))
+}
+
+/// The projected expression an ORDER BY item names by alias or position, or
+/// the item itself when it names none.
+fn ordered_output<'a>(expr: &'a SqlExpr, projection: &'a [SelectItem]) -> &'a SqlExpr {
+    let named = match expr {
+        SqlExpr::Identifier(name) => projection.iter().find(|item| {
+            matches!(item, SelectItem::ExprWithAlias { alias, .. } if same_identifier(alias, name))
+        }),
+        SqlExpr::Value(value) => match &value.value {
+            Value::Number(position, _) => position
+                .parse::<usize>()
+                .ok()
+                .and_then(|position| projection.get(position.checked_sub(1)?)),
+            _ => None,
+        },
+        _ => None,
+    };
+    match named {
+        Some(SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr)) => expr,
+        _ => expr,
+    }
+}
+
+/// PostgreSQL folds an unquoted identifier to lower case and keeps a quoted one.
+fn same_identifier(a: &sqlparser::ast::Ident, b: &sqlparser::ast::Ident) -> bool {
+    let folded = |ident: &sqlparser::ast::Ident| match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_ascii_lowercase(),
+    };
+    folded(a) == folded(b)
+}
+
+/// `expr` as a pgvector distance: its metric and its two operands.
+fn pgvector_distance_expr(
+    expr: &SqlExpr,
+) -> Option<(proximadb_distance_types::DistanceMetric, &SqlExpr, &SqlExpr)> {
+    match uncast(expr) {
+        SqlExpr::BinaryOp { left, op, right } => {
+            pgvector_metric(op).map(|metric| (metric, left.as_ref(), right.as_ref()))
+        }
+        _ => None,
+    }
+}
+
+/// The vector column and the query vector of a pgvector distance.
+fn pgvector_operands(left: &SqlExpr, right: &SqlExpr) -> Result<(String, Vec<f32>), String> {
+    let vector_column = sql_column_name(left)
+        .ok_or_else(|| "pgvector distance left operand must be a vector column".to_string())?;
+    let query_vector = parse_vector_expr(right)?;
+    if query_vector.is_empty() {
+        return Err("pgvector query vector must not be empty".to_string());
+    }
+    Ok((vector_column, query_vector))
+}
+
+/// Whether the SELECT projects a pgvector distance, ordered by it or not.
+pub(super) fn projects_pgvector_distance(sql: &str) -> bool {
+    let Ok(statements) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
+        return false;
+    };
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return false;
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    select.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+            pgvector_distance_expr(expr).is_some()
+        }
+        _ => false,
+    })
 }
 
 fn pgvector_metric(operator: &BinaryOperator) -> Option<proximadb_distance_types::DistanceMetric> {
@@ -271,7 +339,7 @@ fn pgvector_metric(operator: &BinaryOperator) -> Option<proximadb_distance_types
 
 fn lower_pgvector_projection(
     projection: &[SelectItem],
-    order_metric: proximadb_distance_types::DistanceMetric,
+    ordering: &PgVectorOrdering<'_>,
 ) -> Result<Vec<PgVectorOutputColumn>, String> {
     if matches!(projection, [SelectItem::Wildcard(_)]) {
         return Ok(vec![
@@ -304,11 +372,31 @@ fn lower_pgvector_projection(
                     _ => Err(format!("unsupported pgvector projection column: {column}")),
                 };
             }
-            let SqlExpr::BinaryOp { op, .. } = uncast(expr) else {
+            let Some((metric, left, right)) = pgvector_distance_expr(expr) else {
                 return Err(format!("unsupported pgvector projection: {item}"));
             };
-            if pgvector_metric(op) != Some(order_metric) {
+            if metric != ordering.metric {
                 return Err("projected vector distance must use the ORDER BY metric".to_string());
+            }
+            // The search computes one distance per row: the ordering's. Another
+            // column or vector here would be answered with that distance. The
+            // operands are compared as written first, so a statement described
+            // before its parameters are bound is judged by its text.
+            if uncast(left) != uncast(ordering.left) || uncast(right) != uncast(ordering.right) {
+                let same = matches!(
+                    (
+                        pgvector_operands(left, right),
+                        pgvector_operands(ordering.left, ordering.right),
+                    ),
+                    (Ok(projected), Ok(ordered)) if projected == ordered
+                );
+                if !same {
+                    return Err(
+                        "projected vector distance must be the distance in ORDER BY: the same \
+                         column and the same query vector"
+                            .to_string(),
+                    );
+                }
             }
             Ok(PgVectorOutputColumn::Distance(
                 alias.unwrap_or("distance").to_string(),
@@ -327,27 +415,14 @@ pub(super) fn describe_pgvector_select(
     let [Statement::Query(query)] = statements.as_slice() else {
         return Ok(None);
     };
-    let Some(metric) = pgvector_ordering_metric(query)? else {
+    let Some(ordering) = pgvector_ordering(query)? else {
         return Ok(None);
     };
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err("pgvector operators require a simple SELECT body".to_string());
     };
-    let Some(order_by) = query.order_by.as_ref() else {
-        return Err("pgvector nearest-neighbour SELECT requires ORDER BY".to_string());
-    };
-    let OrderByKind::Expressions(order_exprs) = &order_by.kind else {
-        return Err("ORDER BY ALL is not valid for pgvector search".to_string());
-    };
-    let [order] = order_exprs.as_slice() else {
-        return Err("pgvector search requires one distance ORDER BY".to_string());
-    };
-    let SqlExpr::BinaryOp { op, .. } = &order.expr else {
-        return Err("ORDER BY must contain a pgvector distance operator".to_string());
-    };
-    debug_assert_eq!(pgvector_metric(op), Some(metric));
     Ok(Some(
-        lower_pgvector_projection(&select.projection, metric)?
+        lower_pgvector_projection(&select.projection, &ordering)?
             .iter()
             .map(PgVectorOutputColumn::field_description)
             .collect(),
@@ -7311,6 +7386,55 @@ mod tests {
         )
         .expect_err("projection and ordering metrics must agree");
         assert!(error.contains("must use the ORDER BY metric"), "{error}");
+    }
+
+    #[test]
+    fn pgvector_ordering_by_alias_or_position_is_the_operator_form() {
+        let select = "SELECT id, embedding <-> '[1,0]'::vector AS distance FROM docs";
+        let operator = format!("{select} ORDER BY embedding <-> '[1,0]' LIMIT 3");
+        let expected = lower_pgvector_select(&operator)
+            .expect("vector SQL must parse")
+            .expect("vector operator must engage");
+        assert_eq!(expected.search.query_vector, vec![1.0, 0.0]);
+        for order in ["distance", "Distance", "\"distance\"", "2", "distance ASC"] {
+            let sql = format!("{select} ORDER BY {order} LIMIT 3");
+            assert_eq!(
+                lower_pgvector_select(&sql),
+                Ok(Some(expected.clone())),
+                "{sql}"
+            );
+            assert_eq!(
+                describe_pgvector_select(&sql).map(|fields| fields.map(|fields| fields.len())),
+                Ok(Some(2)),
+                "describe must make the same routing decision: {sql}"
+            );
+        }
+        // Not the distance: another output, a quoted name that differs in case,
+        // a position outside the list, a qualified name (a column, never an alias).
+        for order in ["id", "1", "\"Distance\"", "3", "0", "docs.distance"] {
+            let sql = format!("{select} ORDER BY {order} LIMIT 3");
+            assert_eq!(lower_pgvector_select(&sql), Ok(None), "{sql}");
+        }
+        for order in ["distance DESC", "distance, id"] {
+            let sql = format!("{select} ORDER BY {order} LIMIT 3");
+            assert!(lower_pgvector_select(&sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn pgvector_projected_distance_must_be_the_ordered_one() {
+        for projected in ["embedding <-> '[0,1]'", "other <-> '[1,0]'"] {
+            let sql =
+                format!("SELECT id, {projected} AS d FROM docs ORDER BY embedding <-> '[1,0]'");
+            let error = lower_pgvector_select(&sql).expect_err("another distance");
+            assert!(error.contains("the same column"), "{error}");
+        }
+        // The same vector written differently is the same distance, and an
+        // unbound parameter is the same operand as itself.
+        let spaced = "SELECT embedding <-> '[1, 0]' AS d FROM docs ORDER BY embedding <-> '[1,0]'";
+        assert!(matches!(lower_pgvector_select(spaced), Ok(Some(_))));
+        let bound = "SELECT embedding <-> $1 AS d FROM docs ORDER BY d";
+        assert!(matches!(describe_pgvector_select(bound), Ok(Some(_))));
     }
 
     #[test]

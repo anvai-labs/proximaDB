@@ -1092,6 +1092,55 @@ async fn pgvector_jsonb_and_distance_binary_e2e() {
     assert!(!client.is_closed());
 }
 
+/// A projected distance: ordering by its alias or its position answers what
+/// ordering by the operator answers, on both protocols, and a distance nothing
+/// orders by is refused. Those forms used to answer the collection's name,
+/// dimension and count (TD-PGVEC-1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_projected_vector_distance_orders_by_alias_and_position_e2e() {
+    let server = PgServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let name = server.unique_name("projected_distance");
+    for sql in [
+        format!("CREATE TABLE {name} (id VARCHAR PRIMARY KEY, embedding VECTOR(2), payload JSONB)"),
+        format!(
+            "INSERT INTO {name} (id, embedding, payload) VALUES \
+             ('far', '[0,3]'::vector, '{{}}'::jsonb), \
+             ('near', '[1,0]'::vector, '{{}}'::jsonb), \
+             ('mid', '[1,2]'::vector, '{{}}'::jsonb)"
+        ),
+    ] {
+        client
+            .simple_query(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", explain_err(&e)));
+    }
+
+    let select = format!("SELECT id, embedding <-> '[1,0]' AS distance FROM {name}");
+    for order in ["embedding <-> '[1,0]'", "distance", "2"] {
+        let sql = format!("{select} ORDER BY {order} LIMIT 3");
+        let simple = pg_server::rows(&client, &sql).await;
+        let ids: Vec<&str> = simple.iter().map(|row| row[0].as_str()).collect();
+        assert_eq!(ids, ["near", "mid", "far"], "{sql}: {simple:?}");
+        let extended = client
+            .query(&sql, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", explain_err(&e)));
+        let distances: Vec<f64> = extended.iter().map(|row| row.get("distance")).collect();
+        for (got, want) in distances.iter().zip([0.0, 2.0, 10f64.sqrt()]) {
+            assert!((got - want).abs() < 1e-5, "{sql}: {distances:?}");
+        }
+    }
+    for sql in [select.clone(), format!("{select} ORDER BY id LIMIT 3")] {
+        let refused = client.simple_query(&sql).await.expect_err(&sql);
+        assert!(
+            explain_err(&refused).contains("requires ORDER BY that distance"),
+            "{sql}: {}",
+            explain_err(&refused)
+        );
+    }
+}
+
 /// Describe(portal) — what libpq (`PQsendQueryParams`: psql `\bind`,
 /// psycopg 3), pgjdbc unnamed statements and Npgsql send — must report the
 /// same columns as the DataRows that follow. Raw wire, so the exact message
