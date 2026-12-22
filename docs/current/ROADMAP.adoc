@@ -133,7 +133,7 @@ the one canonical record.
 | TD-120, TD-PGOLTP-3, TD-110, TD-061
 
 | Engine set
-| SWIFT and RAPTOR deleted (ADR-006 §3, decided 2026-10-17); HELIX recall fixed or HELIX demoted. (VIPER removal completed: TD-VIPER-1 Resolved 2026-11-23.)
+| RAPTOR deleted (ADR-006 §3, decided 2026-10-17); HELIX recall fixed or HELIX demoted. (SWIFT removal completed: #2764, 2026-12-22. VIPER removal completed: TD-VIPER-1 Resolved 2026-11-23.)
 | TD-HELIX-1, TD-HELIX-2, TD-HELIX-3 (TD-VIPER-1 Resolved)
 |===
 

@@ -1,0 +1,365 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= ADR-105: Product-shape reconcile — one identity, a SQL-read corridor, and the gates that keep scope behind it
+:toc: left
+:toclevels: 2
+:last-updated: 2026-12-22
+
+[cols="1,3"]
+|===
+| Status | **Proposed (2026-12-22).** Filed from the conflict audit that link:ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096] D5.6 requires at each release cut. The owner directed "continue as recommended" on the audit's findings on 2026-12-22; each decision below is still accepted, amended or withdrawn individually by the owner. Merging this ADR changes no default, setting, supported surface or dependency.
+| Date | 2026-12-22
+| Deciders | Vijaykumar Singh
+| Proposes amending | ADR-096 D1 (what the release proof is) and D4 (roadmap milestones are named gates, not version numbers); link:ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097] D4 (the proof is the M1 query on a context table); ADR-054 (one added admission condition, D8); the exit criteria of the PRD and the roadmap (the TPC and PG-OLTP counts become ratchets); the roadmap's order (the SQL-read slice moves ahead of the remaining OLTP items); the agent-rule seeds (mandate 8 pre-GA carve-out, mandate 18a WAL name, the OLAP executor sentence).
+| Keeps | ADR-096 D2, D3 and D5, and the front-door decision of D1; ADR-094; ADR-097 D0–D3; ADR-099; ADR-084 D2; the support contract's authority; every ratchet.
+| Relates to | ADR-052, ADR-054, ADR-059 (executor); ADR-046, ADR-051 (freshness); ADR-069, ADR-095, ADR-098 (durability); ADR-102, ADR-103 (distribution, pgdatalake contracts); `docs/00-product/MVP_TRUST_CORRIDOR.toml`; `docs/00-product/MVP_EXECUTION_SCORECARD.adoc`
+| Tracked under | link:../../10-quality/td/TD-SHAPE-1-product-shape-reconcile-tracker.adoc[TD-SHAPE-1] (new) for the items with no owner; existing TDs for the rest (§5)
+|===
+
+== 1. Problem
+
+ADR-096 removed the conflict between four *documents*. This audit, run two months later against
+`develop` at `cc34d2bd6` (re-checked at `a2009421c`), finds the direction documents still agree
+with each other: all eight documentation gates pass (§6). The conflicts that remain are not
+editorial. They are between what the documents jointly promise and what the code and one team can
+deliver, and several are *inherent*: two accepted goals that cannot both be optimised.
+
+Every row below cites what was read or measured. "Unverified" means this review did not run it.
+
+=== 1.1 Product shape
+
+[cols="1,3,4", options="header"]
+|===
+| # | Conflict | Evidence
+
+| P1
+| **The front door is not in the promise.** ADR-096 D1 makes SQL over pgwire the front door. The MVP corridor's canonical API is REST v2; pgwire is an exclusion until roadmap v1.0.
+| `MVP_TRUST_CORRIDOR.toml` (`canonical_api`, `[[exclusion]] id = "pgwire"`). TD-SQLCOLL-1 (Open): a collection created through REST is not queryable as a SQL table — reproduced by that TD against the 0.4.1 image, unverified on `develop` by this review. TD-PGWIRE-CONTAINER-1 (Partial). The supported product therefore competes with vector stores on their own ground, without the composition with SQL that is the stated difference.
+
+| P2
+| **Three category identities.** Postgres-compatible OLTP (ADR-095), lakehouse system of record (ADR-097 D4: "analytics is the proof, not the product"), with TPC-H and TPC-DS as the PRD's ratchets, and vector/context serving (the corridor). Each has its own table-stakes ratchet: pgbench, isolation and ORM matrices; SF1/SF10 answers; recall, latency and cost.
+| The first 12 rows of the delivery queue in `docs/current/TRACKER.adoc` (as of 2026-12-21) are native-reader and published-Iceberg analytics qualification. None is a corridor gate.
+
+| P3
+| **Scope against capacity.** The support contract's next maturity step is to move from "broad but uneven" to "narrow but reliable" (`SUPPORTED_SURFACE.adoc`, Near-Term Exit Criteria).
+| Measured: 885,738 lines of Rust in `src/`, 617,532 in `crates/`, 154,011 in `tests/`; 103 ADRs before this one; 365 open-directory TDs, 311 of them Open or Partial by first status word; 343 distinct `PROXIMADB_*` names in Rust; 43 features in the root manifest; of the 2,256 commits on `develop` in the last 120 days, 2,101 have a human author — all but one of them the owner, under three name spellings — 84 are authored by a coding agent and 71 by the dependency bot. Outside the corridor: the observability engine crate (23,916 lines, the largest modality crate), the federated path (20,949), `src/cluster` (15,687, frozen by ADR-084), the RL planner (6,444), RAPTOR (about 20,000 across three places, deletion decided 2026-10-17).
+
+| P4
+| **"Object-storage-native" rests on a block volume for every relational write.** ADR-098 D3 (Accepted) declares two durability modes: `local_volume`, and `object_store_serverless`, in which the vector WAL object is durable on the object store while "The relational WAL remains local". ADR-095 D1 keeps the uncheckpointed relational WAL on a cloud block volume. On a single-zone volume (AWS EBS, Azure Premium SSD v2 or Ultra) losing the zone gives an RPO equal to the archive lag; Azure Premium SSD ZRS and GCP regional PD replicate across zones and give RPO 0. Coordination across nodes is commercial (ADR-084 D2).
+| ADR-095 D1 (volume table), D6, §6 ("On AWS, cross-AZ RPO is the archive lag") and §3.1. ADR-098 D3 (mode table). The corridor names its buyer as a platform team on the "operational serving path"; the OSS engine is single-node (ADR-084 D2). `VISION.adoc` lists embedded and short-lived compute under deployment neutrality, and those have no volume to reattach.
+
+| P5
+| **"One canonical record, no pipelines" against asynchronous projections.**
+| The Iceberg projection trails the hot store by design (ADR-099 D2). The BM25 index behind `/api/v2/hybrid/search` is an in-memory sidecar fed only by explicit `POST /api/v2/hybrid/index` calls; document ingest does not feed it (`SUPPORTED_SURFACE.adoc`, Hybrid retrieval row). That is a copy kept in sync by the application.
+|===
+
+=== 1.2 Specifications
+
+[cols="1,3,4", options="header"]
+|===
+| # | Conflict | Evidence
+
+| S1
+| **Roadmap release names no longer mean releases.** ADR-096 D4 made the roadmap release-based.
+| `ROADMAP.adoc` (last full update 2026-12-08) defines v0.5, v0.6 and v0.7 as milestones with open exit criteria. Tags `v0.5.0` (2026-10-31), `v0.6.0` (2026-11-08) and `v0.7.0` (2026-11-11) exist and the manifest version is 0.7.0. The v0.7.0 notes call it a "platform and packaging release"; roadmap v0.7 is "evidence on real object stores".
+
+| S2
+| **Transaction scope is stated at three strengths.**
+| PRD: "Transactions with Postgres semantics" is must-have for v1.0. The corridor excludes "PostgreSQL transaction … parity" from the MVP. The support contract lists pgwire transaction control as Beta and "PostgreSQL-style OLTP/HTAP parity" as Experimental. ADR-095, which all three depend on, is still Proposed.
+
+| S3
+| **SQL-first, with four other query languages live.**
+| UQL, federated SQL extensions, an openCypher subset and PromQL (`SUPPORTED_SURFACE.adoc`, Current Matrix and Query Surfaces). In code: `LogicalNode`, `MultiModelPlan`, `crates/query/proximadb-uql` (3,246 lines), `proximadb-multimodel-plan` (2,888), `src/query/federated` (20,949). ADR-097 D1 makes the DataFusion plan the single logical IR and says the other plan representations lower into it or retire; it lists as not decided whether `MultiModelPlan` and UQL are lowered or deleted.
+
+| S4
+| **"Isolation is structural, never a per-query predicate" is not yet true.**
+| TD-TENANT-2 (Open) retires the per-row tenant predicate. TD-COLLNAME-1 (Partial): collection names are global across tenants. TD-PGWIRE-VECTENANT-1 (Open, "needs a design decision"): pgwire vector collections sit outside the tenant boundary.
+
+| S5
+| **Two format-migration rules coexist.**
+| Mandate 8 in the agent rules requires mixed-read-safe, default-OFF gates. ADR-099 (Consequences) cites the owner's 2026-11-20 decision that pre-GA breaks are documented, not gated. The first rule keeps adding default-OFF gates to the 343 names; this review did not count how many of them are format gates (the registry also tiers kill-switches, config mirrors and test-only names).
+
+| S6
+| **The go-to-market gate is economic proof, and there is no target to prove.**
+| ADR-099 D5: "no ANN latency SLO exists in the repo today"; its Context table: "real-cloud latency remains unmeasured". `COMPETITIVE_LANDSCAPE.adoc` makes that proof the gate.
+|===
+
+=== 1.3 Design
+
+[cols="1,3,4", options="header"]
+|===
+| # | Conflict | Evidence
+
+| D-a
+| **The executor decision is reconciled on paper; three residues still contradict it.**
+| ADR-097's Consequences already reconcile the earlier ADRs: ADR-054's native operators become "physical substitutions inside any DataFusion plan", ADR-052's executor decision is "reinforced, not changed", and ADR-059 calls itself evidence-only. What remains: (1) the instruction not to build native HashAgg/HashJoin/Sort is still committed in two places — the diagram `docs/architecture-diagrams/07-datafusion-integration/01-datafusion-olap-adr052.mermaid` ("Do NOT build native HashAgg/HashJoin/Sort") and a paragraph of `docs/architecture-diagrams/atlas.md` — and stands in the git-ignored working copy of the agent rules this review ran under, while ADR-054 (Accepted) and the committed seeds admit native operators behind a gate; (2) `src/datafusion/native_tiles` (9,060 lines, with `join.rs`, `reduce.rs`, `average.rs` and its own `schedule.rs`; last changed 2026-12-16) — whether it is wired as an optimizer-rule substitution was not checked; (3) `ComputeBackend` (`src/query/table_write_plan.rs:147`) lists `PolarsLocal`, and no manifest has a Polars dependency.
+
+| D-b
+| **Two documents each name a different "one WAL", and the code has at least three.**
+| Mandate 18a names `UnifiedWALOperation` with the `ModalityRecoveryReplayer`. ADR-097 S2 (Accepted, later) names `TableWalAppender`. By file reference: the vector write buffer (`WriteAheadLogManager` in 19 source files, `WALVectorBatch` in 12); `UnifiedWALWriter` / `UnifiedWALOperation` in 9 (its definition, the document service, observability storage, TST recovery — whose `TstWalWriter` wraps it — and backup; the rest are comments and tests); `TableWalAppender` in 26 (relational and canonical records); plus `EventLogWAL` and the key-constraint log. The call paths between them were not traced by this review. TD-WAL-2 is Partial, and its findings table still called relational writes "stubbed" (corrected in this change).
+
+| D-c
+| **The analytics proof runs on a path the context workload does not use.**
+| ADR-094 D1: a relational-only table lands in Parquet; a table with a vector column lands in PAX. TPC-H and TPC-DS evidence is collected on Parquet tables with no vectors. A context table with an embedding column is scanned through the PAX adapter (TD-OLAP-1), a path the TPC evidence does not exercise.
+
+| D-d
+| **No single read token across modalities.**
+| The roadmap's M1 requires "a coherent read token while publication/compaction race the query". ADR-046 (LSN-coherent merge read) and ADR-051 (Strong freshness default) are both still Proposed.
+
+| D-e
+| **The PRD requires routing from measured cost; the cost model observes but does not decide, and a learned planner sits beside it.**
+| Roadmap v0.7, "Cost-based routing": `route_select` should choose "from measured per-query cost, not only from a shape rule" (TD-115, Partial). A trace-driven cost model exists (`src/query/route_cost_model.rs`, 2,953 lines). Its live override, `PROXIMADB_ROUTE_COST_OVERRIDE`, is OFF by default; the env-gate registry calls that state "observe-only". A reinforcement-learning planner (`src/query/rl_planner`, 6,444 lines) is also wired into the optimizer, EXPLAIN and config.
+
+| D-f
+| **Distribution is being designed while the scorecard defers it.**
+| ADR-102 and ADR-103 (both Proposed 2026-12-17). The scorecard: distributed execution "requires three independent partner workloads that cannot be served by single-node compute over decoupled storage".
+
+| D-g
+| **Scan, admission and metering contracts are co-owned with another product.**
+| ADR-102: ProximaDB adopts pgdatalake module 06h and "cannot redefine one". Neither ADR-102 nor ADR-103 says how the two products divide the user-facing surface (§3).
+|===
+
+=== 1.4 Implementation
+
+[cols="1,3,4", options="header"]
+|===
+| # | Conflict | Evidence
+
+| I1
+| **An open availability defect on the Supported engine, and a stop rule that neither covers it nor is enforced.**
+| TD-SST-1 (Open, HIGH, filed 2026-12-19): after a restart that replays delete markers, vector search answers HTTP 500 on a collection whose default route is the exact scan. By its own account it was reproduced once, by a parallel session's probe, not by its filer; "Nothing is lost and nothing wrong is returned"; and a default-precision collection is not affected. The scorecard's rule is: "Any P0/P1 wrong-result, durability, isolation, install, or release-asset failure stops expansion." That list does not name availability, TD-SST-1 carries no P-level, and no gate enforces the rule in any case.
+
+| I2
+| **A Beta surface reports success and stores nothing.**
+| TD-PGWIRE-COPY-2 (Open): `COPY` into a relational table.
+
+| I3
+| **Three vector engines, one supported.**
+| HELIX and NOVA are Beta and factory-reachable; HELIX recall is open (TD-HELIX-1..3) and the roadmap's v0.6 row says "HELIX recall fixed or HELIX demoted". RAPTOR is still in the tree.
+
+| I4
+| **SQL capability depends on which provider is registered and on who connects.**
+| ADR-094 defects (b) and (c); TD-USUB-2 and TD-USUB-3. This is a prerequisite of P1.
+|===
+
+== 2. Decisions (proposed)
+
+=== D1 — One identity sentence, one proof
+
+ProximaDB is **coherent context serving on object storage**: one SQL statement reads vectors, rows
+and JSON of the same governed records at one read token. This is ADR-096 D1 with the measurable
+part named. The positioning claim is that no vector store, Postgres extension or warehouse offers
+this *on object storage*. Postgres with a vector extension already offers it on local storage
+(§4, arXiv:2608.15994), so the object-storage economics of S6 carry the difference. That is a
+claim to prove, not a measurement.
+
+* The release proof is the roadmap's M1 query over a **table that carries an embedding**, not a
+  TPC run on vector-free Parquet tables (D-c). ADR-097 D4's "analytics is the proof" is read as
+  "analytics *over context tables* is the proof".
+* The PG-OLTP level and the TPC-H/TPC-DS counts stay ratchets that only go up. They stop being
+  release exit criteria until D2's slice is Supported.
+* The corridor gets one service-level target before any cross-system number is published: a
+  recall floor, a p95 latency and a cost per thousand queries on one named cloud store (S6). The
+  user-facing contract is the recall target, not engine parameters.
+
+=== D2 — The next corridor increment is read-only SQL
+
+The next surface to enter `MVP_TRUST_CORRIDOR.toml` is a **SQL-read corridor**: over pgwire and
+`POST /api/v2/sql`, a `SELECT` with `vector_search` or `<->`, a filter and one join, reading
+collections that were written through the Supported REST path, on SST, single node, single tenant.
+
+* Order of work: capability independent of storage format and of identity (TD-USUB-2, TD-USUB-3);
+  collections resolve as tables (TD-SQLCOLL-1); one vector-SQL plan (TD-XMODAL-4); an
+  authenticated pgwire in the published image (TD-PGWIRE-CONTAINER-1).
+* pgwire *writes* and transactions stay Beta and keep their v1.0 gates. ADR-095 is accepted at
+  level PG-OLTP-1 when those gates pass, and the claim it earns is "transactional state beside
+  context", not a general system of record (S2).
+* The roadmap moves "Collections are SQL tables" and "One vector-SQL plan" ahead of the remaining
+  OLTP rows.
+
+=== D3 — Scope gates: a corridor profile, a freeze list, a work-in-progress ratchet
+
+* **Corridor profile.** One named feature set builds exactly what D1 and D2 need. It is the
+  build the release smoke and the default CI lanes exercise.
+* **Freeze list.** Frozen means compiled, not extended, and outside the default test lanes; it is
+  not deletion (an unused surface is removed only with product sign-off). Proposed: `src/cluster`
+  (already frozen, ADR-084 D2), the observability engine, the legacy federated path (TD-FEDPATH-1),
+  the RL planner, the ledger modality, the MLflow wire and UI, the Spark, Trino, Hadoop and DuckDB
+  connectors, the non-Python embedded bindings, the non-SQL query
+  languages (D8), and distribution design (ADR-102 D5, ADR-103)
+  until the scorecard's three-workload trigger.
+* **Decided deletions are executed:** RAPTOR (ledger row TD-152). **HELIX** is fixed or demoted
+  now, not at v0.6.
+* **Work-in-progress ratchet.** The count of Partial TDs only goes down, like every other ratchet.
+  A new ADR names the corridor gate it advances or says it is frozen work.
+* **Stop rule.** An open P0/P1 defect on a Supported surface blocks merges that do not touch the
+  corridor. This widens the scorecard's list to availability failures such as TD-SST-1 (I1), and
+  it requires every such TD to carry a P-level.
+
+=== D4 — One WAL authority
+
+ADR-097 S2 is the later, Accepted decision: every modality write appends through the canonical
+record WAL (`TableWalAppender`) before an engine applies it. Recommendation: keep it, and make the
+vector write buffer its apply-and-flush stage (the ADR-069 driver and the precision-aware size
+estimator are retained) instead of a separate log; the `UnifiedWALWriter` users (documents,
+observability, TST) move behind the same appender. ADR-095 D3's single commit record needs this.
+The agent-rule seeds and TD-WAL-2 are corrected to name the same authority.
+
+Before any code: measure vector batch ingest through the canonical framing against today's write
+buffer, and trace the call paths D-b lists. If the canonical framing cannot hold throughput, the
+alternative is to amend ADR-097 S2, not to keep several logs.
+
+=== D5 — One read token; every projection carries its coverage
+
+* Accept ADR-046. The read token is the pair (catalog snapshot, LSN). Every scan provider (S5)
+  and every index projection (S7) reports the LSN it covers.
+* For a query's token the router does one of three things, and says which in EXPLAIN: wait, merge
+  the WAL tail, or decline with the staleness stated. No projection answers silently behind.
+* The BM25 index becomes an S7 projection built at flush with a WAL-tail merge. Until then the
+  in-memory sidecar is outside every supported claim.
+
+=== D6 — Durability is a declared class
+
+ADR-098 D3 (Accepted; TD-SPINE-5) already declares two server-wide modes, resolved at boot:
+`local_volume`, and `object_store_serverless`, in which the vector WAL object is durable on the
+object store and the relational WAL stays local. D6 keeps both and adds three things. Each mode
+becomes a class stated in the support contract, with a measured commit latency and cost. A
+`quorum` class is named for the commercial tier. The `object` class is stated as not offered for
+PG-OLTP tables. The classes, behind the existing appender seam:
+
+[cols="1,3,2", options="header"]
+|===
+| Class | Commit becomes durable when | For
+| `volume` (ADR-098 `local_volume`) | a group-commit fsync returns on the reattachable volume (ADR-069, ADR-095 D3) | pgwire OLTP tables
+| `object` (ADR-098 `object_store_serverless`; the vector WAL today) | a conditional PUT of a batched WAL object returns on a low-latency storage class | the corridor's batch ingest; embedded and short-lived compute
+| `quorum` | a log quorum acknowledges | commercial (ADR-084 D2)
+|===
+
+ADR-095 §3.1 rejected commit-by-PUT for per-transaction OLTP; that stands, and `object` is not
+offered for PG-OLTP tables. It is offered where a commit latency of milliseconds to tens of milliseconds is
+acceptable and a volume is not available. No default changes before commit latency and cost per million commits are measured
+on a real cloud store.
+
+=== D7 — What tenancy claims, and where access control runs
+
+* The isolation claim is the tenant path partition and nothing else, until TD-TENANT-2,
+  TD-COLLNAME-1 and TD-PGWIRE-VECTENANT-1 close.
+* Inside a tenant, an access predicate is part of candidate generation (the allow-set of the
+  filter-aware cascade, TD-HYBRID-1 WI-4), on every surface. It is never applied to an ANN
+  shortlist that was computed over rows the principal cannot see.
+* The access-control ratchet gains negative controls: result counts and request counts must not
+  change with the presence of rows the principal cannot read. The current evaluation order was
+  not verified by this review; the first step is to observe it.
+
+=== D8 — One executor rule; non-SQL languages are frozen
+
+* DataFusion plans and executes. A native physical operator is admitted only as an optimizer-rule
+  substitution (ADR-097 D1), default-off, when the ledger shows a corridor or M1 query whose
+  dominant cost term it moves. ADR-097 already places
+  ADR-054's operators inside a DataFusion plan. The corridor-or-M1 condition is new and amends
+  ADR-054. The seeds gate them default-OFF behind the TD-OLAP-4 ledger gate and gain the same condition.
+* `PolarsLocal` leaves `ComputeBackend`. DuckDB stays evidence-only (ADR-059 D4).
+* UQL and the federated SQL extensions take no new features, and AQL (Planned in the support
+  contract) is not started. The openCypher subset and PromQL keep their current subsets; whether
+  either grows is decided with its modality's corridor gate (S6 records all of this). ADR-097
+  leaves open "Whether `MultiModelPlan` and UQL are lowered or deleted; each is decided in its P3
+  slice", and no TD holds that decision today: S6 brings it to one, with the legacy federated
+  path under TD-FEDPATH-1.
+* Routing is decided by the trace-driven cost model already in the tree (D-e; TD-115) before any
+  learned planner is considered. The RL planner is frozen (D3).
+
+=== D9 — Governance that keeps the audit cheap
+
+. **Roadmap milestones are named gates**, decoupled from version numbers: G1 correct and durable,
+  G2 context in SQL, G3 evidence on real object stores, G4 SQL in the supported promise. A release
+  note states which gates it closed. This amends ADR-096 D4.
+. **Load-bearing Proposed ADRs are accepted, narrowed or withdrawn**: ADR-095, ADR-069, ADR-046
+  and ADR-051 first.
+. **A guard never pins a literal sentence.** One guard required a retired sentence, and another explained its rule with a retired contract (§6). A required
+  phrase is derived from the support contract's own row, so it cannot outlive its fact.
+. **The performance-claims guard covers every public directory**, including
+  `docs/10-quality/benchmarks` and `docs/06-internals`, which it excludes today.
+. **Mandate 8 gains the pre-GA carve-out** the owner decided on 2026-11-20, and every default-OFF
+  gate gets an expiry: promote or delete (TD-ENVGATE-1).
+
+== 3. Not decided here
+
+* **The boundary with pgdatalake (D-g).** One option is that pgdatalake owns Postgres OLTP and
+  lake reads while ProximaDB is the context and index tier over them; ADR-099's 2026-12-12 note
+  already describes a disposable PAX search index over an externally owned table. That would
+  shrink ADR-095. This review knows pgdatalake only through ADR-102 and ADR-103, so this is a
+  question for the owner, not a finding.
+* **Which cloud object store is first**, pricing and packaging (unchanged from ADR-096 §4).
+* **Whether the guard patterns for pgwire transaction claims should relax** now that transaction
+  control is Beta; only their wording was corrected.
+
+== 4. Related work
+
+From abstracts in the local arXiv corpus; full texts were not read.
+
+[cols="2,3,2", options="header"]
+|===
+| Paper | What it says | Bears on
+| Context Lake: A System Class Defined by Decision Coherence (arXiv:2601.17019) | Agents need decisions evaluated against a coherent state; independently advancing systems cannot be composed to give that. Requirements: native semantic operations, transactional consistency over decision-relevant state, bounded staleness. | D1, D5
+| M2: An Analytic System with Specialized Storage Engines for Multi-Model Workloads (arXiv:2508.02508) | Specialized engines integrated under one planner beat both polyglot persistence and single-engine multi-model systems. | D1, ADR-094
+| Building An Integrated Vector Database System in PostgreSQL (arXiv:2608.15994) | A vector index separated from the Postgres storage engine approaches native-library performance while keeping SQL. | P1, §3
+| CHASE (arXiv:2501.05006); TEngineDB-V (arXiv:2608.00650) | Hybrid queries need vector search as a native relational operator, not a plug-in index. | D2, D8
+| Towards Query Optimizer as a Service in a Unified LakeHouse Ecosystem (arXiv:2411.13704) | Experience moving from several bespoke optimizers to one shared optimizer. | D8
+| BtrLog (arXiv:2606.27051); Milliscale (arXiv:2603.02108); OceanBase Bacchus (arXiv:2602.23571) | The WAL trilemma of block volume, object storage and a log service; commit directly on a low-latency object class; LSM on object storage with a shared log. | D6
+| Plaintext Recovery Against Post-Filtering Access Control (arXiv:2608.11730); HONEYBEE (arXiv:2505.01538) | Post-filter access control on shared indexes leaks record contents through side channels; role-aware partitioning trades memory for latency. | D7
+| VADER: Filtered Vector Search with Declarative Recall (arXiv:2609.38053) | The user states a recall target; the system picks parameters. | D1
+| Exact Adaptive Hybrid Retrieval Without Fixed Top-L Cutoffs (arXiv:2608.07152) | Truncated rank fusion is not equivalent to complete-list fusion. | D5
+| An Empirical Evaluation of Columnar Storage Formats (arXiv:2304.05028); GraphAr (arXiv:2312.09577) | Parquet's limits on modern hardware and workloads; graph adjacency on Parquet in a lake. | D-c, ADR-099
+|===
+
+== 5. Work items
+
+[cols="1,3,2", options="header"]
+|===
+| Decision | Work | Owner TD
+| D1 | Corridor service-level target (S13); M1 on a table with an embedding (TD-SEAM-5, TD-SEAM-6); exit criteria become ratchets (S7) | TD-SHAPE-1 (S13, S7), TD-ICEPROJ-1, TD-CTXCORR-1, TD-SEAM-5, TD-SEAM-6
+| D2 | SQL-read corridor; its entry into the corridor file (S1); roadmap reorder (S7) | TD-USUB-2, TD-USUB-3, TD-SQLCOLL-1, TD-XMODAL-4, TD-PGWIRE-CONTAINER-1; TD-SHAPE-1 (S1, S7)
+| D3 | Corridor profile, freeze list, WIP ratchet, stop rule; RAPTOR deletion | TD-SHAPE-1 (S1–S3); TD-HELIX-1..3; TD-FEDPATH-1; TD-152
+| D4 | WAL authority measurement, then convergence | TD-WAL-2
+| D5 | Read token; BM25 as a flush-built projection | TD-LTAP-2 (ADR-046's tracker); TD-SHAPE-1 (S4)
+| D6 | Durability classes | TD-SPINE-5
+| D7 | Access predicate in candidate generation; negative controls | TD-HYBRID-1, TD-TENANT-2; TD-SHAPE-1 (S5)
+| D8 | Executor rule in the seeds and diagrams, `PolarsLocal` removed, language freeze recorded and the `MultiModelPlan`/UQL decision brought (S6); the legacy federated path (TD-FEDPATH-1); the evidence for admitting an operator (TD-NPLAN-1); cost routing (TD-115) | TD-SHAPE-1 (S6), TD-FEDPATH-1, TD-NPLAN-1, TD-115
+| D9 | Gate names (S7), guard pins and claims scope (S8, S9), ADR statuses (S11), migration rule and gate expiry (S12) | TD-SHAPE-1, TD-ENVGATE-1
+|===
+
+== 6. How the audit was run, and what this change already corrected
+
+The eight documentation gates all passed on `cc34d2bd6` before any edit: `docs-claim-check`,
+`design-status-check`, `doc-references-check`, `status-asof-check`, `capability-matrix-check`,
+`mvp-contract-check`, `check_td_status_consistency.py` and `check_doc_authority.py`. The drift
+below is the kind they do not see. Counts in §1 come from `wc -l` over `*.rs`, the first word of
+each TD's status line, `grep -o 'PROXIMADB_[A-Z0-9_]+'` over `src`, `crates` and `apps`, and
+`git shortlog --since='120 days ago'`.
+
+[cols="3,2", options="header"]
+|===
+| Drift found | Disposition
+| SWIFT was deleted by #2764, but live documents still described it as an engine a build could enable: the concepts page, the production-readiness summary, the feature-toggle list, the README, the three agent-rule seeds that describe the engines (`CLAUDE`, `GEMINI`, `AGENTS`), the experimental-engines status page and the SWIFT deep dive, the quick-start architecture page, the Python SDK guide, the vector-search guide, the operations index, the system map, four files under `docs/architecture-diagrams`, the internals decision log and the engine benchmark notes. | Corrected here for those pages. Three engine deep dives, the design-patterns page and the experimental-engines status page carry a dated note instead of a rewrite. Not corrected: dated design snapshots, the OpenAPI description of the `engine` field (generated from a handler comment), two embedded-client READMEs and other documents outside `docs/` except `deploy/README.md`, and comments in client, UI, config, script, bench, test and Rust files. TD-SHAPE-1 S10 owns those; its scope is a search, not a list.
+| `validate_capability_matrix.py` *required* the stale SWIFT sentence. | Pin corrected here; D9.3 removes the cause.
+| `check_doc_authority.py` justified its pgwire rule with "autocommit-only … must return SQLSTATE 0A000" and called VIPER Beta. | Wording corrected here; patterns unchanged (§3).
+| The concepts page, the support contract, the README, the install page, and the quick-start architecture page told users to set the engine explicitly or said a create without one routes to HELIX, and the same three agent-rule seeds still gave the SST default as a coming v0.5 change; creates default to SST since v0.5.0. | Corrected here.
+| `docs/10-quality/benchmarks/PERFORMANCE.md` (public, first committed 2026-04-07) carried result tables for HNSW, IVF and DiskANN, comparison tables against Qdrant, Weaviate, Milvus and Pinecone, a statement that the results were verified by ANN-Benchmarks, and a recommendation of SWIFT and RAPTOR. No figure had a ledger entry. In all six blocks with an average, median and P95 QPS the ratios were 1.1 and 0.8: those of the harness's placeholder statistics (`src/bench/ann_benchmarks/adapter.rs`). The absolute values were not the harness's output (it returns 5,000 QPS for HNSW; the page said 5,234), so the tables followed its rule without coming from a recorded run. | All results removed here; the page now says what it carried and why. The harness: TD-SHAPE-1 S9.
+| Three internals pages (`DEDICATED_ENGINE_DESIGN`, `MULTI_MODEL_ARCHITECTURE`, `COMPLETE_MULTI_MODEL_ARCHITECTURE` under `docs/06-internals/storage/`) described per-model storage engines and execution paths as the architecture; a fourth listed six storage engines. | Marked superseded or out of date here. What replaces them: ADR-096 D3 (every model is a projection of one canonical record), ADR-094 (one substrate, format follows modality), ADR-097 (seams S1–S9, one logical IR) and the support contract's Storage Engine Matrix.
+| TD-WAL-2's findings table called relational writes "stubbed". | Corrected here.
+| Roadmap release names against shipped tags (S1). | D9.1.
+| 37 of the 103 rows in the ADR index read Proposed before this ADR was added, among them ADR-095, ADR-069, ADR-046 and ADR-051, on which accepted work depends. | D9.2.
+| `docs/10-quality/benchmarks/BENCHMARKS.adoc` leads with "industry-leading" figures its own note calls unmeasured. | TD-SHAPE-1 S9.
+| Ledger rows TD-024 and TD-152 are Open for an engine that is deleted; the corridor file lists two binary targets while the v0.7.0 notes add macOS Apple Silicon. | TD-SHAPE-1 S10.
+|===
+
+== 7. Alternatives considered
+
+* **Leave direction as ADR-096 and only fix documents.** The documents are already consistent;
+  the conflicts in §1 would remain.
+* **Promote pgwire to Supported as a whole first.** It carries writes, transactions, identity and
+  ABAC parity; the read slice in D2 delivers the product's difference with a fraction of those gates.
+* **Delete the surfaces on the freeze list.** Removal needs product sign-off and loses working
+  code; freezing recovers the review and CI capacity without that decision.
+* **Keep the separate WALs and bridge them.** Two logs cannot be atomic with each other (ADR-095 D3 says
+  so of the key-constraint log); a bridge is a third mechanism.

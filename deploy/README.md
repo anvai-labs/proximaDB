@@ -287,7 +287,7 @@ refuses the listener and the server exits 1. Tracked in
 | `helix` | Locality-optimized | ~13ms |
 | `nova` | Progressive columnar | ~100ms |
 
-`swift` and `raptor` remain behind `experimental-engines` as deprecated research engines. Do not use them for new production deployments.
+`swift` was removed (#2764); a server rejects its wire value. `raptor` remains behind `experimental-engines` as a deprecated research engine. Do not use it for new production deployments.
 
 ## Production Recommendations
 

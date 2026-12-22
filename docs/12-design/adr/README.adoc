@@ -497,6 +497,12 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 | Quantization ladder and evidence gates for the canonical vector path
 | Accepted (owner decision 2026-12-18)
 | Restates the training-free ladder the SST engine already runs (RaBitQ sign plane at flush, survivor pool, SQ8 rerank, filter-first, no in-memory index by default) and gates every change to it on one measured matrix. D2: the RaBitQ rotation becomes a structured Walsh–Hadamard transform whose kind is carried by the persisted seed, failing closed on old segments. D3: Region A header v2 carries plane and stride fields. D4: the shortlist is a policy (per-request, per-collection, then the legacy formula) and `index_policy.nprobe` becomes live. D5: an optional refinement plane is the multi-bit tier-1; amends ADR-062's "no new lossy encoding ships" to "opt-in and gated by the matrix" and converges TurboQuant onto it (ADR-021). D6: optional prefix scan. D7: three rerank-precision modes, reconciling TD-PAXPREC-1. D8: product quantization completes as a trained codec and the INT8 distance is fixed. D9: a transposed lossless tier is a spike only. D10: similarity in SQL keeps the exact scan as its floor. D11: reuse before new code. TD-QTIER-1 is the evidence track.
+
+| link:ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105]
+| Product-shape reconcile: one identity, a SQL-read corridor, and the gates that keep scope behind it
+| Proposed (2026-12-22)
+| The ADR-096 D5.6 conflict audit, run against develop `cc34d2bd6`: the direction documents agree with each other and all documentation gates pass, but the product promises three category identities, keeps its stated difference (SQL) outside the supported corridor, and carries more surface than one team can gate. Proposes: one identity with the M1 query on a context table as the proof; a read-only SQL slice as the next corridor surface; a corridor build profile, a freeze list and a work-in-progress ratchet; the canonical record WAL as the single authority; one read token with coverage-stamped projections; declared durability classes; access predicates inside candidate generation; one executor rule; named roadmap gates. Tracked by TD-SHAPE-1 and the existing TDs its §5 names.
+
 | link:ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083]
 | Consolidated catalog identity model — the composite is the SOLE canonical identity; retire the global u64
 | Accepted — Revision 2 (2026-07-30)

@@ -9,6 +9,8 @@
 [.lead]
 **Why HELIX exists and how spatial locality transforms vector search**
 
+NOTE: The table of cases where HELIX is the wrong choice, and the related-engines list, name SWIFT. That engine was removed on 2026-12-22 (#2764). Engine tiers: link:../../SUPPORTED_SURFACE.adoc[the support contract].
+
 == Design Philosophy
 
 === The Problem HELIX Solves
