@@ -723,7 +723,7 @@ impl ReturningItem {
         };
         // `target.col` / `col`: the qualifier, when there is one, must name
         // the target table (PostgreSQL: 42P01, "missing FROM-clause entry").
-        let column = |parts: &[Ident], output: String| -> Result<Self> {
+        let column = |parts: &[Ident], output: &dyn Fn(&Ident) -> String| -> Result<Self> {
             let Some(last) = parts.last() else {
                 anyhow::bail!("invalid RETURNING list: {parts:?}");
             };
@@ -735,7 +735,7 @@ impl ReturningItem {
             }
             Ok(Self::Column {
                 source: last.value.clone(),
-                output,
+                output: output(last),
             })
         };
         match item {
@@ -752,9 +752,7 @@ impl ReturningItem {
                 source: ident.value.clone(),
                 output: folded(ident),
             }),
-            SelectItem::UnnamedExpr(SqlExpr::CompoundIdentifier(parts)) => {
-                column(parts, folded(parts.last().expect("a compound identifier")))
-            }
+            SelectItem::UnnamedExpr(SqlExpr::CompoundIdentifier(parts)) => column(parts, &folded),
             SelectItem::ExprWithAlias {
                 expr: SqlExpr::Identifier(ident),
                 alias,
@@ -765,13 +763,11 @@ impl ReturningItem {
             SelectItem::ExprWithAlias {
                 expr: SqlExpr::CompoundIdentifier(parts),
                 alias,
-            } => column(parts, alias.value.clone()),
-            other => {
-                return Err(ReturningUnsupported(format!(
-                    "RETURNING expressions other than column references of the target table are not supported yet ({other})"
-                ))
-                .into())
-            }
+            } => column(parts, &|_| alias.value.clone()),
+            other => Err(ReturningUnsupported(format!(
+                "RETURNING expressions other than column references of the target table are not supported yet ({other})"
+            ))
+            .into()),
         }
     }
 }

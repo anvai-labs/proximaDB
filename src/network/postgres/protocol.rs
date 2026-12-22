@@ -8763,25 +8763,6 @@ impl PostgresProtocol {
         self.flush_write_buffer().await
     }
 
-    /// TD-PGEXT-1: the result shape `Execute` will produce for `query`,
-    /// resolved without running it. Follows the dispatch `execute_query` uses
-    /// for SELECTs, reusing its predicates so the two cannot drift:
-    ///
-    /// 1. the pgvector shape — its typed lowerer (an unsupported form is
-    ///    declined, as Describe did before);
-    /// 2. statements answered by a special case before the SELECT dispatch
-    ///    (version, settings, catalog introspection, …) — unknown;
-    /// 3. a SELECT the relational pipeline routes — plain columns and
-    ///    `count()` only (`describe::pipeline_projection`), typed from the
-    ///    table schema with the pipeline's own type mapping;
-    /// 4. a SELECT served by the legacy single-table reader — the DML
-    ///    service's own column resolution (`describe_select_columns`), the
-    ///    exact list `execute_relational_query` emits, `SELECT *` included.
-    ///
-    /// Everything else is `Unknown`. `tests/pgwire_extended_relational_e2e.rs`
-    /// checks Describe against the simple protocol's RowDescription.
-    // Only a published statement may refine missing client types.
-    #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
     /// The result shape of a DML statement with a `RETURNING` list, or `None`
     /// for any other statement. A list this server cannot evaluate, or a
     /// column the table does not have, refuses the Parse with its own class
@@ -8833,6 +8814,25 @@ impl PostgresProtocol {
         Some(DescribedShape::Fields(fields))
     }
 
+    /// TD-PGEXT-1: the result shape `Execute` will produce for `query`,
+    /// resolved without running it. Follows the dispatch `execute_query` uses
+    /// for SELECTs, reusing its predicates so the two cannot drift:
+    ///
+    /// 1. the pgvector shape — its typed lowerer (an unsupported form is
+    ///    declined, as Describe did before);
+    /// 2. statements answered by a special case before the SELECT dispatch
+    ///    (version, settings, catalog introspection, …) — unknown;
+    /// 3. a SELECT the relational pipeline routes — plain columns and
+    ///    `count()` only (`describe::pipeline_projection`), typed from the
+    ///    table schema with the pipeline's own type mapping;
+    /// 4. a SELECT served by the legacy single-table reader — the DML
+    ///    service's own column resolution (`describe_select_columns`), the
+    ///    exact list `execute_relational_query` emits, `SELECT *` included.
+    ///
+    /// Everything else is `Unknown`. `tests/pgwire_extended_relational_e2e.rs`
+    /// checks Describe against the simple protocol's RowDescription.
+    // Only a published statement may refine missing client types.
+    #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
     async fn describe_select_shape(
         &self,
         query: &str,
