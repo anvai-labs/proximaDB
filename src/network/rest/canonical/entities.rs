@@ -462,6 +462,13 @@ pub async fn search_entities(
             }
             // Wrong-dimension / empty / non-finite query vector or over-cap
             // top_k: the client's argument (TD-SECSCAN-1 §5), not a server fault.
+            // The store was handed the object id (TD-COLLNAME-1), so the search
+            // labelled the error with that id; name the collection as the caller did.
+            let e = crate::services::operations::vectors::relabel_client_collection(
+                e,
+                &resolved,
+                &collection_id,
+            );
             if let Some(message) = crate::services::operations::vectors::client_argument_message(&e)
             {
                 return Err((

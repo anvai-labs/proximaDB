@@ -4,7 +4,11 @@
 //! Lifted from `clients/rust/tests/openapi_contract.rs` (lines 28-124) — the
 //! helpers there are SDK-agnostic, so we share via the
 //! `#[path = "openapi_helpers.rs"] mod helpers;` Cargo pattern in every
-//! consuming test target. Keep this file edits-in-sync with the SDK gate;
+//! consuming test target, as `#[path = "common/openapi_helpers.rs"]
+//! mod helpers;`. (It sits under `tests/common/` because a top-level
+//! `tests/*.rs` file is auto-discovered as a test target of its own; as
+//! `tests/openapi_helpers.rs` it was one that ran zero tests — TD-LANECOV-1.)
+//! Keep this file edits-in-sync with the SDK gate;
 //! if the SDK gate gains a new helper that's still generic, copy it here
 //! too.
 //!

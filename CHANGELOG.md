@@ -2,6 +2,15 @@
 
 All notable changes to ProximaDB will be documented in this file.
 
+## [Unreleased]
+
+**Breaking (metrics):** the gauge
+`proximadb_embedding_precision_canonical_bytes{collection,precision}` is
+replaced by the counter
+`proximadb_embedding_ingested_bytes_total{tenant_id,collection,collection_id,precision}`.
+Point dashboards at the new name; for bytes at rest use
+`stats.storage_size_bytes` of `GET /api/v2/collections/{name}`.
+
 ## [0.7.0] - 2026-11-10
 
 Platform and packaging release: macOS Apple Silicon joins the supported

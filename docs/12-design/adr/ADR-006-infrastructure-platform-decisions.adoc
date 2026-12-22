@@ -251,7 +251,7 @@ Issues: #55, #54, #60, #61, #28, #27, #56
 | #55
 
 | CREATE
-| `tests/gap_implementation_tests.rs` — dedicated test file
+| `tests/gap_implementation_tests.rs` — dedicated test file (removed 2026-12: its tests asserted nothing, TD-LANECOV-1)
 | #55
 
 | CREATE

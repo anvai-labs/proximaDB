@@ -523,7 +523,7 @@ mod tests {
     /// any silent downconversion (which would make the ratio ~1.0).
     ///
     /// This is the file-format-level proof. The metric-endpoint flavor
-    /// (`/metrics/prometheus` `proximadb_embedding_precision_canonical_bytes`)
+    /// (`/metrics/prometheus` `proximadb_embedding_ingested_bytes_total`)
     /// needs a running server and is the next layer up.
     #[test]
     fn fp16_file_is_approximately_half_the_fp32_size() {

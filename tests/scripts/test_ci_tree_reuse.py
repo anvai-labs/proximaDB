@@ -73,6 +73,7 @@ JOB_NAMES = [
     "Rust Integration Tests (graph)",
     "Rust Integration Tests (cluster and API)",
     "Rust Integration Tests (burn-down)",
+    "Rust Integration Tests (baseline)",
     "Object-store Cool tier (emulators)",
     "Object-store restart recovery (Azurite)",
     "Object-store library contracts (Azurite)",

@@ -9,11 +9,13 @@
 //! bare-directory listing path scans `…/data/*.parquet` with no manifest, and
 //! SELECT over the registered tables routes to the DataFusion OLAP engine.
 //!
-//! Env-gated so CI stays deterministic: the test SKIPS (passes, printing a
-//! notice) unless `PROXIMADB_S3_E2E=1` AND the SeaweedFS fixture on
-//! localhost:9000 is up. Run it with:
+//! Opt-in so CI stays deterministic: both tests are `#[ignore]`d, so a plain
+//! run does not execute them — and a run that asks for them (`--run-ignored`)
+//! FAILS unless `PROXIMADB_S3_E2E=1` and the SeaweedFS fixture on
+//! localhost:9000 are up. (They used to return as a pass with a notice, which
+//! is how two never-executed tests counted as green: TD-LANECOV-1.) Run with:
 //!   RUST_MIN_STACK=16777216 PROXIMADB_S3_E2E=1 cargo nextest run \
-//!     --features aws,datafusion-integration --test external_table_s3_pgwire_e2e
+//!     --features aws,datafusion-integration --test external_table_s3_pgwire_e2e --run-ignored only
 //! (RUST_MIN_STACK is the TD-STACK-1 pgwire-e2e floor; fixture creds are
 //! throwaway fakes.)
 #![cfg(feature = "datafusion-integration")]
@@ -74,12 +76,13 @@ const DDL: &[(&str, &str)] = &[
     ),
 ];
 
-fn fixture_available() -> bool {
-    if std::env::var("PROXIMADB_S3_E2E").as_deref() != Ok("1") {
-        println!("SKIP: set PROXIMADB_S3_E2E=1 (requires the SeaweedFS fixture on :9000)");
-        return false;
-    }
-    true
+/// Both tests are `#[ignore]`d; this is what an explicitly requested run
+/// (`--run-ignored`) meets first. Fail here rather than return as a pass.
+fn require_opt_in() {
+    assert!(
+        std::env::var("PROXIMADB_S3_E2E").as_deref() == Ok("1"),
+        "opt-in test: set PROXIMADB_S3_E2E=1 and start the SeaweedFS fixture on localhost:9000"
+    );
 }
 
 fn set_s3_env() {
@@ -139,10 +142,9 @@ async fn scalar(client: &tokio_postgres::Client, sql: &str) -> i64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PROXIMADB_S3_E2E=1 and the SeaweedFS fixture"]
 async fn s3_external_tables_register_and_aggregate() {
-    if !fixture_available() {
-        return;
-    }
+    require_opt_in();
     set_s3_env();
     let server = TestPgServer::start().await.expect("server");
     let client = connect(&server).await;
@@ -186,10 +188,9 @@ async fn s3_external_tables_register_and_aggregate() {
 /// separate probe so a planner limitation shows as THIS test failing, not the
 /// registration/aggregation basics above.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PROXIMADB_S3_E2E=1 and the SeaweedFS fixture"]
 async fn s3_external_tables_full_q1() {
-    if !fixture_available() {
-        return;
-    }
+    require_opt_in();
     set_s3_env();
     let server = TestPgServer::start().await.expect("server");
     let client = connect(&server).await;

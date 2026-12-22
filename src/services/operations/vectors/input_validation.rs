@@ -135,6 +135,7 @@ pub(crate) fn validate_records_for_insert(
 pub use proximadb_search_types::client_argument::{
     CollectionNotFound, InvalidQueryVector, QueryVectorProblem, client_argument_message,
     collection_not_found, is_client_argument_error, label_client_collection,
+    relabel_client_collection,
 };
 
 /// The collection label a client-facing message may carry: ONLY the
@@ -144,7 +145,9 @@ pub use proximadb_search_types::client_argument::{
 /// The search authorities validate after the caller's identifier may have
 /// been rewritten to the internal numeric object id; when `requested` is that
 /// id the label is `None` ("the collection"), and the rewriting call site
-/// attaches the caller's own identifier with [`label_client_collection`].
+/// attaches the caller's own identifier with [`label_client_collection`] (or
+/// [`relabel_client_collection`], when a layer between has labelled the error
+/// with the id it was handed).
 /// The catalog name is deliberately not used: an error message echoes only
 /// what the request contained.
 pub(crate) fn client_collection_label(requested: &str, collection: &Collection) -> Option<String> {

@@ -29,13 +29,13 @@
 //! ## Running Tests
 //!
 //! ```bash
-//! # Run multi-modal tests (no server required for unit tests)
-//! cargo test --test multimodal_integration_test
-//!
-//! # Run with REST API tests (requires server running)
-//! cargo run --release --bin proximadb-server
-//! cargo test --test multimodal_integration_test -- --test-threads=1
+//! cargo nextest run -p proximadb --test multimodal_integration_test
 //! ```
+//!
+//! The two REST tests boot their own in-process server
+//! (`common::pg_server::TestPgServer`); nothing here needs a server started
+//! beforehand. (Until TD-LANECOV-1 those two returned before reaching the
+//! server unless one listened on a fixed port.)
 
 mod common;
 
@@ -57,7 +57,6 @@ use std::sync::Arc;
 
 // Constants for test configuration
 const TEST_DIMENSION: usize = 128;
-const REST_BASE_URL: &str = "http://127.0.0.1:5678";
 
 // ================================================================================
 // TEST INFRASTRUCTURE
@@ -768,156 +767,223 @@ async fn test_graph_traversal_for_multimodal() {
 }
 
 // ================================================================================
-// REST API INTEGRATION TESTS (requires server running)
+// REST API INTEGRATION TESTS (in-process server)
 // ================================================================================
 
-fn build_test_http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        // Disable proxy auto-detection to avoid macOS system configuration panics in sandboxed CI.
-        .no_proxy()
-        .build()
+/// An in-process server, a REST client pointed at it, and the base URL.
+async fn rest_server() -> (common::pg_server::TestPgServer, reqwest::Client, String) {
+    let server = common::pg_server::TestPgServer::start()
+        .await
+        .expect("in-process server");
+    let (client, base_url) = server.rest_client().expect("REST client");
+    (server, client, base_url)
+}
+
+/// A collection holding records `a` and `b`, and the 4-dimension vector that
+/// finds them (`a` first): the data the two tests below query.
+async fn seeded_collection(client: &reqwest::Client, base_url: &str) -> (String, Vec<f32>) {
+    let name = format!("mm_rest_{}", uuid::Uuid::new_v4().simple());
+    let query = vec![0.1, 0.2, 0.3, 0.4];
+    for (path, body) in [
+        (
+            "/api/v2/collections".to_string(),
+            serde_json::json!({
+                "name": name, "dimension": 4, "engine": "sst", "enable_proxima_record": true
+            }),
+        ),
+        (
+            format!("/api/v2/collections/{name}/records/batch"),
+            serde_json::json!({ "records": [
+                { "id": "a", "vector": [0.1, 0.2, 0.3, 0.4] },
+                { "id": "b", "vector": [0.4, 0.3, 0.2, 0.1] },
+            ]}),
+        ),
+    ] {
+        let (status, answer) = post_json(client, format!("{base_url}{path}"), &body).await;
+        assert!(status.is_success(), "{path}: {status}: {answer}");
+    }
+    (name, query)
+}
+
+/// POST `body` to `url`; the status and the JSON body.
+async fn post_json(
+    client: &reqwest::Client,
+    url: String,
+    body: &serde_json::Value,
+) -> (reqwest::StatusCode, serde_json::Value) {
+    let response = client
+        .post(url)
+        .json(body)
+        .send()
+        .await
+        .expect("request sent");
+    let status = response.status();
+    let text = response.text().await.expect("body");
+    let json = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("the {status} body is not JSON ({e}): {text}"));
+    (status, json)
+}
+
+/// The ids a unified-query response lists.
+fn record_ids(body: &serde_json::Value) -> Vec<String> {
+    body.get("records")
+        .and_then(|records| records.as_array())
+        .map(|records| {
+            records
+                .iter()
+                .filter_map(|record| record.get("id").and_then(|id| id.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The router's own 404 answers: a removed v1 route (which names the removed
+/// endpoint) and an unknown route ("No route for …").
+fn is_router_not_found(body: &serde_json::Value) -> bool {
+    body.pointer("/error/details/removed_endpoint").is_some()
+        || body
+            .pointer("/error/message")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| m.starts_with("No route for"))
+}
+
+/// A request the route must reject — here, a query over a collection that
+/// does not exist — is answered with an `error`, by the route itself.
+fn assert_rejected_by_the_route(
+    label: &str,
+    status: reqwest::StatusCode,
+    body: &serde_json::Value,
+) {
+    assert!(
+        !status.is_success(),
+        "{label}: a query over a collection that does not exist must be rejected: {status}: {body}"
+    );
+    assert!(
+        !is_router_not_found(body),
+        "{label}: the route itself must be the one answering: {body}"
+    );
+    assert!(
+        body.get("error").is_some(),
+        "{label}: the rejection names an error: {body}"
+    );
+    // Pinned to today's answer, which is wrong: a missing collection is the
+    // client's condition and is reported as a server fault (TD-LANECOV-1).
+    // When the route answers a 4xx, this fails: change it to that status.
+    assert_eq!(
+        status.as_u16(),
+        500,
+        "{label}: the known answer for a missing collection changed: {body}"
+    );
 }
 
 /// Test multi-model federated query via REST endpoint
+///
+/// `POST /api/v2/unified/federated` — the route that replaced
+/// `/api/v1/unified/federated` — answers a vector search over a collection
+/// that exists with its records, and rejects the same query over a collection
+/// that does not exist.
 #[tokio::test]
 async fn test_federated_query_via_rest() {
     setup_hardware_capabilities();
     ensure_test_directories();
 
-    let client = match build_test_http_client() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Failed to create HTTP client: {}", e);
-            return;
-        }
+    let (_server, client, base_url) = rest_server().await;
+    let (name, query) = seeded_collection(&client, &base_url).await;
+    let vector = format!(
+        "[{}]",
+        query
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let request = |collection: &str| {
+        serde_json::json!({
+            "query": format!("SELECT id FROM VECTOR_SEARCH('{collection}', '{vector}', 2)")
+        })
     };
 
-    // Check if server is running
-    let health_check = client.get(format!("{}/health", REST_BASE_URL)).send().await;
+    // Over the collection: answered, with both records.
+    let (status, body) = post_json(
+        &client,
+        format!("{base_url}/api/v2/unified/federated"),
+        &request(&name),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "the federated route answers a query over {name}: {status}: {body}"
+    );
+    let mut ids = record_ids(&body);
+    ids.sort();
+    assert_eq!(ids, ["a", "b"], "both records of {name}: {body}");
 
-    match health_check {
-        Ok(resp) if resp.status().is_success() => {
-            println!("Server is available, running REST API tests");
-        }
-        _ => {
-            eprintln!(
-                "Skipping REST API test: Server not available at {}",
-                REST_BASE_URL
-            );
-            eprintln!("Start the server with: cargo run --release --bin proximadb-server");
-            return;
-        }
-    }
-
-    // Test federated query endpoint
-    let federated_request = serde_json::json!({
-        "query": "SELECT * FROM VECTOR_SEARCH('products', '[0.1, 0.2, 0.3]', 10)"
-    });
-
-    let response = client
-        .post(format!("{}/api/v1/unified/federated", REST_BASE_URL))
-        .json(&federated_request)
-        .send()
-        .await;
-
-    match response {
-        Ok(resp) => {
-            let status = resp.status();
-            let body: serde_json::Value = resp.json().await.unwrap_or_default();
-
-            if status.is_success() {
-                println!("Federated query response: {:?}", body);
-                assert!(
-                    body.get("records").is_some() || body.get("error").is_some(),
-                    "Response should contain records or error"
-                );
-                println!("test_federated_query_via_rest PASSED");
-            } else {
-                println!("Federated query returned status {}: {:?}", status, body);
-                // Not a failure if server is running but collection doesn't exist
-            }
-        }
-        Err(e) => {
-            eprintln!("Federated query request failed: {}", e);
-        }
-    }
+    // The same query over a collection that does not exist: rejected.
+    let missing = format!("{name}_missing");
+    let (status, body) = post_json(
+        &client,
+        format!("{base_url}/api/v2/unified/federated"),
+        &request(&missing),
+    )
+    .await;
+    println!("Federated query over a missing collection: {status} {body}");
+    assert_rejected_by_the_route("federated query", status, &body);
 }
 
 /// Test multi-model query endpoint
+///
+/// `POST /api/v2/unified/multi-model` — the route that replaced
+/// `/api/v1/unified/multi-model` — answers a vector component over a
+/// collection that exists with its records, and rejects the same request over
+/// a collection that does not exist.
 #[tokio::test]
 async fn test_multimodel_query_via_rest() {
     setup_hardware_capabilities();
     ensure_test_directories();
 
-    let client = match build_test_http_client() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Failed to create HTTP client: {}", e);
-            return;
-        }
-    };
-
-    // Check if server is running
-    let health_check = client.get(format!("{}/health", REST_BASE_URL)).send().await;
-
-    match health_check {
-        Ok(resp) if resp.status().is_success() => {
-            println!("Server is available, running multi-model REST API tests");
-        }
-        _ => {
-            eprintln!(
-                "Skipping multi-model REST API test: Server not available at {}",
-                REST_BASE_URL
-            );
-            return;
-        }
-    }
-
-    // Test multi-model query endpoint
-    let multimodel_request = serde_json::json!({
-        "components": [
-            {
+    let (_server, client, base_url) = rest_server().await;
+    let (name, query) = seeded_collection(&client, &base_url).await;
+    let request = |collection: &str| {
+        serde_json::json!({
+            "components": [{
                 "component_type": "vector",
                 "config": {
-                    "collection": "test_products",
-                    "query_vector": [0.1, 0.2, 0.3, 0.4, 0.5],
-                    "top_k": 10
+                    "collection": collection,
+                    "query_vector": query.clone(),
+                    "top_k": 2
                 }
-            },
-            {
-                "component_type": "graph",
-                "config": {
-                    "graph": "product_relationships",
-                    "cypher": "MATCH (p:Product)-[:SIMILAR_TO]->(q) RETURN q"
-                }
-            }
-        ],
-        "fusion_strategy": "rrf",
-        "limit": 20
-    });
+            }],
+            "fusion_strategy": "rrf",
+            "limit": 5
+        })
+    };
 
-    let response = client
-        .post(format!("{}/api/v1/unified/multi-model", REST_BASE_URL))
-        .json(&multimodel_request)
-        .send()
-        .await;
+    // Over the collection: answered, with both records.
+    let (status, body) = post_json(
+        &client,
+        format!("{base_url}/api/v2/unified/multi-model"),
+        &request(&name),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "the multi-model route answers a query over {name}: {status}: {body}"
+    );
+    let mut ids = record_ids(&body);
+    ids.sort();
+    assert_eq!(ids, ["a", "b"], "both records of {name}: {body}");
 
-    match response {
-        Ok(resp) => {
-            let status = resp.status();
-            let body: serde_json::Value = resp.json().await.unwrap_or_default();
-
-            println!("Multi-model query status: {}", status);
-            println!("Multi-model query response: {:?}", body);
-
-            // Test passes if we get a response (success or error about missing data)
-            println!("test_multimodel_query_via_rest PASSED");
-        }
-        Err(e) => {
-            eprintln!("Multi-model query request failed: {}", e);
-        }
-    }
+    // The same request over a collection that does not exist: rejected.
+    let missing = format!("{name}_missing");
+    let (status, body) = post_json(
+        &client,
+        format!("{base_url}/api/v2/unified/multi-model"),
+        &request(&missing),
+    )
+    .await;
+    println!("Multi-model query over a missing collection: {status} {body}");
+    assert_rejected_by_the_route("multi-model query", status, &body);
 }
 
 // ================================================================================
@@ -949,45 +1015,4 @@ fn create_record_with_data(
         score: Some(score),
         metadata: HashMap::new(),
     }
-}
-
-// ================================================================================
-// SUMMARY TEST
-// ================================================================================
-
-/// Summary test that prints test suite information
-#[tokio::test]
-async fn test_multimodal_summary() {
-    let separator = "=".repeat(70);
-    println!("\n");
-    println!("{}", separator);
-    println!("MULTI-MODAL QUERY INTEGRATION TEST SUITE");
-    println!("{}", separator);
-    println!("\nThis test suite verifies ProximaDB's multi-modal query capabilities:");
-    println!("  - Vector + Graph combined queries");
-    println!("  - Cross-model join validation");
-    println!("  - Result fusion strategies (Intersection, Union, RRF, Ranked)");
-    println!("  - Multi-model federated query via REST endpoint");
-    println!("\nTest Categories:");
-    println!("  1. Fusion Strategy Tests (no server required)");
-    println!("     - test_fusion_strategy_intersection");
-    println!("     - test_fusion_strategy_union");
-    println!("     - test_fusion_strategy_rrf");
-    println!("     - test_fusion_strategy_ranked_weighted");
-    println!("  2. Cross-Model Query Tests");
-    println!("     - test_vector_graph_combined_query");
-    println!("     - test_cross_model_join_validation");
-    println!("     - test_empty_results_fusion");
-    println!("     - test_single_model_no_fusion");
-    println!("  3. Graph Traversal Tests");
-    println!("     - test_graph_traversal_for_multimodal");
-    println!("  4. REST API Tests (requires server)");
-    println!("     - test_federated_query_via_rest");
-    println!("     - test_multimodel_query_via_rest");
-    println!("\nRun all tests with:");
-    println!("  cargo test --test multimodal_integration_test");
-    println!("\nRun with REST API tests (start server first):");
-    println!("  cargo run --release --bin proximadb-server");
-    println!("  cargo test --test multimodal_integration_test -- --test-threads=1");
-    println!("{}", separator);
 }

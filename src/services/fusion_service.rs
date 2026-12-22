@@ -31,6 +31,7 @@ use crate::graph::GraphOperationsService;
 use crate::graph::model::{Edge, Node};
 use crate::network::hybrid_search::HybridFullTextIndexMap;
 use crate::services::VectorOperationsService;
+use crate::services::operations::vectors::relabel_client_collection;
 use proximadb_search_types::search_params::LexicalQueryMode;
 
 /// T1.2: Retry with exponential backoff for transient vector search failures.
@@ -594,7 +595,7 @@ impl FusionService {
                 "fusion_service (no client subject)",
             ),
         };
-        let mut hits = retry_vector_search(
+        let searched = retry_vector_search(
             &collection,
             || {
                 vector.unified_search_native_with_tenant_context(
@@ -610,13 +611,19 @@ impl FusionService {
             },
             2,
         )
-        .await
-        .with_context(|| {
-            format!(
-                "vector search failed for fusion (collection='{}', graph_id='{}')",
-                params.vector_collection, params.graph_id
-            )
-        })?;
+        .await;
+        // The search was handed the object id (the tenant boundary above
+        // requires that), so it labels a query-vector error with that id as
+        // "the identifier its caller supplied". Put the caller's identifier
+        // back (TD-SECSCAN-1 §5).
+        let mut hits = searched
+            .map_err(|e| relabel_client_collection(e, &collection, &params.vector_collection))
+            .with_context(|| {
+                format!(
+                    "vector search failed for fusion (collection='{}', graph_id='{}')",
+                    params.vector_collection, params.graph_id
+                )
+            })?;
 
         // 1b. RBAC (leg 1): drop seed hits whose backing record the principal cannot access. The seed
         //     `id` is the canonical co-indexed `oid`, resolved via the graph service's canonical store.

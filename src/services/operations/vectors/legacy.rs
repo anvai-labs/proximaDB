@@ -7920,7 +7920,17 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
                 &read_context,
             )
             .await
-            .map_err(|e| super::input_validation::label_client_collection(e, &search.collection))?;
+            // The search was handed the object id (resolved in the request's
+            // tenant above), so it labels a query-vector error with that id.
+            // Put the caller's identifier back (TD-SECSCAN-1 §5). On the
+            // unscoped path the two are the same string and nothing changes.
+            .map_err(|e| {
+                super::input_validation::relabel_client_collection(
+                    e,
+                    &collection,
+                    &search.collection,
+                )
+            })?;
         results.retain(|record| search.matches_similarity_threshold(record.score));
         Ok(results)
     }
