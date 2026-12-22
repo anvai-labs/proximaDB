@@ -11,6 +11,7 @@ import httpx2
 
 from ... import errors
 from ...client import AuthenticatedClient, Client
+from ...models.error_response import ErrorResponse
 from ...models.unified_bare_error import UnifiedBareError
 from ...models.unified_execute_prepared_request import UnifiedExecutePreparedRequest
 from ...types import UNSET, Response, Unset
@@ -43,7 +44,7 @@ def _get_kwargs(
 
 def _parse_response(
     *, client: AuthenticatedClient | Client, response: httpx2.Response
-) -> Any | UnifiedBareError | None:
+) -> Any | ErrorResponse | UnifiedBareError | None:
     if response.status_code == 200:
         response_200 = response.json()
         return response_200
@@ -57,6 +58,11 @@ def _parse_response(
         response_401 = UnifiedBareError.from_dict(response.json())
 
         return response_401
+
+    if response.status_code == 404:
+        response_404 = ErrorResponse.from_dict(response.json())
+
+        return response_404
 
     if response.status_code == 415:
         response_415 = UnifiedBareError.from_dict(response.json())
@@ -91,7 +97,7 @@ def _parse_response(
 
 def _build_response(
     *, client: AuthenticatedClient | Client, response: httpx2.Response
-) -> Response[Any | UnifiedBareError]:
+) -> Response[Any | ErrorResponse | UnifiedBareError]:
     return Response(
         status_code=HTTPStatus(response.status_code),
         content=response.content,
@@ -106,7 +112,7 @@ def sync_detailed(
     client: AuthenticatedClient | Client,
     body: UnifiedExecutePreparedRequest,
     x_tenant_id: str | Unset = UNSET,
-) -> Response[Any | UnifiedBareError]:
+) -> Response[Any | ErrorResponse | UnifiedBareError]:
     """Execute a prepared statement with parameters.
 
      The `X-Tenant-ID` header (or the authenticated tenant) scopes this
@@ -125,7 +131,7 @@ def sync_detailed(
         httpx2.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Any | UnifiedBareError]
+        Response[Any | ErrorResponse | UnifiedBareError]
     """
 
     kwargs = _get_kwargs(
@@ -147,7 +153,7 @@ def sync(
     client: AuthenticatedClient | Client,
     body: UnifiedExecutePreparedRequest,
     x_tenant_id: str | Unset = UNSET,
-) -> Any | UnifiedBareError | None:
+) -> Any | ErrorResponse | UnifiedBareError | None:
     """Execute a prepared statement with parameters.
 
      The `X-Tenant-ID` header (or the authenticated tenant) scopes this
@@ -166,7 +172,7 @@ def sync(
         httpx2.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Any | UnifiedBareError
+        Any | ErrorResponse | UnifiedBareError
     """
 
     return sync_detailed(
@@ -183,7 +189,7 @@ async def asyncio_detailed(
     client: AuthenticatedClient | Client,
     body: UnifiedExecutePreparedRequest,
     x_tenant_id: str | Unset = UNSET,
-) -> Response[Any | UnifiedBareError]:
+) -> Response[Any | ErrorResponse | UnifiedBareError]:
     """Execute a prepared statement with parameters.
 
      The `X-Tenant-ID` header (or the authenticated tenant) scopes this
@@ -202,7 +208,7 @@ async def asyncio_detailed(
         httpx2.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Any | UnifiedBareError]
+        Response[Any | ErrorResponse | UnifiedBareError]
     """
 
     kwargs = _get_kwargs(
@@ -222,7 +228,7 @@ async def asyncio(
     client: AuthenticatedClient | Client,
     body: UnifiedExecutePreparedRequest,
     x_tenant_id: str | Unset = UNSET,
-) -> Any | UnifiedBareError | None:
+) -> Any | ErrorResponse | UnifiedBareError | None:
     """Execute a prepared statement with parameters.
 
      The `X-Tenant-ID` header (or the authenticated tenant) scopes this
@@ -241,7 +247,7 @@ async def asyncio(
         httpx2.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Any | UnifiedBareError
+        Any | ErrorResponse | UnifiedBareError
     """
 
     return (

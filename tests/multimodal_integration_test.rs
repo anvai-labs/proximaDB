@@ -848,32 +848,30 @@ fn is_router_not_found(body: &serde_json::Value) -> bool {
             .is_some_and(|m| m.starts_with("No route for"))
 }
 
-/// A request the route must reject — here, a query over a collection that
-/// does not exist — is answered with an `error`, by the route itself.
-fn assert_rejected_by_the_route(
+/// A query over a collection that does not exist is the client's condition: 404
+/// `collection_not_found`, naming the collection as the request did — the
+/// answer every other REST route gives.
+fn assert_collection_not_found(
     label: &str,
+    missing: &str,
     status: reqwest::StatusCode,
     body: &serde_json::Value,
 ) {
     assert!(
-        !status.is_success(),
-        "{label}: a query over a collection that does not exist must be rejected: {status}: {body}"
-    );
-    assert!(
         !is_router_not_found(body),
         "{label}: the route itself must be the one answering: {body}"
     );
-    assert!(
-        body.get("error").is_some(),
-        "{label}: the rejection names an error: {body}"
-    );
-    // Pinned to today's answer, which is wrong: a missing collection is the
-    // client's condition and is reported as a server fault (TD-LANECOV-1).
-    // When the route answers a 4xx, this fails: change it to that status.
+    assert_eq!(status.as_u16(), 404, "{label}: {body}");
     assert_eq!(
-        status.as_u16(),
-        500,
-        "{label}: the known answer for a missing collection changed: {body}"
+        body.pointer("/error/type").and_then(|t| t.as_str()),
+        Some("collection_not_found"),
+        "{label}: {body}"
+    );
+    assert!(
+        body.pointer("/error/message")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| m.contains(missing)),
+        "{label}: the error names '{missing}': {body}"
     );
 }
 
@@ -881,8 +879,8 @@ fn assert_rejected_by_the_route(
 ///
 /// `POST /api/v2/unified/federated` — the route that replaced
 /// `/api/v1/unified/federated` — answers a vector search over a collection
-/// that exists with its records, and rejects the same query over a collection
-/// that does not exist.
+/// that exists with its records, and answers the same query over a
+/// collection that does not exist with 404.
 #[tokio::test]
 async fn test_federated_query_via_rest() {
     setup_hardware_capabilities();
@@ -919,7 +917,7 @@ async fn test_federated_query_via_rest() {
     ids.sort();
     assert_eq!(ids, ["a", "b"], "both records of {name}: {body}");
 
-    // The same query over a collection that does not exist: rejected.
+    // The same query over a collection that does not exist: 404.
     let missing = format!("{name}_missing");
     let (status, body) = post_json(
         &client,
@@ -928,15 +926,15 @@ async fn test_federated_query_via_rest() {
     )
     .await;
     println!("Federated query over a missing collection: {status} {body}");
-    assert_rejected_by_the_route("federated query", status, &body);
+    assert_collection_not_found("federated query", &missing, status, &body);
 }
 
 /// Test multi-model query endpoint
 ///
 /// `POST /api/v2/unified/multi-model` — the route that replaced
 /// `/api/v1/unified/multi-model` — answers a vector component over a
-/// collection that exists with its records, and rejects the same request over
-/// a collection that does not exist.
+/// collection that exists with its records, and answers the same request
+/// over a collection that does not exist with 404.
 #[tokio::test]
 async fn test_multimodel_query_via_rest() {
     setup_hardware_capabilities();
@@ -974,7 +972,7 @@ async fn test_multimodel_query_via_rest() {
     ids.sort();
     assert_eq!(ids, ["a", "b"], "both records of {name}: {body}");
 
-    // The same request over a collection that does not exist: rejected.
+    // The same request over a collection that does not exist: 404.
     let missing = format!("{name}_missing");
     let (status, body) = post_json(
         &client,
@@ -983,7 +981,22 @@ async fn test_multimodel_query_via_rest() {
     )
     .await;
     println!("Multi-model query over a missing collection: {status} {body}");
-    assert_rejected_by_the_route("multi-model query", status, &body);
+    assert_collection_not_found("multi-model query", &missing, status, &body);
+
+    // A document component is served by another store; same answer.
+    let (status, body) = post_json(
+        &client,
+        format!("{base_url}/api/v2/unified/multi-model"),
+        &serde_json::json!({
+            "components": [{
+                "component_type": "document",
+                "config": { "collection": missing }
+            }],
+            "limit": 5
+        }),
+    )
+    .await;
+    assert_collection_not_found("document query", &missing, status, &body);
 }
 
 // ================================================================================

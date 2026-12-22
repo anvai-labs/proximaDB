@@ -3733,6 +3733,13 @@ type Unauthorized = ErrorResponse
 // other surfaces carry.
 type UnifiedBadRequest = UnifiedBareError
 
+// UnifiedCollectionNotFound Canonical ProximaDB error envelope (`{ error: { type, message, code } }`).
+//
+// `request_id` (also returned in the `X-Request-ID` response header) is present
+// whenever the request passed through the request-id middleware; quote it in
+// bug reports.
+type UnifiedCollectionNotFound = ErrorResponse
+
 // UnifiedDeadlineExceeded The unified surface's BARE error shape — a plain string under
 // `error`, NOT the canonical {error:{type,message,code}} envelope
 // other surfaces carry.
@@ -27114,6 +27121,8 @@ type ExecuteDistributedQueryHTTPResp struct {
 	JSON400 *UnifiedBadRequest
 	// JSON401 the response for an HTTP 401 `application/json` response
 	JSON401 *UnifiedMissingIdentity
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *UnifiedCollectionNotFound
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27139,6 +27148,11 @@ func (r ExecuteDistributedQueryHTTPResp) GetJSON400() *UnifiedBadRequest {
 // GetJSON401 returns the response for an HTTP 401 `application/json` response
 func (r ExecuteDistributedQueryHTTPResp) GetJSON401() *UnifiedMissingIdentity {
 	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ExecuteDistributedQueryHTTPResp) GetJSON404() *UnifiedCollectionNotFound {
+	return r.JSON404
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27204,6 +27218,8 @@ type ExecuteUnifiedQueryHTTPResp struct {
 	JSON400 *UnifiedBadRequest
 	// JSON401 the response for an HTTP 401 `application/json` response
 	JSON401 *UnifiedMissingIdentity
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *UnifiedCollectionNotFound
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27229,6 +27245,11 @@ func (r ExecuteUnifiedQueryHTTPResp) GetJSON400() *UnifiedBadRequest {
 // GetJSON401 returns the response for an HTTP 401 `application/json` response
 func (r ExecuteUnifiedQueryHTTPResp) GetJSON401() *UnifiedMissingIdentity {
 	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ExecuteUnifiedQueryHTTPResp) GetJSON404() *UnifiedCollectionNotFound {
+	return r.JSON404
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27294,6 +27315,8 @@ type ExecutePreparedStatementHTTPResp struct {
 	JSON400 *UnifiedBadRequest
 	// JSON401 the response for an HTTP 401 `application/json` response
 	JSON401 *UnifiedMissingIdentity
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *UnifiedCollectionNotFound
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27319,6 +27342,11 @@ func (r ExecutePreparedStatementHTTPResp) GetJSON400() *UnifiedBadRequest {
 // GetJSON401 returns the response for an HTTP 401 `application/json` response
 func (r ExecutePreparedStatementHTTPResp) GetJSON401() *UnifiedMissingIdentity {
 	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ExecutePreparedStatementHTTPResp) GetJSON404() *UnifiedCollectionNotFound {
+	return r.JSON404
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27474,6 +27502,8 @@ type ExecuteFederatedQueryHTTPResp struct {
 	JSON400 *UnifiedBadRequest
 	// JSON401 the response for an HTTP 401 `application/json` response
 	JSON401 *UnifiedMissingIdentity
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *UnifiedCollectionNotFound
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27499,6 +27529,11 @@ func (r ExecuteFederatedQueryHTTPResp) GetJSON400() *UnifiedBadRequest {
 // GetJSON401 returns the response for an HTTP 401 `application/json` response
 func (r ExecuteFederatedQueryHTTPResp) GetJSON401() *UnifiedMissingIdentity {
 	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ExecuteFederatedQueryHTTPResp) GetJSON404() *UnifiedCollectionNotFound {
+	return r.JSON404
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27564,6 +27599,8 @@ type ExecuteMultiModelQueryHTTPResp struct {
 	JSON400 *UnifiedBadRequest
 	// JSON401 the response for an HTTP 401 `application/json` response
 	JSON401 *UnifiedMissingIdentity
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *UnifiedCollectionNotFound
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27589,6 +27626,11 @@ func (r ExecuteMultiModelQueryHTTPResp) GetJSON400() *UnifiedBadRequest {
 // GetJSON401 returns the response for an HTTP 401 `application/json` response
 func (r ExecuteMultiModelQueryHTTPResp) GetJSON401() *UnifiedMissingIdentity {
 	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ExecuteMultiModelQueryHTTPResp) GetJSON404() *UnifiedCollectionNotFound {
+	return r.JSON404
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -35879,6 +35921,13 @@ func ParseExecuteDistributedQueryHTTPResp(rsp *http.Response) (*ExecuteDistribut
 		}
 		response.JSON401 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest UnifiedCollectionNotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -35954,6 +36003,13 @@ func ParseExecuteUnifiedQueryHTTPResp(rsp *http.Response) (*ExecuteUnifiedQueryH
 		}
 		response.JSON401 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest UnifiedCollectionNotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -36028,6 +36084,13 @@ func ParseExecutePreparedStatementHTTPResp(rsp *http.Response) (*ExecutePrepared
 			return nil, err
 		}
 		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest UnifiedCollectionNotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
@@ -36179,6 +36242,13 @@ func ParseExecuteFederatedQueryHTTPResp(rsp *http.Response) (*ExecuteFederatedQu
 		}
 		response.JSON401 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest UnifiedCollectionNotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -36253,6 +36323,13 @@ func ParseExecuteMultiModelQueryHTTPResp(rsp *http.Response) (*ExecuteMultiModel
 			return nil, err
 		}
 		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest UnifiedCollectionNotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType

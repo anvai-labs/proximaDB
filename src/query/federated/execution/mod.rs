@@ -606,7 +606,7 @@ impl FederatedExecutor {
             };
 
             let request = crate::proto::proximadb_v1::VectorSearchRequest {
-                collection_id,
+                collection_id: collection_id.clone(),
                 queries: vec![crate::proto::proximadb_v1::SearchQuery {
                     vector: query_vector,
                     filters: std::collections::HashMap::new(),
@@ -636,7 +636,13 @@ impl FederatedExecutor {
                     None => proximadb_runtime::PortIdentity::anonymous(),
                 },
             };
-            let response = vector_ops.search_v1(request, identity).await?;
+            let response = vector_ops.search_v1(request, identity).await.map_err(|e| {
+                crate::services::operations::vectors::relabel_client_collection(
+                    e,
+                    &collection_id,
+                    collection,
+                )
+            })?;
             let records = response
                 .results
                 .map(|result| result.results)

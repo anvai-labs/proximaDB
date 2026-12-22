@@ -36,9 +36,12 @@ use proximadb_runtime::{
     InvalidQueryInput, MissingQueryIdentity, QueryDeadlineExceeded, UnifiedQueryPort,
     UnifiedQueryPortContext,
 };
+use proximadb_search_types::client_argument::collection_not_found;
 use proximadb_tenant::ResolvedRequestIdentity;
 use serde::Deserialize;
 use tracing::{error, info};
+
+use crate::rest::errors::RestError;
 
 /// Require the identity stamped by the shared tenant middleware (ADR-087).
 struct QueryIdentity(ResolvedRequestIdentity);
@@ -190,14 +193,20 @@ fn empty_query_response() -> axum::response::Response {
         .into_response()
 }
 
-/// Map a `UnifiedQueryPort` error to a response: text matching
+/// Map a `UnifiedQueryPort` error to a response: a collection that does not
+/// exist for the request → 404 in the standard error envelope; text matching
 /// `not implemented`/`UNIMPLEMENTED` → 501 via [`not_implemented`] with the
 /// port method name; anything else is logged and mapped to 500. The mapping
 /// every handler below applies (the multi-model handler downcasts
 /// `InvalidQueryInput` BEFORE delegating here — client text must not
 /// masquerade as a 501).
 fn port_error_response(op: &str, e: anyhow::Error) -> axum::response::Response {
-    if e.to_string().contains("not implemented") || e.to_string().contains("UNIMPLEMENTED") {
+    if let Some(missing) = collection_not_found(&e) {
+        // The typed cause first, wherever it is in the chain: the context
+        // around it says only which layer failed. Same answer as every other
+        // REST route, `/api/v2/query` over this port included.
+        RestError::CollectionNotFound(missing.identifier.clone()).into_response()
+    } else if e.to_string().contains("not implemented") || e.to_string().contains("UNIMPLEMENTED") {
         not_implemented(op).into_response()
     } else if e.downcast_ref::<MissingQueryIdentity>().is_some() {
         // MED-3 (round-1 review): no identity and no scope → 401, not 500.
@@ -807,6 +816,31 @@ mod tests {
         .await
         .into_response();
         assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// A missing collection is 404 `collection_not_found`, naming it, however
+    /// deep the typed cause is — also when its name reads like the 501 text.
+    #[tokio::test]
+    async fn missing_collection_maps_to_not_found_under_any_context() {
+        for name in ["docs", "not implemented"] {
+            let cause = proximadb_search_types::client_argument::CollectionNotFound::new(name);
+            let response = port_error_response(
+                "execute_federated_query",
+                anyhow::Error::new(cause)
+                    .context("federated_query failed")
+                    .context("sql authority execution failed"),
+            );
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["type"], "collection_not_found");
+            assert_eq!(
+                body["error"]["message"],
+                format!("Collection not found: {name}")
+            );
+        }
     }
 
     /// L3 (round 3): the port's typed deadline is a 504 on every unified
