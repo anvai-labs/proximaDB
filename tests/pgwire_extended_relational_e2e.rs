@@ -1125,6 +1125,15 @@ async fn a_projected_vector_distance_orders_by_alias_and_position_e2e() {
                 .all(|(got, want)| got.0 == want.0 && (got.1 - want.1).abs() < 1e-5)
     };
     let select = format!("SELECT id, embedding <-> '[1,0]' AS distance FROM {name}");
+    let extended = async |sql: &str, params: &[&(dyn tokio_postgres::types::ToSql + Sync)]| {
+        client
+            .query(sql, params)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", explain_err(&e)))
+            .iter()
+            .map(|row| (row.get("id"), row.get("distance")))
+            .collect::<Vec<(String, f64)>>()
+    };
     for order in ["embedding <-> '[1,0]'", "distance", "2"] {
         let sql = format!("{select} ORDER BY {order} LIMIT 3");
         let simple: Vec<(String, f64)> = pg_server::rows(&client, &sql)
@@ -1133,27 +1142,15 @@ async fn a_projected_vector_distance_orders_by_alias_and_position_e2e() {
             .map(|row| (row[0].clone(), row[1].parse().expect("a number")))
             .collect();
         assert!(close(&simple), "{sql}: {simple:?}");
-        let extended: Vec<(String, f64)> = client
-            .query(&sql, &[])
-            .await
-            .unwrap_or_else(|e| panic!("{sql}: {}", explain_err(&e)))
-            .iter()
-            .map(|row| (row.get("id"), row.get("distance")))
-            .collect();
-        assert!(close(&extended), "{sql}: {extended:?}");
+        let rows = extended(&sql, &[]).await;
+        assert!(close(&rows), "{sql}: {rows:?}");
     }
 
     // One vector bound twice under two numbers, and two different vectors.
     let sql = format!(
         "SELECT id, embedding <-> $1 AS distance FROM {name} ORDER BY embedding <-> $2 LIMIT 3"
     );
-    let bound: Vec<(String, f64)> = client
-        .query(&sql, &[&"[1,0]", &"[1,0]"])
-        .await
-        .unwrap_or_else(|e| panic!("{sql}: {}", explain_err(&e)))
-        .iter()
-        .map(|row| (row.get("id"), row.get("distance")))
-        .collect();
+    let bound = extended(&sql, &[&"[1,0]", &"[1,0]"]).await;
     assert!(close(&bound), "{sql}: {bound:?}");
     let differ = client
         .query(&sql, &[&"[0,1]", &"[1,0]"])

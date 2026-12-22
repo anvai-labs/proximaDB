@@ -121,21 +121,36 @@ pub(crate) fn is_pgvector_knn_select(sql: &str) -> bool {
     matches!(lower_pgvector_select(sql), Ok(Some(_)))
 }
 
+/// Apply `lower` to the search `sql` asks for; `None` when it is not one query
+/// ordered by a pgvector distance.
+fn with_pgvector_search<T>(
+    sql: &str,
+    lower: impl FnOnce(&SqlQuery, &Select, &PgVectorOrdering<'_>) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    let Ok(statements) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
+        return Ok(None);
+    };
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return Ok(None);
+    };
+    pgvector_search(query)?
+        .map(|(select, ordering)| lower(query, select, &ordering))
+        .transpose()
+}
+
 /// Lower the supported pgvector nearest-neighbour SELECT into one typed plan.
 /// `Ok(None)` means the SQL is not a pgvector operator query. Once an operator
 /// is present, malformed or unsupported semantics are errors; they must never
 /// fall through to a string parser or silently widen a metadata predicate.
 fn lower_pgvector_select(sql: &str) -> Result<Option<PgVectorSelectPlan>, String> {
-    let statements = match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
-        Ok(statements) => statements,
-        Err(_) => return Ok(None),
-    };
-    let [Statement::Query(query)] = statements.as_slice() else {
-        return Ok(None);
-    };
-    let Some((select, ordering)) = pgvector_search(query)? else {
-        return Ok(None);
-    };
+    with_pgvector_search(sql, lower_pgvector_query)
+}
+
+fn lower_pgvector_query(
+    query: &SqlQuery,
+    select: &Select,
+    ordering: &PgVectorOrdering<'_>,
+) -> Result<PgVectorSelectPlan, String> {
     let metric = ordering.metric;
     let [from] = select.from.as_slice() else {
         return Err("pgvector operators require exactly one source collection".to_string());
@@ -189,9 +204,9 @@ fn lower_pgvector_select(sql: &str) -> Result<Option<PgVectorSelectPlan>, String
         .as_ref()
         .map(lower_vector_filter)
         .transpose()?;
-    let output = lower_pgvector_projection(&select.projection, &ordering, Operands::Bound)?;
+    let output = lower_pgvector_projection(&select.projection, ordering, Operands::Bound)?;
 
-    Ok(Some(PgVectorSelectPlan {
+    Ok(PgVectorSelectPlan {
         search: VectorSearchExpr {
             collection: name.to_string(),
             vector_column: Some(vector_column),
@@ -203,7 +218,7 @@ fn lower_pgvector_select(sql: &str) -> Result<Option<PgVectorSelectPlan>, String
             params: VectorSearchParams::default(),
         },
         output,
-    }))
+    })
 }
 
 /// The pgvector distance a query orders by.
@@ -483,22 +498,14 @@ fn lower_pgvector_projection(
 pub(super) fn describe_pgvector_select(
     sql: &str,
 ) -> Result<Option<Vec<super::types::FieldDescription>>, String> {
-    let statements = match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
-        Ok(statements) => statements,
-        Err(_) => return Ok(None),
-    };
-    let [Statement::Query(query)] = statements.as_slice() else {
-        return Ok(None);
-    };
-    let Some((select, ordering)) = pgvector_search(query)? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        lower_pgvector_projection(&select.projection, &ordering, Operands::MayBeUnbound)?
-            .iter()
-            .map(PgVectorOutputColumn::field_description)
-            .collect(),
-    ))
+    with_pgvector_search(sql, |_, select, ordering| {
+        Ok(
+            lower_pgvector_projection(&select.projection, ordering, Operands::MayBeUnbound)?
+                .iter()
+                .map(PgVectorOutputColumn::field_description)
+                .collect(),
+        )
+    })
 }
 
 fn sql_column_name(expr: &SqlExpr) -> Option<String> {
