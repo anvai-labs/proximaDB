@@ -23,7 +23,7 @@ scripts do not assume a directory of their own.
 | 0 | **Batch the edits, then build once.** Fix every error in the compiler output before rebuilding. | playbook §1 |
 | 1 | **Lint and check exactly what changed**: `cargo clippy … -- -D warnings` on the touched targets (CI lints `--lib --bins`; lint the touched test targets too), and `cargo check` for the feature lanes you touch. | playbook §2 |
 | 2 | **Tests, one process each** (nextest); end-to-end files with `--nocapture` and a large `RUST_MIN_STACK`. Run built binaries directly. | playbook §3 |
-| 3 | **Every deterministic gate, one line each** — `make work-commit-check` plus the three guards CI runs outside it. | `scripts/local_gates.sh <worktree>` |
+| 3 | **Every deterministic gate, one line each** — `make work-commit-check` plus the six guards CI runs outside it. | `scripts/local_gates.sh <worktree>` |
 | 4 | **Negative controls** for every "fails without X" claim: back up, mutate one thing, expect red on that assertion, restore, compare, green again. | playbook §4 |
 | 5 | **Trial-merge sibling and stacked PRs**: each, every pair, the whole set. | `scripts/trial_merge.sh <ref> [<ref> …]` |
 | 6 | **Stacking on unmerged work**: an integration base built by plumbing, nothing checked out. | `scripts/stack_base.sh <new-branch> <ref> …` |

@@ -81,7 +81,9 @@ scripts/local_gates.sh [worktree]        # one line per gate, logs under /tmp/pr
 It runs `make work-commit-check` (fmt-check, the qa-gate wiring test, the deterministic
 commit contract, branch-promotion policy, docs claims, design status, document references,
 env gates, both duplication gates, the release-evidence contract, orphan files) and then
-the three guards CI runs outside that chain: `scripts/check_td_adr_unique.py`,
+the six guards CI runs outside that chain: `scripts/check_td_adr_unique.py`,
+`scripts/check_td_status_consistency.py`, `scripts/check_td_cited_tests.py`,
+`scripts/check_docs_site_coverage.py` (the rest of the Docs Validation job),
 `scripts/validate_benchmark_evidence.py`, `scripts/check_perf_claims.py`. All of them run
 in CI; running them by hand before the first push is what keeps the first CI run clean.
 

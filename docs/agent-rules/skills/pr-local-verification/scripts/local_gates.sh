@@ -78,6 +78,11 @@ gate() {
 gate work-commit-check make work-commit-check
 # Guards CI runs outside that chain (doc references and env gates are already in it).
 gate td-adr-unique python3 scripts/check_td_adr_unique.py
+# The rest of the Docs Validation job. A TD that names a deleted test failed there after
+# every gate here had passed (PR #2760).
+gate td-status-consistency python3 scripts/check_td_status_consistency.py
+gate td-cited-tests python3 scripts/check_td_cited_tests.py
+gate docs-site-coverage python3 scripts/check_docs_site_coverage.py
 gate benchmark-evidence python3 scripts/validate_benchmark_evidence.py
 gate perf-claims python3 scripts/check_perf_claims.py
 
