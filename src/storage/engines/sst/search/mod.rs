@@ -985,7 +985,10 @@ impl SstEngine {
             .unwrap_or(1);
         crate::storage::engines::sst::segment_format::scope_topk_stash(
             return_factor,
-            self.try_pax_cascade_scoped(
+            // On the heap: held by value, this future sits in every frame up to
+            // the search's entry, which then needs more than a thread's default
+            // 2 MiB stack in a debug build.
+            Box::pin(self.try_pax_cascade_scoped(
                 sstable_path,
                 query_vector,
                 filter_expression,
@@ -997,7 +1000,7 @@ impl SstEngine {
                 known_size,
                 deferred,
                 shortlist,
-            ),
+            )),
         )
         .await
     }
