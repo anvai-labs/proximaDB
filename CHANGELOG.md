@@ -16,6 +16,15 @@ logs, metrics and traces written over REST are not yet visible to SQL and AQL
 **Fixed (wrong results):** the federated planner no longer reuses a cached plan
 for a query that differs in a literal (vector, limit, filter, graph pattern).
 
+**Fixed (wrong results):** over pgwire, `SELECT id, v <-> '[..]' AS d FROM t ORDER
+BY d LIMIT k` returns the nearest rows with their distances. It returned the
+collection's name, dimension and row count (TD-PGVEC-1).
+
+**Breaking (pgwire vector search):** a search ordered by `<->`, `<=>` or `<#>`
+needs a `LIMIT`; without one it returned 10 rows. A clause it used to ignore
+(`WITH`, `DISTINCT`, `GROUP BY`, `FETCH`, `TABLESAMPLE`, `FOR UPDATE` and
+others) is refused with SQLSTATE `0A000`.
+
 **Breaking (metrics):** the gauge
 `proximadb_embedding_precision_canonical_bytes{collection,precision}` is
 replaced by the counter

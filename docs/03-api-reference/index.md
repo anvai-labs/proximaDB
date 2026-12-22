@@ -131,16 +131,16 @@ psql -h localhost -p 5433 -U postgres
 ### SQL Extensions
 
 ```sql
--- Beta: nearest neighbours of a collection created through REST or the SDK
-SELECT * FROM products
-ORDER BY embedding <-> '[0.1, 0.2, 0.3]'::vector
+-- Beta: nearest neighbours in a table with a VECTOR(3) column
+SELECT id, embedding <-> '[0.1, 0.2, 0.3]' AS distance FROM products
+ORDER BY distance
 LIMIT 10;
 ```
 
-Only this `ORDER BY embedding <-> '<literal>'::vector LIMIT k` form works today. Projecting the
-distance as a column returns a wrong result (TD-PGVEC-1); the `vector_search()` table function
-over pgwire and `VECTOR(n)` columns created over pgwire do not work yet (TD-XMODAL-4,
-TD-SQLCOLL-1).
+`ORDER BY` takes the distance itself, its alias or its position, and `LIMIT` is required. A clause
+the search cannot serve is refused with `0A000` (TD-PGVEC-1). Rows of a collection created through
+REST or the SDK are not visible to SQL yet (TD-SQLCOLL-1), and the `vector_search()` table function
+over pgwire does not work yet (TD-XMODAL-4).
 
 **Full docs**: SQL and PostgreSQL wire coverage is tracked in [Supported Surface](../SUPPORTED_SURFACE.adoc).
 

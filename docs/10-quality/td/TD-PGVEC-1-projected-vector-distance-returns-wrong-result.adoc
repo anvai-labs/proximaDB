@@ -36,12 +36,12 @@ The search is refused with `0A000` when it would drop part of the statement: `WI
 the rest. The operator form used to ignore them. `pgvector_search` names every field of the parser's
 query, select and table, so a new clause does not compile until it is handled or refused. `LIMIT` is
 required: a search without one used to return 10 rows and no error. A name two outputs share is
-`42702`. Describe and Execute answer with the same code. A distance cast to
-anything but a floating-point type is not the distance, because the cast changes the order or the
+`42702`. Describe and Execute answer these with the same code; a descending order, `LIMIT 0` and a
+filter the search cannot serve are found when the statement runs. A distance cast to anything but a floating-point type is not the distance, because the cast changes the order or the
 type.
 
 The path that answered the collection's name, dimension and count is gone. It was reached only by a
-statement whose text holds a distance operator or `VECTOR_DISTANCE` and that no search serves, so
+statement that holds a distance operator or calls `VECTOR_DISTANCE` and that no search serves, so
 such a statement now fails with `0A000`: a distance nothing orders by, one in `WHERE`, or
 `1 - (v <=> '[..]') AS similarity ... ORDER BY similarity DESC`. Serving the last two is not part
 of this entry.

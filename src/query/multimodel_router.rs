@@ -174,7 +174,10 @@ pub fn detect_store_type_from_query(
     if upper.contains("<->")
         || upper.contains("<=>")
         || upper.contains("<#>")
-        || upper.contains("VECTOR_DISTANCE(")
+        || upper
+            .split("VECTOR_DISTANCE")
+            .skip(1)
+            .any(|rest| rest.trim_start().starts_with('('))
     {
         return DataModel::Vector;
     }
@@ -367,6 +370,10 @@ mod tests {
 
     #[test]
     fn a_table_named_like_the_distance_function_is_no_vector_query() {
+        assert_eq!(
+            detect_store_type_from_query("SELECT vector_distance (a, b) FROM vecs", "vecs", None),
+            DataModel::Vector
+        );
         assert_eq!(
             detect_store_type_from_query(
                 "SELECT * FROM vector_distances",

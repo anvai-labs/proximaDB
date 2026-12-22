@@ -284,7 +284,7 @@ fn pgvector_search(query: &SqlQuery) -> Result<Option<PgVectorSearch<'_>>, Strin
     }
     let TableFactor::Table {
         name: table,
-        alias: _,
+        alias,
         args: None,
         with_hints,
         version,
@@ -336,6 +336,12 @@ fn pgvector_search(query: &SqlQuery) -> Result<Option<PgVectorSearch<'_>>, Strin
         ("WINDOW", !named_window.is_empty()),
         ("QUALIFY", qualify.is_some()),
         ("SELECT AS", value_table_mode.is_some()),
+        (
+            "column names in the table alias",
+            alias
+                .as_ref()
+                .is_some_and(|alias| !alias.columns.is_empty()),
+        ),
         ("table hints", !with_hints.is_empty()),
         ("a table version", version.is_some()),
         ("WITH ORDINALITY", *with_ordinality),
@@ -7693,6 +7699,10 @@ mod tests {
             (
                 "does not support TABLESAMPLE",
                 "SELECT {d} FROM docs TABLESAMPLE BERNOULLI (1) ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support column names in the table alias",
+                "SELECT {d} FROM docs AS t(id, embedding) ORDER BY {o} LIMIT 3",
             ),
             (
                 "does not support GROUP BY",
