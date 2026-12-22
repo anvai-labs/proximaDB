@@ -480,14 +480,14 @@ Observed on an arm64 host (the NEON kernels run) on `feat/quant-pq-completion`.
   selectable — a startup `load_codebook` loop over the stored ids, or a
   persistent store in place of `InMemoryCodebookStore`. PQ is not selectable
   today (see `SUPPORTED_SURFACE`), so this is a follow-up, not a regression.
-* **Three engine-private PQ stages still do not compute a distance** (found by
+* **Two engine-private PQ stages still do not compute a distance** (found by
   the review of 2026-12-22, by reading): NOVA's
   `progressive_search.rs` `DistanceTable::compute_for_query` fills every entry
-  with `0.5`; NOVA's `columnar_search.rs` PQ stage gives every candidate
-  distance `0.0`; and SWIFT's `phase3_pq_refinement` subtracts query values
-  from code indices. They neither delegate to the kernel's tables nor fail
-  closed. Each needs the codebook its codes were written with, which none of
-  them holds. Whether a served search reaches them was not measured; PQ is not
+  with `0.5`, and NOVA's `columnar_search.rs` PQ stage gives every candidate
+  distance `0.0`. (A third, SWIFT's `phase3_pq_refinement`, left with that
+  engine in #2764.) They neither delegate to the kernel's tables nor fail
+  closed. Each needs the codebook its codes were written with, which neither
+  of them holds. Whether a served search reaches them was not measured; PQ is not
   selectable.
 * The two runtime-quantization refusals in core `progressive_search.rs` have no
   test of their own; `score_product`'s and `asymmetric_distance_pq`'s do.
