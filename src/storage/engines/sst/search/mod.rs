@@ -413,8 +413,8 @@ type AxisRebuildReceiver = tokio::sync::watch::Receiver<Option<AxisRebuildOutcom
 
 /// TD-112: the lazy rebuilds in flight in this process, by collection, so that
 /// several cold queries racing for one collection run one rebuild and share its
-/// outcome. It is not a completion cache; `registered_vector_count` is the
-/// durable warm signal. A permit removes its entry on drop, so a cancelled or
+/// outcome. A finished rebuild is remembered in [`AxisCoverage`], not here. A
+/// permit removes its entry on drop, so a cancelled or
 /// panicking rebuild cannot leave a stale one.
 static AXIS_REBUILDS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, AxisRebuildReceiver>>,
@@ -480,6 +480,43 @@ async fn axis_rebuild_turn(collection_id: &str) -> AxisRebuildTurn {
             return AxisRebuildTurn::Finished(outcome.clone());
         }
     }
+}
+
+/// What the last completed rebuild of a collection covered. The index counts
+/// live ids and a segment counts rows, so over segments that hold superseded
+/// versions or tombstones the index never holds as many as they do, and the
+/// count alone would rebuild it, and make concurrent queries wait, on every
+/// query until compaction.
+#[derive(Clone, Copy)]
+struct AxisCoverage {
+    /// The segments it read ([`axis_segment_listing`]).
+    listing: u64,
+    /// What the index held afterwards. Fewer now means that it was dropped or
+    /// lost rows since, so the rebuild runs again.
+    registered: usize,
+}
+
+static AXIS_COVERAGE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, AxisCoverage>>,
+> = std::sync::OnceLock::new();
+
+fn axis_coverage() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, AxisCoverage>>
+{
+    AXIS_COVERAGE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// One value for a set of segments. A segment is immutable and its name unique,
+/// so the names identify the content.
+fn axis_segment_listing(files: &[DiscoveredSstFile]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut urls: Vec<&str> = files.iter().map(|f| f.url.as_str()).collect();
+    urls.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    urls.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// ADR-030 / TD-158: attribute an SST vector-search query's compute time to KRU
@@ -1330,33 +1367,53 @@ impl SstEngine {
         // Rebuild whenever the durable segments hold more records than the
         // store; when the durable total is uncountable (unknown format),
         // rebuild anyway — an extra rebuild is cheap, invisible data is not.
+        let files = match self.discover_sstable_files(storage_url).await {
+            Ok(files) if !files.is_empty() => files,
+            // No durable segments (or unlistable): nothing to rebuild from.
+            _ => return Ok(()),
+        };
         let registered = axis.registered_vector_count(collection_id).await;
+        let listing = axis_segment_listing(&files);
         if registered > 0 {
-            let covered = match self.discover_sstable_files(storage_url).await {
-                Ok(files) if !files.is_empty() => {
-                    match self
-                        .durable_vector_count_for_rebuild(storage_url, &files)
-                        .await
-                    {
-                        Some(durable) => registered as u64 >= durable,
-                        None => false, // unknown → rebuild
-                    }
-                }
-                // No durable segments (or unlistable): nothing to rebuild from.
-                _ => true,
-            };
-            if covered {
+            let rebuilt = axis_coverage().get(collection_id).copied();
+            if rebuilt.is_some_and(|c| c.listing == listing && registered >= c.registered) {
+                return Ok(());
+            }
+            // An unknown durable total rebuilds.
+            if let Some(durable) = self
+                .durable_vector_count_for_rebuild(storage_url, &files)
+                .await
+                && registered as u64 >= durable
+            {
                 return Ok(());
             }
         }
-        // At most one rebuild per collection runs at a time. Outcomes are not
-        // sticky: only the queries that waited see one, and a later query retries
-        // after transient filesystem/index errors or explicit AXIS drops.
+        // At most one rebuild per collection runs at a time. A failure is not
+        // sticky: only the queries that waited see it, and a later query retries.
         match axis_rebuild_turn(collection_id).await {
             AxisRebuildTurn::Run(permit) => {
-                let result = self
-                    .rebuild_axis_index_from_sst(axis.as_ref(), collection_id, storage_url)
-                    .await;
+                let result = match self
+                    .rebuild_axis_index_from_sst(axis.as_ref(), collection_id, storage_url, &files)
+                    .await
+                {
+                    Ok(live_ids) => {
+                        let registered = axis.registered_vector_count(collection_id).await;
+                        // Remember it only when the index holds what was read: a
+                        // failed listing reads as no rows, and an asynchronous
+                        // index update may still be running.
+                        if live_ids.is_some_and(|ids| registered >= ids) {
+                            axis_coverage().insert(
+                                collection_id.to_string(),
+                                AxisCoverage {
+                                    listing,
+                                    registered,
+                                },
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
                 permit.finish(&result);
                 result
             }
@@ -1365,17 +1422,15 @@ impl SstEngine {
     }
 
     /// The rebuild itself; [`Self::ensure_axis_index_from_sst`] decides when.
+    /// Returns how many live ids the index should now hold, or `None` when the
+    /// rebuild could not run to its end and a later query has to retry.
     async fn rebuild_axis_index_from_sst(
         &self,
         axis: &dyn proximadb_index_traits::IndexEngine,
         collection_id: &str,
         storage_url: &str,
-    ) -> Result<()> {
-        let files = match self.discover_sstable_files(storage_url).await {
-            Ok(files) if !files.is_empty() => files,
-            _ => return Ok(()),
-        };
-
+        files: &[DiscoveredSstFile],
+    ) -> Result<Option<usize>> {
         // M1-3 cold-read recall: if EVERY durable segment is a RaBitQ-PAX segment
         // WITHOUT an f32 tier (the default write format), rebuilding AXIS from it
         // would index COARSE RaBitQ-reconstructed vectors (block-format reader.rs:
@@ -1388,7 +1443,7 @@ impl SstEngine {
         // `all()` check and rebuilds normally (exact AXIS). See
         // `pax_segment_is_coarse_rabitq_without_f32_tier`.
         if self
-            .all_segments_coarse_rabitq_pax_without_f32_tier(storage_url, &files)
+            .all_segments_coarse_rabitq_pax_without_f32_tier(storage_url, files)
             .await
         {
             tracing::info!(
@@ -1396,7 +1451,7 @@ impl SstEngine {
                  — skipping coarse AXIS rebuild; cold reads use the RaBitQ cascade",
                 files.len()
             );
-            return Ok(());
+            return Ok(Some(0));
         }
 
         // Read all records from the durable SST segments via the storage trait's
@@ -1419,14 +1474,21 @@ impl SstEngine {
                 tracing::warn!(
                     "TD-112 rebuild: read_all_records failed for '{collection_id}': {e}"
                 );
-                return Ok(());
+                return Ok(None);
             }
         };
         if records.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         let count = records.len();
+        let now_ns = proximadb_kernel::time::now_unix_ns();
+        let live_ids = records
+            .iter()
+            .filter(|r| !r.is_dead(now_ns))
+            .map(|r| &r.oid)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         match axis
             .handle_flushed_vectors(
                 collection_id,
@@ -1440,12 +1502,15 @@ impl SstEngine {
                     "TD-112: rebuilt AXIS index for '{collection_id}' from {count} vectors across {} segments",
                     files.len()
                 );
+                Ok(Some(live_ids))
             }
-            Err(e) => tracing::warn!(
-                "TD-112 rebuild: AXIS rebuild-from-SST failed for '{collection_id}': {e}"
-            ),
+            Err(e) => {
+                tracing::warn!(
+                    "TD-112 rebuild: AXIS rebuild-from-SST failed for '{collection_id}': {e}"
+                );
+                Ok(None)
+            }
         }
-        Ok(())
     }
 
     /// True iff EVERY file in `files` is a `.pax` segment whose `EMBED_BASE` is
@@ -3888,8 +3953,8 @@ self.try_pax_cascade(
                 &bytes,
             )
         {
-            // A segment that has to be re-ingested has no exact copy to offer
-            // either; say that, not that a setting would help.
+            // A segment that has to be re-ingested cannot be decoded, with an
+            // exact tier or without; say that, not that a setting would help.
             if let Err(e) = crate::storage::engines::sst::segment_format::read_segment_records(
                 &bytes,
                 &[],
@@ -5300,6 +5365,75 @@ mod tests {
                 "query {n}: {outcome}"
             );
         }
+    }
+
+    /// Segments that hold superseded versions count more rows than the index
+    /// counts ids. The index is rebuilt over them once; after that a query
+    /// neither rebuilds it nor waits for a rebuild, until the segments change or
+    /// the index loses rows.
+    #[cfg(feature = "axis")]
+    #[tokio::test]
+    async fn an_index_rebuilt_over_superseded_rows_is_not_rebuilt_again() {
+        in_block_rabitq_with_f32_tier();
+        crate::storage::engines::sst::core::set_sst_axis_manager(Arc::new(
+            crate::index::axis::management::manager::AxisManager::new(
+                proximadb_index_types::AxisConfig::default(),
+            )
+            .await
+            .expect("an index manager"),
+        ));
+        let dim = 16usize;
+        let cid = "axis_coverage_superseded";
+        let records = legacy_rotation_records(240, dim, 11);
+        let (engine, collection, _, query) =
+            flushed_rotation_collection(cid, dim, records.clone()).await;
+        flush_into(&engine, cid, &collection, records[..40].to_vec()).await;
+        let axis = engine.axis_manager().expect("an index manager");
+        axis.handle_flushed_vectors(cid, records[..20].to_vec(), Vec::new())
+            .await
+            .expect("seed the index as the WAL replay does");
+        let mut ctx = approximate_ctx(cid, &collection, &query, 10, None);
+        ctx.metadata.use_axis_indexes = true;
+        assert_eq!(engine.search_vectors_unified(&ctx).await.unwrap().len(), 10);
+        assert_eq!(
+            axis.registered_vector_count(cid).await,
+            240,
+            "the rebuild indexed every id once; the segments hold 280 rows"
+        );
+
+        // With a rebuild held open, a query that wants one is still waiting.
+        let AxisRebuildTurn::Run(held) = axis_rebuild_turn(cid).await else {
+            panic!("no rebuild is running");
+        };
+        let patience = std::time::Duration::from_secs(5);
+        let covered = tokio::time::timeout(patience, engine.search_vectors_unified(&ctx)).await;
+        assert!(covered.is_ok(), "a covered index is searched at once");
+
+        flush_into(&engine, cid, &collection, records[..10].to_vec()).await;
+        let mut changed = Box::pin(engine.search_vectors_unified(&ctx));
+        assert!(
+            tokio::time::timeout(patience, changed.as_mut())
+                .await
+                .is_err(),
+            "new segments are not covered by the old rebuild"
+        );
+        drop(held);
+        assert_eq!(changed.await.unwrap().len(), 10);
+
+        // An index that lost rows is rebuilt over the same segments.
+        axis_coverage()
+            .get_mut(cid)
+            .expect("the rebuild was recorded")
+            .registered += 1;
+        let AxisRebuildTurn::Run(_held) = axis_rebuild_turn(cid).await else {
+            panic!("no rebuild is running");
+        };
+        assert!(
+            tokio::time::timeout(patience, engine.search_vectors_unified(&ctx))
+                .await
+                .is_err(),
+            "an index with fewer rows than the rebuild left is not covered"
+        );
     }
 
     /// A rebuild whose query is cancelled leaves no outcome; the query waiting
