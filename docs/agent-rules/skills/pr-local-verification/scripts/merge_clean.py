@@ -881,6 +881,7 @@ def self_test_merge():
     for want, args in (
         (True, {}),
         (True, {"moved": True}),
+        (True, {"moved": True, "base_age": day - 600}),
         (False, {"dry": True}),
     ):
         merges, reason = scenario(plain, **args)
@@ -902,7 +903,7 @@ def self_test_merge():
         (seam, ("proto/a.proto", "b"), stale),
         (seam, ("Cargo.toml", "[features] # list\na = []\nb = []\n"), stale),
         (seam, plain, {**stale, "rename": ("proto/a.proto", "gone.txt")}),
-        ("hours old", plain, {**stale, "base_age": 2 * day}),
+        ("hours old", plain, {**stale, "base_age": day + 600}),
         ("still open", plain, {"others": [{"number": 2, "headRefOid": "x"}]}),
         ("still open", plain, {"others": [{"number": 3, "headRefOid": None}]}),
         ("not pass", plain, {"checks": [{"name": CI_CHECK, "bucket": "pending"}]}),
