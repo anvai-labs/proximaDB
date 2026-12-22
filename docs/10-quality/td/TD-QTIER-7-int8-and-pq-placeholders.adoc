@@ -306,11 +306,14 @@ does now, and what was observed, in the order of the plan.
   not split over the subspaces, a codebook row that is not whole centroids, a
   code outside its codebook or a refused metric scores `INFINITY`
   (`NEG_INFINITY` raw for the dot product, which still ranks last).
-* *Every other copy delegates or fails closed.* The engine's asynchronous
+* *The other copies delegate or fail closed, three engine-private stages excepted (see "What remains open").* The engine's asynchronous
   `calculate_distance` and `calculate_batch_distances` build the kernel's
   tables (once per query for a batch); its public `calculate_pq_distance` — now
   `(codes, codes, &Codebook, metric)` — reads the kernel's code-pair tables,
-  which the engine keeps per codebook id and metric and drops on retraining;
+  which the engine keeps per codebook id and metric and rebuilds when the
+  codebook under that id has been retrained. After another engine sharing the
+  store retrains, that happens once this engine reads the codebook again through
+  an async path; until then its synchronous paths use the old codebook;
   `calculate_quantized_distance` dispatches there with the codebook from the
   cache. The storage engine's private builder and its zero cache are gone: its
   PQ arm dequantizes through the unified engine and scores with the f32 kernel,
@@ -477,6 +480,17 @@ Observed on an arm64 host (the NEON kernels run) on `feat/quant-pq-completion`.
   selectable — a startup `load_codebook` loop over the stored ids, or a
   persistent store in place of `InMemoryCodebookStore`. PQ is not selectable
   today (see `SUPPORTED_SURFACE`), so this is a follow-up, not a regression.
+* **Three engine-private PQ stages still do not compute a distance** (found by
+  the review of 2026-12-22, by reading): NOVA's
+  `progressive_search.rs` `DistanceTable::compute_for_query` fills every entry
+  with `0.5`; NOVA's `columnar_search.rs` PQ stage gives every candidate
+  distance `0.0`; and SWIFT's `phase3_pq_refinement` subtracts query values
+  from code indices. They neither delegate to the kernel's tables nor fail
+  closed. Each needs the codebook its codes were written with, which none of
+  them holds. Whether a served search reaches them was not measured; PQ is not
+  selectable.
+* The two runtime-quantization refusals in core `progressive_search.rs` have no
+  test of their own; `score_product`'s and `asymmetric_distance_pq`'s do.
 * `ProductQuantizer::train` (`proximadb-vector/src/quantization/product.rs:88`)
   indexes `self.codebook.centroids[0][0].len()` before any size check, so
   `codebook_size == 0` panics; the new guard rejects only `codebook_size >

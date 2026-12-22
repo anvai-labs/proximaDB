@@ -519,27 +519,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pq_and_binary_conversions_validate_fp32_input_and_emit_compact_codes() {
+    async fn binary_conversion_emits_compact_codes_and_pq_fails_closed() {
         let converter = FormatConverter::new().await.unwrap();
         let data = fp32_bytes(&[-1.0, -0.5, 0.5, 1.0]);
 
-        assert_eq!(converter.to_pq(&data, 2, 4).await.unwrap().len(), 2);
         assert_eq!(converter.to_binary(&data).await.unwrap(), vec![0b0000_1100]);
 
-        assert!(matches!(
-            converter.to_pq(&[1, 2, 3], 2, 4).await.unwrap_err(),
-            ConversionError::InvalidParameters(message)
-                if message == "PQ conversion requires FP32 input data"
-        ));
         assert!(matches!(
             converter.to_binary(&[1, 2, 3]).await.unwrap_err(),
             ConversionError::InvalidParameters(message)
                 if message == "Binary conversion requires FP32 input data"
         ));
         assert!(matches!(
-            converter.to_pq(&data, 3, 4).await.unwrap_err(),
-            ConversionError::InvalidParameters(message)
-                if message.contains("not divisible by segments")
+            converter.to_pq(&data, 2, 4).await.unwrap_err(),
+            ConversionError::UnsupportedConversion { from, to }
+                if from == "FP32" && to.contains("needs a trained codebook")
         ));
     }
 

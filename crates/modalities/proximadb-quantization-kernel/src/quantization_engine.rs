@@ -111,9 +111,13 @@ pub struct UnifiedQuantizationEngine {
     codebook_cache: Arc<dashmap::DashMap<String, Arc<Codebook>>>,
 
     /// Symmetric PQ code-pair tables, per codebook id and metric, built on
-    /// first use from the codebook in `codebook_cache` (TD-QTIER-7 part 2).
-    symmetric_tables: Arc<dashmap::DashMap<(String, DistanceMetric), Arc<PqSymmetricTables>>>,
+    /// first use from the codebook in `codebook_cache` (TD-QTIER-7 part 2) and
+    /// kept with the training time of the codebook they were built from.
+    symmetric_tables: Arc<dashmap::DashMap<(String, DistanceMetric), SymmetricTablesEntry>>,
 }
+
+/// Code-pair tables and the training time of the codebook behind them.
+type SymmetricTablesEntry = (chrono::DateTime<chrono::Utc>, Arc<PqSymmetricTables>);
 
 /// Trait for codebook storage (can be backed by LSM, VIPER, or external store)
 ///
@@ -455,9 +459,10 @@ impl UnifiedQuantizationEngine {
     ///
     /// Fails closed on input it cannot train from: no vectors, vectors of
     /// differing or zero width (a short one would be a slice out of range and a
-    /// long one an index out of range inside the kernel), no subspaces or more
-    /// subspaces than coordinates, or a code width above 8 bits (codes are one
-    /// byte each, and `1 << bits` must stay a `usize`).
+    /// long one an index out of range inside the kernel), no subspaces, a split
+    /// that leaves the last subspace empty (10 coordinates in 8 subspaces of
+    /// 2 end after the fifth), or a code width above 8 bits (codes are one byte
+    /// each, and `1 << bits` must stay a `usize`).
     pub async fn train_pq_codebook(
         &self,
         training_vectors: &[Vec<f32>],
@@ -487,6 +492,11 @@ impl UnifiedQuantizationEngine {
             "PQ codes are one byte each: bits_per_code must be 1..=8, got {bits_per_code}"
         );
         let subvector_dim = dimension.div_ceil(num_subvectors);
+        ensure!(
+            (num_subvectors - 1) * subvector_dim < dimension,
+            "{num_subvectors} subspaces of {subvector_dim} coordinates leave the last subspace \
+             of {dimension} coordinates empty"
+        );
         let num_centroids = 1usize << bits_per_code;
 
         let mut centroids = Vec::with_capacity(num_subvectors);
@@ -570,15 +580,13 @@ impl UnifiedQuantizationEngine {
         Ok(codebook)
     }
 
-    /// Write a codebook to the store and the synchronous cache, dropping the
-    /// symmetric tables built from the previous codebook under this id.
+    /// Write a codebook to the store and the synchronous cache.
     async fn store_codebook(&self, codebook_id: &str, codebook: Codebook) -> Result<()> {
         self.codebook_store
             .store_codebook(codebook_id, &codebook)
             .await?;
         self.codebook_cache
             .insert(codebook_id.to_string(), Arc::new(codebook));
-        self.symmetric_tables.retain(|(id, _), _| id != codebook_id);
         Ok(())
     }
 
@@ -1400,7 +1408,9 @@ impl UnifiedQuantizationEngine {
         }
     }
 
-    /// The code-pair tables of `codebook` under `metric`, built on first use.
+    /// The code-pair tables of `codebook` under `metric`, built on first use and
+    /// again when the codebook under this id has been retrained — by this engine
+    /// or by another one sharing its store.
     fn symmetric_tables(
         &self,
         codebook: &Codebook,
@@ -1408,14 +1418,18 @@ impl UnifiedQuantizationEngine {
         metric: &DistanceMetric,
     ) -> Result<Arc<PqSymmetricTables>> {
         let key = (codebook.id.clone(), *metric);
-        if let Some(tables) = self.symmetric_tables.get(&key) {
-            return Ok(tables.value().clone());
+        if let Some(entry) = self.symmetric_tables.get(&key) {
+            let (trained_at, tables) = entry.value();
+            if *trained_at == codebook.timestamp {
+                return Ok(tables.clone());
+            }
         }
         let tables = Arc::new(
             self.distance_compute
                 .pq_symmetric_tables(&pq_subspace_view(centroids), metric)?,
         );
-        self.symmetric_tables.insert(key, tables.clone());
+        self.symmetric_tables
+            .insert(key, (codebook.timestamp, tables.clone()));
         Ok(tables)
     }
 
@@ -2429,6 +2443,16 @@ mod tests {
             engine.train_pq_codebook(&good, 9, 8, "x").await.is_err(),
             "more subspaces than coordinates"
         );
+        for (width, subspaces) in [(10, 8), (4, 3)] {
+            let vectors: Vec<Vec<f32>> = (0..16).map(|i| vec![i as f32; width]).collect();
+            assert!(
+                engine
+                    .train_pq_codebook(&vectors, subspaces, 8, "x")
+                    .await
+                    .is_err(),
+                "{width} coordinates in {subspaces} subspaces leave the last one empty"
+            );
+        }
         assert!(
             engine.train_pq_codebook(&good, 2, 9, "x").await.is_err(),
             "9-bit codes"
@@ -2441,6 +2465,39 @@ mod tests {
             engine.train_pq_codebook(&[], 2, 8, "x").await.is_err(),
             "no vectors"
         );
+        Ok(())
+    }
+
+    /// Two engines share a store and one retrains the codebook: the other's
+    /// code-pair tables follow once it reads the codebook again, instead of
+    /// scoring new codes with the old centroids.
+    #[tokio::test]
+    async fn pq_symmetric_distance_follows_a_codebook_retrained_by_another_engine() -> Result<()> {
+        let store = Arc::new(InMemoryCodebookStore::new());
+        let engine = |store: &Arc<InMemoryCodebookStore>| {
+            UnifiedQuantizationEngine::new(
+                Arc::new(UnifiedDistanceCompute::default()),
+                store.clone(),
+            )
+        };
+        let (reader, trainer) = (engine(&store), engine(&store));
+        // Two points far apart, so each is a centroid; the second set is ten
+        // times wider, and so are its distances.
+        let points = |scale: f32| -> Vec<Vec<f32>> {
+            (0..16).map(|i| vec![(i % 2) as f32 * scale; 4]).collect()
+        };
+        let metric = DistanceMetric::Euclidean;
+        let mut spans = Vec::new();
+        for scale in [1.0, 10.0] {
+            let vectors = points(scale);
+            trainer.train_pq_codebook(&vectors, 2, 1, "shared").await?;
+            let codebook = reader.codebook("shared").await?;
+            let low = reader.quantize_to_pq(&vectors[0], "shared", 2, 1)?;
+            let high = reader.quantize_to_pq(&vectors[1], "shared", 2, 1)?;
+            spans.push(reader.calculate_pq_distance(&low, &high, &codebook, &metric));
+        }
+        assert!((spans[0] - 2.0).abs() < 1e-4, "{spans:?}");
+        assert!((spans[1] - 20.0).abs() < 1e-3, "{spans:?}");
         Ok(())
     }
 

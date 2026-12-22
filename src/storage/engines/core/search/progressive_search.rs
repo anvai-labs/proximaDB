@@ -1067,3 +1067,34 @@ impl Default for ProgressiveSearchBuilder {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compute::quantization::quantization_engine::InMemoryCodebookStore;
+
+    /// A PQ stage has codes but no codebook, so it is an error rather than a
+    /// ranking by code index.
+    #[tokio::test]
+    async fn a_pq_stage_without_a_codebook_fails_closed() -> Result<()> {
+        let distance = Arc::new(UnifiedDistanceCompute::default());
+        let executor = ProgressiveSearchExecutor::new(
+            Arc::new(UnifiedQuantizationEngine::new(
+                distance.clone(),
+                Arc::new(InMemoryCodebookStore::new()),
+            )),
+            distance,
+        );
+        let level = QuantizationLevel {
+            level_id: "pq8".to_string(),
+            quantization_type: QuantizationType::Product,
+            bits: 8,
+            search_priority: 0,
+            num_subvectors: Some(8),
+            min_recall: 0.0,
+        };
+        let refused = executor.score_product(&mut [], &[0.0; 16], &level).await;
+        assert!(refused.is_err_and(|e| e.to_string().contains("no codebook")));
+        Ok(())
+    }
+}

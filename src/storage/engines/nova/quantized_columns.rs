@@ -430,6 +430,19 @@ mod tests {
             .collect()
     }
 
+    /// The helper has no distance engine: an error, not the `0.0` that tied
+    /// every pair.
+    #[tokio::test]
+    async fn asymmetric_pq_distance_fails_closed() -> Result<()> {
+        let engine = engine();
+        engine
+            .train_pq_codebook(&vectors(16), 4, 2, "refused")
+            .await?;
+        let codebook = engine.codebook("refused").await?;
+        assert!(asymmetric_distance_pq(&[0.0; 16], &[0; 4], &codebook).is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_binary_quantization() {
         // Test will use unified quantization engine
