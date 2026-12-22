@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Partial: resolved by in-plan enforcement (2026-09-21, #1919) — a governed subject reaches the DataFusion route through the native table provider with rows filtered at the source, plus a fail-closed UDTF guard; open: it is default-OFF behind TD-USUB-2's `PROXIMADB_NATIVE_TABLE_PROVIDER`, so in the default configuration the per-identity capability downgrade persists until that gate flips; and the full passthrough-vs-governed query matrix in the evidence gate.**
+| Status | **Partial: resolved by in-plan enforcement (2026-09-21, #1919) — a governed subject reaches the DataFusion route through the native table provider with rows filtered at the source, plus a fail-closed UDTF guard; full 6-shape passthrough-vs-governed ABAC matrix and per-shape row-leak proof shipped (`tests/abac_relational_transport_e2e.rs::abac_passthrough_vs_governed_six_shape_matrix`). Open: default-ON release flip of TD-USUB-2's `PROXIMADB_NATIVE_TABLE_PROVIDER` gate (until that gate flips, the default-OFF configuration keeps the pre-gate behavior).**
 | Priority | **HIGH** — a security-adjacent correctness trap: enabling row-level security silently *downgraded the SQL surface* rather than failing closed or enforcing in-plan.
 | Component | `src/network/postgres/relational_pipeline.rs` (`native_registerable`, `query_has_table_function`, the dispatch gate), `src/services/dml/mod.rs` (`relational_abac_required`, `scan_table_relational`)
 | Relates to | ADR-094 (Phase 1, defect **c**), ADR-087 (ABAC enforcement), TD-USUB-2 (same mechanism, storage-derived sibling), TD-ABAC-10c
@@ -19,12 +19,10 @@
 * Resolution: rows reaching DataFusion through the native provider come from `scan_table_relational`, which resolves the ABAC row filter itself (`Denied` → zero rows, `Restricted(p)` → predicate, tenant mismatch → error). `native_registerable` no longer requires `!relational_abac_required`; the dispatch gate splits per arm — the **Parquet** arm still requires it (it reads files directly and cannot filter rows).
 * **Lesson — the guard that makes it safe:** `collect_table_names` gathers only plain catalog tables, so a table-valued function never appears in the prepared table map, and UDTFs (`vector_ops`/`graph_ops`) do not apply the relational row filter. `query_has_table_function` detects a UDTF at every nesting level (including inside a CTE body) and fails closed on shapes it does not decompose.
 * Evidence: `tests/abac_relational_transport_e2e.rs::governed_subject_gets_full_sql_surface_with_rows_still_filtered` asserts both capability (real lagged deltas) and enforcement (unbound subject sees zero rows; hot revoke observed) and was confirmed non-vacuous by reverting the relaxation.
+* Evidence (6-shape passthrough-vs-governed matrix & row-leak proof): `tests/abac_relational_transport_e2e.rs::abac_passthrough_vs_governed_six_shape_matrix` (verified locally with `--features abac-policy` under `PROXIMADB_NATIVE_TABLE_PROVIDER=1`) executes all 6 SQL shapes — CTE, window (`lag` + `rank`), `INNER JOIN` + `LEFT JOIN`, correlated subquery (`avg`), `EXISTS`, and `DISTINCT ON` — across (i) passthrough (ungoverned server), (ii) governed subject with unrestricted `Permit` (exact row-by-row parity with passthrough), (iii) governed ABAC-scoped subject (`alice`, row predicate `region = $subject.region` resolving to `'public'`) proving zero capability downgrade, zero restricted-row leakage, and zero predicate/aggregate side-channel influence from restricted rows in joined or subquery tables, (iv) unbound authenticated subject (`bob`, 0 rows on every shape), and (v) hot-revoked subject (`alice`, 0 rows on every shape).
 
 == Open: evidence gate (mandate #6)
 
-* A test matrix running an identical query set as (i) passthrough and (ii) an authenticated
-  ABAC-scoped subject, asserting either identical results (in-plan enforcement) or an
-  explicit typed error — never a silent difference in accepted SQL.
-* A row-leak test proving the filter is actually applied in-plan for every shape newly
-  admitted to the DataFusion route.
-* `auth_failclosed_e2e` and the ABAC ratchets stay green.
+* **Verified:** Passthrough-vs-governed 6-shape matrix asserting identical results under unrestricted permit and exact public-only subset under ABAC row predicate (`region = $subject.region`) with zero silent capability downgrade (`tests/abac_relational_transport_e2e.rs::abac_passthrough_vs_governed_six_shape_matrix`).
+* **Verified:** Per-shape row-leak and side-channel proof across all 6 shapes (CTE, window, `INNER JOIN` + `LEFT JOIN`, correlated subquery, `EXISTS`, `DISTINCT ON`) for ABAC-scoped, unbound, and hot-revoked subjects.
+* **Remaining release step (on default-ON flip):** Flip `PROXIMADB_NATIVE_TABLE_PROVIDER` default from OFF to ON and keep `auth_failclosed_e2e` and the ABAC ratchets green.

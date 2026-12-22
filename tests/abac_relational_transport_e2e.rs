@@ -1498,8 +1498,52 @@ async fn grant_ratchet_inner() {
 /// registers comes from `scan_table_relational`, which resolves the ABAC row filter
 /// itself. This test is the proof of that claim: it asserts both halves — the
 /// capability is restored **and** the row filtering still holds.
+static NATIVE_PROVIDER_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// RAII guard for `PROXIMADB_NATIVE_TABLE_PROVIDER=1` across tests in this binary.
+///
+/// Acquires `NATIVE_PROVIDER_ENV_LOCK` before building a Tokio runtime and restores
+/// the prior env value in `Drop` after the runtime has shut down, preventing
+/// concurrent `set_var`/`remove_var` races and panic-leaks under `--test-threads=1`
+/// or `nextest`.
+struct NativeProviderEnvGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl NativeProviderEnvGuard {
+    fn enable() -> Self {
+        let lock = NATIVE_PROVIDER_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os("PROXIMADB_NATIVE_TABLE_PROVIDER");
+        // SAFETY: serialized by `NATIVE_PROVIDER_ENV_LOCK`, invoked before spawning
+        // the test's Tokio runtime (and CI runs this binary under `--test-threads=1`
+        // or nextest process-per-test isolation).
+        unsafe { std::env::set_var("PROXIMADB_NATIVE_TABLE_PROVIDER", "1") };
+        Self {
+            _lock: lock,
+            previous,
+        }
+    }
+}
+
+impl Drop for NativeProviderEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: called after the test's Tokio runtime has dropped while still
+        // holding `NATIVE_PROVIDER_ENV_LOCK`.
+        unsafe {
+            match &self.previous {
+                Some(val) => std::env::set_var("PROXIMADB_NATIVE_TABLE_PROVIDER", val),
+                None => std::env::remove_var("PROXIMADB_NATIVE_TABLE_PROVIDER"),
+            }
+        }
+    }
+}
+
 #[test]
 fn governed_subject_gets_full_sql_surface_with_rows_still_filtered() {
+    let _env_guard = NativeProviderEnvGuard::enable();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_stack_size(8 * 1024 * 1024)
@@ -1507,13 +1551,10 @@ fn governed_subject_gets_full_sql_surface_with_rows_still_filtered() {
         .build()
         .expect("runtime");
     runtime.block_on(governed_subject_gets_full_sql_surface_with_rows_still_filtered_inner());
+    drop(runtime);
 }
 
 async fn governed_subject_gets_full_sql_surface_with_rows_still_filtered_inner() {
-    // SAFETY: this integration test is its own process; the gate is read per-query
-    // via `std::env::var`, which is exactly how an operator enables the feature.
-    unsafe { std::env::set_var("PROXIMADB_NATIVE_TABLE_PROVIDER", "1") };
-
     let server = start_live_server().await.expect("start live server");
     let alice = connect(&server, "alice").await;
     let table = server.unique_name("usub3");
@@ -1644,8 +1685,497 @@ async fn governed_subject_gets_full_sql_surface_with_rows_still_filtered_inner()
         "a revoke must be hot-visible through the DataFusion route as well"
     );
 
-    // SAFETY: restore the default so the process leaves no gate set.
-    unsafe { std::env::remove_var("PROXIMADB_NATIVE_TABLE_PROVIDER") };
+    server.shutdown().await;
+}
+
+fn extract_sql_rows(response: &Value) -> Vec<Vec<String>> {
+    let columns: Vec<&str> = response["columns"]
+        .as_array()
+        .expect("SQL response columns array")
+        .iter()
+        .map(|c| c.as_str().expect("column name string"))
+        .collect();
+    response["rows"]
+        .as_array()
+        .expect("SQL response rows array")
+        .iter()
+        .map(|row| {
+            columns
+                .iter()
+                .map(|col| match &row[*col] {
+                    Value::Null => String::new(),
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+async fn passthrough_sql(http: &HttpClient, base: &str, sql: &str) -> Value {
+    let response = http
+        .post(format!("{base}/api/v2/sql"))
+        .header("x-tenant-id", TENANT)
+        .json(&json!({"query": sql}))
+        .send()
+        .await
+        .expect("passthrough SQL request");
+    assert_admin_success(response, sql).await
+}
+
+fn usub3_matrix_queries(items: &str, dims: &str) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "cte",
+            format!(
+                "WITH hot AS (SELECT id, grp, val FROM {items} WHERE val > 10) \
+                 SELECT id, grp, val FROM hot ORDER BY id"
+            ),
+        ),
+        (
+            "window",
+            format!(
+                "SELECT id, val, val - lag(val) OVER (ORDER BY id) AS delta, \
+                 rank() OVER (ORDER BY val DESC, id ASC) AS rnk \
+                 FROM {items} ORDER BY id"
+            ),
+        ),
+        (
+            "inner_join",
+            format!(
+                "SELECT i.id, d.label, i.val \
+                 FROM {items} i INNER JOIN {dims} d ON i.grp = d.grp ORDER BY i.id"
+            ),
+        ),
+        (
+            "left_join",
+            format!(
+                "SELECT i.id, d.label, i.val \
+                 FROM {items} i LEFT JOIN {dims} d ON i.grp = d.grp ORDER BY i.id"
+            ),
+        ),
+        (
+            "correlated_subquery",
+            format!(
+                "SELECT i.id, i.val FROM {items} i \
+                 WHERE i.val > (SELECT avg(i2.val) FROM {items} i2 WHERE i2.grp = i.grp) \
+                 ORDER BY i.id"
+            ),
+        ),
+        (
+            "exists",
+            format!(
+                "SELECT i.id, i.val FROM {items} i \
+                 WHERE EXISTS (SELECT 1 FROM {dims} d WHERE d.grp = i.grp AND d.active = 1) \
+                 ORDER BY i.id"
+            ),
+        ),
+        (
+            "distinct_on",
+            format!(
+                "SELECT DISTINCT ON (grp) grp, id, val \
+                 FROM {items} ORDER BY grp, val DESC, id ASC"
+            ),
+        ),
+    ]
+}
+
+/// TD-USUB-3 Evidence Gate: run the identical 6 SQL shapes (CTE, window function,
+/// INNER + LEFT JOIN, correlated subquery, EXISTS, DISTINCT ON) under
+/// `PROXIMADB_NATIVE_TABLE_PROVIDER=1` as:
+/// 1. Passthrough (ungoverned server, full dataset),
+/// 2. Governed subject with unrestricted Permit (exact parity with passthrough),
+/// 3. Governed ABAC-scoped subject (`region = 'public'`), proving zero capability
+///    downgrade, zero restricted-row leakage, and zero predicate/aggregate
+///    side-channel influence from restricted rows in joined/subquery tables,
+/// 4. Unbound subject (`bob`) and hot-revoked subject (`alice`): 0 rows on every
+///    shape without error or leakage.
+#[test]
+fn abac_passthrough_vs_governed_six_shape_matrix() {
+    let _env_guard = NativeProviderEnvGuard::enable();
+    std::thread::Builder::new()
+        .name("usub3-abac-matrix".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(8 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .expect("usub3 runtime");
+            runtime.block_on(abac_passthrough_vs_governed_six_shape_matrix_inner());
+            drop(runtime);
+        })
+        .expect("spawn usub3 thread")
+        .join()
+        .expect("usub3 thread panicked");
+}
+
+async fn abac_passthrough_vs_governed_six_shape_matrix_inner() {
+    let dim_seed_rows: &[(i32, &str, i32, &str)] = &[
+        (1, "alpha", 1, "public"),
+        (2, "beta", 0, "public"),
+        (3, "gamma", 1, "public"),
+        (4, "secret-delta", 1, "secret"),
+        // Public item id=6 has grp=99; only a restricted dim matches grp=99 with
+        // active=1, proving JOIN and EXISTS cannot see or be influenced by it.
+        (99, "secret-omega", 1, "secret"),
+    ];
+    let item_seed_rows: &[(i32, i32, i32, &str)] = &[
+        (1, 1, 5, "public"),
+        (2, 1, 20, "public"),
+        (3, 1, 35, "public"),
+        (4, 2, 12, "public"),
+        (5, 3, 20, "public"),
+        (6, 99, 15, "public"),
+        // Restricted rows with large values: if leaked into correlated avg(),
+        // window rank()/lag(), or DISTINCT ON, even the public rows' answers shift.
+        (101, 1, 500, "secret"),
+        (102, 2, 400, "secret"),
+        (103, 4, 300, "secret"),
+    ];
+
+    let public_cte_rows = pg_server::owned_rows(&[
+        &["2", "1", "20"],
+        &["3", "1", "35"],
+        &["4", "2", "12"],
+        &["5", "3", "20"],
+        &["6", "99", "15"],
+    ]);
+    let mut full_cte_rows = public_cte_rows.clone();
+    full_cte_rows.extend(pg_server::owned_rows(&[
+        &["101", "1", "500"],
+        &["102", "2", "400"],
+        &["103", "4", "300"],
+    ]));
+
+    let public_join_rows = pg_server::owned_rows(&[
+        &["1", "alpha", "5"],
+        &["2", "alpha", "20"],
+        &["3", "alpha", "35"],
+        &["4", "beta", "12"],
+        &["5", "gamma", "20"],
+    ]);
+    let mut full_join_rows = public_join_rows.clone();
+    full_join_rows.extend(pg_server::owned_rows(&[
+        &["6", "secret-omega", "15"],
+        &["101", "alpha", "500"],
+        &["102", "beta", "400"],
+        &["103", "secret-delta", "300"],
+    ]));
+    let mut public_left_join_rows = public_join_rows.clone();
+    public_left_join_rows.push(vec!["6".into(), String::new(), "15".into()]);
+
+    let expected_full: Vec<(&str, Vec<Vec<String>>)> = vec![
+        ("cte", full_cte_rows),
+        (
+            "window",
+            pg_server::owned_rows(&[
+                &["1", "5", "", "9"],
+                &["2", "20", "15", "5"],
+                &["3", "35", "15", "4"],
+                &["4", "12", "-23", "8"],
+                &["5", "20", "8", "6"],
+                &["6", "15", "-5", "7"],
+                &["101", "500", "485", "1"],
+                &["102", "400", "-100", "2"],
+                &["103", "300", "-100", "3"],
+            ]),
+        ),
+        ("inner_join", full_join_rows.clone()),
+        ("left_join", full_join_rows),
+        (
+            "correlated_subquery",
+            pg_server::owned_rows(&[&["101", "500"], &["102", "400"]]),
+        ),
+        (
+            "exists",
+            pg_server::owned_rows(&[
+                &["1", "5"],
+                &["2", "20"],
+                &["3", "35"],
+                &["5", "20"],
+                &["6", "15"],
+                &["101", "500"],
+                &["103", "300"],
+            ]),
+        ),
+        (
+            "distinct_on",
+            pg_server::owned_rows(&[
+                &["1", "101", "500"],
+                &["2", "102", "400"],
+                &["3", "5", "20"],
+                &["4", "103", "300"],
+                &["99", "6", "15"],
+            ]),
+        ),
+    ];
+
+    let expected_public: Vec<(&str, Vec<Vec<String>>)> = vec![
+        ("cte", public_cte_rows),
+        (
+            "window",
+            pg_server::owned_rows(&[
+                &["1", "5", "", "6"],
+                &["2", "20", "15", "2"],
+                &["3", "35", "15", "1"],
+                &["4", "12", "-23", "5"],
+                &["5", "20", "8", "3"],
+                &["6", "15", "-5", "4"],
+            ]),
+        ),
+        ("inner_join", public_join_rows),
+        ("left_join", public_left_join_rows),
+        // Public grp 1 avg = (5+20+35)/3 = 20, so id=3 (35) qualifies.
+        // If secret row 101 (500) leaked into the inner avg, grp 1 avg would be 140
+        // and id=3 would wrongly vanish.
+        (
+            "correlated_subquery",
+            pg_server::owned_rows(&[&["3", "35"]]),
+        ),
+        // Public item id=6 (grp=99) MUST be excluded because its only matching
+        // active dim (99, 'secret-omega', 1, 'secret') is restricted.
+        (
+            "exists",
+            pg_server::owned_rows(&[&["1", "5"], &["2", "20"], &["3", "35"], &["5", "20"]]),
+        ),
+        (
+            "distinct_on",
+            pg_server::owned_rows(&[
+                &["1", "3", "35"],
+                &["2", "4", "12"],
+                &["3", "5", "20"],
+                &["99", "6", "15"],
+            ]),
+        ),
+    ];
+
+    // --- 1. Passthrough (ungoverned) baseline ---------------------------------
+    let pt_server = TestPgServer::start()
+        .await
+        .expect("start passthrough server");
+    let (pt_http, pt_base) = pt_server.rest_client().expect("passthrough HTTP client");
+    let pt_items = pt_server.unique_name("usub3_pt_items");
+    let pt_dims = pt_server.unique_name("usub3_pt_dims");
+    passthrough_sql(
+        &pt_http,
+        &pt_base,
+        &format!("CREATE TABLE {pt_items} (id INT PRIMARY KEY, grp INT, val INT, region TEXT)"),
+    )
+    .await;
+    passthrough_sql(
+        &pt_http,
+        &pt_base,
+        &format!(
+            "CREATE TABLE {pt_dims} (grp INT PRIMARY KEY, label TEXT, active INT, region TEXT)"
+        ),
+    )
+    .await;
+    for &(grp, label, active, region) in dim_seed_rows {
+        passthrough_sql(
+            &pt_http,
+            &pt_base,
+            &format!("INSERT INTO {pt_dims} VALUES ({grp}, '{label}', {active}, '{region}')"),
+        )
+        .await;
+    }
+    for &(id, grp, val, region) in item_seed_rows {
+        passthrough_sql(
+            &pt_http,
+            &pt_base,
+            &format!("INSERT INTO {pt_items} VALUES ({id}, {grp}, {val}, '{region}')"),
+        )
+        .await;
+    }
+
+    let mut passthrough_results: HashMap<&str, Vec<Vec<String>>> = HashMap::new();
+    for ((label, sql), (exp_label, exp_rows)) in usub3_matrix_queries(&pt_items, &pt_dims)
+        .into_iter()
+        .zip(expected_full.iter())
+    {
+        assert_eq!(label, *exp_label);
+        let got = extract_sql_rows(&passthrough_sql(&pt_http, &pt_base, &sql).await);
+        assert_eq!(
+            got, *exp_rows,
+            "passthrough `{label}` must see the full dataset"
+        );
+        passthrough_results.insert(label, got);
+    }
+    pt_server.shutdown().await;
+
+    // --- 2. Governed server: unrestricted -> ABAC-scoped -> unbound -> revoked -
+    let server = start_live_server().await.expect("start governed server");
+    let setup = connect(&server, "setup-operator").await;
+    let alice = connect(&server, "alice").await;
+    let bob = connect(&server, "bob").await;
+
+    let gov_items = server.unique_name("usub3_gov_items");
+    let gov_dims = server.unique_name("usub3_gov_dims");
+    exec(
+        &setup,
+        &format!("CREATE TABLE {gov_items} (id INT PRIMARY KEY, grp INT, val INT, region TEXT)"),
+    )
+    .await;
+    exec(
+        &setup,
+        &format!(
+            "CREATE TABLE {gov_dims} (grp INT PRIMARY KEY, label TEXT, active INT, region TEXT)"
+        ),
+    )
+    .await;
+    for &(grp, label, active, region) in dim_seed_rows {
+        exec(
+            &setup,
+            &format!("INSERT INTO {gov_dims} VALUES ({grp}, '{label}', {active}, '{region}')"),
+        )
+        .await;
+    }
+    for &(id, grp, val, region) in item_seed_rows {
+        exec(
+            &setup,
+            &format!("INSERT INTO {gov_items} VALUES ({id}, {grp}, {val}, '{region}')"),
+        )
+        .await;
+    }
+
+    let items_oid = table_object_id(&setup, &gov_items).await;
+    let dims_oid = table_object_id(&setup, &gov_dims).await;
+    let items_scope = u32::try_from(items_oid).expect("items table scope fits u32");
+    let dims_scope = u32::try_from(dims_oid).expect("dims table scope fits u32");
+
+    let (http, _) = server.rest_client().expect("governed HTTP client");
+    let auth = format!("Api-Key {OPERATOR_KEY}");
+
+    // Provision alice with server-resolved attribute `region = "public"`.
+    let resp = http
+        .post(server.admin_url("/api/v2/abac/attribute-bindings"))
+        .header(reqwest::header::AUTHORIZATION, &auth)
+        .json(&json!({
+            "subject_id": "alice",
+            "tenant": TENANT,
+            "attrs": {"region": {"Str": "public"}}
+        }))
+        .send()
+        .await
+        .expect("provision alice attrs");
+    assert_admin_success(resp, "provision alice attrs").await;
+
+    let items_policy_path = format!(
+        "/api/v2/abac/policy-bindings/{TENANT}/{}",
+        items_oid + 8_100_000_000
+    );
+    let dims_policy_path = format!(
+        "/api/v2/abac/policy-bindings/{TENANT}/{}",
+        dims_oid + 8_200_000_000
+    );
+
+    let policy_targets = [
+        (&items_policy_path, items_scope),
+        (&dims_policy_path, dims_scope),
+    ];
+
+    async fn put_table_permits(
+        http: &HttpClient,
+        server: &TestPgServer,
+        auth: &str,
+        targets: &[(&String, u32)],
+        predicate_ref: Option<u64>,
+    ) {
+        for &(path, scope) in targets {
+            let mut payload = json!({"scope": {"Table": scope}, "effect": "Permit"});
+            if let Some(pred) = predicate_ref {
+                payload["predicate_ref"] = json!(pred);
+            }
+            let resp = http
+                .put(server.admin_url(path))
+                .header(reqwest::header::AUTHORIZATION, auth)
+                .json(&payload)
+                .send()
+                .await
+                .expect("provision table permit");
+            assert_admin_success(resp, "provision table permit").await;
+        }
+    }
+
+    // 2a. Unrestricted table permits: governed `alice` must match passthrough
+    //     byte-for-byte on every shape (zero capability or value drift).
+    put_table_permits(&http, &server, &auth, &policy_targets, None).await;
+
+    let gov_queries = usub3_matrix_queries(&gov_items, &gov_dims);
+    for (label, sql) in &gov_queries {
+        let got = extract_sql_rows(&sql_response(&alice, sql).await);
+        assert_eq!(
+            got, passthrough_results[label],
+            "governed unrestricted `{label}` must match passthrough identically"
+        );
+    }
+
+    // 2b. Narrow both tables to ABAC row predicate `region = $subject.region`
+    //     (`region = 'public'` for alice).
+    let pred_oid: u64 = 8_300_000_000;
+    let resp = http
+        .put(server.admin_url(&format!("/api/v2/abac/predicate-objects/{pred_oid}")))
+        .header(reqwest::header::AUTHORIZATION, &auth)
+        .json(&json!({
+            "Comparison": {
+                "field": "region",
+                "operator": "Equals",
+                "value": "$subject.region"
+            }
+        }))
+        .send()
+        .await
+        .expect("provision region predicate");
+    assert_admin_success(resp, "provision region predicate").await;
+
+    put_table_permits(&http, &server, &auth, &policy_targets, Some(pred_oid)).await;
+
+    for ((label, sql), (exp_label, exp_rows)) in gov_queries.iter().zip(expected_public.iter()) {
+        assert_eq!(*label, *exp_label);
+        let got = extract_sql_rows(&sql_response(&alice, sql).await);
+        for row in &got {
+            for cell in row {
+                assert!(
+                    !cell.contains("secret")
+                        && cell != "101"
+                        && cell != "102"
+                        && cell != "103"
+                        && cell != "500"
+                        && cell != "400"
+                        && cell != "300",
+                    "row leak in `{label}` for ABAC-scoped alice: {got:?}"
+                );
+            }
+        }
+        assert_eq!(
+            got, *exp_rows,
+            "ABAC-scoped `{label}` must match public-only expected output with zero side-channel influence"
+        );
+    }
+
+    // 2c. Unbound subject (`bob`) sees 0 rows on EVERY shape — never errors, never leaks.
+    for (label, sql) in &gov_queries {
+        let got = extract_sql_rows(&sql_response(&bob, sql).await);
+        assert!(
+            got.is_empty(),
+            "unbound subject `bob` leaked rows on `{label}`: {got:?}"
+        );
+    }
+
+    // 2d. Hot revoke: revoking both permits immediately reduces `alice` to 0 rows
+    //     on EVERY shape.
+    revoke_live_policy(&http, &server, &items_policy_path).await;
+    revoke_live_policy(&http, &server, &dims_policy_path).await;
+    for (label, sql) in &gov_queries {
+        let got = extract_sql_rows(&sql_response(&alice, sql).await);
+        assert!(
+            got.is_empty(),
+            "revoked subject `alice` leaked rows on `{label}`: {got:?}"
+        );
+    }
+
+    server.shutdown().await;
 }
 
 /// `/api/v2/sql` as `client`, returning the status and body WITHOUT asserting

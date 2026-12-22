@@ -380,3 +380,10 @@ pub async fn post_record_batch(
     );
     Ok(())
 }
+
+/// Convert a slice of `&[&str]` expected rows into owned `Vec<Vec<String>>`.
+pub fn owned_rows(rows: &[&[&str]]) -> Vec<Vec<String>> {
+    rows.iter()
+        .map(|row| row.iter().map(|cell| (*cell).to_string()).collect())
+        .collect()
+}
