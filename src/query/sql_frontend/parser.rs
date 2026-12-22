@@ -1301,7 +1301,7 @@ impl SqlFrontendParser {
 
     /// The target table and `RETURNING` list of an INSERT/UPDATE/DELETE, read
     /// from the statement's parse tree alone — no value conversion, so Parse
-    /// can describe a statement whose VALUES still hold `$n` placeholders.
+    /// can describe a statement whose VALUES still hold `$n` parameters.
     /// `Ok(None)` for any other statement; more than one statement is an error.
     pub fn parse_dml_returning_target(
         &self,
