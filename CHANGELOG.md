@@ -4,6 +4,18 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (tenant isolation):** the SQL table functions `DOCUMENT_QUERY`,
+`GRAPH_QUERY`, `LOGS`, `METRICS`, `TRACES` and `documents`, the AQL
+`observability` source and a gRPC graph query without a `graph_id` now read only
+resources of the request's tenant. Name a collection or namespace by its plain
+name; a name containing `/` is refused. Named tenants can now read their own
+documents and graphs through `DOCUMENT_QUERY` and `GRAPH_QUERY`. Known limit:
+logs, metrics and traces written over REST are not yet visible to SQL and AQL
+(TD-OBSSTORE-1). Upgrade multi-tenant deployments.
+
+**Fixed (wrong results):** the federated planner no longer reuses a cached plan
+for a query that differs in a literal (vector, limit, filter, graph pattern).
+
 **Breaking (metrics):** the gauge
 `proximadb_embedding_precision_canonical_bytes{collection,precision}` is
 replaced by the counter

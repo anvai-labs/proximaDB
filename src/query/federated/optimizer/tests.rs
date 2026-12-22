@@ -927,6 +927,61 @@ mod tests {
         );
     }
 
+    /// A plan carries its query's literals, so a query must never be served the
+    /// plan of another one that differs only in a literal.
+    #[test]
+    fn a_cached_plan_is_never_reused_for_other_literals() {
+        let parser = crate::query::federated::parser::FederatedParser::new();
+        let optimizer = CrossModelOptimizer::new();
+        for (first, second, literal) in [
+            (
+                "SELECT id FROM VECTOR_SEARCH('docs', '[0.1, 0.2]', 5)",
+                "SELECT id FROM VECTOR_SEARCH('docs', '[0.7, 0.2]', 5)",
+                "0.7",
+            ),
+            (
+                "SELECT id FROM VECTOR_SEARCH('docs', '[0.1, 0.2]', 6)",
+                "SELECT id FROM VECTOR_SEARCH('docs', '[0.1, 0.2]', 77)",
+                "77",
+            ),
+            (
+                "SELECT * FROM DOCUMENT_QUERY('docs', 'owner = \"a\"')",
+                "SELECT * FROM DOCUMENT_QUERY('docs', 'owner = \"zed\"')",
+                "zed",
+            ),
+            (
+                "SELECT * FROM GRAPH_QUERY('MATCH (n:Left) RETURN n')",
+                "SELECT * FROM GRAPH_QUERY('MATCH (n:Right) RETURN n')",
+                "Right",
+            ),
+            (
+                "SELECT * FROM LOGS('production')",
+                "SELECT * FROM LOGS('staging')",
+                "staging",
+            ),
+        ] {
+            let plan = |sql: &str| {
+                let query = parser.parse(sql).expect("query parses");
+                format!("{:?}", optimizer.optimize(&query).expect("query plans"))
+            };
+            let _ = plan(first);
+            let served = plan(second);
+            assert!(served.contains(literal), "{second} was served: {served}");
+            assert_eq!(served, plan(second), "a repeat is served the cached plan");
+        }
+
+        let before = optimizer.plan_cache.stats().cached_plans;
+        assert!(before > 0);
+        let query = parser
+            .parse(&format!(
+                "SELECT id FROM VECTOR_SEARCH('docs', '[{}0.5]', 5)",
+                "0.25, ".repeat(MAX_CACHED_SQL_BYTES / 6)
+            ))
+            .expect("query parses");
+        optimizer.optimize(&query).expect("query plans");
+        assert_eq!(optimizer.plan_cache.stats().cached_plans, before);
+    }
+
     #[test]
     fn test_optimizer_plan_invalidation_on_regression() {
         let mut optimizer = CrossModelOptimizer::new();

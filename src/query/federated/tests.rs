@@ -2215,6 +2215,83 @@ async fn test_document_query_filter_rejects_lowercase_or_clause() {
     );
 }
 
+/// `LOGS`, `METRICS` and `TRACES` read the namespace the tenant's own writes are
+/// stored under; another tenant's storage key reads as missing.
+#[tokio::test]
+async fn observability_functions_read_the_request_tenants_namespace() {
+    let entry = |message: &str| {
+        vec![LogEntry {
+            timestamp_ns: 42,
+            severity: Severity::Info as i32,
+            message: message.to_string(),
+            fields: HashMap::new(),
+            source: None,
+            service: None,
+        }]
+    };
+    let service = Arc::new(MockObservabilityService::new(
+        HashMap::from([
+            ("acme/production".to_string(), entry("acme-line")),
+            ("globex/production".to_string(), entry("globex-line")),
+            ("default/production".to_string(), entry("default-line")),
+            ("production".to_string(), entry("unowned-line")),
+        ]),
+        HashMap::new(),
+    ));
+    let store = ObservabilityStore::new(ObservabilityStoreConfig::default())
+        .with_service(service.clone() as Arc<dyn ObservabilityStorageOperations>);
+    let storage =
+        Arc::new(MultiModelStorageFacade::new().with_observability_store(Arc::new(store)));
+    let ctx = FederatedQueryContext::new(storage);
+    let run = |tenant: &'static str, sql: &'static str| {
+        crate::query::request_scope::with_request_tenant(tenant, ctx.execute_uncached(sql))
+    };
+
+    for (tenant, own) in [
+        ("acme", "acme-line"),
+        ("globex", "globex-line"),
+        ("default", "default-line"),
+    ] {
+        let result = run(tenant, "SELECT * FROM LOGS('production')")
+            .await
+            .unwrap_or_else(|error| panic!("{tenant} reads its logs: {error}"));
+        assert_eq!(result.row_count(), 1);
+        let messages = result.batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("message column should be utf8");
+        assert_eq!(messages.value(0), own);
+
+        run(tenant, "SELECT * FROM METRICS('production')")
+            .await
+            .unwrap_or_else(|error| panic!("{tenant} reads its metrics: {error}"));
+
+        for foreign in [
+            "SELECT * FROM LOGS('acme/production')",
+            "SELECT * FROM METRICS('acme/production')",
+            "SELECT * FROM TRACES('acme/production')",
+        ] {
+            let error = run(tenant, foreign)
+                .await
+                .expect_err("a storage key is not a namespace name");
+            assert!(
+                proximadb_search_types::client_argument::collection_not_found(&error).is_some(),
+                "{error:#}"
+            );
+        }
+    }
+    let read: Vec<String> = service
+        .recorded_metric_params()
+        .into_iter()
+        .map(|(namespace, _)| namespace)
+        .collect();
+    assert_eq!(
+        read,
+        ["acme/production", "globex/production", "default/production"]
+    );
+}
+
 #[tokio::test]
 async fn test_observability_logs_query_executes_against_store() {
     let observability_service = Arc::new(MockObservabilityService::new(
