@@ -5115,18 +5115,22 @@ mod tests {
         engine.search_vectors_unified(&ctx).await
     }
 
+    /// The collection's flushed segments.
+    fn flushed_segments(
+        collection: &crate::proto::proximadb_v1::Collection,
+    ) -> Vec<std::path::PathBuf> {
+        use crate::storage::engines::sst::staged_write::StagedSegmentWrite;
+        let assignment = collection.storage_assignment.as_ref();
+        let root = &assignment.expect("storage assignment").primary_path;
+        let root = StagedSegmentWrite::local_path_of(root).expect("a local collection");
+        pax_files_under(std::path::Path::new(root))
+    }
+
     /// The collection's one flushed segment: its path and its file name.
     fn flushed_segment(
         collection: &crate::proto::proximadb_v1::Collection,
     ) -> (std::path::PathBuf, String) {
-        let location = collection
-            .storage_assignment
-            .as_ref()
-            .expect("storage assignment")
-            .primary_path
-            .clone();
-        let root = std::path::PathBuf::from(location.strip_prefix("file://").unwrap_or(&location));
-        let segments = pax_files_under(&root);
+        let segments = flushed_segments(collection);
         assert_eq!(segments.len(), 1, "one flushed segment: {segments:?}");
         let name = segments[0]
             .file_name()
@@ -5284,15 +5288,7 @@ mod tests {
                 flush_into(&engine, cid, &collection, batch.to_vec()).await;
             }
             let engine = Arc::new(engine);
-            let root = collection
-                .storage_assignment
-                .as_ref()
-                .expect("storage assignment")
-                .primary_path
-                .clone();
-            let segments = pax_files_under(std::path::Path::new(
-                root.strip_prefix("file://").unwrap_or(&root),
-            ));
+            let segments = flushed_segments(&collection);
             assert_eq!(segments.len(), 3, "{segments:?}");
             let query: Vec<f32> = (0..dim).map(|d| (d * 5 % 97) as f32 * 0.01).collect();
             let legacy = segments[1]
