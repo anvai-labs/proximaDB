@@ -729,9 +729,9 @@ async fn wrong_dimension_query_vectors_are_client_errors() {
 
     // --- gRPC v2 Search: wrong dimension and empty vector.
     let mut grpc = connect_grpc(server.grpc_port).await;
-    for (label, vector) in [
-        ("gRPC wrong-dim", short.clone()),
-        ("gRPC empty", Vec::new()),
+    for (label, vector, cause) in [
+        ("gRPC wrong-dim", short.clone(), "dimension"),
+        ("gRPC empty", Vec::new(), "empty"),
     ] {
         let request = TypedSearchRequest {
             collection_id: "secscan1_dim".to_string(),
@@ -739,14 +739,12 @@ async fn wrong_dimension_query_vectors_are_client_errors() {
             top_k: 5,
             ..Default::default()
         };
-        match grpc.search(request).await {
-            Err(status) if status.code() == tonic::Code::InvalidArgument => {}
-            Err(status) => failures.push(format!("{label}: got {status:?}")),
-            Ok(r) => failures.push(format!(
-                "{label}: accepted ({} results)",
-                r.into_inner().results.len()
-            )),
-        }
+        failures.extend(grpc_rejection_failure(
+            label,
+            grpc.search(request).await,
+            cause,
+            "secscan1_dim",
+        ));
     }
 
     // The server is still alive and serving correct-dimension queries.
@@ -781,6 +779,29 @@ fn names_collection_by_internal_id(message: &str) -> bool {
             .next()
             .is_some_and(|quoted| !quoted.is_empty() && quoted.bytes().all(|b| b.is_ascii_digit()))
     })
+}
+
+/// A gRPC route's answer to a query vector it must reject: `InvalidArgument`,
+/// with the `cause` and the collection as the caller named it, never the
+/// internal object id. `None` when the answer is that; else what was wrong.
+fn grpc_rejection_failure<T>(
+    label: &str,
+    outcome: Result<T, tonic::Status>,
+    cause: &str,
+    collection: &str,
+) -> Option<String> {
+    match outcome {
+        Err(status)
+            if status.code() == tonic::Code::InvalidArgument
+                && status.message().contains(cause)
+                && status.message().contains(collection)
+                && !names_collection_by_internal_id(status.message()) =>
+        {
+            None
+        }
+        Err(status) => Some(format!("{label}: got {status:?}")),
+        Ok(_) => Some(format!("{label}: accepted a query vector it must reject")),
+    }
 }
 
 /// TD-SECSCAN-1 §5 residuals: a wrong-dimension query vector is the client's
@@ -1005,14 +1026,12 @@ async fn wrong_dimension_is_a_client_error_on_every_search_route() {
             ..Default::default()
         })
         .await;
-    match outcome {
-        Err(status)
-            if status.code() == tonic::Code::InvalidArgument
-                && status.message().contains("dimension")
-                && !names_collection_by_internal_id(status.message()) => {}
-        Err(status) => failures.push(format!("gRPC FusionSearch: got {status:?}")),
-        Ok(_) => failures.push("gRPC FusionSearch: accepted a wrong-dim vector".to_string()),
-    }
+    failures.extend(grpc_rejection_failure(
+        "gRPC FusionSearch",
+        outcome,
+        "dimension",
+        name,
+    ));
 
     let mut entities = ProximaEntityServiceClient::connect(grpc_endpoint)
         .await
@@ -1030,13 +1049,12 @@ async fn wrong_dimension_is_a_client_error_on_every_search_route() {
             ..Default::default()
         })
         .await;
-    match outcome {
-        Err(status)
-            if status.code() == tonic::Code::InvalidArgument
-                && status.message().contains("dimension") => {}
-        Err(status) => failures.push(format!("gRPC SearchEntities: got {status:?}")),
-        Ok(_) => failures.push("gRPC SearchEntities: accepted a wrong-dim vector".to_string()),
-    }
+    failures.extend(grpc_rejection_failure(
+        "gRPC SearchEntities",
+        outcome,
+        "dimension",
+        name,
+    ));
 
     // Still alive and serving a correct-dimension query on the same routes.
     let alive = http
@@ -1064,6 +1082,65 @@ async fn wrong_dimension_is_a_client_error_on_every_search_route() {
         failures.is_empty(),
         "wrong-dimension query vectors must be client errors on every route:\n  {}",
         failures.join("\n  ")
+    );
+}
+
+/// pgwire (`ORDER BY embedding <-> …`) is a search route like the REST and
+/// gRPC ones in the test above, and the same rule holds for its error: it
+/// names the table as the caller did. pgwire reports a wrong dimension from
+/// the column's declared type before the search runs (`'table.embedding'
+/// requires 4`). The `vector_search(...)` table function has no such check and
+/// reaches the search port; `pgwire_crossmodal_join_e2e` pins that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_dimension_on_pgwire_names_the_collection_as_the_caller_did() {
+    let server = TestPgServer::start().await.expect("server start");
+    let name = format!("secscan1_pgwire_{}", server.pg_port);
+    let client = server.connect().await.expect("pgwire connect");
+    let vector = |values: &[f32]| {
+        let cells: Vec<String> = values.iter().map(|v| format!("{v}")).collect();
+        format!("[{}]", cells.join(","))
+    };
+    let mut short = vec![0.0f32; DIM - 1];
+    short[0] = 1.0;
+
+    client
+        .simple_query(&format!(
+            "CREATE TABLE {name} (id VARCHAR PRIMARY KEY, embedding VECTOR({DIM}), payload JSONB)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("CREATE TABLE {name}: {}", pg_server::db_err(&e)));
+    let search = |values: &str| {
+        format!("SELECT id FROM {name} ORDER BY embedding <-> '{values}'::vector LIMIT 1")
+    };
+    // The route answers a well-formed vector, so the rejection below is about
+    // the dimension and nothing else.
+    client
+        .simple_query(&search(&vector(&query_vector())))
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "search with a {DIM}-dimension vector: {}",
+                pg_server::db_err(&e)
+            )
+        });
+
+    // The wrong-dimension vector, same statement otherwise.
+    let error = client
+        .simple_query(&search(&vector(&short)))
+        .await
+        .expect_err("a wrong-dimension vector must be rejected");
+    let message = pg_server::db_err(&error);
+    assert!(
+        message.contains("dimension"),
+        "the error names the cause: {message}"
+    );
+    assert!(
+        message.contains(name.as_str()),
+        "the error must name the table as the caller did ('{name}'): {message}"
+    );
+    assert!(
+        !names_collection_by_internal_id(&message),
+        "the error must not name the collection by its internal object id: {message}"
     );
 }
 

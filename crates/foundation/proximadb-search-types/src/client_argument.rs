@@ -25,7 +25,8 @@ use crate::top_k_limit::TopKLimitExceeded;
 /// never filled from the catalog: an error message echoes only what the
 /// request contained. Authorities that rewrite the caller's identifier to the
 /// internal object id attach the caller's identifier on the way out with
-/// [`label_client_collection`].
+/// [`label_client_collection`], or with [`relabel_client_collection`] when a
+/// layer below was handed the id and has already attached it as the label.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InvalidQueryVector {
     /// The collection as the caller named it, if known.
@@ -100,6 +101,29 @@ pub fn label_client_collection(mut err: anyhow::Error, requested: &str) -> anyho
     if !requested.is_empty()
         && let Some(invalid) = err.downcast_mut::<InvalidQueryVector>()
         && invalid.collection.is_none()
+    {
+        invalid.collection = Some(requested.to_string());
+    }
+    err
+}
+
+/// Put the caller's identifier back where an authority's own name → id rewrite
+/// lost it. A service that resolves the caller's collection name to the
+/// internal object id before searching (a tenant-boundary requirement) has only
+/// the id to hand the search, so the search labels a query-vector error with
+/// that id as "the identifier its caller supplied". This replaces exactly that
+/// label with the identifier the caller supplied, and nothing else: the label
+/// must be `resolved`, and `requested` must be something else. Nothing is read
+/// from the catalog.
+pub fn relabel_client_collection(
+    mut err: anyhow::Error,
+    resolved: &str,
+    requested: &str,
+) -> anyhow::Error {
+    if !requested.is_empty()
+        && requested != resolved
+        && let Some(invalid) = err.downcast_mut::<InvalidQueryVector>()
+        && invalid.collection.as_deref() == Some(resolved)
     {
         invalid.collection = Some(requested.to_string());
     }
@@ -270,6 +294,55 @@ mod tests {
         );
         // Non-client errors pass through untouched.
         let server = label_client_collection(anyhow::anyhow!("disk full"), "orders");
+        assert_eq!(server.to_string(), "disk full");
+    }
+
+    /// A service that resolves the caller's name to the object id before the
+    /// search gets the caller's name back on the error, and only when the label
+    /// is that id.
+    #[test]
+    fn relabel_client_collection_replaces_only_the_resolved_id() {
+        let dimension = QueryVectorProblem::Dimension {
+            actual: 3,
+            expected: 4,
+        };
+        // What the search returns once the fusion service handed it the id.
+        let by_id =
+            anyhow::Error::new(InvalidQueryVector::new(Some("1".into()), dimension.clone()))
+                .context("fusion search");
+        let relabelled = relabel_client_collection(by_id, "1", "orders");
+        assert_eq!(
+            client_argument_message(&relabelled).as_deref(),
+            Some("Query vector has dimension 3 but collection 'orders' expects dimension 4")
+        );
+        assert!(!format!("{relabelled:#}").contains("'1'"), "{relabelled:#}");
+        // A label that is not the resolved id is someone else's, and stays.
+        let other = anyhow::Error::new(InvalidQueryVector::new(
+            Some("17".into()),
+            dimension.clone(),
+        ));
+        assert!(
+            client_argument_message(&relabel_client_collection(other, "1", "orders"))
+                .is_some_and(|m| m.contains("'17'"))
+        );
+        // An unlabelled error stays unlabelled here: that is
+        // `label_client_collection`'s job.
+        let unlabelled = anyhow::Error::new(InvalidQueryVector::new(None, dimension));
+        assert!(
+            client_argument_message(&relabel_client_collection(unlabelled, "1", "orders"))
+                .is_some_and(|m| m.contains("the collection"))
+        );
+        // The caller addressed the collection by its id: there is nothing to restore.
+        let by_id_already = anyhow::Error::new(InvalidQueryVector::new(
+            Some("1".into()),
+            QueryVectorProblem::Empty,
+        ));
+        assert!(
+            client_argument_message(&relabel_client_collection(by_id_already, "1", "1"))
+                .is_some_and(|m| m.contains("collection '1'"))
+        );
+        // Non-client errors pass through untouched.
+        let server = relabel_client_collection(anyhow::anyhow!("disk full"), "1", "orders");
         assert_eq!(server.to_string(), "disk full");
     }
 

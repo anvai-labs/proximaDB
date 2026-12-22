@@ -150,6 +150,87 @@ async fn crossmodal_udtf_join_reaches_datafusion_over_pgwire() {
     );
 }
 
+/// A wrong-dimension vector handed to `vector_search(...)` is answered with the
+/// collection as the statement named it, never its internal object id
+/// (TD-SECSCAN-1 §5). The table function has no dimension check of its own, so
+/// this statement reaches `VectorOpsPort::unified_search_native`, which resolves
+/// the name to the id before it searches (TD-LANECOV-1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vector_search_wrong_dimension_names_the_collection_as_the_statement_did() {
+    let server = TestPgServer::start().await.expect("server start");
+    let tenant = format!("xmv{}", server.pg_port);
+    let coll = format!("sig_{}", server.pg_port);
+    let wh = format!("whv_{}", server.pg_port);
+
+    let (http, base) = server.rest_client().expect("REST client");
+    let mut object_id = String::new();
+    for (path, body) in [
+        (
+            "/api/v2/collections".to_string(),
+            serde_json::json!({ "name": coll, "dimension": 4, "engine": "sst" }),
+        ),
+        (
+            format!("/api/v2/collections/{coll}/records/batch"),
+            serde_json::json!({ "records": [
+                { "id": "a", "vector": [1.0, 0.0, 0.0, 0.0] },
+                { "id": "b", "vector": [0.0, 1.0, 0.0, 0.0] },
+            ]}),
+        ),
+    ] {
+        let answer: serde_json::Value = http
+            .post(format!("{base}{path}"))
+            .header("X-Tenant-ID", &tenant)
+            .json(&body)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .json()
+            .await
+            .expect("json");
+        if let Some(id) = answer["collection_id"].as_str() {
+            object_id = id.to_string();
+        }
+    }
+    assert!(
+        !object_id.is_empty() && object_id != coll,
+        "create returns an object id distinct from the name: {object_id:?}"
+    );
+
+    let client = connect_db(&server, &tenant).await;
+    for sql in [
+        format!("CREATE TABLE {wh} (id TEXT, tier TEXT)"),
+        format!("INSERT INTO {wh} VALUES ('a','private'),('b','retail')"),
+        format!("ALTER TABLE {wh} MATERIALIZE"),
+    ] {
+        client
+            .simple_query(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", pg_server::db_err(&e)));
+    }
+    let join = |vector: &str| {
+        format!(
+            "SELECT count(*) FROM {wh} d JOIN vector_search('{coll}','{vector}',5) v ON d.id = v.id"
+        )
+    };
+    // Control: the same statement finds both records with a well-formed vector.
+    assert_eq!(count(&client, &join("[1,0,0,0]")).await, 2);
+
+    let error = client
+        .simple_query(&join("[1,0,0]"))
+        .await
+        .expect_err("a wrong-dimension vector must be rejected");
+    let message = pg_server::db_err(&error);
+    assert!(
+        message.contains("dimension") && message.contains(&format!("'{coll}'")),
+        "the error names the cause and the collection as the statement did: {message}"
+    );
+    assert!(
+        !message.contains(&format!("'{object_id}'")),
+        "the error must not name the object id '{object_id}': {message}"
+    );
+}
+
 /// TD-XMODAL-6 (row visibility): data written through the REST v2 timeseries API under a tenant
 /// is READABLE by the `timeseries_range` UDTF over pgwire when the connection resolves to the
 /// SAME tenant (`dbname` = the REST `X-Tenant-ID`). Proves the tenant is threaded pgwire →
