@@ -404,6 +404,35 @@ unbounded string-cell cross product. Unknown or stale context keeps Exact as the
 floor. The two surface-level scheduler calls should then be removed, not kept as
 compatibility shims or parallel policy paths.
 
+== Similarity over relational tables (design record, 2026-12-22)
+
+*Today, by reading the code.* A pgvector ordering over a table with a catalog entry is answered by
+`DmlService::search_table_vectors_exact`: it scans the table record store, applies the filter to
+each row and computes one distance per row. DataFusion does not evaluate the operator.
+
+*Decisions.*
+
+* That exact scan is the correctness floor. Any faster route has to return the same rows in the
+  same order.
+* Exact execution for parquet-backed tables moves to DataFusion, with filter and projection
+  pushdown before the distance, chosen through `ComputeScheduler::route_vector_search`.
+* Quantized codes may accelerate it only as a projection that can be rebuilt from the table. That
+  needs its own `ExecutionPlan`: scan codes, keep a shortlist, read the vectors of those rows only.
+* No new query language: the operators and one scalar function, `vector_distance(a, b[, metric])`.
+
+*What `vector_distance` needs first.* It was planned as a registry entry with no new wiring. By
+reading, that does not hold on the DataFusion route, so it moves into the change that builds the
+columnar kernel:
+
+* the builtin scalars declare no argument types, and `proxima_scalar_udf` turns that list into the
+  exact signature, which is one of no arguments;
+* `scalar_value_to_proxima` has no list or vector case;
+* a dense vector maps to `FixedSizeList` in `src/datafusion/schema_inference.rs` and to
+  `FixedSizeBinary` in `ProximaType::to_arrow_type`. One mapping has to win before a kernel reads
+  the column.
+
+*Open beside it:* rows written through REST are not in the store this scan reads (TD-SQLCOLL-1).
+
 == Constraints
 
 * **No new DSL** (ADR-053): SQL + table functions only.
