@@ -82,6 +82,65 @@ impl SplitMix64 {
     }
 }
 
+/// The start of every message that says a segment's codes were written by a
+/// rotation this build does not apply. A reader that holds only the text of an
+/// error — one that crossed a task boundary as a string — recognises it with
+/// [`is_reingest_required`]; a reader that holds the error itself downcasts to
+/// [`UnsupportedRotationSeed`].
+pub const REINGEST_REQUIRED: &str = "re-ingest required;";
+
+/// Whether an error's text says the data must be re-ingested before it can be
+/// ranked: see [`REINGEST_REQUIRED`].
+pub fn is_reingest_required(message: &str) -> bool {
+    message.contains(REINGEST_REQUIRED)
+}
+
+/// A stored RaBitQ seed this build cannot rank with. A condition of the data,
+/// not of the read that found it: no fallback ranks such a segment, and none
+/// may drop it quietly, so a search returns it to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsupportedRotationSeed {
+    pub seed: u64,
+}
+
+impl UnsupportedRotationSeed {
+    /// The seed carries the base of the codes written before the structured
+    /// rotation (the dense matrix this build no longer applies).
+    pub fn is_legacy(&self) -> bool {
+        carries_base(self.seed, RABITQ_SEED_BASE_V1)
+    }
+}
+
+impl std::fmt::Display for UnsupportedRotationSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{REINGEST_REQUIRED} ")?;
+        if self.is_legacy() {
+            write!(
+                f,
+                "RaBitQ seed {:#018x} carries the legacy seed base: the segment was written \
+                 with the dense rotation this build no longer applies, so ranking it would return \
+                 wrong neighbours; re-ingest the collection to rewrite its codes",
+                self.seed
+            )
+        } else {
+            write!(
+                f,
+                "RaBitQ seed {:#018x} carries no known seed base; re-ingest the collection so its \
+                 codes are rewritten with a recognized rotation",
+                self.seed
+            )
+        }
+    }
+}
+
+impl std::error::Error for UnsupportedRotationSeed {}
+
+/// A column id is a non-negative `i32`, so it occupies only the low 32 bits of
+/// a stored seed; the high 32 bits name the base.
+fn carries_base(seed: u64, base: u64) -> bool {
+    (seed ^ base) >> 32 == 0
+}
+
 /// Accept a stored RaBitQ seed, or fail closed with a re-ingest instruction.
 ///
 /// The seed base is the only marker separating codes written by the structured
@@ -89,23 +148,11 @@ impl SplitMix64 {
 /// being ranked with the wrong rotation (which would silently return wrong
 /// neighbours). Every reader must reach a rotation through
 /// [`Rotation::build`] or this function before ranking stored codes.
-pub fn validate_seed(seed: u64) -> Result<()> {
-    // A column id is a non-negative `i32`, so it only occupies the low 32 bits
-    // of the stored seed.
-    if (seed ^ RABITQ_SEED_BASE_V2) >> 32 == 0 {
+pub fn validate_seed(seed: u64) -> Result<(), UnsupportedRotationSeed> {
+    if carries_base(seed, RABITQ_SEED_BASE_V2) {
         return Ok(());
     }
-    if (seed ^ RABITQ_SEED_BASE_V1) >> 32 == 0 {
-        bail!(
-            "RaBitQ seed {seed:#018x} carries the legacy seed base: the segment was written \
-             with the dense rotation this build no longer applies, so ranking it would return \
-             wrong neighbours; re-ingest the collection to rewrite its codes"
-        );
-    }
-    bail!(
-        "RaBitQ seed {seed:#018x} carries no known seed base; re-ingest the collection so its \
-         codes are rewritten with a recognized rotation"
-    );
+    Err(UnsupportedRotationSeed { seed })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

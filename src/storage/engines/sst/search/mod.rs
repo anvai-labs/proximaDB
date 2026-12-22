@@ -1990,6 +1990,9 @@ self.try_pax_cascade(
                                 {
                                     Ok(Some(records)) => Some(records),
                                     Ok(None) => None,
+                                    Err(e) if Self::scan_needs_reingest(&e) => {
+                                        return Err(format!("{sstable_path}: {e}"));
+                                    }
                                     Err(e) => {
                                         warn!(
                                             file = sstable_path,
@@ -2082,24 +2085,27 @@ self.try_pax_cascade(
                 // (not-PAX / no RaBitQ / error) — so this is additive and mixed-read-safe.
                 let pax_cascade: Option<Vec<OptimizedSearchRecord>> =
                     if Self::should_try_pax_cascade(sstable_path, distance_metric, prune_config) {
-                        match crate::storage::engines::sst::segment_format::scope_directory_cells(
-                            directory_cells.get(sstable_path).cloned(),
-                            self.try_pax_cascade(
-                                sstable_path,
-                                query_vector,
-                                filter_expression,
-                                k,
-                                distance_metric,
-                                collection_id,
-                                storage_url,
-                                snapshot_lsn,
-                                known_size,
-                                deferred.as_deref(),
+                        match Self::cascade_or_fallback(
+                            crate::storage::engines::sst::segment_format::scope_directory_cells(
+                                directory_cells.get(sstable_path).cloned(),
+                                self.try_pax_cascade(
+                                    sstable_path,
+                                    query_vector,
+                                    filter_expression,
+                                    k,
+                                    distance_metric,
+                                    collection_id,
+                                    storage_url,
+                                    snapshot_lsn,
+                                    known_size,
+                                    deferred.as_deref(),
+                                ),
                             ),
+                            sstable_path,
                         )
-                        .await
+                        .await?
                         {
-                            Ok(Some(records)) => {
+                            Some(records) => {
                                 debug!(
                                     file = %sstable_path,
                                     n = records.len(),
@@ -2107,15 +2113,7 @@ self.try_pax_cascade(
                                 );
                                 Some(records)
                             }
-                            Ok(None) => None,
-                            Err(e) => {
-                                warn!(
-                                    file = %sstable_path,
-                                    error = %e,
-                                    "PAX cascade unavailable; falling back to generic scan"
-                                );
-                                None
-                            }
+                            None => None,
                         }
                     } else {
                         None
@@ -2430,8 +2428,8 @@ self.try_pax_cascade(
         // PAX RaBitQ→SQ8 cascade first for `.pax` under a validated metric.
         let pax_cascade: Option<Vec<OptimizedSearchRecord>> =
             if Self::should_try_pax_cascade(sstable_path, distance_metric, prune_config) {
-                match self
-                    .try_pax_cascade(
+                match Self::cascade_or_fallback(
+                    self.try_pax_cascade(
                         sstable_path,
                         query_vector,
                         filter_expression,
@@ -2442,19 +2440,13 @@ self.try_pax_cascade(
                         snapshot_lsn,
                         known_size,
                         deferred,
-                    )
-                    .await
+                    ),
+                    sstable_path,
+                )
+                .await?
                 {
-                    Ok(Some(records)) => Some(records),
-                    Ok(None) => None,
-                    Err(e) => {
-                        warn!(
-                            file = sstable_path,
-                            error = %e,
-                            "PAX cascade unavailable; falling back to generic scan"
-                        );
-                        None
-                    }
+                    Some(records) => Some(records),
+                    None => None,
                 }
             } else {
                 None
@@ -2558,6 +2550,42 @@ self.try_pax_cascade(
         )
     }
 
+    /// Whether a scan error is a condition of the data rather than of this
+    /// read: the segment's RaBitQ codes were written by a rotation this build
+    /// does not apply (TD-QTIER-2). No fallback ranks such a segment — the
+    /// generic scan would rank it from another tier, or rebuild records the
+    /// rebuild refuses — so every search mode returns it to the caller, with
+    /// the re-ingest instruction, instead of falling back or dropping the
+    /// segment.
+    fn scan_needs_reingest(error: &dyn std::fmt::Display) -> bool {
+        proximadb_codec::functions::rotation::is_reingest_required(&error.to_string())
+    }
+
+    /// The cascade's answer for one segment, for a caller that returns
+    /// `anyhow::Error`: a re-ingest error goes back to that caller, any other
+    /// error is logged and leaves the segment to the generic scan. One rule for
+    /// every such caller, so none can fall back on the one error it must return.
+    async fn cascade_or_fallback(
+        cascade: impl std::future::Future<Output = anyhow::Result<Option<Vec<OptimizedSearchRecord>>>>
+        + Send,
+        sstable_path: &str,
+    ) -> anyhow::Result<Option<Vec<OptimizedSearchRecord>>> {
+        match cascade.await {
+            Err(error) if Self::scan_needs_reingest(&error) => {
+                Err(error.context(format!("segment {sstable_path}")))
+            }
+            Err(error) => {
+                warn!(
+                    file = %sstable_path,
+                    error = %error,
+                    "PAX cascade unavailable; falling back to generic scan"
+                );
+                Ok(None)
+            }
+            answered => answered,
+        }
+    }
+
     /// Preserve the caller's completeness contract at the per-file boundary.
     /// Approximate scans retain the historical best-effort behavior, but an
     /// exact scan cannot silently omit an unreadable or semantically ineligible
@@ -2567,6 +2595,9 @@ self.try_pax_cascade(
         error: &dyn std::fmt::Display,
         require_complete_scan: bool,
     ) -> Result<()> {
+        if Self::scan_needs_reingest(error) {
+            anyhow::bail!("SST search cannot rank segment '{sstable_path}': {error}");
+        }
         if require_complete_scan {
             anyhow::bail!("SST exact scan failed for segment '{sstable_path}': {error}");
         }
@@ -4826,6 +4857,319 @@ mod tests {
             total_sequential > total_spawned,
             "survivor reads on the sequential Arc branch must be attributed as well"
         );
+    }
+
+    /// Every `.pax` file below `dir`, in a stable order.
+    fn pax_files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "pax") {
+                    found.push(path);
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Rewrite every RaBitQ seed stored in `bytes` to the legacy seed base and
+    /// return how many there were. The two bases differ in bit 63 of the seed
+    /// and a column id occupies the low 32 bits, so a seed is any eight bytes
+    /// whose high 32 bits are the current base's.
+    fn reseed_window(bytes: &mut [u8]) -> usize {
+        use proximadb_block_format::coalesced_rabitq::RABITQ_SEED_BASE;
+        let mut rewritten = 0;
+        for offset in 0..bytes.len().saturating_sub(7) {
+            let seed = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("8 bytes"));
+            if (seed ^ RABITQ_SEED_BASE) >> 32 == 0 {
+                bytes[offset..offset + 8].copy_from_slice(&(seed ^ (1u64 << 63)).to_le_bytes());
+                rewritten += 1;
+            }
+        }
+        rewritten
+    }
+
+    /// Turn the segment at `path` into the file a build before the structured
+    /// rotation leaves, as far as a reader can tell: every stored seed carries
+    /// the legacy base, and what verifies the bytes still verifies them. An
+    /// in-block segment checks each block's body, so each block's checksum is
+    /// stamped again; a coalesced segment's Region A header is not inside a
+    /// checksummed block. Returns how many seeds were rewritten.
+    fn reseed_as_legacy(path: &std::path::Path) -> usize {
+        use proximadb_block_format::{BLOCK_MAGIC, BlockHeader, HEADER_SIZE};
+        let mut bytes = std::fs::read(path).expect("read the segment");
+        let mut rewritten = 0;
+        let mut offset = 0usize;
+        while bytes.len() >= offset + HEADER_SIZE
+            && bytes[offset..offset + BLOCK_MAGIC.len()] == BLOCK_MAGIC[..]
+        {
+            let Ok(header) = BlockHeader::from_bytes(&bytes[offset..offset + HEADER_SIZE]) else {
+                break;
+            };
+            let end = offset + header.block_size as usize;
+            if end > bytes.len() {
+                break;
+            }
+            let seeds = reseed_window(&mut bytes[offset..end]);
+            if seeds > 0 {
+                // The checksum covers the block body and sits at header bytes
+                // 18..22; stamp it again over the reseeded body.
+                let mut crc = crc32fast::Hasher::new();
+                crc.update(&bytes[offset + HEADER_SIZE..end]);
+                bytes[offset + 18..offset + 22].copy_from_slice(&crc.finalize().to_le_bytes());
+            }
+            rewritten += seeds;
+            offset = end;
+        }
+        if offset == 0 {
+            rewritten += reseed_window(&mut bytes[..]);
+        }
+        std::fs::write(path, &bytes).expect("rewrite the segment");
+        rewritten
+    }
+
+    /// Search `cid` by `metric`: approximately, or exactly when `exact` is set.
+    async fn search_rotation_collection(
+        engine: &SstEngine,
+        cid: &str,
+        collection: &crate::proto::proximadb_v1::Collection,
+        query: &[f32],
+        metric: DistanceMetric,
+        exact: bool,
+    ) -> anyhow::Result<Vec<OptimizedSearchRecord>> {
+        let mut ctx = approximate_ctx(cid, collection, query, 10, None);
+        if exact {
+            std::sync::Arc::make_mut(&mut ctx.search_params).search_mode =
+                proximadb_search_types::search_params::SearchMode::Exact;
+        }
+        std::sync::Arc::make_mut(&mut ctx.search_params).distance_metric = Some(metric);
+        ctx.metadata.distance_metric = metric;
+        engine.search_vectors_unified(&ctx).await
+    }
+
+    /// The collection's one flushed segment: its path and its file name.
+    fn flushed_segment(
+        collection: &crate::proto::proximadb_v1::Collection,
+    ) -> (std::path::PathBuf, String) {
+        let location = collection
+            .storage_assignment
+            .as_ref()
+            .expect("storage assignment")
+            .primary_path
+            .clone();
+        let root = std::path::PathBuf::from(location.strip_prefix("file://").unwrap_or(&location));
+        let segments = pax_files_under(&root);
+        assert_eq!(segments.len(), 1, "one flushed segment: {segments:?}");
+        let name = segments[0]
+            .file_name()
+            .expect("a file name")
+            .to_string_lossy()
+            .into_owned();
+        (segments[0].clone(), name)
+    }
+
+    /// Records for the legacy-rotation tests: `count` tagged vectors of `dim`.
+    fn legacy_rotation_records(
+        count: usize,
+        dim: usize,
+        stride: usize,
+    ) -> Vec<proximadb_records::ProximaRecord> {
+        (0..count)
+            .map(|idx| {
+                let vector = (0..dim)
+                    .map(|d| ((idx * stride + d * 3) % 97) as f32 * 0.01)
+                    .collect();
+                half_tagged_record(idx, dim, 1 + (idx % 3) as u64, vector)
+            })
+            .collect()
+    }
+
+    /// Flush `records` into a fresh collection `cid` and return the engine, the
+    /// collection, its one segment and the query.
+    async fn flushed_rotation_collection(
+        cid: &str,
+        dim: usize,
+        records: Vec<proximadb_records::ProximaRecord>,
+    ) -> (
+        SstEngine,
+        crate::proto::proximadb_v1::Collection,
+        std::path::PathBuf,
+        Vec<f32>,
+    ) {
+        let (engine, collection) = file_backed_test_engine(cid, dim, Some("pax")).await;
+        flush_into(&engine, cid, &collection, records).await;
+        let (segment, _) = flushed_segment(&collection);
+        let query: Vec<f32> = (0..dim).map(|d| (d * 5 % 97) as f32 * 0.01).collect();
+        (engine, collection, segment, query)
+    }
+
+    /// What a search over the collection answers, as text: its row count, or
+    /// the error.
+    async fn search_outcome(
+        engine: &SstEngine,
+        cid: &str,
+        collection: &crate::proto::proximadb_v1::Collection,
+        query: &[f32],
+        metric: DistanceMetric,
+        exact: bool,
+    ) -> String {
+        match search_rotation_collection(engine, cid, collection, query, metric, exact).await {
+            Ok(records) => format!("{} rows", records.len()),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    /// An approximate search by each of two metrics: the one the cascade ranks
+    /// with, and one it declines so the generic scan answers. With what a segment
+    /// this build wrote answers.
+    const BOTH_METRICS: [(DistanceMetric, &str); 2] = [
+        (DistanceMetric::Euclidean, "10 rows"),
+        (DistanceMetric::Manhattan, "10 rows"),
+    ];
+
+    /// TD-QTIER-2, the coalesced layout. A segment whose codes carry the legacy
+    /// rotation is refused by a search that would rank those codes, and still
+    /// answers a search that reads none: an exact request ranks the stored f32
+    /// vectors, and a metric the cascade does not rank with is answered by the
+    /// generic scan from the same vectors. The seed is rewritten before any
+    /// search reads the segment, as when a pre-change segment is first opened;
+    /// the same rows, unrewritten, answer through the same engine build.
+    #[tokio::test]
+    async fn a_legacy_rotation_is_refused_by_approximate_search_in_the_coalesced_layout() {
+        let dim = 16usize;
+        let records = legacy_rotation_records(240, dim, 7);
+        let (control, control_collection, control_segment, query) =
+            flushed_rotation_collection("legacy_rotation_control", dim, records.clone()).await;
+        assert_eq!(
+            std::fs::read(&control_segment).expect("read the segment")[..4],
+            b"PXH1"[..],
+            "the flushed segment is coalesced"
+        );
+        for (metric, wanted) in BOTH_METRICS {
+            assert_eq!(
+                search_outcome(
+                    &control,
+                    "legacy_rotation_control",
+                    &control_collection,
+                    &query,
+                    metric,
+                    false
+                )
+                .await,
+                wanted,
+                "{metric:?}, control"
+            );
+        }
+
+        let cid = "legacy_rotation_coalesced";
+        let (legacy, legacy_collection, legacy_segment, _) =
+            flushed_rotation_collection(cid, dim, records).await;
+        let rewritten = reseed_as_legacy(&legacy_segment);
+        assert!(rewritten >= 1, "the segment stores its seed");
+        for (metric, exact, wanted) in [
+            (DistanceMetric::Euclidean, true, "10 rows"),
+            (DistanceMetric::Manhattan, false, "10 rows"),
+        ] {
+            assert_eq!(
+                search_outcome(&legacy, cid, &legacy_collection, &query, metric, exact).await,
+                wanted,
+                "{metric:?}, exact = {exact}"
+            );
+        }
+        let outcome = search_outcome(
+            &legacy,
+            cid,
+            &legacy_collection,
+            &query,
+            DistanceMetric::Euclidean,
+            false,
+        )
+        .await;
+        assert!(outcome.contains("re-ingest required"), "{outcome}");
+        assert!(
+            outcome.contains(
+                legacy_segment
+                    .file_name()
+                    .expect("name")
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            "the error names the segment: {outcome}"
+        );
+    }
+
+    /// TD-QTIER-2, the legacy in-block layout. The rank call refuses the stripe,
+    /// and both approximate paths return that to the caller: the cascade's, which
+    /// used to drop the segment, and the generic scan's, which a metric the
+    /// cascade does not rank with takes and which cannot rebuild these records.
+    /// Either way the search used to answer with no row. An exact request is not
+    /// this layout's path: the segment is lossy, and an exact request is refused
+    /// for want of raw-f32 authority before any code is read.
+    #[tokio::test]
+    async fn a_legacy_rotation_is_refused_by_approximate_search_in_the_in_block_layout() {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe {
+            std::env::set_var("PROXIMADB_PAX_COALESCED_RABITQ", "0");
+            std::env::set_var("PROXIMADB_PAX_VECTOR_QUANT", "rabitq");
+            std::env::set_var("PROXIMADB_PAX_F32_TIER", "1");
+        }
+        let dim = 16usize;
+        let records = legacy_rotation_records(240, dim, 11);
+        let (control, control_collection, control_segment, query) =
+            flushed_rotation_collection("legacy_rotation_control_in_block", dim, records.clone())
+                .await;
+        assert_eq!(
+            std::fs::read(&control_segment).expect("read the segment")[..4],
+            b"PBLK"[..],
+            "the flushed segment uses the in-block layout"
+        );
+        for (metric, wanted) in BOTH_METRICS {
+            assert_eq!(
+                search_outcome(
+                    &control,
+                    "legacy_rotation_control_in_block",
+                    &control_collection,
+                    &query,
+                    metric,
+                    false
+                )
+                .await,
+                wanted,
+                "{metric:?}, control"
+            );
+        }
+
+        let cid = "legacy_rotation_in_block";
+        let (legacy, legacy_collection, legacy_segment, _) =
+            flushed_rotation_collection(cid, dim, records).await;
+        let rewritten = reseed_as_legacy(&legacy_segment);
+        assert!(rewritten >= 1, "the block stores its seed");
+        for (metric, _) in BOTH_METRICS {
+            let outcome =
+                search_outcome(&legacy, cid, &legacy_collection, &query, metric, false).await;
+            assert!(
+                outcome.contains("re-ingest required"),
+                "{metric:?}: {outcome}"
+            );
+            assert!(
+                outcome.contains(
+                    legacy_segment
+                        .file_name()
+                        .expect("name")
+                        .to_string_lossy()
+                        .as_ref()
+                ),
+                "{metric:?}, the error names the segment: {outcome}"
+            );
+        }
     }
 
     /// O1 parity oracle: rehydrating only the merged winners returns exactly
