@@ -554,11 +554,6 @@ pub type HelixFormatAdapter = InternalFormatAdapter<crate::storage::engines::hel
 /// Type alias for NOVA format adapter
 pub type NovaFormatAdapter = InternalFormatAdapter<crate::storage::engines::nova::NovaEngine>;
 
-/// Type alias for SWIFT format adapter
-#[cfg(feature = "experimental-engines")]
-#[allow(deprecated)]
-pub type SwiftFormatAdapter = InternalFormatAdapter<crate::storage::engines::swift::SwiftEngine>;
-
 /// Type alias for RAPTOR format adapter
 #[cfg(feature = "experimental-engines")]
 #[allow(deprecated)]
@@ -586,15 +581,6 @@ pub fn create_helix_adapter(
 pub fn create_nova_adapter(
     engine: Arc<crate::storage::engines::nova::NovaEngine>,
 ) -> NovaFormatAdapter {
-    InternalFormatAdapter::new(engine)
-}
-
-/// Create a SWIFT format adapter from an existing engine
-#[cfg(feature = "experimental-engines")]
-#[allow(deprecated)]
-pub fn create_swift_adapter(
-    engine: Arc<crate::storage::engines::swift::SwiftEngine>,
-) -> SwiftFormatAdapter {
     InternalFormatAdapter::new(engine)
 }
 

@@ -140,9 +140,7 @@ src/index/axis/
 ├── indexes/                        # Index Implementations
 │   ├── mod.rs                      # Index exports
 │   ├── hnsw_index.rs               # Hierarchical Navigable Small World
-│   ├── ivf_unified.rs              # Inverted File Index
-│   ├── lsh_index.rs                # Locality Sensitive Hashing
-│   ├── annoy_index.rs              # Approximate Nearest Neighbors
+│   ├── dual_store_ivf.rs           # Inverted File Index
 │   └── global_id_index.rs          # O(1) ID to storage mapping
 │
 ├── management/                     # Index Lifecycle Management

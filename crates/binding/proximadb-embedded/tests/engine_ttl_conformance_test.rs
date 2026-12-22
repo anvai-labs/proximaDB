@@ -327,18 +327,6 @@ ttl_case!(
     known = "BLOCKED by TD-TST-FLUSH-1: TST do_flush ignores the flush batch and reports failure, so nothing is flushed"
 );
 ttl_case!(
-    swift_unflushed_hides_expired,
-    "swift",
-    PathKind::Unflushed,
-    cfg = feature = "experimental-engines"
-);
-ttl_case!(
-    swift_flushed_hides_expired,
-    "swift",
-    PathKind::Flushed,
-    cfg = feature = "experimental-engines"
-);
-ttl_case!(
     raptor_unflushed_hides_expired,
     "raptor",
     PathKind::Unflushed,
@@ -564,18 +552,6 @@ mv_case!(
     nova_delete_after_flush,
     "nova",
     MultiVersion::DeleteAfterFlush
-);
-mv_case!(
-    swift_overwrite_then_expire,
-    "swift",
-    MultiVersion::OverwriteThenExpire,
-    cfg = feature = "experimental-engines"
-);
-mv_case!(
-    swift_delete_after_flush,
-    "swift",
-    MultiVersion::DeleteAfterFlush,
-    cfg = feature = "experimental-engines"
 );
 
 macro_rules! mv_case_with {

@@ -242,18 +242,18 @@ pub mod utils {
             // Same engine - no migration needed
             (a, b) if a == b => false,
 
-            // VIPER was removed (ADR-093): no migration path exists in
-            // either direction — guard it before the wildcard arms.
-            (ProtoStorageEngine::Viper, _) => false,
-            (_, ProtoStorageEngine::Viper) => false,
+            // VIPER (ADR-093), SWIFT (ADR-096 §3), and CEDAR (CanonicalDocumentStore)
+            // were removed/retired: no migration path exists in either direction —
+            // guard them before the wildcard arms.
+            (ProtoStorageEngine::Viper, _) | (_, ProtoStorageEngine::Viper) => false,
+            (ProtoStorageEngine::Swift, _) | (_, ProtoStorageEngine::Swift) => false,
+            (ProtoStorageEngine::Cedar, _) | (_, ProtoStorageEngine::Cedar) => false,
 
             (ProtoStorageEngine::Sst, _) => true,
-            (ProtoStorageEngine::Swift, _) => true,
             (ProtoStorageEngine::Nova, _) => true,
 
-            // From any engine to SST/SWIFT/NOVA
+            // From any engine to SST/NOVA
             (_, ProtoStorageEngine::Sst) => true,
-            (_, ProtoStorageEngine::Swift) => true,
             (_, ProtoStorageEngine::Nova) => true,
 
             // Unsupported engines
@@ -390,34 +390,25 @@ mod tests {
             ProtoStorageEngine::Sst,
             ProtoStorageEngine::Nova
         ));
-        assert!(is_migration_supported(
-            ProtoStorageEngine::Sst,
-            ProtoStorageEngine::Swift
-        ));
-        assert!(is_migration_supported(
-            ProtoStorageEngine::Swift,
-            ProtoStorageEngine::Nova
-        ));
 
         // Reverse directions
         assert!(is_migration_supported(
             ProtoStorageEngine::Nova,
             ProtoStorageEngine::Sst
         ));
-        assert!(is_migration_supported(
-            ProtoStorageEngine::Swift,
-            ProtoStorageEngine::Sst
-        ));
 
-        // VIPER was removed (ADR-093): no migration path in either direction
-        assert!(!is_migration_supported(
+        // VIPER (ADR-093), SWIFT (ADR-096 §3), and CEDAR (CanonicalDocumentStore)
+        // were removed/retired: no migration path in either direction.
+        for retired in [
             ProtoStorageEngine::Viper,
-            ProtoStorageEngine::Sst
-        ));
-        assert!(!is_migration_supported(
-            ProtoStorageEngine::Sst,
-            ProtoStorageEngine::Viper
-        ));
+            ProtoStorageEngine::Swift,
+            ProtoStorageEngine::Cedar,
+        ] {
+            assert!(!is_migration_supported(retired, ProtoStorageEngine::Sst));
+            assert!(!is_migration_supported(ProtoStorageEngine::Sst, retired));
+            assert!(!is_migration_supported(retired, ProtoStorageEngine::Nova));
+            assert!(!is_migration_supported(ProtoStorageEngine::Nova, retired));
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@ use tracing::{debug, info, instrument};
 #[allow(dead_code)]
 pub(crate) struct BinarySketch {
     /// Bit-packed binary representation
-    bits: Vec<u8>,
+    pub(crate) bits: Vec<u8>,
 }
 
 /// INT8 quantized vector representation
@@ -993,7 +993,7 @@ impl DistanceTable {
 
 #[allow(dead_code)]
 impl BinarySketch {
-    fn from_vector(vector: &[f32], threshold: f32) -> Self {
+    pub(crate) fn from_vector(vector: &[f32], threshold: f32) -> Self {
         let dimension = vector.len();
         let num_bytes = dimension.div_ceil(8);
         let mut bits = vec![0u8; num_bytes];
@@ -1007,7 +1007,7 @@ impl BinarySketch {
         Self { bits }
     }
 
-    fn hamming_distance(&self, other: &Self) -> u32 {
+    pub(crate) fn hamming_distance(&self, other: &Self) -> u32 {
         self.bits
             .iter()
             .zip(other.bits.iter())

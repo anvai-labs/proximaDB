@@ -28,10 +28,8 @@ use async_trait::async_trait;
 use crate::compute::distance_computation::DistanceMetric;
 // VectorRecord eliminated from AXIS - zero-overhead storage only
 use crate::index::axis::filterable_metadata::{FilterableFieldsConfig, FilterableHnswMetadata};
-use crate::index::axis::indexes::annoy_index::{AxisAnnoyConfig, AxisAnnoyIndex};
 use crate::index::axis::indexes::dual_store_ivf::{UnifiedIvfConfig, UnifiedIvfIndex};
 use crate::index::axis::indexes::hnsw_index::{AxisHnswConfig, AxisHnswIndex};
-use crate::index::axis::indexes::lsh_index::{AxisLshConfig, AxisLshIndex};
 use crate::index::axis::types::IndexAlgorithm;
 use crate::index::edr::{EdrIndex, EdrIndexConfig};
 
@@ -188,10 +186,6 @@ pub struct AxisIndexStats {
 pub enum AxisIndexCreationResult {
     /// IVF index (requires training)
     Ivf(Box<UnifiedIvfIndex>),
-    /// LSH index (ready to use)
-    Lsh(Box<AxisLshIndex>),
-    /// Annoy index (requires building)
-    Annoy(Box<AxisAnnoyIndex>),
     /// HNSW index (ready to use, no training required)
     Hnsw(Box<AxisHnswIndex>),
     /// EDR index (ready to use, no training required)
@@ -247,40 +241,13 @@ impl IndexFactory {
                 Ok(AxisIndexCreationResult::Ivf(Box::new(index)))
             }
 
-            IndexAlgorithm::LSH {
-                n_projections,
-                n_hash_tables,
-                hash_width,
-            } => {
-                let config = AxisLshConfig {
-                    n_tables: *n_hash_tables as usize,
-                    n_hashes: *n_projections as usize,
-                    hash_width: *hash_width,
-                    seed: 42,
-                    distance_metric,
-                    binary_mode: distance_metric == DistanceMetric::Hamming,
-                };
+            IndexAlgorithm::LSH { .. } => Err(anyhow!(
+                "LSH index has been retired per ADR-097 D2. Use HNSW (default) or IVF instead."
+            )),
 
-                let index = AxisLshIndex::new(config, dimension);
-                Ok(AxisIndexCreationResult::Lsh(Box::new(index)))
-            }
-
-            IndexAlgorithm::Annoy {
-                n_trees,
-                search_k,
-                max_leaf_size,
-            } => {
-                let config = AxisAnnoyConfig {
-                    n_trees: *n_trees as usize,
-                    search_k: *search_k,
-                    max_leaf_size: *max_leaf_size as usize,
-                    seed: 42,
-                    distance_metric,
-                };
-
-                let index = AxisAnnoyIndex::new(config, dimension)?;
-                Ok(AxisIndexCreationResult::Annoy(Box::new(index)))
-            }
+            IndexAlgorithm::Annoy { .. } => Err(anyhow!(
+                "Annoy index has been retired per ADR-097 D2. Use HNSW (default) or IVF instead."
+            )),
 
             IndexAlgorithm::EDR {
                 num_query_expansions,
@@ -328,12 +295,6 @@ impl IndexFactory {
                 }
                 Ok(index as Box<dyn AxisVectorIndex>)
             }
-            AxisIndexCreationResult::Lsh(index) => Ok(index as Box<dyn AxisVectorIndex>),
-            AxisIndexCreationResult::Annoy(index) => {
-                // Annoy needs to be built after adding vectors
-                // For now, return it as-is; the user must call build() separately
-                Ok(index as Box<dyn AxisVectorIndex>)
-            }
             AxisIndexCreationResult::Hnsw(index) => {
                 // HNSW is ready to use immediately - no training required
                 Ok(index as Box<dyn AxisVectorIndex>)
@@ -350,8 +311,6 @@ impl IndexFactory {
 
 // Implementation of AxisVectorIndex for AXIS-native indexes is in their respective modules:
 // - UnifiedIvfIndex in dual_store_ivf.rs
-// - AxisLshIndex in lsh_index.rs
-// - AxisAnnoyIndex in annoy_index.rs
 // - AxisHnswIndex in hnsw_index.rs
 
 #[cfg(test)]
@@ -378,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn test_create_lsh_index() {
+    fn test_lsh_index_retired_returns_error() {
         let algorithm = IndexAlgorithm::LSH {
             n_projections: 8,
             n_hash_tables: 10,
@@ -386,18 +345,16 @@ mod tests {
         };
 
         let result = IndexFactory::create_index(&algorithm, 128, DistanceMetric::Cosine);
-
-        assert!(result.is_ok());
-        match result.unwrap() {
-            AxisIndexCreationResult::Lsh(index) => {
-                assert_eq!(index.stats().table_count, 10);
-            }
-            _ => panic!("Expected LSH index"),
-        }
+        assert!(result.is_err(), "LSH must be rejected after ADR-097 D2");
+        let err_msg = result.err().unwrap().to_string();
+        assert!(
+            err_msg.contains("retired") && err_msg.contains("ADR-097"),
+            "Error should mention retirement and ADR-097: {err_msg}"
+        );
     }
 
     #[test]
-    fn test_create_annoy_index() {
+    fn test_annoy_index_retired_returns_error() {
         let algorithm = IndexAlgorithm::Annoy {
             n_trees: 5,
             search_k: -1,
@@ -405,19 +362,12 @@ mod tests {
         };
 
         let result = IndexFactory::create_index(&algorithm, 128, DistanceMetric::Cosine);
-
-        assert!(result.is_ok());
-        match result.unwrap() {
-            AxisIndexCreationResult::Annoy(index) => {
-                let annoy_stats = index.stats();
-                // Trees are not created until build() is called
-                assert_eq!(annoy_stats.tree_count, 0);
-                assert!(!annoy_stats.is_built);
-                // Verify the config was set correctly
-                assert_eq!(index.algorithm(), &algorithm);
-            }
-            _ => panic!("Expected Annoy index"),
-        }
+        assert!(result.is_err(), "Annoy must be rejected after ADR-097 D2");
+        let err_msg = result.err().unwrap().to_string();
+        assert!(
+            err_msg.contains("retired") && err_msg.contains("ADR-097"),
+            "Error should mention retirement and ADR-097: {err_msg}"
+        );
     }
 
     #[test]

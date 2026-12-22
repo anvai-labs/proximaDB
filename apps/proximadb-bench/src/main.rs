@@ -3,7 +3,7 @@
 //! A comprehensive benchmark suite for ProximaDB that tests:
 //! - Distance computation performance
 //! - Vector operations
-//! - Index operations (HNSW, LSH)
+//! - Index operations (HNSW)
 //! - Future: Storage engines and concurrent operations
 
 #![allow(
@@ -28,10 +28,7 @@ use proximadb::compute::distance_computation::engine::UnifiedDistanceCompute;
 use proximadb::compute::distance_computation::{DistanceMetric, SimilarityResult};
 use proximadb::core::compression::CompressionAlgorithm;
 use proximadb::index::axis::index_factory::AxisVectorIndex;
-use proximadb::index::axis::indexes::{
-    hnsw_index::{AxisHnswConfig, create_hnsw_index},
-    lsh_index::{AxisLshConfig, AxisLshIndex},
-};
+use proximadb::index::axis::indexes::hnsw_index::{AxisHnswConfig, create_hnsw_index};
 use proximadb::proto::proximadb_v1::{SqlValue, VectorRecord, sql_value};
 use proximadb::storage::engines::core::formats::proximablocks::{
     BlockCompressionConfig, ProximaDataBlock, VectorEncodingLayout,
@@ -452,7 +449,7 @@ async fn benchmark_index_operations(
     println!("Starting Index Operations Benchmarks");
     println!("Dimensions: {:?}, Vectors: {}", dimensions, num_vectors);
 
-    let all_types = vec!["hnsw".to_string(), "lsh".to_string()];
+    let all_types = vec!["hnsw".to_string()];
     let types_to_test = index_types.unwrap_or(all_types);
 
     for &dimension in dimensions {
@@ -466,7 +463,6 @@ async fn benchmark_index_operations(
         for index_type in &types_to_test {
             match index_type.as_str() {
                 "hnsw" => benchmark_hnsw(dimension, &vectors).await?,
-                "lsh" => benchmark_lsh(dimension, &vectors).await?,
                 _ => warn!("Unknown index type: {}", index_type),
             }
         }
@@ -494,52 +490,6 @@ async fn benchmark_hnsw(dimension: usize, vectors: &[Vec<f32>]) -> Result<()> {
     let start = Instant::now();
     for (i, vec) in vectors.iter().enumerate() {
         index.add(format!("vec_{}", i), vec.clone()).await?;
-    }
-    let insert_time = start.elapsed();
-    println!(
-        "    Insert time: {:?} ({:.0} vectors/sec)",
-        insert_time,
-        vectors.len() as f64 / insert_time.as_secs_f64()
-    );
-
-    // Benchmark searches
-    let query = &vectors[0];
-    let start = Instant::now();
-    let num_searches = 100;
-    for _ in 0..num_searches {
-        let _ = index.search(query, 10, None).await;
-    }
-    let search_time = start.elapsed();
-    println!(
-        "    Search time: {:?} ({:.0} searches/sec)",
-        search_time,
-        num_searches as f64 / search_time.as_secs_f64()
-    );
-
-    Ok(())
-}
-
-#[allow(dead_code)]
-async fn benchmark_lsh(dimension: usize, vectors: &[Vec<f32>]) -> Result<()> {
-    println!("  LSH Index:");
-
-    let config = AxisLshConfig {
-        n_tables: 8,
-        n_hashes: 10,
-        hash_width: 4.0,
-        distance_metric: DistanceMetric::Cosine,
-        binary_mode: false,
-        seed: 42,
-    };
-
-    let index = AxisLshIndex::new(config, dimension);
-
-    // Benchmark insertions
-    let start = Instant::now();
-    for (i, vec) in vectors.iter().enumerate() {
-        index
-            .add_vector(Some(format!("vec_{}", i)), vec.clone())
-            .await?;
     }
     let insert_time = start.elapsed();
     println!(
@@ -2069,7 +2019,6 @@ async fn run_index_ops_benchmarks(sample_size: usize) -> Result<()> {
 
     // Already in async context, just await the benchmarks
     benchmark_hnsw_statistical(sample_size).await?;
-    benchmark_lsh_statistical(sample_size).await?;
 
     println!(" Index operations benchmarks completed");
     Ok(())
@@ -2096,64 +2045,6 @@ async fn benchmark_hnsw_statistical(sample_size: usize) -> Result<()> {
         };
 
         let index = create_hnsw_index(config, dimension)?;
-
-        // Benchmark insertions
-        let insert_times = measure_async_function(
-            || async {
-                for (i, vec) in vectors.iter().enumerate() {
-                    index.add(format!("vec_{}", i), vec.clone()).await.ok();
-                }
-            },
-            sample_size / 10,
-        )
-        .await;
-
-        println!(
-            "    Insert 100 vectors:  {:.1} ± {:.1} μs ({:.2} μs/vec)",
-            insert_times.0,
-            insert_times.1,
-            insert_times.0 / 100.0
-        );
-
-        // Benchmark searches
-        let query = &vectors[0];
-        let search_times = measure_async_function(
-            || async {
-                let _ = index.search(query, 10, None).await.ok();
-            },
-            sample_size,
-        )
-        .await;
-
-        println!(
-            "    Search (k=10):       {:.1} ± {:.1} μs",
-            search_times.0, search_times.1
-        );
-    }
-
-    Ok(())
-}
-
-async fn benchmark_lsh_statistical(sample_size: usize) -> Result<()> {
-    println!("\nLSH Index Operations:");
-
-    for &dimension in &[128, 384, 768] {
-        println!("\n Dimension {}:", dimension);
-
-        let vectors: Vec<Vec<f32>> = (0..100)
-            .map(|i| (0..dimension).map(|j| ((i + j) as f32).cos()).collect())
-            .collect();
-
-        let config = AxisLshConfig {
-            n_tables: 8,
-            n_hashes: 10,
-            hash_width: 4.0,
-            distance_metric: DistanceMetric::Cosine,
-            binary_mode: false,
-            seed: 42,
-        };
-
-        let index = AxisLshIndex::new(config, dimension);
 
         // Benchmark insertions
         let insert_times = measure_async_function(

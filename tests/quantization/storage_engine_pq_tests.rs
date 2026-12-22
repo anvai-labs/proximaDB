@@ -271,42 +271,6 @@ mod storage_engine_pq_tests {
     }
 
     #[tokio::test]
-    async fn test_swift_engine_pq_integration() -> Result<()> {
-        let _ = proximadb::core::hardware_capabilities::initialize_hardware_capabilities_default();
-
-        // Create collection with SWIFT engine and PQ4 quantization (optimized for speed)
-        let pq4 = UnifiedQuantizationLevel::pq4(4); // Fewer subvectors for SWIFT's speed focus
-        let collection = create_collection_with_engine_and_quantization(
-            "swift_pq_test",
-            StorageEngine::Swift,
-            64,
-            pq4.clone(),
-            true,
-        );
-
-        // Verify configuration
-        let config = collection.config.as_ref().unwrap();
-        assert_eq!(config.storage_engine, StorageEngine::Swift as i32);
-
-        // Create smaller test vectors for SWIFT's optimization
-        let test_vectors = create_test_vectors(50, 64, "linear");
-
-        match &pq4.level_type {
-            Some(QuantizationLevel::Pq(pq)) => {
-                let expected_compression = (64.0 * 4.0) / 4.0; // 64 dims * 4 bytes / 4 codes
-                println!("✅ SWIFT Engine PQ4 configuration verified");
-                println!("   - Vectors: {}", test_vectors.len());
-                println!("   - Dimension: {}", config.dimension);
-                println!("   - Expected compression: {:.1}x", expected_compression);
-                println!("   - Optimized for low latency");
-            },
-            _ => panic!("Expected ProductQuantization"),
-        }
-
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_helix_engine_pq_integration() -> Result<()> {
         let _ = proximadb::core::hardware_capabilities::initialize_hardware_capabilities_default();
 
@@ -364,7 +328,6 @@ mod storage_engine_pq_tests {
             ("VIPER", StorageEngine::Viper),
             ("NOVA", StorageEngine::Nova),
             ("RAPTOR", StorageEngine::Raptor),
-            ("SWIFT", StorageEngine::Swift),
             ("HELIX", StorageEngine::Helix),
         ];
 
@@ -402,7 +365,6 @@ mod storage_engine_pq_tests {
             ("VIPER", StorageEngine::Viper),
             ("NOVA", StorageEngine::Nova),
             ("RAPTOR", StorageEngine::Raptor),
-            ("SWIFT", StorageEngine::Swift),
             ("HELIX", StorageEngine::Helix),
         ];
 
@@ -508,7 +470,6 @@ mod storage_engine_pq_tests {
             ("VIPER", StorageEngine::Viper),
             ("NOVA", StorageEngine::Nova),
             ("RAPTOR", StorageEngine::Raptor),
-            ("SWIFT", StorageEngine::Swift),
             ("HELIX", StorageEngine::Helix),
         ];
 
@@ -564,7 +525,6 @@ mod storage_engine_pq_tests {
             ("VIPER", StorageEngine::Viper, 256, 16, false),
             ("NOVA", StorageEngine::Nova, 384, 24, true),
             ("RAPTOR", StorageEngine::Raptor, 512, 32, false),
-            ("SWIFT", StorageEngine::Swift, 64, 4, false),
             ("HELIX", StorageEngine::Helix, 768, 48, true),
         ];
 

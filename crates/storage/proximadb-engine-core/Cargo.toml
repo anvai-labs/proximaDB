@@ -28,7 +28,6 @@ proximadb-bloom.workspace = true
 # sst/swift metadata serializers (TD-DECOMP-75): FilesystemPort seam + zero-copy traits + futures block_on
 proximadb-storage-ports.workspace = true
 proximadb-filter-expression.workspace = true
-proximadb-implicit-id-generator.workspace = true
 proximadb-storage-filesystem-types.workspace = true
 parking_lot.workspace = true
 futures.workspace = true

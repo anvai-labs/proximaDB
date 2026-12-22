@@ -3,7 +3,7 @@
 //! A comprehensive benchmark suite for ProximaDB that tests:
 //! - Distance computation performance
 //! - Vector operations
-//! - Index operations (HNSW, LSH)
+//! - Index operations (HNSW)
 //! - Storage engines and concurrent operations
 //!
 //! Run with: cargo bench --bench proximadb_consolidated_bench
@@ -16,10 +16,7 @@ use proximadb::{
     compute::distance_computation::{DistanceMetric, engine::UnifiedDistanceCompute},
     index::axis::{
         AxisVectorIndex,
-        indexes::{
-            hnsw_index::{AxisHnswConfig, create_hnsw_index},
-            lsh_index::{AxisLshConfig, AxisLshIndex},
-        },
+        indexes::hnsw_index::{AxisHnswConfig, create_hnsw_index},
     },
     proto::proximadb_v1::VectorRecord,
 };
@@ -275,89 +272,6 @@ fn bench_hnsw_index(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark LSH index operations
-fn bench_lsh_index(c: &mut Criterion) {
-    init_hardware();
-
-    let mut group = c.benchmark_group("lsh_index");
-    group.warm_up_time(Duration::from_secs(1));
-    group.measurement_time(Duration::from_secs(3));
-    group.sample_size(10);
-
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    // Use subset of standard dimensions for index tests
-    let dimensions = vec![384, 768]; // MiniLM, BERT (smaller for index tests)
-    let vector_counts = vec![64, 256]; // Reduced batch sizes for index operations
-
-    for dimension in dimensions {
-        for &count in &vector_counts {
-            let vectors = generate_test_vectors(count, dimension);
-
-            // Benchmark index creation and insertion
-            group.bench_with_input(
-                BenchmarkId::new("build", format!("dim_{}_count_{}", dimension, count)),
-                &(dimension, &vectors),
-                |bencher, (dim, vecs)| {
-                    bencher.iter(|| {
-                        runtime.block_on(async {
-                            let config = AxisLshConfig {
-                                n_tables: 8,
-                                n_hashes: 10,
-                                hash_width: 4.0,
-                                distance_metric: DistanceMetric::Cosine,
-                                binary_mode: false,
-                                seed: 42,
-                            };
-
-                            let index = AxisLshIndex::new(config, *dim);
-
-                            for (i, vec) in vecs.iter().enumerate() {
-                                index.add(format!("vec_{}", i), vec.clone()).await.unwrap();
-                            }
-
-                            black_box(index)
-                        })
-                    });
-                },
-            );
-
-            // Benchmark search operations
-            let config = AxisLshConfig {
-                n_tables: 8,
-                n_hashes: 10,
-                hash_width: 4.0,
-                distance_metric: DistanceMetric::Cosine,
-                binary_mode: false,
-                seed: 42,
-            };
-
-            let index = runtime.block_on(async {
-                let idx = AxisLshIndex::new(config, dimension);
-                for (i, vec) in vectors.iter().enumerate() {
-                    idx.add(format!("vec_{}", i), vec.clone()).await.unwrap();
-                }
-                idx
-            });
-
-            let query = &vectors[0];
-            group.bench_with_input(
-                BenchmarkId::new("search", format!("dim_{}_count_{}", dimension, count)),
-                query,
-                |bencher, q| {
-                    bencher.iter(|| {
-                        runtime.block_on(async {
-                            let results = index.search(q, 10, None).await;
-                            black_box(results)
-                        })
-                    });
-                },
-            );
-        }
-    }
-
-    group.finish();
-}
-
 /// Benchmark concurrent operations
 fn bench_concurrent_operations(c: &mut Criterion) {
     init_hardware();
@@ -420,7 +334,6 @@ criterion_group! {
     targets = bench_distance_metrics,
               bench_vector_operations,
               bench_hnsw_index,
-              bench_lsh_index,
               bench_concurrent_operations
 }
 criterion_main!(benches);

@@ -75,11 +75,9 @@ members = [
     "crates/horizontal/proximadb-mvcc-resolution",
     "crates/horizontal/proximadb-scan-cursor",
     "crates/horizontal/proximadb-subscription",
-    "crates/horizontal/proximadb-implicit-id-generator",
     "crates/horizontal/proximadb-document-compression",
     "crates/horizontal/proximadb-arrow-block-index",
     "crates/horizontal/proximadb-catapult",
-    "crates/horizontal/proximadb-axis-tunnel",
     "crates/horizontal/proximadb-filterable-metadata",
     "crates/horizontal/proximadb-usage-event",
     "crates/horizontal/proximadb-write-intent",
@@ -312,11 +310,9 @@ proximadb-pushdown = { path = "crates/horizontal/proximadb-pushdown" }
 proximadb-mvcc-resolution = { path = "crates/horizontal/proximadb-mvcc-resolution" }
 proximadb-scan-cursor = { path = "crates/horizontal/proximadb-scan-cursor" }
 proximadb-subscription = { path = "crates/horizontal/proximadb-subscription" }
-proximadb-implicit-id-generator = { path = "crates/horizontal/proximadb-implicit-id-generator" }
 proximadb-document-compression = { path = "crates/horizontal/proximadb-document-compression" }
 proximadb-arrow-block-index = { path = "crates/horizontal/proximadb-arrow-block-index" }
 proximadb-catapult = { path = "crates/horizontal/proximadb-catapult" }
-proximadb-axis-tunnel = { path = "crates/horizontal/proximadb-axis-tunnel" }
 proximadb-filterable-metadata = { path = "crates/horizontal/proximadb-filterable-metadata" }
 proximadb-usage-event = { path = "crates/horizontal/proximadb-usage-event" }
 proximadb-write-intent = { path = "crates/horizontal/proximadb-write-intent" }
@@ -451,11 +447,9 @@ proximadb-pushdown = { workspace = true }
 proximadb-mvcc-resolution = { workspace = true }
 proximadb-scan-cursor = { workspace = true }
 proximadb-subscription = { workspace = true }
-proximadb-implicit-id-generator = { workspace = true }
 proximadb-document-compression = { workspace = true }
 proximadb-arrow-block-index = { workspace = true }
 proximadb-catapult = { workspace = true }
-proximadb-axis-tunnel = { workspace = true }
 proximadb-filterable-metadata = { workspace = true }
 proximadb-usage-event = { workspace = true }
 proximadb-write-intent = { workspace = true }

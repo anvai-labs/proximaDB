@@ -19,7 +19,6 @@ use proximadb::core::search::FilterExpression;
 
 // Import all unified readers
 use proximadb::storage::engines::sst::readers::UnifiedSstableReader;
-use proximadb::storage::engines::swift::{UnifiedSWIFTReader, SwiftReaderConfig};
 use proximadb::storage::engines::nova::UnifiedNOVAReader;
 use proximadb::storage::engines::viper::UnifiedVIPERReader;
 use proximadb::storage::engines::helix::UnifiedHELIXReader;
@@ -49,24 +48,6 @@ async fn test_strategy_aware_trait_consistency() -> Result<()> {
     let mut sst_reader_mut = sst_reader;
     sst_reader_mut.set_strategy(ReadAccessStrategy::CachedSearch { prefetch_metadata: true });
     assert!(matches!(sst_reader_mut.strategy(), ReadAccessStrategy::CachedSearch { .. }));
-
-    // Test SWIFT engine
-    let config = SwiftReaderConfig {
-        enable_prefetch: false,
-        max_concurrent_reads: 4,
-        coalesce_threshold_bytes: 64 * 1024,
-        cache_metadata: true,
-        use_streaming: false,
-    };
-
-    let swift_reader = UnifiedSWIFTReader::new(
-        factory.clone(),
-        collection_id.clone(),
-        ReadAccessStrategy::DirectStream,
-        config,
-    )?;
-
-    assert_eq!(swift_reader.strategy(), &ReadAccessStrategy::DirectStream);
 
     // Test NOVA engine
     let nova_reader = UnifiedNOVAReader::new(
@@ -111,13 +92,6 @@ async fn test_factory_method_consistency() -> Result<()> {
     let collection_id = "test_collection".to_string();
 
     // Test for_compaction() factory method - should use DirectStream
-    let swift_compaction = UnifiedSWIFTReader::for_compaction(
-        factory.clone(),
-        collection_id.clone(),
-    )?;
-    assert_eq!(swift_compaction.strategy(), &ReadAccessStrategy::DirectStream);
-    assert!(!swift_compaction.is_using_cache());
-
     let nova_compaction = UnifiedNOVAReader::for_compaction(
         factory.clone(),
         collection_id.clone(),
@@ -137,13 +111,6 @@ async fn test_factory_method_consistency() -> Result<()> {
     assert_eq!(helix_compaction.strategy(), &ReadAccessStrategy::DirectStream);
 
     // Test for_search() factory method - should use CachedSearch
-    let swift_search = UnifiedSWIFTReader::for_search(
-        factory.clone(),
-        collection_id.clone(),
-    )?;
-    assert!(matches!(swift_search.strategy(), ReadAccessStrategy::CachedSearch { .. }));
-    assert!(swift_search.is_using_cache());
-
     let nova_search = UnifiedNOVAReader::for_search(
         factory.clone(),
         collection_id.clone(),
@@ -170,25 +137,6 @@ async fn test_factory_method_consistency() -> Result<()> {
 async fn test_strategy_switching() -> Result<()> {
     let factory = create_test_filesystem_factory();
     let collection_id = "test_collection".to_string();
-
-    // Test SWIFT reader strategy switching
-    let mut swift_reader = UnifiedSWIFTReader::for_compaction(
-        factory.clone(),
-        collection_id.clone(),
-    )?;
-
-    // Initially should be DirectStream for compaction
-    assert_eq!(swift_reader.strategy(), &ReadAccessStrategy::DirectStream);
-    assert!(!swift_reader.is_using_cache());
-
-    // Switch to search strategy
-    swift_reader.set_strategy(ReadAccessStrategy::CachedSearch { prefetch_metadata: true });
-    assert!(matches!(swift_reader.strategy(), ReadAccessStrategy::CachedSearch { .. }));
-    assert!(swift_reader.is_using_cache());
-
-    // Switch back to direct
-    swift_reader.set_strategy(ReadAccessStrategy::DirectStream);
-    assert_eq!(swift_reader.strategy(), &ReadAccessStrategy::DirectStream);
 
     // Test NOVA reader strategy switching
     let mut nova_reader = UnifiedNOVAReader::for_search(
@@ -258,39 +206,6 @@ async fn test_cache_usage_by_strategy() -> Result<()> {
         ReadAccessStrategy::CachedMetadataOnly,
     ];
 
-    // Test SWIFT reader
-    for strategy in &direct_strategies {
-        let reader = UnifiedSWIFTReader::new(
-            factory.clone(),
-            collection_id.clone(),
-            strategy.clone(),
-            SwiftReaderConfig {
-                enable_prefetch: false,
-                max_concurrent_reads: 4,
-                coalesce_threshold_bytes: 64 * 1024,
-                cache_metadata: false,
-                use_streaming: true,
-            },
-        )?;
-        assert!(!reader.is_using_cache(), "Direct strategy should not use cache");
-    }
-
-    for strategy in &cached_strategies {
-        let reader = UnifiedSWIFTReader::new(
-            factory.clone(),
-            collection_id.clone(),
-            strategy.clone(),
-            SwiftReaderConfig {
-                enable_prefetch: false,
-                max_concurrent_reads: 4,
-                coalesce_threshold_bytes: 64 * 1024,
-                cache_metadata: true,
-                use_streaming: false,
-            },
-        )?;
-        assert!(reader.is_using_cache(), "Cached strategy should use cache");
-    }
-
     // Test HELIX reader
     for strategy in &direct_strategies {
         let reader = UnifiedHELIXReader::new(
@@ -348,13 +263,6 @@ async fn test_cross_engine_compatibility() -> Result<()> {
     let test_strategy = ReadAccessStrategy::CachedSearch { prefetch_metadata: true };
 
     // All engines should accept the same strategy
-    let _swift_reader = UnifiedSWIFTReader::new(
-        factory.clone(),
-        collection_id.clone(),
-        test_strategy.clone(),
-        SwiftReaderConfig::default(),
-    )?;
-
     let _nova_reader = UnifiedNOVAReader::new(
         factory.clone(),
         collection_id.clone(),
@@ -375,7 +283,6 @@ async fn test_cross_engine_compatibility() -> Result<()> {
     )?;
 
     // Test that they all report the same strategy
-    assert_eq!(_swift_reader.strategy(), &test_strategy);
     assert_eq!(_nova_reader.strategy(), &test_strategy);
     assert_eq!(_viper_reader.strategy(), &test_strategy);
     assert_eq!(_helix_reader.strategy(), &test_strategy);

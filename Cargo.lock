@@ -6526,7 +6526,6 @@ dependencies = [
  "proximadb-arrow-block-index",
  "proximadb-audit",
  "proximadb-automl",
- "proximadb-axis-tunnel",
  "proximadb-batch-group-cache",
  "proximadb-block-format",
  "proximadb-bloom",
@@ -6566,7 +6565,6 @@ dependencies = [
  "proximadb-hardware",
  "proximadb-hardware-caps",
  "proximadb-iceberg-engine",
- "proximadb-implicit-id-generator",
  "proximadb-index-storage",
  "proximadb-index-traits",
  "proximadb-index-types",
@@ -6792,10 +6790,6 @@ dependencies = [
  "tokio",
  "tracing",
 ]
-
-[[package]]
-name = "proximadb-axis-tunnel"
-version = "0.7.0"
 
 [[package]]
 name = "proximadb-batch-group-cache"
@@ -7276,7 +7270,6 @@ dependencies = [
  "proximadb-filter-expression",
  "proximadb-hardware",
  "proximadb-hardware-caps",
- "proximadb-implicit-id-generator",
  "proximadb-kernel",
  "proximadb-proto",
  "proximadb-quantization-model",
@@ -7454,13 +7447,6 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "proximadb-implicit-id-generator"
-version = "0.7.0"
-dependencies = [
- "anyhow",
 ]
 
 [[package]]

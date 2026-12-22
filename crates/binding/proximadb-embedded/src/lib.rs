@@ -1366,8 +1366,8 @@ impl EmbeddedProximaDB {
     /// # Arguments
     /// * `name` - Collection name
     /// * `dimension` - Vector dimension
-    /// * `engine` - Optional storage engine ("sst", "helix", "swift", "nova", "raptor", "tst")
-    /// * `index_type` - Index type: "hnsw", "ivf", "flat", "lsh", or "none"
+    /// * `engine` - Optional storage engine ("sst", "helix", "nova", "raptor", "tst")
+    /// * `index_type` - Index type: "hnsw", "ivf", "flat", or "none"
     ///
     /// # Example
     /// ```rust,ignore
@@ -1382,7 +1382,7 @@ impl EmbeddedProximaDB {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use proximadb::proto::proximadb_v1::{
             CollectionConfig, CompressionAlgorithm, HnswConfig, IndexConfig, IndexingAlgorithm,
-            IvfConfig, LshConfig, StorageConfig,
+            IvfConfig, StorageConfig,
         };
 
         let requested_engine = engine.unwrap_or(&self.config.default_engine);
@@ -1426,18 +1426,11 @@ impl EmbeddedProximaDB {
                     ..Default::default()
                 }]
             }
-            "lsh" => {
-                vec![IndexConfig {
-                    index_name: "lsh_index".to_string(),
-                    algorithm: IndexingAlgorithm::Lsh as i32,
-                    enabled: Some(true),
-                    lsh_config: Some(LshConfig {
-                        n_hash_tables: Some(10),
-                        n_hash_functions: Some(8),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }]
+            "lsh" | "annoy" => {
+                return Err(
+                    "LSH/Annoy index has been retired per ADR-097 D2. Supported: hnsw, ivf, flat, none"
+                        .into(),
+                );
             }
             "flat" | "none" => {
                 // No index - brute force search
@@ -1445,7 +1438,7 @@ impl EmbeddedProximaDB {
             }
             other => {
                 return Err(format!(
-                    "Unknown index type: {}. Supported: hnsw, ivf, lsh, flat, none",
+                    "Unknown index type: {}. Supported: hnsw, ivf, flat, none",
                     other
                 )
                 .into());

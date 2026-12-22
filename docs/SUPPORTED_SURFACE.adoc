@@ -455,19 +455,19 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 | Tier follows the "Time-series and event foundations" row above.
 
 | CEDAR
-| Beta
-| `Cedar` variant, factory-reachable. Document-oriented **compatibility projection** (Columnar Extensible Document Archive) over canonical `ProximaRecord` durable truth.
-| Not a separate durable authority; tier follows the Document row above.
+| Removed
+| `Cedar` proto variant retained for wire compatibility; factory rejects it. Retired in favor of `CanonicalDocumentStore`.
+| Do not reference in new code or docs except as retired.
 
 | SWIFT
-| Experimental
-| `Swift` variant; factory gated behind the `experimental-engines` feature. Hierarchical superblock architecture.
-| Marked incomplete in its own header (30+ deferred items); slated for removal in v1.0 unless completed. Do not market.
+| Removed
+| `Swift` proto variant retained for wire compatibility; factory rejects it (ADR-096 §3).
+| Do not reference in new code or docs except as retired.
 
 | RAPTOR
 | Experimental
 | `Raptor` variant; factory gated behind `experimental-engines`. Row-aligned tiered tensor storage research.
-| Same removal caveat as SWIFT. Do not market.
+| Experimental research engine; do not market.
 
 | EVENTLOG
 | Beta (infrastructure)

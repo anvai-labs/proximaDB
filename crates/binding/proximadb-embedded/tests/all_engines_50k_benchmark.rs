@@ -36,7 +36,6 @@ fn benchmark_engines() -> Vec<&'static str> {
     let mut engines = PRODUCTION_ENGINES.to_vec(); // VIPER deprecated (ADR-093)
     if cfg!(feature = "experimental-engines") {
         engines.push("raptor");
-        engines.push("swift");
     }
     engines
 }
