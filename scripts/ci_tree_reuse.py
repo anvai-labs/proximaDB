@@ -161,6 +161,7 @@ GROUPS: tuple[Group, ...] = (
     Group("rust-integration-test-graph", exact=("Rust Integration Tests (graph)",)),
     Group("rust-integration-test-cluster-api", exact=("Rust Integration Tests (cluster and API)",)),
     Group("rust-integration-test-burndown", exact=("Rust Integration Tests (burn-down)",)),
+    Group("rust-integration-test-baseline", exact=("Rust Integration Tests (baseline)",)),
     Group("object-store-emulator-tests", exact=("Object-store Cool tier (emulators)",)),
     Group(
         "object-store-restart-recovery",

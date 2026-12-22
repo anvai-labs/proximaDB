@@ -3670,8 +3670,9 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           # Explicitly named only — verify each passes before adding (these were
-          # not previously in any CI glob). Add the cdc_* / external_collection_bm25
-          # tests as follow-ups once verified (cdc_* require the cdc-kafka feature).
+          # not previously in any CI glob). The cdc_* targets (they require the
+          # cdc-kafka feature) run in rust-integration-test-baseline;
+          # external_collection_bm25 in rust-integration-test-burndown.
           for test_name in tst_integration_test external_collection_index_in_place_test; do
             echo "Running $test_name..."
             cargo test --test "$test_name" -- --test-threads=1
@@ -3895,6 +3896,129 @@ jobs:
           PROXIMADB_METER_STRICT_UNSCOPED: "1"
         run: cargo nextest run -p proximadb --features strict-metering --test meter_strict_lane --retries 0
 
+      - name: Job timing (report)
+        if: always()
+        run: |
+          if [ -n "${JOB_START_EPOCH:-}" ]; then
+            echo "⏱️ job=$GITHUB_JOB wall=$(( $(date -u +%s) - JOB_START_EPOCH ))s (excludes queue time)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # TD-LANECOV-1: the integration targets NO lane executed (scripts/
+  # ci_lane_baseline.txt). Each was run locally and green before being listed:
+  # root default-feature targets (~230 tests, ~7 min of test time), the
+  # embedded crate's six (49 tests), and the three CDC targets (75 tests,
+  # 3 s, no broker). Two cargo invocations on purpose — the CDC targets
+  # require the non-default `cdc-kafka` feature, and the rest must keep
+  # running under the DEFAULT features because no other lane runs them.
+  # `-p proximadb -p proximadb-embedded` in one invocation builds the root
+  # crate once (the embedded crate's default features are a subset of the
+  # root's). The excluded tests and the targets still not wired, each with
+  # its reason, are in docs/10-quality/td/
+  # TD-LANECOV-1-never-run-integration-targets-that-fail.adoc. Do not add a
+  # target without running it green first.
+  rust-integration-test-baseline:
+    name: Rust Integration Tests (baseline)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    # Same shape and rationale as rust-integration-test-burndown: no
+    # `rust-build` edge (nothing here downloads its artifact; the lane
+    # compiles its own tests from the shared dev-test rust-cache shape).
+    needs: [changes]
+    if: |
+      !inputs.skip_tests &&
+      needs.changes.outputs.test_tier == 'true' &&
+      needs.changes.outputs.rust == 'true' &&
+      !contains(needs.changes.outputs.reused, ',rust-integration-test-baseline,')
+    steps:
+      - name: Job timing (start)
+        run: echo "JOB_START_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
+
+      - name: Reclaim disk space
+        run: |
+          echo "Disk before reclaim:"; df -h /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          echo "Disk after reclaim:"; df -h /
+      - name: Add swap headroom
+        run: |
+          sudo fallocate -l 12G /mnt/swapfile-ci
+          sudo chmod 600 /mnt/swapfile-ci
+          sudo mkswap /mnt/swapfile-ci
+          sudo swapon /mnt/swapfile-ci
+          free -h
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust-setup
+        with:
+          shared-key: "dev-test"
+          save-if: false
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+          install-nextest: 'true'
+      - name: Run the never-run integration targets (default features)
+        env:
+          # Several targets boot a full server in a dev-profile build; same
+          # stack remedy as the storage and query lanes.
+          RUST_MIN_STACK: "8388608"
+          # Cap concurrent compile/link units: up to 5 root-crate test
+          # binaries linking at once exceeds the runner's 16 GB even with
+          # swap (same step-level cap as the burn-down lane).
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          # -E excludes three HELIX tests (TD-LANECOV-1, investigate rows):
+          #   * helix_prune_debug_test::test_helix_with_clustered_data —
+          #     approximate recall on clustered data 30–100% by run against
+          #     exact 100% (bar ≥ 90%); its data is unseeded, so a single
+          #     green run is not a fix;
+          #   * helix_performance_comparison_test::
+          #     test_performance_comparison_clustered_distribution — 0.13x of
+          #     SST's speed against a 0.30x guardrail: query time grows
+          #     linearly with the dataset;
+          #   * ...::test_scalability_comparison — passes, but it gates on a
+          #     wall-clock ratio (about 19x against a 25x bar) that a
+          #     slowdown of one phase on a shared runner would break.
+          # The binaries' other tests keep gating.
+          cargo nextest run -p proximadb -p proximadb-embedded --profile integration --retries 0 \
+              -E 'not (test(test_helix_with_clustered_data) | test(test_performance_comparison_clustered_distribution) | test(test_scalability_comparison))' \
+              --test all_engines_50k_benchmark \
+              --test api_v2_integration_test \
+              --test arrow_native_api_test \
+              --test client_argument_label_e2e \
+              --test documents_convergence_bake \
+              --test embedded_flush_recovery \
+              --test embedded_port_free \
+              --test financial_option_pricing_test \
+              --test flight_bulk_search_e2e \
+              --test flight_v2_search_e2e \
+              --test fp16_canonical_bytes_metric_e2e \
+              --test fp16_flight_e2e \
+              --test fp16_network_e2e \
+              --test fp16_rust_sdk_e2e \
+              --test fp16_v2_insert_search_e2e \
+              --test grpc_created_collection_e2e \
+              --test helix_performance_comparison_test \
+              --test helix_prune_debug_test \
+              --test ident_case_fold_e2e \
+              --test multimodal_integration_test \
+              --test pgwire_upsert_constraints_e2e \
+              --test release_smoke_v2 \
+              --test search_top_k_cap_e2e \
+              --test streaming_integration_test \
+              --test v2_records_metadata_alias_roundtrip_test \
+              --test v2_scan_cursor_pagination_test
+      - name: Run the CDC targets (cdc-kafka)
+        env:
+          RUST_MIN_STACK: "8388608"
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          cargo nextest run -p proximadb --features cdc-kafka --profile integration --retries 0 \
+              --test cdc_e2e_test \
+              --test cdc_integration_test \
+              --test cdc_rest_changefeed_e2e
       - name: Job timing (report)
         if: always()
         run: |
@@ -4747,6 +4871,7 @@ jobs:
       - rust-integration-test-graph
       - rust-integration-test-cluster-api
       - rust-integration-test-burndown
+      - rust-integration-test-baseline
       - object-store-emulator-tests
       - object-store-restart-recovery
       - python-lint
