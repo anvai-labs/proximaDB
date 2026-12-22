@@ -1,5 +1,8 @@
 //! One cache and admission owner. Each operator has a separate live grant.
 use super::*;
+use pgdatalake_core::published_reader::{ReaderIoRuntime, workers::ReaderWorkers};
+#[path = "../support/workers.rs"]
+mod support;
 use proximadb_anvai_reader::ScanCompletion;
 use proximadb_execution_contracts::BatchStream;
 use std::sync::{atomic::AtomicBool, mpsc};
@@ -128,6 +131,23 @@ impl Read {
 #[test]
 #[ignore = "requires cache_identity.py --shared"]
 fn competing_grants() {
+    check_pair(None);
+}
+
+#[test]
+#[ignore = "requires cache_identity.py --shared"]
+fn hosted_competing_grants() {
+    support::host(4, |workers| {
+        let runtime =
+            ReaderIoRuntime::build(&mut tokio::runtime::Builder::new_current_thread()).unwrap();
+        check_pair(Some((workers, &runtime)));
+        support::available(workers, 4);
+    });
+}
+
+type Host<'a> = (&'a ReaderWorkers, &'a ReaderIoRuntime);
+
+fn check_pair(host: Option<Host<'_>>) {
     let cases: Vec<Attempt> =
         serde_json::from_slice(&std::fs::read(cases_file()).unwrap()).unwrap();
     let [case] = cases.as_slice() else {
@@ -140,14 +160,38 @@ fn competing_grants() {
         ReaderAdmission::new(2, 1, 1 << 20),
         Outcome::Batches,
         0,
+        host,
     );
     assert_eq!(
-        exercise(case, ReaderAdmission::new(2, 2, held), Outcome::Bytes, 7),
+        exercise(
+            case,
+            ReaderAdmission::new(2, 2, held),
+            Outcome::Bytes,
+            7,
+            host
+        ),
         held
     );
 }
 
-fn exercise(case: &Attempt, pool: ReaderAdmission, limit: Outcome, offset: usize) -> usize {
+fn exercise(
+    case: &Attempt,
+    pool: ReaderAdmission,
+    limit: Outcome,
+    offset: usize,
+    host: Option<Host<'_>>,
+) -> usize {
+    // With no other driver this task cannot run until a reader drives I/O
+    // on this specific reactor. A default or ambient runtime cannot pass.
+    let marker = host.map(|(_, runtime)| {
+        let (send, recv) = mpsc::channel();
+        let job = runtime.runtime().spawn(async move {
+            send.send(std::thread::current().name().map(String::from))
+                .unwrap();
+        });
+        assert!(recv.try_recv().is_err());
+        (recv, job)
+    });
     let expected = case.expected.as_deref().unwrap();
     let inventory = InventoryCache::new(1 << 20);
     let cache = ReaderCache::new(1 << 20, 0);
@@ -171,6 +215,13 @@ fn exercise(case: &Attempt, pool: ReaderAdmission, limit: Outcome, offset: usize
             }),
         )
         .with_reader_admission(&pool);
+        let op = if let Some((workers, runtime)) = host {
+            let mut scan = op.with_io_runtime(runtime);
+            AnvaiReaderScan::reserve_inputs(std::slice::from_mut(&mut scan), workers).unwrap();
+            scan
+        } else {
+            op
+        };
         let completion = op.completion();
         let pipeline = Pipeline::new(vec![Box::new(op)]);
         let output = block_on(pipeline.execute(stream::empty().boxed())).unwrap();
@@ -198,6 +249,13 @@ fn exercise(case: &Attempt, pool: ReaderAdmission, limit: Outcome, offset: usize
     );
     block_on(async { assert!(futures::poll!(pending.output.next()).is_pending()) });
     entered.recv_timeout(WAIT).unwrap();
+    if let Some((recv, job)) = marker {
+        assert_eq!(
+            recv.try_recv().unwrap().as_deref(),
+            Some("scan-test-worker")
+        );
+        block_on(job).unwrap();
+    }
     assert_eq!(pool.active_streams(), 1);
 
     let mut slow = start(None, true);

@@ -1,46 +1,12 @@
 //! Host conformance. The graph tracks semantic progress, the pool only capacity.
 use super::*;
 use ctrlstep_graph::{Graph, NotReady};
-use pgdatalake_core::published_reader::{ReaderAdmission, workers::ReaderWorkers};
+use pgdatalake_core::published_reader::ReaderAdmission;
 use proximadb_execution_contracts::ExecutionOperator;
-use std::{
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant},
-};
-
-const LIMIT: Duration = Duration::from_secs(5);
-
-fn available(pool: &ReaderWorkers, count: usize) {
-    let deadline = Instant::now() + LIMIT;
-    while pool.available() != count {
-        assert!(
-            Instant::now() < deadline,
-            "worker leak or failed registration"
-        );
-        thread::sleep(Duration::from_millis(1));
-    }
-}
-
-fn host(width: usize, test: impl FnOnce(&ReaderWorkers)) {
-    thread::scope(|scope| {
-        let pool = ReaderWorkers::default();
-        // Close even if an assertion unwinds, before scope joins its threads.
-        struct Close(ReaderWorkers);
-        impl Drop for Close {
-            fn drop(&mut self) {
-                self.0.close();
-            }
-        }
-        let _close = Close(pool.clone());
-        for _ in 0..width {
-            let worker = pool.clone();
-            scope.spawn(move || worker.serve().unwrap());
-        }
-        available(&pool, width);
-        test(&pool);
-    });
-}
+use std::sync::mpsc;
+#[path = "../support/workers.rs"]
+mod support;
+use support::{LIMIT, available, host};
 
 #[test]
 fn reserve_before_grant_or_fail_without_fallback() {

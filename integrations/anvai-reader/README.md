@@ -551,3 +551,19 @@ Only consumer acceptance of successful EOF publishes proof. Keep worker
 availability separate from data validity. Never wait for the worker to
 exit while a synchronous consumer wake can still hold it. Keep physical
 worker admission, retained Arrow credit and object I/O budgets independent.
+
+### Optional host I/O runtime
+
+Call `scan.with_io_runtime(&runtime)` before dispatch to select a shared
+`reader::published_reader::ReaderIoRuntime` for recorded storage requests.
+Construct it once with the host's Tokio builder. Use a multi-thread
+runtime for independent background progress. Retain the owner while
+draining readers and host tasks. Leave the option unset for the existing
+blocking route. The adapter never selects the ambient runtime.
+
+Execution capacity is separate. The synchronous reader, including grant
+callbacks, stays outside the reactor on a dedicated or reserved thread.
+This setting leaves REST pointer lookup and host resolution unchanged.
+Run `python3 tests/cache_identity.py <pinned-checkout> --shared` with Python 3.12+
+to check both routes. The test uses a current-thread reactor with no
+external driver so an ignored runtime selection becomes observable.

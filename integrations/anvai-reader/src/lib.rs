@@ -19,7 +19,8 @@ use proximadb_execution_contracts::{
     BatchStream, ExecutionError, ExecutionOperator, ScanFilterBinding,
 };
 use reader::published_reader::{
-    IntegerPredicate, ReadCancellation, ReaderAdmission, StorageCredentials, VisibleReadError,
+    IntegerPredicate, ReadCancellation, ReaderAdmission, ReaderIoRuntime, StorageCredentials,
+    VisibleReadError,
     catalog_run::CatalogRunBinding,
     run::{
         CompletedRunObservation, RecordedRun, RunAccess, RunEnrollment, RunReadLimits,
@@ -146,6 +147,7 @@ pub struct AnvaiReaderScan {
     decode_batch_rows: reader::published_reader::DecodeBatchRows,
     window_growth: Option<reader::published_reader::ReadWindowGrowth>,
     reader_admission: Option<ReaderAdmission>,
+    io_runtime: Option<ReaderIoRuntime>,
     completion: ScanCompletion,
     outstanding: usize,
     bytes: usize,
@@ -202,6 +204,7 @@ impl AnvaiReaderScan {
             decode_batch_rows: Default::default(),
             window_growth: None,
             reader_admission: None,
+            io_runtime: None,
             completion: ScanCompletion(Arc::default()),
             outstanding,
             bytes,
@@ -211,6 +214,14 @@ impl AnvaiReaderScan {
                 evidence: DataEvidence::default(),
             })),
         }
+    }
+
+    /// Select a host-owned runtime for recorded storage requests. Keep
+    /// synchronous opens, grants and pulls outside an entered runtime.
+    #[must_use]
+    pub fn with_io_runtime(mut self, host: &ReaderIoRuntime) -> Self {
+        self.io_runtime = Some(host.clone());
+        self
     }
 
     /// Atomically reserve one host worker per simultaneously live input.
@@ -390,6 +401,7 @@ pub struct NativeRun {
     decode_batch_rows: reader::published_reader::DecodeBatchRows,
     window_growth: Option<reader::published_reader::ReadWindowGrowth>,
     reader_admission: Option<ReaderAdmission>,
+    io_runtime: Option<ReaderIoRuntime>,
     requests: mpsc::Receiver<Reply>,
     reply: Option<Reply>,
     served: bool,
@@ -447,6 +459,9 @@ impl NativeRun {
             .with_decode_batch_rows(self.decode_batch_rows);
         if let Some(growth) = self.read_window_growth() {
             options = options.with_read_window_growth(growth);
+        }
+        if let Some(runtime) = &self.io_runtime {
+            options = options.with_io_runtime(runtime);
         }
         if let Some(owner) = &self.reader_admission {
             options = options.with_admission(owner);
@@ -690,6 +705,7 @@ impl ExecutionOperator for AnvaiReaderScan {
             decode_batch_rows: self.decode_batch_rows,
             window_growth: self.window_growth,
             reader_admission: self.reader_admission.clone(),
+            io_runtime: self.io_runtime.clone(),
             terminal: Terminal::Incomplete,
             limits: RunReadLimits {
                 max_outstanding_batches: self.outstanding,

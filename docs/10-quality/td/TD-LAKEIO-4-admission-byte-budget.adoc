@@ -58,3 +58,20 @@ in ProximaDB's envelope and that copy is never resident unreserved.
 Otherwise the Admission port reports a bound that, for a sort over `N`
 Reader batches, is at least their total capacity.
 Each resource class charges the budget it selects.
+
+== Recorded I/O selection (2026-12-22)
+
+The optional adapter accepts an existing ReaderIoRuntime independently
+of the execution worker reservation. Use the same owner for multiple
+recorded opens. Reader code selects the reactor. Grants, blocking pulls
+and decode stay on dedicated synchronous threads. The REST pointer
+lookup and the host's native resolver keep their original ownership.
+A current-thread reactor needs a driver. A service requiring independent
+progress must provide the multi-thread configuration and a live clock.
+
+Test both routes against the same pinned assignment with independent
+origins. Make the selected runtime observable from a reserved thread and
+reconcile every read with its meter, including refusals and cancellation.
+This leaves service startup and drain, aggregate CPU limits and the F5
+memory budget gates open. An existing arbitrary Tokio handle alone
+cannot satisfy the runtime contract.
