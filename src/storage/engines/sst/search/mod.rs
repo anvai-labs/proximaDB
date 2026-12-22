@@ -406,43 +406,80 @@ pub use coordinator::SearchCoordinator;
 pub use operations::SearchOperations;
 pub use optimizer::SearchOptimizer;
 
-/// TD-112: per-(process, collection) in-flight guard so lazy rebuild-from-SST
-/// does not stampede when several cold queries race. It is not a completion
-/// cache; `registered_vector_count` is the durable warm signal. A rebuild permit
-/// clears this set on drop so cancellation/panic cannot leave a stale guard.
-static AXIS_REBUILD_GUARD: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashSet<String>>,
+/// What a finished rebuild tells the queries that waited for it: the text of the
+/// one error the rebuild returns, if it returned one.
+type AxisRebuildOutcome = std::result::Result<(), String>;
+type AxisRebuildReceiver = tokio::sync::watch::Receiver<Option<AxisRebuildOutcome>>;
+
+/// TD-112: the lazy rebuilds in flight in this process, by collection, so that
+/// several cold queries racing for one collection run one rebuild and share its
+/// outcome. It is not a completion cache; `registered_vector_count` is the
+/// durable warm signal. A permit removes its entry on drop, so a cancelled or
+/// panicking rebuild cannot leave a stale one.
+static AXIS_REBUILDS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, AxisRebuildReceiver>>,
 > = std::sync::OnceLock::new();
 
-fn axis_rebuild_guard() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    AXIS_REBUILD_GUARD.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+fn axis_rebuilds()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<String, AxisRebuildReceiver>> {
+    AXIS_REBUILDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 struct AxisRebuildPermit {
     collection_id: String,
+    outcome: tokio::sync::watch::Sender<Option<AxisRebuildOutcome>>,
+}
+
+impl AxisRebuildPermit {
+    /// Hand the outcome to the queries waiting for this rebuild.
+    fn finish(self, result: &Result<()>) {
+        let outcome = result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
+        self.outcome.send_replace(Some(outcome));
+    }
 }
 
 impl Drop for AxisRebuildPermit {
     fn drop(&mut self) {
-        if let Some(guard) = AXIS_REBUILD_GUARD.get() {
-            let mut in_flight = guard
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            in_flight.remove(&self.collection_id);
-        }
+        axis_rebuilds().remove(&self.collection_id);
     }
 }
 
-fn try_begin_axis_rebuild(collection_id: &str) -> Option<AxisRebuildPermit> {
-    let mut in_flight = axis_rebuild_guard()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !in_flight.insert(collection_id.to_string()) {
-        return None;
+enum AxisRebuildTurn {
+    /// This query runs the rebuild.
+    Run(AxisRebuildPermit),
+    /// Another query ran it while this one waited.
+    Finished(AxisRebuildOutcome),
+}
+
+/// Take the collection's rebuild, or wait for the one in flight. An index that
+/// is being rebuilt holds only part of the collection, so a query must not
+/// search it meanwhile. When the running rebuild is dropped before it finishes
+/// (its query was cancelled), one of the waiting queries takes over.
+async fn axis_rebuild_turn(collection_id: &str) -> AxisRebuildTurn {
+    loop {
+        let mut running = {
+            let mut in_flight = axis_rebuilds();
+            match in_flight.get(collection_id) {
+                Some(running) => running.clone(),
+                None => {
+                    let (outcome, receiver) = tokio::sync::watch::channel(None);
+                    in_flight.insert(collection_id.to_string(), receiver);
+                    return AxisRebuildTurn::Run(AxisRebuildPermit {
+                        collection_id: collection_id.to_string(),
+                        outcome,
+                    });
+                }
+            }
+        };
+        if let Ok(finished) = running.wait_for(Option::is_some).await
+            && let Some(outcome) = finished.as_ref()
+        {
+            return AxisRebuildTurn::Finished(outcome.clone());
+        }
     }
-    Some(AxisRebuildPermit {
-        collection_id: collection_id.to_string(),
-    })
 }
 
 /// ADR-030 / TD-158: attribute an SST vector-search query's compute time to KRU
@@ -1267,8 +1304,9 @@ impl SstEngine {
     /// This reads the flushed records back from the segments and re-indexes them
     /// through the same `handle_flushed_vectors` hook the flush path uses,
     /// covering every index type (unlike the IVF-only persist+cold-load path).
-    /// Best-effort and guarded so at most one potentially expensive rebuild runs
-    /// for a collection at a time. The one error it returns is a segment that
+    /// Best-effort, and at most one potentially expensive rebuild runs for a
+    /// collection at a time: a query that arrives meanwhile waits for it and
+    /// shares its outcome. The one error it returns is a segment that
     /// has to be re-ingested (TD-QTIER-2): the index would then answer with the
     /// other segments' rows and nothing would say that some are missing.
     async fn ensure_axis_index_from_sst(
@@ -1311,13 +1349,28 @@ impl SstEngine {
                 return Ok(());
             }
         }
-        // Attempt at most one rebuild per collection concurrently. Attempts are
-        // not sticky; the permit drop removes them so a later query can retry
+        // At most one rebuild per collection runs at a time. Outcomes are not
+        // sticky: only the queries that waited see one, and a later query retries
         // after transient filesystem/index errors or explicit AXIS drops.
-        let Some(_rebuild_permit) = try_begin_axis_rebuild(collection_id) else {
-            return Ok(());
-        };
+        match axis_rebuild_turn(collection_id).await {
+            AxisRebuildTurn::Run(permit) => {
+                let result = self
+                    .rebuild_axis_index_from_sst(axis.as_ref(), collection_id, storage_url)
+                    .await;
+                permit.finish(&result);
+                result
+            }
+            AxisRebuildTurn::Finished(outcome) => outcome.map_err(anyhow::Error::msg),
+        }
+    }
 
+    /// The rebuild itself; [`Self::ensure_axis_index_from_sst`] decides when.
+    async fn rebuild_axis_index_from_sst(
+        &self,
+        axis: &dyn proximadb_index_traits::IndexEngine,
+        collection_id: &str,
+        storage_url: &str,
+    ) -> Result<()> {
         let files = match self.discover_sstable_files(storage_url).await {
             Ok(files) if !files.is_empty() => files,
             _ => return Ok(()),
@@ -3835,6 +3888,17 @@ self.try_pax_cascade(
                 &bytes,
             )
         {
+            // A segment that has to be re-ingested has no exact copy to offer
+            // either; say that, not that a setting would help.
+            if let Err(e) = crate::storage::engines::sst::segment_format::read_segment_records(
+                &bytes,
+                &[],
+                &[],
+                None,
+            ) && Self::scan_needs_reingest(&e)
+            {
+                anyhow::bail!("decode pax segment {pax_path}: {e:#}");
+            }
             anyhow::bail!(
                 "exact vector search requires authoritative raw-f32 values, but PAX segment \
                  '{pax_path}' is lossy; enable the collection's pax_f32_tier or use \
@@ -5222,13 +5286,47 @@ mod tests {
             .expect("seed the index as the WAL replay does");
         let mut ctx = approximate_ctx(cid, &collection, &query, 10, None);
         ctx.metadata.use_axis_indexes = true;
-        let outcome = match engine.search_vectors_unified(&ctx).await {
-            Ok(rows) => format!("{} rows", rows.len()),
-            Err(error) => error.to_string(),
+        // Together, so that all but one arrive while the rebuild runs: a query
+        // that finds one running gets its outcome, not the replayed rows.
+        let answers =
+            futures::future::join_all((0..8).map(|_| engine.search_vectors_unified(&ctx))).await;
+        for (n, answer) in answers.into_iter().enumerate() {
+            let outcome = match answer {
+                Ok(rows) => format!("{} rows", rows.len()),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                outcome.contains("cannot be indexed") && outcome.contains("re-ingest required"),
+                "query {n}: {outcome}"
+            );
+        }
+    }
+
+    /// A rebuild whose query is cancelled leaves no outcome; the query waiting
+    /// for it takes the rebuild over instead of waiting for ever or searching
+    /// the partial index.
+    #[tokio::test]
+    async fn a_waiting_query_takes_over_a_cancelled_index_rebuild() {
+        let cid = "axis_rebuild_takeover";
+        let AxisRebuildTurn::Run(first) = axis_rebuild_turn(cid).await else {
+            panic!("nothing else rebuilds this collection");
         };
+        let mut waiting = Box::pin(axis_rebuild_turn(cid));
         assert!(
-            outcome.contains("cannot be indexed") && outcome.contains("re-ingest required"),
-            "{outcome}"
+            futures::poll!(waiting.as_mut()).is_pending(),
+            "a second query waits while the rebuild runs"
+        );
+        drop(first);
+        let AxisRebuildTurn::Run(second) = waiting.await else {
+            panic!("a cancelled rebuild has no outcome to share");
+        };
+        let mut waiting = Box::pin(axis_rebuild_turn(cid));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        second.finish(&Ok(()));
+        assert!(matches!(waiting.await, AxisRebuildTurn::Finished(Ok(()))));
+        assert!(
+            matches!(axis_rebuild_turn(cid).await, AxisRebuildTurn::Run(_)),
+            "an outcome is not remembered: the next query may rebuild"
         );
     }
 
@@ -5298,6 +5396,19 @@ mod tests {
                 "{metric:?}, the error names the segment: {outcome}"
             );
         }
+        let exact = search_outcome(
+            &legacy,
+            cid,
+            &legacy_collection,
+            &query,
+            DistanceMetric::Euclidean,
+            true,
+        )
+        .await;
+        assert!(
+            exact.contains("re-ingest required") && !exact.contains("pax_f32_tier"),
+            "an exact request is told what to do, not to enable a tier: {exact}"
+        );
     }
 
     /// O1 parity oracle: rehydrating only the merged winners returns exactly

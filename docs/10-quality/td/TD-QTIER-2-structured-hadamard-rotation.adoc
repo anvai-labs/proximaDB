@@ -117,15 +117,22 @@ with no row. Until 2026-12-21 it did, with only a warning in the log.
 * _In-block layout (written by older builds or with the kill switch)._ The cascade
   declines this layout and the generic scan rebuilds the records, which a legacy
   stripe does not allow, so an approximate search by any metric is refused. An
-  exact request is refused as well, for want of an exact copy of the vectors.
+  exact request is refused as well, with the same error: the block's records cannot
+  be rebuilt, whether or not it keeps an exact tier.
 +
 Regression tests in `src/storage/engines/sst/search/mod.rs`, all named
 `a_legacy_rotation_…`: each layout alone, one legacy segment among three (scanned
-in turn and concurrently, filtered or not), and the index rebuild.
+in turn and concurrently, filtered or not), and the index rebuild under eight
+concurrent queries. A query that finds a rebuild running waits for it and shares its
+outcome; it used to search the index as it stood, which held only the replayed rows.
 
-Known limit:: Not specific to this change. The index rebuild is skipped when every
-segment is in-block RaBitQ with no exact tier, and when another query is already
-rebuilding. An index that then holds only replayed rows answers with those.
+Known limits:: Both predate this change, and in both an index that holds only
+replayed rows answers with those.
+* The index rebuild is skipped when every segment is in-block RaBitQ with no exact
+  tier.
+* The search service does not call the engine at all when live WAL and index hits
+  already fill its candidate pool, so neither the rebuild nor the refusal runs. Filed
+  as TD-SEARCH-5.
 
 Reconstructing those codes is an error. Rebuilding a block's records, which is how
 compaction reads its input, fails with the same error instead of returning rows
