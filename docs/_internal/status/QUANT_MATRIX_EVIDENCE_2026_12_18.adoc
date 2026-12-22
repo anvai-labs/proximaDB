@@ -55,7 +55,7 @@ go/no-go questions of the format tracks.
 | `crates/modalities/proximadb-observability-engine/src/io_trace.rs` | `bf0c43bb313e1f457c296c2440f4957fccfa35f2`
 |===
 
-* **Amendment 2026-12-22, after the reviews of wave 1.** Seven of the sources above
+* **Amendment 2026-12-22, after the reviews of wave 1.** Eight of the sources above
   changed on the branches after the cells were measured. The blob ids in the table are
   those of the tree that produced the cells, not of a later one, and the cells were not
   re-measured.
@@ -63,6 +63,7 @@ go/no-go questions of the format tracks.
      hits outside the corpus moved into the pass that counts recall, a neighbour returned
      twice counts once, the survivor-cache precondition is shared, and the harness now
      counts the segments the cascade answered.
+  ** *The tool:* `io_cost_cmd.rs`, one column label (MiB to MB).
   ** *Off the measured path, by reading:* `rotation.rs` (seed validation and its error),
      the block-format `reader.rs` (a width check) and `ranged.rs` (tests).
   ** *On the measured path of one corpus:* `sq8.rs`. The cosine rerank computed its dot
