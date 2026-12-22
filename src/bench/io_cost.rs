@@ -1720,6 +1720,14 @@ mod tests {
         Ok(())
     }
 
+    /// A corpus of two rows, `v1` and `v2`, both true neighbours of the query.
+    fn two_rows_both_neighbours() -> (HashSet<String>, HashMap<&'static str, usize>) {
+        (
+            ["v1", "v2"].map(String::from).into(),
+            [("v1", 0), ("v2", 1)].into_iter().collect(),
+        )
+    }
+
     /// The out-of-corpus counter, with its control: every leg asserts it is
     /// zero, which says nothing if nothing can make it non-zero.
     #[test]
@@ -1734,8 +1742,7 @@ mod tests {
             snapshot: IoTraceSnapshot::default(),
             cascades: 0,
         };
-        let truth: HashSet<String> = ["v1", "v2"].map(String::from).into();
-        let rows: HashMap<&str, usize> = [("v1", 0), ("v2", 1)].into_iter().collect();
+        let (truth, rows) = two_rows_both_neighbours();
         let mut accumulator = CellAccumulator::new();
         // top-3 holds one id that is not a row.
         accumulator.record(&measured, &truth, 3, None, &rows);
@@ -1787,8 +1794,7 @@ mod tests {
             snapshot: IoTraceSnapshot::default(),
             cascades: 1,
         };
-        let truth: HashSet<String> = ["v1", "v2"].map(String::from).into();
-        let rows: HashMap<&str, usize> = [("v1", 0), ("v2", 1)].into_iter().collect();
+        let (truth, rows) = two_rows_both_neighbours();
         let mut accumulator = CellAccumulator::new();
         accumulator.record(&measured, &truth, 2, None, &rows);
         assert_eq!(accumulator.recall_at_k(), 0.5);
