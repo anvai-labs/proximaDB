@@ -1896,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "proximadb-data-model"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "arrow-schema",
@@ -1911,7 +1911,7 @@ dependencies = [
 
 [[package]]
 name = "proximadb-execution-contracts"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1922,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "proximadb-kernel"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1935,7 +1935,7 @@ dependencies = [
 
 [[package]]
 name = "proximadb-proto"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "prost",
  "prost-types",
@@ -1950,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "proximadb-relational-types"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "proximadb-data-model",

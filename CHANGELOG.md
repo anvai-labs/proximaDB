@@ -4,6 +4,13 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
+**Breaking:** stored data does not carry over from an earlier version. Start with
+an empty data directory and load the data again. The VIPER, SWIFT and CEDAR
+engines are removed. A SQL statement over 1 MiB or 32,768 tokens is refused with
+SQLSTATE `54001`. See `docs/release-notes/v0.8.0.md`.
+
 **Fixed (tenant isolation):** the SQL table functions `DOCUMENT_QUERY`,
 `GRAPH_QUERY`, `LOGS`, `METRICS`, `TRACES` and `documents`, the AQL
 `observability` source and a gRPC graph query without a `graph_id` now read only
