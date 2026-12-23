@@ -294,7 +294,7 @@ impl TurboQuantStore {
         let mut inner = self
             .inner
             .lock()
-            .expect("TurboQuantStore::inner mutex poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         // Fit calibration on the first qualifying batch in TqPlus mode.
         // Identity mode skips this. Once fit, the calibration is frozen.
@@ -382,7 +382,7 @@ impl TurboQuantStore {
             let inner = self
                 .inner
                 .lock()
-                .expect("TurboQuantStore::inner mutex poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if inner.n_vectors == 0 {
                 return Ok(Vec::new());
             }
@@ -430,7 +430,7 @@ impl TurboQuantStore {
         let mut inner = self
             .inner
             .lock()
-            .expect("TurboQuantStore::inner mutex poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slot >= inner.n_vectors {
             return Err(TurboQuantError::InvalidFileFormat(format!(
                 "slot {slot} out of bounds (n_vectors = {})",
@@ -468,7 +468,7 @@ impl TurboQuantStore {
         let mut inner = self
             .inner
             .lock()
-            .expect("TurboQuantStore::inner mutex poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.codes.clear();
         inner.scales.clear();
         inner.n_vectors = 0;
@@ -491,6 +491,24 @@ impl TurboQuantStore {
         self.save_with_epoch(path, 0)
     }
 
+    fn snapshot(&self, encoded_epoch: u64) -> PersistedStore {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        PersistedStore {
+            bit_width: self.bit_width,
+            calibration_mode: self.calibration_mode,
+            rotation_seed: self.rotation_seed,
+            dim: self.dim,
+            n_vectors: inner.n_vectors,
+            encoded_epoch,
+            codes: inner.codes.clone(),
+            scales: inner.scales.clone(),
+            calibration: inner.calibration.clone(),
+        }
+    }
+
     /// Snapshot to any `impl Write` (in-memory buffer, network stream,
     /// fs::File wrapped in a BufWriter, …). Useful for the `IdMapIndex`
     /// wrapper which composes the store body with an ID footer.
@@ -501,23 +519,7 @@ impl TurboQuantStore {
         w: &mut W,
         encoded_epoch: u64,
     ) -> Result<(), TurboQuantError> {
-        let snapshot = {
-            let inner = self
-                .inner
-                .lock()
-                .expect("TurboQuantStore::inner mutex poisoned");
-            PersistedStore {
-                bit_width: self.bit_width,
-                calibration_mode: self.calibration_mode,
-                rotation_seed: self.rotation_seed,
-                dim: self.dim,
-                n_vectors: inner.n_vectors,
-                encoded_epoch,
-                codes: inner.codes.clone(),
-                scales: inner.scales.clone(),
-                calibration: inner.calibration.clone(),
-            }
-        };
+        let snapshot = self.snapshot(encoded_epoch);
         io::write_to(w, &snapshot)
     }
 
@@ -532,23 +534,7 @@ impl TurboQuantStore {
     ) -> Result<(), TurboQuantError> {
         // Snapshot under the mutex; write to disk outside the lock so
         // concurrent searches aren't stalled by the I/O.
-        let snapshot = {
-            let inner = self
-                .inner
-                .lock()
-                .expect("TurboQuantStore::inner mutex poisoned");
-            PersistedStore {
-                bit_width: self.bit_width,
-                calibration_mode: self.calibration_mode,
-                rotation_seed: self.rotation_seed,
-                dim: self.dim,
-                n_vectors: inner.n_vectors,
-                encoded_epoch,
-                codes: inner.codes.clone(),
-                scales: inner.scales.clone(),
-                calibration: inner.calibration.clone(),
-            }
-        };
+        let snapshot = self.snapshot(encoded_epoch);
         let file = std::fs::File::create(path.as_ref()).map_err(|e| {
             TurboQuantError::InvalidFileFormat(
                 format!("could not create {:?}: {e}", path.as_ref(),),
@@ -628,7 +614,7 @@ impl TurboQuantStore {
         let mut inner = self
             .inner
             .lock()
-            .expect("TurboQuantStore::inner mutex poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.codes = persisted.codes;
         inner.scales = persisted.scales;
         inner.n_vectors = persisted.n_vectors;

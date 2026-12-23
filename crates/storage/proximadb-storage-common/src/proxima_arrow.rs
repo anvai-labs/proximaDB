@@ -1079,8 +1079,9 @@ pub fn infer_proxima_schema(records: &[ProximaRecord]) -> ProximaSchema {
     };
 
     for name in order {
-        let dt = types.remove(&name).expect("type recorded for ordered key");
-        push(name, dt, &mut next_id);
+        if let Some(dt) = types.remove(&name) {
+            push(name, dt, &mut next_id);
+        }
     }
 
     if let Some(dim) = records

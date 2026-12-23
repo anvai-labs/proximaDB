@@ -1481,25 +1481,22 @@ pub mod testing {
                 return Err(e);
             }
             let mut leases = self.leases.lock();
-            let free_or_mine = match leases.get(policy_id) {
-                None => true,
-                Some((existing_holder, until)) => existing_holder == holder_id || *until <= now_ns,
-            };
-            if free_or_mine {
-                leases.insert(
-                    policy_id.to_string(),
-                    (holder_id.to_string(), now_ns.saturating_add(ttl_ns)),
-                );
-                Ok(LeaseAcquireResult::Acquired {
-                    policy_version: self.next_version.load(Ordering::Relaxed),
-                })
-            } else {
-                let (current_holder, until_ns) = leases.get(policy_id).unwrap().clone();
-                Ok(LeaseAcquireResult::HeldElsewhere {
-                    current_holder,
-                    until_ns,
-                })
+            if let Some((current_holder, until_ns)) = leases.get(policy_id)
+                && current_holder != holder_id
+                && *until_ns > now_ns
+            {
+                return Ok(LeaseAcquireResult::HeldElsewhere {
+                    current_holder: current_holder.clone(),
+                    until_ns: *until_ns,
+                });
             }
+            leases.insert(
+                policy_id.to_string(),
+                (holder_id.to_string(), now_ns.saturating_add(ttl_ns)),
+            );
+            Ok(LeaseAcquireResult::Acquired {
+                policy_version: self.next_version.load(Ordering::Relaxed),
+            })
         }
 
         async fn release_lease(&self, policy_id: &str, holder_id: &str) -> Result<(), DrApiError> {
@@ -1651,8 +1648,8 @@ pub struct RunnerStats {
 /// let runner = DrReconcilerRunner::new(shard, RunnerConfig::default());
 /// let handle = tokio::spawn(runner.run(shutdown_rx));
 /// // ... later ...
-/// shutdown_tx.send(true).unwrap();
-/// let stats = handle.await.unwrap();
+/// shutdown_tx.send(true)?;
+/// let stats = handle.await?;
 /// ```
 pub struct DrReconcilerRunner<S, A> {
     shard: Arc<DrReconcilerShard<S, A>>,

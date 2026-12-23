@@ -284,7 +284,11 @@ impl PaxBlockHeaderV2 {
                     column_id
                 );
             }
-            let offset = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+            let offset = u32::from_le_bytes(
+                data[off + 4..off + 8]
+                    .try_into()
+                    .map_err(|e| anyhow::anyhow!("column table invalid offset slice: {e}"))?,
+            );
             // Validate the offset is actually aligned (writers must respect this).
             let mask = (1u32 << alignment_log2) - 1;
             if offset & mask != 0 {
@@ -305,7 +309,11 @@ impl PaxBlockHeaderV2 {
             off += COLUMN_TABLE_ENTRY_LEN;
         }
 
-        let row_count = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        let row_count = u32::from_le_bytes(
+            data[off..off + 4]
+                .try_into()
+                .map_err(|e| anyhow::anyhow!("column table invalid row_count slice: {e}"))?,
+        );
         off += 4;
         // reserved (4 bytes) — skipped
         off += 4;

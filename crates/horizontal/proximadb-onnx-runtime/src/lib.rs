@@ -34,7 +34,7 @@ static SHARED: Mutex<Option<&'static Environment>> = Mutex::new(None);
 pub fn shared_environment() -> ort::Result<&'static Environment> {
     // The critical section is panic-free (? returns without unwinding), so
     // the lock cannot be poisoned; recover the inner value regardless
-    // (mandate #4: no .expect() in production code) — the Option it guards
+    // (mandate #4: no panicking unwrap/expect in production code) — the Option it guards
     // is always None or a valid leaked reference, never half-written.
     let mut guard = SHARED
         .lock()

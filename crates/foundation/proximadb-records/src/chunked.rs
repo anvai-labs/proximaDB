@@ -199,8 +199,11 @@ pub fn merge_newest_wins<'a>(
     chunk_rows: usize,
 ) -> RecordChunkStream<'a> {
     let chunk_rows = effective_chunk_rows(chunk_rows);
-    if sources.len() == 1 {
-        return sources.into_iter().next().expect("one source");
+    let mut sources = sources;
+    if sources.len() == 1
+        && let Some(only) = sources.pop()
+    {
+        return only;
     }
     struct State<'a> {
         sources: Vec<Source<'a>>,
@@ -256,7 +259,9 @@ pub fn merge_newest_wins<'a>(
                     .peek()
                     .is_some_and(|h| h.record.oid == winner.record.oid)
                 {
-                    let shadowed = st.heap.pop().expect("peeked");
+                    let Some(shadowed) = st.heap.pop() else {
+                        break;
+                    };
                     if let Some(next) = st.sources[shadowed.source]
                         .next_record(shadowed.source)
                         .await?

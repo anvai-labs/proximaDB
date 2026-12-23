@@ -194,11 +194,23 @@ impl V2SegmentHeader {
         }
 
         let mut off = 8;
-        let flags = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        let flags = u32::from_le_bytes(
+            data[off..off + 4]
+                .try_into()
+                .map_err(|e| anyhow!("WAL v2 header invalid flags slice: {e}"))?,
+        );
         off += 4;
-        let segment_id = u128::from_le_bytes(data[off..off + 16].try_into().unwrap());
+        let segment_id = u128::from_le_bytes(
+            data[off..off + 16]
+                .try_into()
+                .map_err(|e| anyhow!("WAL v2 header invalid segment_id slice: {e}"))?,
+        );
         off += 16;
-        let created_at_ns = i64::from_le_bytes(data[off..off + 8].try_into().unwrap());
+        let created_at_ns = i64::from_le_bytes(
+            data[off..off + 8]
+                .try_into()
+                .map_err(|e| anyhow!("WAL v2 header invalid created_at_ns slice: {e}"))?,
+        );
         off += 8;
         let canonical_default_precision = match data[off] {
             0x01 => EmbeddingScalarType::Fp32,
@@ -214,7 +226,11 @@ impl V2SegmentHeader {
             }
         };
         off += 1;
-        let precision_epoch = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
+        let precision_epoch = u64::from_le_bytes(
+            data[off..off + 8]
+                .try_into()
+                .map_err(|e| anyhow!("WAL v2 header invalid precision_epoch slice: {e}"))?,
+        );
         off += 8;
         let policy_id_len = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
         off += 2;
@@ -235,7 +251,11 @@ impl V2SegmentHeader {
             .map_err(|e| anyhow!("policy_id is not valid UTF-8: {e}"))?
             .to_string();
         off += policy_id_len;
-        let policy_version = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
+        let policy_version = u64::from_le_bytes(
+            data[off..off + 8]
+                .try_into()
+                .map_err(|e| anyhow!("WAL v2 header invalid policy_version slice: {e}"))?,
+        );
         off += 8;
         // reserved (8 bytes) — skipped, currently must be zero by convention
         // but we don't reject non-zero so forward-compat upgrades stay easy.

@@ -384,34 +384,8 @@ pub fn where_clause_to_filter_expression(clause: &WhereClause) -> Option<FilterE
                 value,
             })
         }
-        WhereClause::And(left, right) => {
-            let mut parts = Vec::new();
-            if let Some(l) = where_clause_to_filter_expression(left) {
-                parts.push(l);
-            }
-            if let Some(r) = where_clause_to_filter_expression(right) {
-                parts.push(r);
-            }
-            match parts.len() {
-                0 => None,
-                1 => Some(parts.into_iter().next().unwrap()),
-                _ => Some(FilterExpression::And(parts)),
-            }
-        }
-        WhereClause::Or(left, right) => {
-            let mut parts = Vec::new();
-            if let Some(l) = where_clause_to_filter_expression(left) {
-                parts.push(l);
-            }
-            if let Some(r) = where_clause_to_filter_expression(right) {
-                parts.push(r);
-            }
-            match parts.len() {
-                0 => None,
-                1 => Some(parts.into_iter().next().unwrap()),
-                _ => Some(FilterExpression::Or(parts)),
-            }
-        }
+        WhereClause::And(left, right) => combine_binary_where(left, right, FilterExpression::And),
+        WhereClause::Or(left, right) => combine_binary_where(left, right, FilterExpression::Or),
         WhereClause::Xor(left, right) => {
             // XOR = (l OR r) AND NOT (l AND r) over filter expressions
             // (FilterExpression has no native XOR; boolean-equivalent).
@@ -479,6 +453,21 @@ fn match_pattern_to_cypher_string(pattern: &MatchPattern) -> String {
             })
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+fn combine_binary_where(
+    left: &WhereClause,
+    right: &WhereClause,
+    combine: fn(Vec<FilterExpression>) -> FilterExpression,
+) -> Option<FilterExpression> {
+    match (
+        where_clause_to_filter_expression(left),
+        where_clause_to_filter_expression(right),
+    ) {
+        (None, None) => None,
+        (Some(only), None) | (None, Some(only)) => Some(only),
+        (Some(l), Some(r)) => Some(combine(vec![l, r])),
     }
 }
 

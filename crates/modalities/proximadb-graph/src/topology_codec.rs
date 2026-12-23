@@ -421,9 +421,10 @@ fn aggregate_compression(encoded_lists: &[EncodedNeighborList]) -> TopologyCompr
         }
     }
 
-    match (compressed.len(), has_raw) {
-        (0, _) => TopologyCompression::RawU64,
-        (1, false) => *compressed.iter().next().expect("one compressed codec"),
+    let mut iter = compressed.into_iter();
+    match (iter.next(), iter.next(), has_raw) {
+        (None, _, _) => TopologyCompression::RawU64,
+        (Some(single), None, false) => single,
         _ => TopologyCompression::MixedExact,
     }
 }

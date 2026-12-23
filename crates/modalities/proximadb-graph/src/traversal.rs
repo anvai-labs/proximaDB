@@ -83,7 +83,9 @@ where
     }
 
     pub fn execute(self) -> TraversalResult {
-        let start = self.start.expect("Start node not set");
+        let Some(start) = self.start else {
+            return TraversalResult::new();
+        };
         let mut result = TraversalResult::new();
         let mut visited = HashSet::new();
         let mut queue = VecDeque::new();
@@ -143,8 +145,10 @@ where
     }
 
     pub fn execute(self) -> TraversalResult {
-        let start = self.start.expect("Start node not set");
         let mut result = TraversalResult::new();
+        let Some(start) = self.start else {
+            return result;
+        };
         let mut visited = HashSet::new();
         let mut stack = vec![start];
 
@@ -317,5 +321,19 @@ mod tests {
         let distance = ShortestPath::from(&graph).from_to(n1, n3).distance();
 
         assert_eq!(distance, Some(2));
+    }
+
+    #[test]
+    fn test_traversal_without_start_returns_empty() {
+        let mut graph = DirectedGraph::new();
+        graph.add_node("A");
+
+        assert!(
+            BreadthFirst::from(&graph)
+                .execute()
+                .visited_nodes
+                .is_empty()
+        );
+        assert!(DepthFirst::from(&graph).execute().visited_nodes.is_empty());
     }
 }

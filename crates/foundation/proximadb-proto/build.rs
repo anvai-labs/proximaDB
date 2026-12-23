@@ -11,18 +11,18 @@
 //! hand-maintained serde on the v1 catalog types (in `proximadb.v1.rs`) is never
 //! touched. Requires `protoc` on PATH.
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("PROXIMADB_PROTO_REGEN").is_none() {
-        return;
+        return Ok(());
     }
 
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let manifest = std::env::var("CARGO_MANIFEST_DIR")?;
     let manifest_dir = std::path::Path::new(&manifest);
     // crates/foundation/proximadb-proto -> repo root
     let repo_root = manifest_dir
         .ancestors()
         .nth(3)
-        .expect("repo root from crate manifest");
+        .ok_or("repo root from crate manifest")?;
 
     // All files share the `proximadb.v2` package and are merged into the
     // single generated `proximadb.v2.rs`.
@@ -69,6 +69,6 @@ fn main() {
                 model_registry_proto,
             ],
             &[include],
-        )
-        .expect("v2 proto codegen failed");
+        )?;
+    Ok(())
 }
