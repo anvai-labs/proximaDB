@@ -757,17 +757,18 @@ impl CatalogManager {
     }
 
     /// Every table schema in the registered catalogs that `include` selects,
-    /// found by walking each catalog's namespace tree. Fails on the first
-    /// catalog, namespace or table that cannot be read: a caller that needs the
-    /// complete set (the WAL truncation floor) must refuse on that, and a
-    /// best-effort caller logs it and carries on.
-    pub async fn table_schemas(
+    /// Every table schema alongside its owning [`crate::CatalogNamespace`]
+    /// across catalogs selected by `include`, found by walking each catalog's
+    /// namespace tree. Fails on the first catalog, namespace or table that
+    /// cannot be read: a caller that needs the complete set (the WAL truncation
+    /// floor) must refuse on that, and a best-effort caller logs it and carries on.
+    pub async fn table_schemas_with_namespaces(
         &self,
         include: impl Fn(&dyn Catalog) -> bool,
-    ) -> Result<Vec<crate::CatalogTableSchema>> {
+    ) -> Result<Vec<(crate::CatalogNamespace, crate::CatalogTableSchema)>> {
         let catalogs: Vec<Arc<dyn Catalog>> =
             self.catalogs.read().await.values().cloned().collect();
-        let mut schemas = Vec::new();
+        let mut results = Vec::new();
         for catalog in catalogs.iter().filter(|c| include(c.as_ref())) {
             let mut pending: Vec<Option<Vec<String>>> = vec![None];
             let mut seen = std::collections::HashSet::new();
@@ -790,13 +791,26 @@ impl CatalogManager {
                         )
                     })?;
                     for table in tables {
-                        schemas.push(catalog.get_table(&table).await?);
+                        let schema = catalog.get_table(&table).await?;
+                        results.push((namespace.clone(), schema));
                     }
                     pending.push(Some(namespace.levels));
                 }
             }
         }
-        Ok(schemas)
+        Ok(results)
+    }
+
+    /// Every table schema across catalogs selected by `include`, found by
+    /// walking each catalog's namespace tree. Delegates to
+    /// [`Self::table_schemas_with_namespaces`].
+    pub async fn table_schemas(
+        &self,
+        include: impl Fn(&dyn Catalog) -> bool,
+    ) -> Result<Vec<crate::CatalogTableSchema>> {
+        self.table_schemas_with_namespaces(include)
+            .await
+            .map(|pairs| pairs.into_iter().map(|(_, schema)| schema).collect())
     }
 
     /// List all registered catalogs

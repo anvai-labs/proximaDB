@@ -2618,3 +2618,100 @@ async fn test_lateral_join_still_requires_relational_scan_backend_for_tables() {
         msg
     );
 }
+
+#[test]
+fn parse_legacy_federated_query_gate_matches_kill_switch_contract() {
+    use crate::query::federated::parse_legacy_federated_query_gate;
+
+    assert!(parse_legacy_federated_query_gate(None));
+    for enabled in ["1", "true", "TRUE", "on", "ON", "yes", "custom"] {
+        assert!(
+            parse_legacy_federated_query_gate(Some(enabled)),
+            "{enabled:?} should keep legacy federated query enabled"
+        );
+    }
+    for disabled in ["0", "false", "FALSE", "off", "OFF", "no", "NO", "  off  "] {
+        assert!(
+            !parse_legacy_federated_query_gate(Some(disabled)),
+            "{disabled:?} should disable legacy federated query"
+        );
+    }
+}
+
+#[test]
+fn check_legacy_federated_query_enabled_with_fails_closed_with_invalid_query_input() {
+    use crate::query::federated::{
+        LEGACY_FEDERATED_QUERY_ENV, check_legacy_federated_query_enabled_with,
+    };
+
+    assert!(check_legacy_federated_query_enabled_with(true).is_ok());
+
+    let err = check_legacy_federated_query_enabled_with(false)
+        .expect_err("disabled gate must fail closed");
+    assert!(
+        err.downcast_ref::<proximadb_runtime::InvalidQueryInput>()
+            .is_some(),
+        "rejection must carry InvalidQueryInput for HTTP 400 mapping: {err:#}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains(LEGACY_FEDERATED_QUERY_ENV) && msg.contains("/api/v2/sql"),
+        "rejection message must name gate and canonical SQL endpoint: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn federated_query_context_rejects_execution_when_legacy_gate_disabled() {
+    use crate::query::federated::{LEGACY_FEDERATED_QUERY_ENV, with_legacy_gate_override_for_test};
+
+    let (mut ctx, _engine) = document_lateral_ctx(Vec::new()).await;
+    ctx.enable_cache(Arc::new(FederatedQueryResultCache::with_defaults()));
+    let sql = "SELECT * FROM VECTOR_SEARCH('products', '[0.1, 0.2]', 1)";
+
+    // Warm the cache while the gate is ON, then verify toggling OFF still rejects
+    // (gate check must run before cache lookup so cached entries cannot bypass it).
+    let warm = with_legacy_gate_override_for_test(
+        true,
+        crate::query::request_scope::with_internal_scope("test", ctx.execute(sql)),
+    )
+    .await;
+    assert!(
+        warm.is_ok(),
+        "enabled gate must serve and populate cache: {warm:?}"
+    );
+    assert!(
+        ctx.cache_stats().is_some_and(|s| s.entries > 0),
+        "cache must contain the warmed entry before toggling the gate off"
+    );
+
+    for (label, result) in [
+        (
+            "execute",
+            with_legacy_gate_override_for_test(
+                false,
+                crate::query::request_scope::with_internal_scope("test", ctx.execute(sql)),
+            )
+            .await,
+        ),
+        (
+            "execute_uncached",
+            with_legacy_gate_override_for_test(
+                false,
+                crate::query::request_scope::with_internal_scope("test", ctx.execute_uncached(sql)),
+            )
+            .await,
+        ),
+    ] {
+        let err = result.expect_err(&format!("{label} must fail closed when gate is disabled"));
+        assert!(
+            err.downcast_ref::<proximadb_runtime::InvalidQueryInput>()
+                .is_some(),
+            "{label}: expected InvalidQueryInput, got: {err:#}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains(LEGACY_FEDERATED_QUERY_ENV) && msg.contains("/api/v2/sql"),
+            "{label}: unexpected message: {msg}"
+        );
+    }
+}

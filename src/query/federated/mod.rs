@@ -136,6 +136,68 @@ use super::cache::{CacheInvalidator, FederatedQueryResultCache, QueryKey};
 use crate::catalog::CatalogManager;
 use crate::storage::MultiModelStorageFacade;
 
+/// Env gate (TD-FEDPATH-1 / ADR-096 D1): controls whether the legacy federated
+/// SQL extension execution path (`FederatedQueryContext`) is enabled. Default
+/// ON while parity tests migrate to the canonical pgwire / `/api/v2/sql`
+/// pipeline; setting `0`/`false`/`off`/`no` (case-insensitive) disables it
+/// fail-closed.
+pub const LEGACY_FEDERATED_QUERY_ENV: &str = "PROXIMADB_LEGACY_FEDERATED_QUERY";
+
+/// Pure parser for [`LEGACY_FEDERATED_QUERY_ENV`]. Unset or any value other
+/// than `0`/`false`/`off`/`no` (case-insensitive, surrounding whitespace
+/// trimmed) returns `true`, matching `proximadb_config::env_kill_switch!`.
+pub fn parse_legacy_federated_query_gate(raw: Option<&str>) -> bool {
+    raw.map(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+    .unwrap_or(true)
+}
+
+/// Whether the legacy federated query path is enabled according to
+/// [`LEGACY_FEDERATED_QUERY_ENV`].
+pub fn legacy_federated_query_enabled() -> bool {
+    parse_legacy_federated_query_gate(std::env::var(LEGACY_FEDERATED_QUERY_ENV).ok().as_deref())
+}
+
+/// Fail-closed gate check parameterized by `enabled` so tests can exercise
+/// both branches without mutating process-wide environment variables.
+pub fn check_legacy_federated_query_enabled_with(enabled: bool) -> Result<()> {
+    if enabled {
+        Ok(())
+    } else {
+        Err(proximadb_runtime::InvalidQueryInput(format!(
+            "Legacy federated query execution is disabled ({LEGACY_FEDERATED_QUERY_ENV}=off); use the canonical SQL pipeline over pgwire or POST /api/v2/sql (TD-FEDPATH-1)"
+        ))
+        .into())
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_LEGACY_GATE_OVERRIDE: bool;
+}
+
+#[cfg(test)]
+pub(crate) async fn with_legacy_gate_override_for_test<F, T>(enabled: bool, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    TEST_LEGACY_GATE_OVERRIDE.scope(enabled, fut).await
+}
+
+/// Fail-closed enforcement of [`LEGACY_FEDERATED_QUERY_ENV`] at the entry of
+/// legacy federated execution.
+pub fn check_legacy_federated_query_enabled() -> Result<()> {
+    #[cfg(test)]
+    if let Ok(override_enabled) = TEST_LEGACY_GATE_OVERRIDE.try_with(|&enabled| enabled) {
+        return check_legacy_federated_query_enabled_with(override_enabled);
+    }
+    check_legacy_federated_query_enabled_with(legacy_federated_query_enabled())
+}
+
 /// Federated query context containing all necessary components
 pub struct FederatedQueryContext {
     /// Multi-model storage facade
@@ -274,6 +336,7 @@ impl FederatedQueryContext {
 
     /// Execute a federated query with optional caching
     pub async fn execute(&self, sql: &str) -> Result<ExecutionResult> {
+        check_legacy_federated_query_enabled()?;
         // Fail closed: a federated query runs only within a request scope
         // (a tenant, or explicitly internal) — see `request_scope`.
         if crate::query::request_scope::current_scope().is_none() {
@@ -360,6 +423,7 @@ impl FederatedQueryContext {
 
     /// Execute a query without caching (bypass cache)
     pub async fn execute_uncached(&self, sql: &str) -> Result<ExecutionResult> {
+        check_legacy_federated_query_enabled()?;
         crate::query::utils::metrics::record_query_start("federated_uncached");
         let start = std::time::Instant::now();
 
