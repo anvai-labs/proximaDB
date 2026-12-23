@@ -1445,25 +1445,15 @@ pub fn rabitq_prefix_ip(code: &RaBitQCode, q_rotated: &[f32], dims: usize) -> f3
     acc * inv_sqrt_d * code.inv_factor
 }
 
-/// The cascade's stage-1 ranking score for a code read on its first `dims`
-/// coordinates (lower is nearer): the codec's L2 estimator
-/// (`RaBitQCode::l2_rank_score`), or for cosine and inner product the
-/// inner-product estimator (`RaBitQCode::ip_rank_score`). Read to the end of
-/// the code the two are those functions; on a prefix the same two forms are
-/// evaluated on the coordinates read, which is what the prefix probe compares.
-pub fn rabitq_stage1_score(
-    code: &RaBitQCode,
-    q_rotated: &[f32],
-    dims: usize,
-    metric: DistanceMetric,
-) -> f32 {
+/// The cascade's stage-1 squared-L2 score for a code read on its first `dims`
+/// coordinates (lower is nearer): the codec's estimator
+/// (`RaBitQCode::l2_rank_score`) on the coordinates read. Read to the end of
+/// the code it is that function. Cosine and inner product have no form here:
+/// their tables need the region's centroid, so a probe takes them from the
+/// engine (`proximadb_block_format::rank_lut`) instead of a second copy.
+pub fn rabitq_stage1_l2_score(code: &RaBitQCode, q_rotated: &[f32], dims: usize) -> f32 {
     let r = code.dist_to_centroid;
-    match metric {
-        DistanceMetric::Cosine | DistanceMetric::DotProduct => {
-            -r * rabitq_prefix_ip(code, q_rotated, dims)
-        }
-        _ => r * r - 2.0 * r * rabitq_prefix_ip(code, q_rotated, dims),
-    }
+    r * r - 2.0 * r * rabitq_prefix_ip(code, q_rotated, dims)
 }
 
 /// The shortlist sizes an in-memory probe evaluates, ascending and
@@ -1904,7 +1894,7 @@ mod tests {
     }
 
     #[test]
-    fn stage1_score_on_the_whole_code_is_the_codec_estimator() -> Result<()> {
+    fn stage1_l2_score_on_the_whole_code_is_the_codec_estimator() -> Result<()> {
         use proximadb_codec::functions::rabitq::{encode, fit_params, rotate_query};
         use proximadb_codec::functions::rotation::Rotation;
         let base = [vec![0.25, -1.0, 3.5, -0.125], vec![2.0, 2.0, -2.0, 1.0]];
@@ -1918,11 +1908,8 @@ mod tests {
         for vector in &base {
             let code = encode(vector, &params, &rotation);
             // The two estimators sum in a different order, so compare relatively.
-            let ours = rabitq_stage1_score(&code, &q, 4, DistanceMetric::Euclidean);
+            let ours = rabitq_stage1_l2_score(&code, &q, 4);
             let codec = code.l2_rank_score(&q);
-            assert!((ours - codec).abs() <= 1e-4 * codec.abs().max(1.0));
-            let ours = rabitq_stage1_score(&code, &q, 4, DistanceMetric::Cosine);
-            let codec = code.ip_rank_score(&q);
             assert!((ours - codec).abs() <= 1e-4 * codec.abs().max(1.0));
             // A prefix reads a prefix and nothing else: the eighth of a 4-d code
             // is its first coordinate alone.
@@ -1977,6 +1964,74 @@ mod tests {
             Corpus::sift(Some(missing), 10, 10, None),
             Ok(None)
         ));
+        Ok(())
+    }
+
+    /// Through the real dispatch, on a collection that names a short shortlist:
+    /// a cosine corpus whose vectors share a direction keeps its neighbours in
+    /// it.
+    #[tokio::test]
+    async fn cosine_neighbours_survive_a_short_shortlist_when_the_corpus_shares_a_direction()
+    -> Result<()> {
+        use crate::proto::proximadb_v1::IndexPolicy;
+        const DIM: usize = 128;
+        const ROWS: usize = 4_000;
+        const QUERIES: usize = 30;
+        // A hash of the row and the coordinate: consecutive rows are not
+        // neighbours by construction.
+        let value = |row: usize, coordinate: usize| -> f32 {
+            let hashed =
+                ((row as f64) * 12.9898 + (coordinate as f64) * 78.233).sin() * 43_758.5453;
+            ((hashed - hashed.trunc()) * 2.0 - 1.0) as f32
+        };
+        // A unit vector: a common direction and a private one of 0.65 times its
+        // length, which leaves the mean of the corpus 0.84 long.
+        let vector = |row: usize| -> Vec<f32> {
+            let v: Vec<f32> = (0..DIM)
+                .map(|coordinate| value(0, coordinate) + 0.65 * value(row + 1, coordinate))
+                .collect();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.iter().map(|x| x / norm).collect()
+        };
+        let corpus = Corpus {
+            name: "shared-direction".into(),
+            base: (0..ROWS).map(vector).collect(),
+            ids: (0..ROWS).map(|row| format!("v{row}")).collect(),
+            queries: (ROWS..ROWS + QUERIES).map(vector).collect(),
+            ..Default::default()
+        };
+        let metric = DistanceMetric::Cosine;
+        let truth = corpus.ground_truth(10, metric)?;
+        let dir = tempfile::TempDir::new()?;
+        let mut flushed = corpus
+            .flush(metric, format!("file://{}", dir.path().display()), 20_000)
+            .await?;
+        // Ten survivors per neighbour.
+        flushed
+            .collection
+            .config
+            .as_mut()
+            .context("a flushed collection has a config")?
+            .index_policy = Some(IndexPolicy {
+            shortlist_multiplier: 10,
+            ..Default::default()
+        });
+        let warm = measure_warm(&flushed, &corpus, &truth, 10, metric).await?;
+        eprintln!(
+            "cosine through the dispatch: recall@10 {}",
+            warm.recall_at_k()
+        );
+        assert!(
+            warm.fewest_cascades() >= 1,
+            "no segment took the cascade: {} cascades at fewest",
+            warm.fewest_cascades()
+        );
+        assert!(
+            warm.recall_at_k() >= 0.88,
+            "cosine recall@10 on a collection that names ten survivors per neighbour, \
+             {ROWS} rows: {}",
+            warm.recall_at_k()
+        );
         Ok(())
     }
 }

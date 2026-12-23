@@ -72,13 +72,15 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use proximadb::bench::io_cost::{
-    self as harness, CellAccumulator, CellHeader, Corpus, Flushed, IoCostCell, rabitq_stage1_score,
+    self as harness, CellAccumulator, CellHeader, Corpus, Flushed, IoCostCell,
+    rabitq_stage1_l2_score,
 };
 use proximadb::compute::distance_computation::DistanceMetric;
 use proximadb::compute::distance_computation::engine::UnifiedDistanceCompute;
 use proximadb::compute::quantization::{
     CodebookData, InMemoryCodebookStore, UnifiedQuantizationEngine,
 };
+use proximadb_block_format::{RankMetric, rank_lut};
 use proximadb_codec::functions::rabitq::{
     RaBitQCode, RaBitQParams, encode, fit_params, rotate_query,
 };
@@ -657,8 +659,8 @@ struct Coded {
     /// (magnitude-class bits, per-vector factor) for every vector; empty when
     /// not requested.
     second_plane: Vec<(Vec<u8>, f32)>,
-    /// The metric the probe ranks by. It selects the stage-1 estimator the
-    /// engine uses for that metric: L2 or the inner-product proxy (cosine).
+    /// The metric of the probe's exact top-k and of the engine's stage-1 tables
+    /// it ranks by ([`Self::engine_scores`]).
     metric: DistanceMetric,
 }
 
@@ -689,6 +691,15 @@ impl Coded {
         })
     }
 
+    /// The exact top-`k` of `query`.
+    fn truth(&self, corpus: &Corpus, query: &[f32], top_k: usize) -> Result<HashSet<usize>> {
+        Ok(
+            harness::brute_force_topk(&corpus.base, query, top_k, self.metric, |_| true)?
+                .into_iter()
+                .collect(),
+        )
+    }
+
     /// The exact top-`k` of `query` and the query's rotated form.
     fn prepare(
         &self,
@@ -696,18 +707,38 @@ impl Coded {
         query: &[f32],
         top_k: usize,
     ) -> Result<(HashSet<usize>, Vec<f32>)> {
-        let truth = harness::brute_force_topk(&corpus.base, query, top_k, self.metric, |_| true)?
-            .into_iter()
-            .collect();
-        Ok((truth, rotate_query(query, &self.params, &self.rotation)?))
+        Ok((
+            self.truth(corpus, query, top_k)?,
+            rotate_query(query, &self.params, &self.rotation)?,
+        ))
     }
 
-    /// Stage-1 scores (lower = nearer) of every code, read on the first `dims`
-    /// coordinates of the sign plane.
-    fn scores(&self, q_rotated: &[f32], dims: usize) -> Vec<f32> {
+    /// Stage-1 scores (lower = nearer) of every code, from the engine's own
+    /// tables for `query`: what the cascade ranks by under the probe's metric.
+    fn engine_scores(&self, query: &[f32]) -> Result<Vec<f32>> {
+        let metric = match self.metric {
+            DistanceMetric::Euclidean => RankMetric::L2,
+            DistanceMetric::Cosine => RankMetric::Cosine,
+            DistanceMetric::DotProduct => RankMetric::DotProduct,
+            other => bail!("the cascade does not rank by {other:?}"),
+        };
+        let lut = rank_lut(query, &self.params, &self.rotation, metric)?;
+        Ok(self
+            .codes
+            .iter()
+            .map(|code| match metric {
+                RankMetric::L2 => lut.l2_rank_score(code),
+                _ => lut.ip_rank_score(code),
+            })
+            .collect())
+    }
+
+    /// Stage-1 squared-L2 scores (lower = nearer) of every code, read on the
+    /// first `dims` coordinates of the sign plane.
+    fn l2_scores(&self, q_rotated: &[f32], dims: usize) -> Vec<f32> {
         self.codes
             .iter()
-            .map(|code| rabitq_stage1_score(code, q_rotated, dims, self.metric))
+            .map(|code| rabitq_stage1_l2_score(code, q_rotated, dims))
             .collect()
     }
 
@@ -894,10 +925,10 @@ fn quant_probe_prefix_recall() -> Result<()> {
     };
     let coded = Coded::encode(&corpus.base, false, EUCLIDEAN)?;
     let dim = coded.params.dim;
-    let whole = |coded: &Coded, q: &[f32]| coded.scores(q, dim);
-    let half = |coded: &Coded, q: &[f32]| coded.scores(q, dim / 2);
-    let quarter = |coded: &Coded, q: &[f32]| coded.scores(q, dim / 4);
-    let eighth = |coded: &Coded, q: &[f32]| coded.scores(q, (dim / 8).max(8));
+    let whole = |coded: &Coded, q: &[f32]| coded.l2_scores(q, dim);
+    let half = |coded: &Coded, q: &[f32]| coded.l2_scores(q, dim / 2);
+    let quarter = |coded: &Coded, q: &[f32]| coded.l2_scores(q, dim / 4);
+    let eighth = |coded: &Coded, q: &[f32]| coded.l2_scores(q, (dim / 8).max(8));
     run_probe(
         "prefix_recall",
         &corpus,
@@ -923,7 +954,7 @@ fn quant_probe_two_plane() -> Result<()> {
     let coded = Coded::encode(&corpus.base, true, EUCLIDEAN)?;
     ensure!(!coded.second_plane.is_empty(), "second plane was requested");
     let dim = coded.params.dim;
-    let one = |coded: &Coded, q: &[f32]| coded.scores(q, dim);
+    let one = |coded: &Coded, q: &[f32]| coded.l2_scores(q, dim);
     let both = |coded: &Coded, q: &[f32]| coded.scores_two_plane(q);
     run_probe(
         "two_plane",
@@ -1010,8 +1041,8 @@ fn visit_probe_shortlists(
 ) -> Result<()> {
     let coded = Coded::encode(&corpus.base, false, metric)?;
     for query in &corpus.queries {
-        let (truth, q_rotated) = coded.prepare(corpus, query, top_k)?;
-        let scores = coded.scores(&q_rotated, coded.params.dim);
+        let truth = coded.truth(corpus, query, top_k)?;
+        let scores = coded.engine_scores(query)?;
         for (index, &pool) in pools.iter().enumerate() {
             evaluate(index, query, &shortlist(&scores, pool), &truth);
         }
