@@ -275,8 +275,8 @@ keep running under the defaults (no other lane runs them). It is in
 entries to 10.
 
 Run locally with the two commands as written in `ci.yml`: 281 of 281 in the first, 75 of 75
-in the second. Three HELIX tests are excluded; run on their own, the recall and
-the clustered-performance tests fail and the scalability test passes.
+in the second. Three HELIX tests were excluded at the time (recall, clustered
+performance, scalability); the HELIX fix of 2026-12-22 wired them in.
 
 === The eleven failures, and the ones that appeared once the tests ran
 
@@ -302,16 +302,16 @@ a silent no-op. They must keep resolving (TD-COLLNAME-1: the search acts on the 
 | The test looked the series up by collection name; an embedded write has no request handler in front of it, so only the WAL's id-labelled series existed. The single counter above carries the name for every writer, and the test asserts the same exact counts (6400 and 12,800) by tenant and name.
 
 | `helix_performance_comparison_test` :: `test_performance_comparison_uniform_distribution`, `test_scalability_comparison`
-| **stale — fixed**; the second excluded
-| The benchmark helper gave the engines `test_collection` as the collection id; the compaction boundary requires a decimal catalog object id. One is minted per run and the name stays. `test_scalability_comparison` then passes, but it gates on a wall-clock ratio (about 19x against a 25x bar, ten queries a side), which a slowdown of one phase on a shared runner would break; it is excluded with `-E` until it counts work instead of time.
+| **stale — fixed**
+| The benchmark helper gave the engines `test_collection` as the collection id; the compaction boundary requires a decimal catalog object id. One is minted per run and the name stays. `test_scalability_comparison` gates on a wall-clock ratio against a 25x bar. It was about 19x when it was excluded; with the HELIX fix it is about 5x (5.5 ms at 1k vectors, 28.6 ms at 20k, debug build), so it is wired in.
 
 | `helix_performance_comparison_test` :: `test_performance_comparison_clustered_distribution`
-| **real — excluded (investigate)**
-| With the id repaired, the test reaches its guardrail and fails it: HELIX answers in 169 ms against SST's 22 ms (0.13x; bar 0.30x), and in the scalability test its query time grows with the dataset — 17, 83, 164 and 332 ms at 1k, 5k, 10k and 20k vectors (debug build). That is a scan of every vector, not the pruning this test was written to guard. Same shape as the recall row below; whether one engine defect explains both is for the HELIX investigation. Excluded with `-E` until it lands.
+| **real — fixed**
+| With the id repaired, HELIX answered in 169 ms against SST's 22 ms (0.13x; bar 0.30x): a search with `SearchMode::Approximate` took its own path, which read every block. That path is deleted; the search uses the common scan with block pruning and measures 0.63x.
 
 | `helix_prune_debug_test` :: `test_helix_with_clustered_data`
-| **real — excluded (investigate)**
-| HELIX approximate recall on clustered data is 30–100% against exact 100% (bar at least 90%). Leads from a read-only pass, each to be confirmed by the investigation: the test's data is unseeded (`tests/common/vector_generator.rs` uses `thread_rng` for `clustered`); `nprobe` is never consulted; and the approximate path's Stage 2 reads a quantized section that serialization never writes, so it falls back to ranking every vector by raw dot product and cutting at `k * 10`, which can cut the query's own vector in a tight cluster. Bounded investigation in its own change; excluded with `-E` (the lane precedent at `test_multiple_flush_cycles_all_engines`) until it lands.
+| **real — fixed**
+| Same path: it ranked every vector by raw dot product, cut at `k * 10` and re-ranked by cosine, whatever metric the request named, and it dropped the filter. The common scan ranked by cosine too. With the test's data seeded, recall was 5 of 10 before the fix and is 10 of 10 after. `results_follow_the_requests_metric_and_filter` compares every metric, with and without a filter, with a brute-force scan. What remains is in TD-HELIX-3.
 
 | `all_engines_50k_benchmark` (embedded) :: `test_all_engines_quick_smoke_test`
 | **stale — fixed**

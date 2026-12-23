@@ -3974,21 +3974,7 @@ jobs:
           # swap (same step-level cap as the burn-down lane).
           CARGO_BUILD_JOBS: "2"
         run: |
-          # -E excludes three HELIX tests (TD-LANECOV-1, investigate rows):
-          #   * helix_prune_debug_test::test_helix_with_clustered_data —
-          #     approximate recall on clustered data 30–100% by run against
-          #     exact 100% (bar ≥ 90%); its data is unseeded, so a single
-          #     green run is not a fix;
-          #   * helix_performance_comparison_test::
-          #     test_performance_comparison_clustered_distribution — 0.13x of
-          #     SST's speed against a 0.30x guardrail: query time grows
-          #     linearly with the dataset;
-          #   * ...::test_scalability_comparison — passes, but it gates on a
-          #     wall-clock ratio (about 19x against a 25x bar) that a
-          #     slowdown of one phase on a shared runner would break.
-          # The binaries' other tests keep gating.
           cargo nextest run -p proximadb -p proximadb-embedded --profile integration --retries 0 \
-              -E 'not (test(test_helix_with_clustered_data) | test(test_performance_comparison_clustered_distribution) | test(test_scalability_comparison))' \
               --test all_engines_50k_benchmark \
               --test api_v2_integration_test \
               --test arrow_native_api_test \

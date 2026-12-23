@@ -1,5 +1,5 @@
 {
-  "total": 908,
+  "total": 907,
   "by_file": {
     "apps/proximadb-migrate/src/main.rs": 2,
     "crates/binding/proximadb-embedded/src/lib.rs": 9,
@@ -327,7 +327,7 @@
     "src/storage/engines/helix/clustering.rs": 1,
     "src/storage/engines/helix/extraction.rs": 1,
     "src/storage/engines/helix/mod.rs": 4,
-    "src/storage/engines/helix/proxima.rs": 2,
+    "src/storage/engines/helix/proxima.rs": 1,
     "src/storage/engines/helix/proximablocks_strategy_reader.rs": 1,
     "src/storage/engines/helix/readers.rs": 2,
     "src/storage/engines/migration/migrator.rs": 2,

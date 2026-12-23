@@ -216,9 +216,11 @@ pub(crate) fn select_blocks_by_centroid(
     selected
 }
 
+/// Distance under `metric` where lower is nearer for every metric, so a dot
+/// product is negated.
 pub(crate) fn metric_distance(a: &[f32], b: &[f32], metric: DistanceMetric) -> f32 {
-    let distance_compute = UnifiedDistanceCompute::default();
-    distance_compute.distance_with_metric(a, b, &metric)
+    let raw = UnifiedDistanceCompute::default().distance_with_metric(a, b, &metric);
+    proximadb_distance_kernel::engine::SimilarityResult::new(raw, metric).distance
 }
 
 #[cfg(test)]
@@ -273,6 +275,24 @@ mod td096_block_skip_tests {
         );
         // The nearest block (centroid e_50) must survive the prune.
         assert!(selected.contains(&50));
+    }
+
+    /// A dot product is higher for nearer blocks; the prune must keep those.
+    #[test]
+    fn dot_product_pruning_keeps_the_nearest_block() {
+        let entries = entries_with_centroids(&basis_centroids(100, 100));
+        let mut query = vec![-1.0f32; 100];
+        query[50] = 1.0; // the only block with a positive inner product
+        let selected = select_blocks_by_centroid(
+            &query,
+            &entries,
+            DistanceMetric::DotProduct,
+            &BlockPruneConfig::for_testing(),
+        );
+        assert!(
+            selected.len() < 100 && selected.contains(&50),
+            "{selected:?}"
+        );
     }
 
     /// `force_exact` bypasses pruning entirely — the override that eliminated

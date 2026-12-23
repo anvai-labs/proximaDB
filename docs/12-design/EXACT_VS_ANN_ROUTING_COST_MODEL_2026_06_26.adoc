@@ -182,8 +182,8 @@ win is largest exactly here.
   this needs no SST-path change — HELIX is already the serverless-optimal, bug-free path.
 . *Fix the auto-router heuristic* (`engine_selector.rs:137-150`): it currently sends
   vector collections *with quantization* to *SST* (the buggy cold path); those (e.g.
-  OpenAI-embedding) collections are better on HELIX, whose progressive cascade is
-  quantization-native.
+  OpenAI-embedding) collections are better on HELIX. (Correction 2026-12-23: HELIX
+  has no quantized search stage; see TD-HELIX-3.)
 . *Unify PCA* on the shared `EnhancedPCAModel` (`core/pca/model.rs`, "used by SST/HELIX/
   SWIFT"); today HELIX uses a *local* `PCAModel` (`helix/clustering.rs`) and IVF uses no
   PCA. One persisted PCA, reused across engines.

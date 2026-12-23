@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open.** Discovered 2026-09-15 while gathering real measured evidence for `BENCHMARK_EVIDENCE.toml`'s `vector_search_latency`/`ingest_throughput` claims (the plan's PR-F evidence sprint; see `docs/_internal/status/BENCH_RUN_2026_09_15.adoc`).
+| Status | **HELIX recall fixed (2026-12-22); two follow-ups open, last section.** SWIFT was retired in #2764. Discovered 2026-09-15 while gathering real measured evidence for `BENCHMARK_EVIDENCE.toml`'s `vector_search_latency`/`ingest_throughput` claims (the plan's PR-F evidence sprint; see `docs/_internal/status/BENCH_RUN_2026_09_15.adoc`).
 | Priority | **HIGH for HELIX** — it is a default (non-experimental) engine, so 2% recall is a production-facing correctness gap, not a gated feature. **LOW for SWIFT** — it is `experimental-engines`-gated and already documented as unsupported by default.
 | Component | HELIX index build/search path (`src/storage/engines/` HELIX implementation — not yet localized past the benchmark's black-box measurement); SWIFT likewise for the experimental engine.
 | Relates to | `crates/binding/proximadb-embedded/tests/all_engines_50k_benchmark.rs` (the harness that surfaced this — `#[ignore]`d, not wired into any CI tier, which is why this went unnoticed); TD-HELIX-1, TD-HELIX-2 (different HELIX symptoms — dedup-scan visibility, load levels — NOT the same root cause as this search-recall gap, unconfirmed whether related); TD-RECALL-1/2 (different components, both Resolved).
@@ -58,3 +58,49 @@ of anything the claims care about.
 2. Instrument HELIX's search path to confirm whether it is querying a built index, an empty/stale one, or the wrong generation post-flush (the 5s async-index-build wait in the harness may not be sufficient, or the index may not be getting the flushed segment at all — compare against SST/NOVA's equivalent post-flush search wiring).
 3. SWIFT: check whether its distance/scoring function or candidate-set construction is correct independent of HELIX (different code, likely different root cause despite the similar symptom).
 4. Separately (not this TD): the harness's `successful_count >= 4` assertion (`:440-444`) is stale for default (non-`experimental-engines`) builds — only 3 engines exist since VIPER's retirement (ADR-093) — so this benchmark cannot pass in its default-feature form at all. Either lower the threshold to match `benchmark_engines().len()` or make it feature-aware. Trivial, but not touched here to keep the evidence-sprint PR's diff scoped to docs/ledger only.
+
+== Resolution (2026-12-22)
+
+The harness still measured 2.0% for HELIX on develop `5ddceae8c`. Three defects
+in the HELIX search were fixed together:
+
+* a second skip rule dropped every selected block whose Hilbert range did not
+  hold the query's key, which could leave no block to read (28 of 100 uniform
+  queries returned nothing);
+* every search was scored by cosine, whatever metric the request named, so
+  Euclidean and dot-product results were wrong in exact mode too;
+* the default mode skipped blocks on collections small enough to read whole.
+
+The harness ranks unit vectors by dot product, which orders them as cosine does,
+and has too few blocks for the third defect. That leaves the skip rule as the
+likely cause of the 2%; the three were not measured one by one.
+
+After the fix (10,000 vectors, debug build):
+
+[cols="1,1,1", options="header"]
+|===
+| Engine | Recall@10 | Avg latency
+| SST | 97.0% | 36.2 ms
+| HELIX | 100.0% | 125.2 ms
+| NOVA | 100.0% | 145.7 ms
+|===
+
+=== Still open
+
+. **Recall of a pruned search on data without clusters.** At 20,000 vectors of
+  128 dimensions (Euclidean, 20 queries), `SearchMode::Approximate` without
+  `nprobe` finds 19% of the ten nearest on random vectors and 90% on clustered
+  ones; SST finds 98% and 76%. HELIX reads 13 of about 157 blocks there. The
+  default mode is exact at that size, and prunes the same way above 64 MiB of
+  vectors or 100,000 records. `nprobe` raises the number of blocks.
+. **A superseded copy can be returned** by the default mode on a collection above
+  those limits: a skipped block can hold the newer copy. In a review run with two
+  files of 20,000 rows and 50 updated records, 41 old copies came back. An explicit
+  approximate search skips nothing when there are several files, and a flush now
+  writes only the newest version of each id. A file flushed by an earlier build can
+  hold two versions of an id, so an `nprobe` search on that one file can return the
+  old one until it is compacted. TD-DELVEC-2 owns the structural fix; until it lands, an
+  explicit approximate search over several files is no faster than an exact one.
+. **Quantized vectors are computed at flush and never stored.** The flush fills
+  `quantized_section`, serialization does not write it, and a read returns `None`.
+  Either store it and scan it first, or stop computing it.
