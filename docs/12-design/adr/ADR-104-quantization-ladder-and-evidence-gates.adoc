@@ -121,6 +121,15 @@ fields serve D5 (a refinement plane follows all sign rows) and D6 (group-major c
 framing is defined once, by the first track that needs it, so the two later tracks add
 flags instead of further header changes. This is the second accepted pre-GA break.
 
+==== Amendment (2026-12-23): the second plane needs no new header
+
+D5 landed without this header and without its format break. One bit of the stored seed
+says that a row holds two planes, which D2 already made the place where a code's kind is
+named; the region header, and every one-plane region, stay as they are. The two planes of a
+row lie together instead of in a block after all sign rows: the coarse probe reads the codes
+of a few cells by range, and a separate block would have cost it a second read per cell. A
+`stride` field for D6 is still to be decided by the track that needs it.
+
 === D4. The shortlist is explicit data
 
 The survivor pool stops being a process-wide environment setting. It becomes a policy value
@@ -162,6 +171,27 @@ stays within tolerance of the f32 baseline on SIFT and on 384-d and 768-d corpor
 its TD records the measurement. ADR-062's ordering is kept: the adaptive pool (D4) precedes
 it. TurboQuant's encoder and rotation converge onto this plane; the in-memory `.tq` index
 path is retired only on ADR-021's P9 evidence.
+
+==== Amendment (2026-12-23): implemented and measured, opt-in
+
+link:../../10-quality/td/TD-QTIER-5-second-bit-plane.adoc[TD-QTIER-5] implements the plane
+behind the collection tag `pax_rabitq_planes:2`. The conditions above, as measured on
+compacted segments:
+
+* *Gain on bytes and recall together.* Met on SIFT 1M (200 survivors: 0.985 at 10.46 MB per
+  warm query, against 0.980 at 14.33 for one plane at its default) and on the 384-d corpus
+  (0.901 at 10.37 against 0.899 at 14.59). Not met on SIFT 100,000 (0.989 at 7.37 against 0.988
+  at 6.91) nor on the 768-d corpus (0.966 at 20.07 against 0.965 at 18.26).
+* *Recall within tolerance of the f32 baseline.* Not shown as written. What was tested is the
+  distance from one plane at the same shortlist: never below it in any cell. The distance from
+  exact search is the default's own, and on the compacted 384-d corpus that is already 0.899.
+  At 200 survivors the 768-d corpus reads 0.913, against 0.965 for one plane at its default.
+
+Shipping it as an option therefore needs two readings of this decision that its text does not
+settle: that a gain on some corpora is enough for an opt-in, with the others named, and that
+the recall condition compares with the one-plane default. *Both await the owner's acceptance.*
+Under them the option is for large collections at 128 and 384 dimensions, is not recommended at
+768, and the default stays one plane. TurboQuant has not moved onto the plane.
 
 === D6. A prefix of the code can be scanned
 
@@ -255,7 +285,8 @@ caller.
 
 * One measured matrix answers "which codec, at what recall, for how many bytes", and every
   later default change points at a cell in it.
-* Two accepted pre-GA format breaks: the seed kind (D2) and the Region A header (D3). Each
+* Two accepted pre-GA format breaks: the seed kind (D2) and the Region A header (D3; not
+  needed so far, see its amendment). Each
   invalidates existing segments and each measured bed must be rebuilt once. Both are
   documented once, in their own TDs.
 * More typed configuration to document: a shortlist multiplier and nprobe on `IndexPolicy`,

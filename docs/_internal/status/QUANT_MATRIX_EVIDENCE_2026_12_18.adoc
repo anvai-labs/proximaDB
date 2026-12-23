@@ -549,3 +549,127 @@ with the writer off and 16281703, 16308926, 16308926, 16313924, 16313924 bytes
 with it on. The five objects grew by 0.047% in all.
 
 Keep the writer opt-in. The paired runs preserved recall and exceeded the ratchet's configured 0.90 floor. The observed 0.9907 at this scale is below the 0.996 bake target. TD-FPRUNE-1 originally reported 0.996 as an observed result at 10K rows and 100 queries.
+
+== A second bit plane through the engine (2026-12-23)
+
+One flush per code (`pax_rabitq_planes:1` and `:2`), each searched at the default
+shortlist and at the same pinned sizes. Top-10, 100 queries, warm, the survivor range
+cache disarmed, uncompacted L0 segments (five at 100,000 rows, nine otherwise), SIFT with
+L2, MiniLM (384-d) and arXiv (768-d) with cosine. The arXiv corpus is the first 300,000 rows
+of the public `Qdrant/arxiv-abstracts-instructorxl-embeddings`, the last 100 held out as
+queries. Every cell reads recall@10 / GETs per query / decimal MB
+per query. The code scan is served from memory in a warm cell, so these bytes are the
+survivor and rehydrate reads. Ledger row `quant_matrix_two_plane_d5`; latency is not a
+claim (shared machine).
+
+[source,bash]
+----
+PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=1000000 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_two_plane_eval -- --ignored --exact --nocapture --test-threads=1
+----
+
+Repeat with `PROXIMADB_SIFT_N=100000`; run `quant_matrix_two_plane_parquet` with
+`PROXIMADB_QUANT_MATRIX_PARQUET` for MiniLM and arXiv.
+
+[cols="2,1,2,2",options="header"]
+|===
+| Corpus | Survivors per segment | One plane | Two planes
+| SIFT 100,000 | 1000 | 0.987 / 19.27 / 14.47 | 0.987 / 19.23 / 14.24
+| SIFT 100,000 | 200 | 0.986 / 18.40 / 11.45 | 0.987 / 18.60 / 11.11
+| SIFT 100,000 | 100 | 0.976 / 18.59 / 10.08 | 0.987 / 18.52 / 9.81
+| SIFT 100,000 | 50 | 0.948 / 19.08 / 8.62 | 0.987 / 19.03 / 8.36
+| SIFT 100,000 | 20 | 0.845 / 19.52 / 6.80 | 0.973 / 19.00 / 6.42
+| SIFT 1,000,000 | 1112 | 0.987 / 124.45 / 67.13 | 0.987 / 120.19 / 63.69
+| SIFT 1,000,000 | 200 | 0.983 / 99.04 / 39.14 | 0.987 / 94.38 / 36.64
+| SIFT 1,000,000 | 100 | 0.965 / 90.38 / 29.53 | 0.987 / 85.98 / 27.69
+| SIFT 1,000,000 | 50 | 0.911 / 79.82 / 21.66 | 0.987 / 76.04 / 20.17
+| SIFT 1,000,000 | 20 | 0.819 / 63.95 / 13.84 | 0.977 / 59.86 / 13.30
+| MiniLM 299,900 | 1000 | 0.981 / 121.14 / 108.23 | 0.981 / 121.46 / 107.64
+| MiniLM 299,900 | 200 | 0.981 / 137.66 / 71.53 | 0.981 / 138.39 / 70.36
+| MiniLM 299,900 | 100 | 0.981 / 142.96 / 47.94 | 0.981 / 141.21 / 47.42
+| MiniLM 299,900 | 50 | 0.979 / 131.40 / 28.81 | 0.981 / 129.76 / 28.56
+| MiniLM 299,900 | 20 | 0.969 / 94.85 / 14.47 | 0.981 / 93.16 / 14.42
+| arXiv 299,900 | 1000 | 0.987 / 245.07 / 176.16 | 0.987 / 245.98 / 174.97
+| arXiv 299,900 | 200 | 0.983 / 251.46 / 86.96 | 0.986 / 250.75 / 86.28
+| arXiv 299,900 | 100 | 0.977 / 230.98 / 52.17 | 0.980 / 229.52 / 51.85
+| arXiv 299,900 | 50 | 0.955 / 186.63 / 28.83 | 0.961 / 185.81 / 28.76
+| arXiv 299,900 | 20 | 0.888 / 118.45 / 13.67 | 0.906 / 117.59 / 13.71
+|===
+
+What the plane costs is not in those cells: `dim/8` more bytes per row in the code region,
+stored, held by the caches, and read by the first query. That is 16 MB more at a million
+128-d rows (24 MB with one plane, 40 MB with two) and 14.4 MB more for MiniLM. By that
+arithmetic a query that finds nothing cached and scans every code reads about 60 MB with
+two planes and 50 survivors, against about 91 MB with one plane at the default shortlist
+and about 63 MB with one plane and 200 survivors (recall 0.983). The cold case was not
+measured.
+
+=== After compaction
+
+The legs `quant_matrix_two_plane_compacted_eval` and `_parquet` flush the same segments, run
+the operator's full compaction into one, and sweep the same corpus. The harness lets that
+compaction take every segment in one pass: by default it admits what a share of the free
+memory allows, so two arms could end in different layouts (an earlier run left SIFT 1M in one
+segment with one plane and in two with two planes, and is discarded).
+
+The shortlist is kept per segment, so after the merge the same size keeps fewer rows in all.
+These searches probe a few cells and read their codes from storage on every query, so here the
+second plane's bytes are in the cells. The engine sizes its default from the rows of the cells
+it probes, which the harness does not see; that row is labelled "default".
+
+[cols="2,1,2,2",options="header"]
+|===
+| Corpus | Survivors per segment | One plane | Two planes
+| SIFT 100,000 | default | 0.988 / 8.47 / 6.91 | 0.989 / 9.90 / 7.37
+| SIFT 100,000 | 5000 | 0.989 / 8.47 / 6.91 | 0.989 / 9.90 / 7.37
+| SIFT 100,000 | 1000 | 0.988 / 8.47 / 6.91 | 0.989 / 9.90 / 7.37
+| SIFT 100,000 | 500 | 0.984 / 8.46 / 6.90 | 0.989 / 9.90 / 7.37
+| SIFT 100,000 | 200 | 0.937 / 8.48 / 6.92 | 0.989 / 9.90 / 7.37
+| SIFT 100,000 | 100 | 0.868 / 8.50 / 6.92 | 0.985 / 9.90 / 7.37
+| SIFT 100,000 | 50 | 0.746 / 8.56 / 6.93 | 0.963 / 9.91 / 7.37
+| SIFT 100,000 | 20 | 0.546 / 8.53 / 6.93 | 0.842 / 9.91 / 7.39
+| SIFT 1,000,000 | default | 0.980 / 37.91 / 14.33 | 0.989 / 40.15 / 14.88
+| SIFT 1,000,000 | 5000 | 0.989 / 40.40 / 18.16 | 0.989 / 43.47 / 18.96
+| SIFT 1,000,000 | 1000 | 0.972 / 37.20 / 13.70 | 0.989 / 39.43 / 14.27
+| SIFT 1,000,000 | 500 | 0.941 / 35.22 / 11.60 | 0.989 / 36.75 / 12.47
+| SIFT 1,000,000 | 200 | 0.863 / 31.48 / 9.20 | 0.985 / 33.31 / 10.46
+| SIFT 1,000,000 | 100 | 0.742 / 28.04 / 7.98 | 0.965 / 30.22 / 9.38
+| SIFT 1,000,000 | 50 | 0.605 / 25.14 / 7.03 | 0.921 / 27.59 / 8.57
+| SIFT 1,000,000 | 20 | 0.431 / 22.02 / 6.20 | 0.760 / 24.70 / 7.84
+| MiniLM 299,900 | default | 0.899 / 40.41 / 14.59 | 0.901 / 44.60 / 15.77
+| MiniLM 299,900 | 5000 | 0.899 / 41.12 / 17.44 | 0.901 / 45.50 / 18.77
+| MiniLM 299,900 | 1000 | 0.899 / 40.41 / 14.59 | 0.901 / 44.60 / 15.77
+| MiniLM 299,900 | 500 | 0.899 / 39.66 / 12.33 | 0.901 / 43.51 / 13.49
+| MiniLM 299,900 | 200 | 0.893 / 36.76 / 9.12 | 0.901 / 40.72 / 10.37
+| MiniLM 299,900 | 100 | 0.882 / 33.31 / 7.16 | 0.899 / 37.17 / 8.56
+| MiniLM 299,900 | 50 | 0.855 / 29.63 / 5.76 | 0.892 / 33.72 / 7.21
+| MiniLM 299,900 | 20 | 0.723 / 24.51 / 4.75 | 0.825 / 29.03 / 6.19
+| arXiv 299,900 | default | 0.965 / 54.40 / 18.26 | 0.966 / 60.40 / 20.07
+| arXiv 299,900 | 5000 | 0.972 / 56.08 / 24.99 | 0.972 / 62.74 / 26.91
+| arXiv 299,900 | 1000 | 0.965 / 54.40 / 18.26 | 0.966 / 60.40 / 20.07
+| arXiv 299,900 | 500 | 0.949 / 50.73 / 14.55 | 0.958 / 56.80 / 16.49
+| arXiv 299,900 | 200 | 0.897 / 44.24 / 10.49 | 0.913 / 50.66 / 12.46
+| arXiv 299,900 | 100 | 0.814 / 38.89 / 8.27 | 0.842 / 45.08 / 10.35
+| arXiv 299,900 | 50 | 0.700 / 34.04 / 6.87 | 0.735 / 40.03 / 9.04
+| arXiv 299,900 | 20 | 0.501 / 28.58 / 5.81 | 0.536 / 35.10 / 7.96
+|===
+
+Reading:
+
+* SIFT 1M gains. 200 survivors with two planes give 0.985 at 10.46 MB and 33.3 GETs, against
+  0.980 at 14.33 MB and 37.9 GETs for one plane at its default.
+* MiniLM gains in bytes, not in requests: 200 give 0.901 at 10.37 MB and 40.7 GETs, against
+  0.899 at 14.59 MB and 40.4 GETs. The best one-plane cell at that recall is 500 survivors and
+  12.33 MB; two planes reach it at 100 and 8.56 MB.
+* SIFT 100,000 does not gain: two planes read 7.37 MB at every size, one plane 6.91.
+* arXiv, 768-d, does not gain: one plane reads 18.26 MB at 0.965 and two planes 20.07 at 0.966;
+  between those sizes the two codes trade bytes for recall at the same rate.
+* At the same shortlist the second plane costs requests as well as bytes in every compacted
+  cell, 11% more on arXiv and 10% more on MiniLM at the default.
+* Fifty survivors per segment, which held the default's recall before compaction on SIFT, do
+  not after it on any of the four.
+
+With one plane the default's recall on MiniLM is 0.981 before compaction and 0.899 after. A
+list of 5,000 gives 0.899 too, so the neighbours are lost before the shortlist. Reading more
+cells recovers them (`PROXIMADB_PAX_READ_COARSE_NPROBE`, one plane, default shortlist, one
+segment): 0.899 at the default's 32 cells, 0.959 at 64, 0.983 when every cell is read. That is
+not an effect of the second plane.

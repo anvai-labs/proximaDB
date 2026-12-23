@@ -563,6 +563,15 @@ link:ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104] makes two chan
   new compact code.
 * Region A's header gains `flags` and `stride` fields, implied by a new RaBitQ seed kind and
   defined once by the first track that needs them. The header-first and Parquet-style footer
-  decisions are unchanged.
+  decisions are unchanged. (Superseded 2026-12-23: the second bit plane needed neither field; a
+  bit of the stored seed marks it and the header is unchanged. See the last section.)
 
 The measurements live in link:../../10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1].
+
+== Second bit plane (2026-12-23)
+
+link:../../10-quality/td/TD-QTIER-5-second-bit-plane.adoc[TD-QTIER-5] adds an opt-in second
+bit plane to the RaBitQ code under the narrowed rule above. It does not reopen the bake-off:
+that rejected multi-bit codes as the *rerank* tier, where SQ8 stays; the plane sharpens the
+scan that chooses the survivors, so that fewer of them are read. The ordering is kept: the
+shortlist a collection can name (TD-QTIER-3) came first, and the plane is measured against it.

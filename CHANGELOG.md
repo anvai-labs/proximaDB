@@ -13,6 +13,16 @@ documents and graphs through `DOCUMENT_QUERY` and `GRAPH_QUERY`. Known limit:
 logs, metrics and traces written over REST are not yet visible to SQL and AQL
 (TD-OBSSTORE-1). Upgrade multi-tenant deployments.
 
+**Added:** the collection tag `pax_rabitq_planes:2` stores a second bit plane in the
+vector codes of an SST collection. With `index_policy.shortlist_multiplier: 20`, a
+compacted collection of a million 128-d vectors kept the default's recall and read 27%
+fewer bytes per warm top-10 query; 300,000 384-d vectors read 29% fewer. Do not use it
+at 768 dimensions, where it read more for the same recall. Requests per query fell on
+the first and not on the second. The codes take
+`dimension / 8` more bytes per row. Set the tag when the collection is created:
+segments written before keep one plane until they are compacted. Builds before this
+one refuse such segments (TD-QTIER-5).
+
 **Fixed (wrong results, HELIX):**
 
 * A search ranks by the metric of the request. HELIX ranked every search by
