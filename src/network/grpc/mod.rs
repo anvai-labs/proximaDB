@@ -18,6 +18,8 @@
 
 /// Shared gRPC authentication and data-plane capability enforcement.
 pub mod auth;
+/// Shared gRPC edge middleware (KOU result-egress metering and opt-in rate limiting).
+pub mod edge;
 
 // Port implementations: root crate provides concrete types that implement runtime port traits
 /// gRPC service for graph database operations (implements GraphPort)
@@ -35,6 +37,8 @@ pub mod streaming_service;
 /// V2 gRPC services with ProximaRecord typed field support
 pub mod v2;
 
+// Re-export edge middleware layers
+pub use edge::{GrpcKouMeteringLayer, GrpcRateLimitLayer};
 // Re-export the graph service
 pub use graph_service::GraphServiceImpl;
 // Re-export observability service

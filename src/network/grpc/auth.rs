@@ -96,7 +96,7 @@ impl<S> Layer<S> for GrpcRequestScopeLayer {
     }
 }
 
-fn request_scope_tenant<B>(request: &HttpRequest<B>) -> Option<String> {
+pub(crate) fn request_scope_tenant<B>(request: &HttpRequest<B>) -> Option<String> {
     let asserted = match request.extensions().get::<GrpcAuthContext>() {
         Some(context) => context
             .resolved_tenant
@@ -653,7 +653,7 @@ fn infer_grpc_data_plane_operation(path: &str) -> Option<&'static str> {
     }
 }
 
-fn is_arrow_flight_path(path: &str) -> bool {
+pub(crate) fn is_arrow_flight_path(path: &str) -> bool {
     path.starts_with("/arrow.flight.protocol.FlightService/")
 }
 
@@ -663,7 +663,7 @@ fn tenant_id_from_metadata(metadata: &tonic::metadata::MetadataMap) -> Option<St
         .map(|hit| hit.value.to_owned())
 }
 
-fn status_to_http_response(status: Status) -> HttpResponse<tonic::body::Body> {
+pub(crate) fn status_to_http_response(status: Status) -> HttpResponse<tonic::body::Body> {
     let code = status.code();
     let message = status.message().replace(['\r', '\n'], " ");
     let mut response = HttpResponse::new(tonic::body::Body::empty());
