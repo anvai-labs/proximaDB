@@ -24,6 +24,18 @@ In a table without a JSON or JSONB column (`(id INT PRIMARY KEY, embedding VECTO
 `tests/mem0_pgwire_filter_e2e.rs`) inserts and `<->` work. Plain relational tables created over
 pgwire work.
 
+**Nearest-neighbour search answers empty, with no error (observed 2026-12-22, `develop` `36ed08c7c`
+plus the TD-PGVEC-1 change).** A collection created and filled through REST v2 (three records, HTTP
+success) under the tenant the pgwire connection reads as: `SELECT id, embedding <-> '[1,0]' AS
+distance FROM <collection> ORDER BY embedding <-> '[1,0]' LIMIT 3` returned zero rows. By reading,
+not traced: the collection has a catalog entry, so `execute_pgvector_plan`
+(`relational_pipeline.rs`) scans the table record store (`DmlService::search_table_vectors_exact`)
+and does not ask the vector engine. Whether REST search returned the rows was not checked in that
+run. The fix has to choose the
+store the rows were written to; falling back when the first answer is empty would hide a real empty
+result. Whether this is a regression from 0.4.1, where TD-PGVEC-1 recorded right rows for the
+operator form, was not checked.
+
 == Fix
 
 Resolve collections as relational tables in the pgwire front end (the canonical record's

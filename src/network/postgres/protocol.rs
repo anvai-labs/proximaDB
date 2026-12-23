@@ -4490,7 +4490,19 @@ impl PostgresProtocol {
                         self.execute_observability_query(&table_name, query).await
                     }
                     DataModel::Graph => self.execute_graph_query(&table_name, query).await,
-                    DataModel::Vector => self.execute_collection_query(&table_name, query).await,
+                    // The router reads "vector" from a distance operator in the
+                    // text, and the relational pipeline has declined to search:
+                    // nothing here evaluates the operator (TD-PGVEC-1).
+                    DataModel::Vector => {
+                        self.send_error(
+                            "ERROR",
+                            "0A000",
+                            "a vector distance is supported only in a nearest-neighbour search: \
+                             project the distance itself and ORDER BY it, ascending, by its \
+                             operator, alias or position",
+                        )
+                        .await
+                    }
                     DataModel::Relational | DataModel::Event => {
                         self.execute_relational_query(legacy_sql, &table_name).await
                     }
@@ -6066,63 +6078,6 @@ impl PostgresProtocol {
     /// Detect store type for SELECT queries
     fn detect_select_store_type(&self, table_name: &str, query: &str) -> DataModel {
         multimodal_router::detect_store_type_from_query(query, table_name, None)
-    }
-
-    /// Execute a query against a vector collection
-    async fn execute_collection_query(
-        &mut self,
-        collection_name: &str,
-        _query: &str,
-    ) -> Result<()> {
-        // TD-064 S3 (read-side): scope collection resolution by the connection's
-        // catalog/tenant so a plain `SELECT * FROM <collection>` cannot reveal
-        // another tenant's collection metadata (name/dimension/vector_count).
-        // Mirrors the vector-search gate (S2): a cross-tenant or missing
-        // collection resolves to `Ok(None)` → empty result (single-tenant
-        // deployments stay unscoped, so no behavior change there).
-        let tenant_id = self.pgwire_resolve_read_tenant().await;
-        let tenant_scope = (!tenant_id.is_empty()).then_some(tenant_id.as_str());
-        // Check if collection exists (tenant-scoped)
-        match self
-            .collection_port
-            .get_collection(collection_name, tenant_scope)
-            .await
-        {
-            Ok(Some(collection)) => {
-                // Return collection info
-                let fields = vec![
-                    FieldDescription::new("collection_name", PgType::Text),
-                    FieldDescription::new("dimension", PgType::Int4),
-                    FieldDescription::new("vector_count", PgType::Int8),
-                ];
-                self.send_row_description(&fields).await?;
-
-                // Get name and dimension from config
-                let name = collection
-                    .config
-                    .as_ref()
-                    .map_or_else(|| collection.id.clone(), |c| c.name.clone());
-                let dim = collection
-                    .config
-                    .as_ref()
-                    .map_or_else(|| "0".to_string(), |c| c.dimension.to_string());
-                let count = collection
-                    .stats
-                    .as_ref()
-                    .map_or_else(|| "0".to_string(), |s| s.vector_count.to_string());
-
-                self.send_data_row(&[&name, &dim, &count]).await?;
-                self.send_command_complete("SELECT 1").await
-            }
-            Ok(None) => {
-                // Collection not found, return empty
-                self.send_empty_result().await
-            }
-            Err(e) => {
-                warn!("Collection query error: {}", e);
-                self.send_empty_result().await
-            }
-        }
     }
 
     /// Execute a relational query against a cataloged table.
@@ -10319,6 +10274,14 @@ impl PostgresProtocol {
         }
     }
 
+    /// A statement that cannot be described: its own SQLSTATE, 0A000 when it
+    /// carries none.
+    async fn send_describe_error(&mut self, message: &str) -> Result<()> {
+        let (code, message) =
+            super::relational_pipeline::split_coded_error(message).unwrap_or(("0A000", message));
+        self.send_error("ERROR", code, message).await
+    }
+
     /// Handle Describe message
     async fn handle_describe(&mut self, body: &[u8]) -> Result<()> {
         if body.is_empty() {
@@ -10352,7 +10315,7 @@ impl PostgresProtocol {
                     // empty means unknown — the pre-fix behavior. An
                     // unsupported pgvector shape fails here, as before (TD-102).
                     match describe_error {
-                        Some(error) => self.send_error("ERROR", "0A000", &error).await?,
+                        Some(error) => self.send_describe_error(&error).await?,
                         None if no_result => self.send_no_data().await?,
                         None => self.send_row_description(&fields).await?,
                     }
@@ -10374,7 +10337,7 @@ impl PostgresProtocol {
                     )
                 });
                 match portal {
-                    Some((_, _, Some(error))) => self.send_error("ERROR", "0A000", &error).await?,
+                    Some((_, _, Some(error))) => self.send_describe_error(&error).await?,
                     Some((_, true, None)) => self.send_no_data().await?,
                     Some((fields, false, None)) => self.send_row_description(&fields).await?,
                     None if name.is_empty() => self.send_row_description(&[]).await?,

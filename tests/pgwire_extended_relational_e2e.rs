@@ -1092,6 +1092,101 @@ async fn pgvector_jsonb_and_distance_binary_e2e() {
     assert!(!client.is_closed());
 }
 
+/// A projected distance: ordering by its alias or its position answers what
+/// ordering by the operator answers, on both protocols, and a distance nothing
+/// orders by is refused. Those forms used to answer the collection's name,
+/// dimension and count (TD-PGVEC-1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_projected_vector_distance_orders_by_alias_and_position_e2e() {
+    let server = PgServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let name = server.unique_name("projected_distance");
+    for sql in [
+        format!("CREATE TABLE {name} (id VARCHAR PRIMARY KEY, embedding VECTOR(2), payload JSONB)"),
+        format!(
+            "INSERT INTO {name} (id, embedding, payload) VALUES \
+             ('far', '[0,3]'::vector, '{{}}'::jsonb), \
+             ('near', '[1,0]'::vector, '{{}}'::jsonb), \
+             ('mid', '[1,2]'::vector, '{{}}'::jsonb)"
+        ),
+    ] {
+        client
+            .simple_query(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", explain_err(&e)));
+    }
+
+    let want = [("near", 0.0), ("mid", 2.0), ("far", 10f64.sqrt())];
+    let close = |got: &[(String, f64)]| {
+        got.len() == want.len()
+            && got
+                .iter()
+                .zip(want)
+                .all(|(got, want)| got.0 == want.0 && (got.1 - want.1).abs() < 1e-5)
+    };
+    let select = format!("SELECT id, embedding <-> '[1,0]' AS distance FROM {name}");
+    let extended = async |sql: &str, params: &[&(dyn tokio_postgres::types::ToSql + Sync)]| {
+        client
+            .query(sql, params)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", explain_err(&e)))
+            .iter()
+            .map(|row| (row.get("id"), row.get("distance")))
+            .collect::<Vec<(String, f64)>>()
+    };
+    for order in ["embedding <-> '[1,0]'", "distance", "2"] {
+        let sql = format!("{select} ORDER BY {order} LIMIT 3");
+        let simple: Vec<(String, f64)> = pg_server::rows(&client, &sql)
+            .await
+            .iter()
+            .map(|row| (row[0].clone(), row[1].parse().expect("a number")))
+            .collect();
+        assert!(close(&simple), "{sql}: {simple:?}");
+        let rows = extended(&sql, &[]).await;
+        assert!(close(&rows), "{sql}: {rows:?}");
+    }
+
+    // One vector bound twice under two numbers, and two different vectors.
+    let sql = format!(
+        "SELECT id, embedding <-> $1 AS distance FROM {name} ORDER BY embedding <-> $2 LIMIT 3"
+    );
+    let bound = extended(&sql, &[&"[1,0]", &"[1,0]"]).await;
+    assert!(close(&bound), "{sql}: {bound:?}");
+    let differ = client
+        .query(&sql, &[&"[0,1]", &"[1,0]"])
+        .await
+        .expect_err("two distances");
+    assert!(
+        explain_err(&differ).contains("the same column"),
+        "{}",
+        explain_err(&differ)
+    );
+
+    // A distance outside a nearest-neighbour ordering has no evaluator here.
+    for sql in [
+        select.clone(),
+        format!("{select} ORDER BY id LIMIT 3"),
+        format!(
+            "SELECT id, 1 - (embedding <=> '[1,0]') AS similarity FROM {name} \
+             ORDER BY similarity DESC LIMIT 3"
+        ),
+        format!("SELECT id FROM {name} WHERE embedding <-> '[1,0]' < 1"),
+        format!("SELECT id, (embedding <-> '[1,0]')::text AS d FROM {name} ORDER BY d"),
+        // Clauses the search would drop.
+        format!("{select} ORDER BY distance"),
+        format!("{select} TABLESAMPLE BERNOULLI (1) ORDER BY distance LIMIT 3"),
+        format!("{select} ORDER BY distance LIMIT 3 FOR UPDATE"),
+    ] {
+        let refused = client.simple_query(&sql).await.expect_err(&sql);
+        assert_eq!(
+            refused.code().map(|code| code.code()),
+            Some("0A000"),
+            "{sql}: {}",
+            explain_err(&refused)
+        );
+    }
+}
+
 /// Describe(portal) — what libpq (`PQsendQueryParams`: psql `\bind`,
 /// psycopg 3), pgjdbc unnamed statements and Npgsql send — must report the
 /// same columns as the DataRows that follow. Raw wire, so the exact message

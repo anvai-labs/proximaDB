@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open** (filed 2026-10-18). Reproduced against the 0.4.1 image.
+| Status | **Fixed** (2026-12-22) for tables whose rows SQL can read; filed 2026-10-18 against the 0.4.1 image. Rows written through REST stay invisible to this search: TD-SQLCOLL-1.
 | Priority | **HIGH** — wrong result with no error on the SQL front door.
 | Component | pgwire relational lowering of `<->` (`src/network/postgres/relational_pipeline.rs`)
 | Relates to | TD-XMODAL-4 (one vector-SQL plan), TD-SQLCOLL-1
@@ -23,3 +23,33 @@ distance LIMIT 10` returns a catalog row (`collection_name | dimension | vector_
 Lower a projected `<->` to the same canonical vector-search node as the `ORDER BY` form (the
 TD-XMODAL-4 plan) and return the distance column; until then, refuse it with a specific error.
 Test both forms end to end over pgwire.
+
+== Resolution (2026-12-22)
+
+`ORDER BY` an alias or a position that names a projected distance lowers to the same plan as the
+operator form, in the statement that runs and in the one the extended protocol describes
+(`pgvector_search`). A projected distance has to be the one the query orders by: the same metric,
+column and vector. Vectors sent as parameters are compared when they have values.
+
+The search is refused with `0A000` when it would drop part of the statement: `WITH`, `FETCH`,
+`DISTINCT`, `INTO`, `TABLESAMPLE`, `FOR UPDATE`, `GROUP BY`, `HAVING`, `WINDOW`, `NULLS FIRST` and
+the rest. The operator form used to ignore them. `pgvector_search` names every field of the parser's
+query, select and table, so a new clause does not compile until it is handled or refused. `LIMIT` is
+required: a search without one used to return 10 rows and no error. A name two outputs share is
+`42702`. Describe and Execute answer these with the same code; a descending order, `LIMIT 0` and a
+filter the search cannot serve are found when the statement runs. A distance cast to anything but a floating-point type is not the distance, because the cast changes the order or the
+type.
+
+The path that answered the collection's name, dimension and count is gone. It was reached only by a
+statement that holds a distance operator or calls `VECTOR_DISTANCE` and that no search serves, so
+such a statement now fails with `0A000`: a distance nothing orders by, one in `WHERE`, or
+`1 - (v <=> '[..]') AS similarity ... ORDER BY similarity DESC`. Serving the last two is not part
+of this entry.
+
+Not PostgreSQL's answer yet: a row whose vector is NULL is left out, where PostgreSQL sorts it last
+(it shows when `LIMIT` exceeds the rows that have a vector), and `ORDER BY $1` bound to a number is
+read as a position.
+
+Tests: `a_projected_vector_distance_orders_by_alias_and_position_e2e` over pgwire, and the
+`pgvector_*` unit tests in `relational_pipeline.rs`. With the alias and position lookup disabled the
+end-to-end test and `pgvector_ordering_by_alias_or_position_is_the_operator_form` both fail.

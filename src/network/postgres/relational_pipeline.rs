@@ -48,8 +48,9 @@ use proximadb_relational_planner::{
 use proximadb_relational_reader::{ReaderCapabilities, ReaderError, RelationalReader, ScanContext};
 use proximadb_relational_types::{ColumnInfo, Expr, ExprError, RelationalRow, RelationalSchema};
 use sqlparser::ast::{
-    BinaryOperator, Expr as SqlExpr, GroupByExpr, LimitClause, OrderByKind, Query as SqlQuery,
-    SelectItem, SetExpr, SetOperator, Statement, TableFactor, TableWithJoins, Value, Visit,
+    BinaryOperator, DataType, Expr as SqlExpr, GroupByExpr, LimitClause, OrderByKind,
+    Query as SqlQuery, Select, SelectItem, SetExpr, SetOperator, Statement, TableFactor,
+    TableWithJoins, Value, Visit,
 };
 use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
@@ -116,8 +117,32 @@ impl PgVectorOutputColumn {
 /// k`) that [`try_run_select`] would execute through a vector search service
 /// — for callers that hold none, so they can reject it with a typed,
 /// actionable error instead of an untyped execution failure.
+///
+/// True for a search that would be refused as well: it is no other route's
+/// statement.
 pub(crate) fn is_pgvector_knn_select(sql: &str) -> bool {
-    matches!(lower_pgvector_select(sql), Ok(Some(_)))
+    !matches!(lower_pgvector_select(sql), Ok(None))
+}
+
+/// Apply `lower` to the search `sql` asks for; `None` when it is not one query
+/// ordered by a pgvector distance. A refusal carries its SQLSTATE: 0A000 unless
+/// it names another.
+fn with_pgvector_search<T>(
+    sql: &str,
+    lower: impl FnOnce(&PgVectorSearch<'_>) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    let Ok(statements) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
+        return Ok(None);
+    };
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return Ok(None);
+    };
+    pgvector_search(query)
+        .and_then(|search| search.as_ref().map(lower).transpose())
+        .map_err(|error| match split_coded_error(&error) {
+            Some(_) => error,
+            None => coded_error("0A000", error),
+        })
 }
 
 /// Lower the supported pgvector nearest-neighbour SELECT into one typed plan.
@@ -125,20 +150,130 @@ pub(crate) fn is_pgvector_knn_select(sql: &str) -> bool {
 /// is present, malformed or unsupported semantics are errors; they must never
 /// fall through to a string parser or silently widen a metadata predicate.
 fn lower_pgvector_select(sql: &str) -> Result<Option<PgVectorSelectPlan>, String> {
-    let statements = match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
-        Ok(statements) => statements,
-        Err(_) => return Ok(None),
-    };
-    let [Statement::Query(query)] = statements.as_slice() else {
+    with_pgvector_search(sql, lower_pgvector_query)
+}
+
+fn lower_pgvector_query(search: &PgVectorSearch<'_>) -> Result<PgVectorSelectPlan, String> {
+    let PgVectorSearch {
+        ordering,
+        table,
+        projection,
+        selection,
+        limit,
+    } = search;
+    if !matches!(
+        ordering.options.sort,
+        None | Some(sqlparser::ast::OrderBySort::Asc)
+    ) {
+        return Err("pgvector nearest-neighbour ORDER BY must be ascending".to_string());
+    }
+    let (vector_column, query_vector) = pgvector_operands(ordering.left, ordering.right)?;
+
+    let top_k = parse_positive_usize(limit, "LIMIT")?;
+    let top_k = u32::try_from(top_k)
+        .map_err(|_| "pgvector LIMIT exceeds the supported u32 result cardinality".to_string())?;
+    // Shared server top_k cap (TD-SECSCAN-1 §5).
+    proximadb_search_types::top_k_limit::check_top_k(u64::from(top_k))
+        .map_err(|e| format!("pgvector LIMIT: {e}"))?;
+
+    let filter = selection.map(lower_vector_filter).transpose()?;
+    let output = lower_pgvector_projection(projection, ordering, Operands::Bound)?;
+
+    Ok(PgVectorSelectPlan {
+        search: VectorSearchExpr {
+            collection: table.to_string(),
+            vector_column: Some(vector_column),
+            query_vector,
+            top_k,
+            threshold: None,
+            metric: ordering.metric,
+            filter,
+            params: VectorSearchParams::default(),
+        },
+        output,
+    })
+}
+
+/// The pgvector distance a query orders by.
+struct PgVectorOrdering<'a> {
+    metric: proximadb_distance_types::DistanceMetric,
+    left: &'a SqlExpr,
+    right: &'a SqlExpr,
+    options: &'a sqlparser::ast::OrderByOptions,
+}
+
+/// The parts of a pgvector search. Every other clause has been refused.
+struct PgVectorSearch<'a> {
+    ordering: PgVectorOrdering<'a>,
+    table: &'a sqlparser::ast::ObjectName,
+    projection: &'a [SelectItem],
+    selection: Option<&'a SqlExpr>,
+    limit: &'a SqlExpr,
+}
+
+/// Whether every parameter of the statement has its value yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operands {
+    /// The statement runs: an operand that is no vector is an error.
+    Bound,
+    /// The statement is described before Bind: an operand without a value is
+    /// compared when the statement runs.
+    MayBeUnbound,
+}
+
+/// The parts of the query, when it is a pgvector search. The search reads one
+/// table and returns its nearest rows, so a clause it would drop is an error:
+/// the answer would be to another question. The three patterns name every field
+/// the parser has, so a clause it learns later does not compile until it is
+/// handled here.
+fn pgvector_search(query: &SqlQuery) -> Result<Option<PgVectorSearch<'_>>, String> {
+    let Some(ordering) = pgvector_ordering(query)? else {
         return Ok(None);
     };
-    let Some(metric) = pgvector_ordering_metric(query)? else {
-        return Ok(None);
-    };
-    let SetExpr::Select(select) = query.body.as_ref() else {
+    let SqlQuery {
+        with,
+        body,
+        order_by,
+        limit_clause,
+        fetch,
+        locks,
+        for_clause,
+        settings,
+        format_clause,
+        pipe_operators,
+    } = query;
+    let SetExpr::Select(select) = body.as_ref() else {
         return Err("pgvector operators require a simple SELECT body".to_string());
     };
-    let [from] = select.from.as_slice() else {
+    let Select {
+        select_token: _,
+        // A hint changes no answer.
+        optimizer_hints: _,
+        distinct,
+        select_modifiers,
+        top,
+        // Where the clause was written; the clause itself is below.
+        top_before_distinct: _,
+        projection,
+        exclude,
+        into,
+        from,
+        lateral_views,
+        prewhere,
+        selection,
+        connect_by,
+        group_by,
+        cluster_by,
+        distribute_by,
+        sort_by,
+        having,
+        named_window,
+        qualify,
+        window_before_qualify: _,
+        value_table_mode,
+        flavor: _,
+    } = select.as_ref();
+    let [from] = from.as_slice() else {
         return Err("pgvector operators require exactly one source collection".to_string());
     };
     if !from.joins.is_empty() {
@@ -148,114 +283,250 @@ fn lower_pgvector_select(sql: &str) -> Result<Option<PgVectorSelectPlan>, String
         );
     }
     let TableFactor::Table {
-        name,
+        name: table,
+        alias,
         args: None,
         with_hints,
-        ..
+        version,
+        with_ordinality,
+        partitions,
+        json_path,
+        sample,
+        index_hints,
     } = &from.relation
     else {
         return Err("pgvector operators require a collection table source".to_string());
     };
-    if !with_hints.is_empty() {
-        return Err("table hints are not supported for pgvector search".to_string());
+    let grouped = match group_by {
+        GroupByExpr::All(_) => true,
+        GroupByExpr::Expressions(exprs, modifiers) => !exprs.is_empty() || !modifiers.is_empty(),
+    };
+    let filled = order_by.as_ref().is_some_and(|order_by| {
+        order_by.interpolate.is_some()
+            || matches!(&order_by.kind, OrderByKind::Expressions(exprs)
+                if exprs.iter().any(|order| order.with_fill.is_some()))
+    });
+    let dropped = [
+        ("WITH", with.is_some()),
+        ("FETCH", fetch.is_some()),
+        ("FOR UPDATE or FOR SHARE", !locks.is_empty()),
+        ("FOR", for_clause.is_some()),
+        ("SETTINGS", settings.is_some()),
+        ("FORMAT", format_clause.is_some()),
+        ("pipe operators", !pipe_operators.is_empty()),
+        (
+            "DISTINCT",
+            matches!(
+                distinct,
+                Some(sqlparser::ast::Distinct::Distinct | sqlparser::ast::Distinct::On(_))
+            ),
+        ),
+        ("SELECT modifiers", select_modifiers.is_some()),
+        ("TOP", top.is_some()),
+        ("EXCLUDE", exclude.is_some()),
+        ("INTO", into.is_some()),
+        ("LATERAL VIEW", !lateral_views.is_empty()),
+        ("PREWHERE", prewhere.is_some()),
+        ("CONNECT BY", !connect_by.is_empty()),
+        ("GROUP BY", grouped),
+        ("CLUSTER BY", !cluster_by.is_empty()),
+        ("DISTRIBUTE BY", !distribute_by.is_empty()),
+        ("SORT BY", !sort_by.is_empty()),
+        ("HAVING", having.is_some()),
+        ("WINDOW", !named_window.is_empty()),
+        ("QUALIFY", qualify.is_some()),
+        ("SELECT AS", value_table_mode.is_some()),
+        (
+            "column names in the table alias",
+            alias
+                .as_ref()
+                .is_some_and(|alias| !alias.columns.is_empty()),
+        ),
+        ("table hints", !with_hints.is_empty()),
+        ("a table version", version.is_some()),
+        ("WITH ORDINALITY", *with_ordinality),
+        ("PARTITION", !partitions.is_empty()),
+        ("a path into the table", json_path.is_some()),
+        ("TABLESAMPLE", sample.is_some()),
+        ("index hints", !index_hints.is_empty()),
+        ("NULLS FIRST", ordering.options.nulls_first == Some(true)),
+        ("WITH FILL", filled),
+    ];
+    if let Some((clause, _)) = dropped.iter().find(|(_, present)| *present) {
+        return Err(format!("pgvector search does not support {clause}"));
     }
+    let limit = match limit_clause {
+        Some(LimitClause::LimitOffset {
+            limit: Some(limit),
+            offset: None,
+            limit_by,
+        }) if limit_by.is_empty() => limit,
+        None
+        | Some(LimitClause::LimitOffset {
+            limit: None,
+            offset: None,
+            ..
+        }) => {
+            return Err("pgvector search requires a LIMIT".to_string());
+        }
+        Some(_) => {
+            return Err("pgvector search supports LIMIT without OFFSET or LIMIT BY".to_string());
+        }
+    };
+    Ok(Some(PgVectorSearch {
+        ordering,
+        table,
+        projection,
+        selection: selection.as_ref(),
+        limit,
+    }))
+}
 
+/// The distance the query orders by, written as the operator itself or, as
+/// PostgreSQL reads a bare name or number in ORDER BY, as the alias or the
+/// position of a projected distance. `None` when no ordering expression is a
+/// pgvector distance. Literal/comment text is deliberately irrelevant to this
+/// routing decision.
+fn pgvector_ordering(query: &SqlQuery) -> Result<Option<PgVectorOrdering<'_>>, String> {
     let Some(order_by) = query.order_by.as_ref() else {
-        return Err("pgvector nearest-neighbour SELECT requires ORDER BY".to_string());
+        return Ok(None);
     };
     let OrderByKind::Expressions(order_exprs) = &order_by.kind else {
-        return Err("ORDER BY ALL is not valid for pgvector search".to_string());
+        return Ok(None);
     };
-    let [order] = order_exprs.as_slice() else {
+    let projection = match query.body.as_ref() {
+        SetExpr::Select(select) => select.projection.as_slice(),
+        _ => &[],
+    };
+    let mut ordering = None;
+    for order in order_exprs {
+        let Some((metric, left, right)) =
+            pgvector_distance_expr(ordered_output(&order.expr, projection)?)
+        else {
+            continue;
+        };
+        ordering.get_or_insert(PgVectorOrdering {
+            metric,
+            left,
+            right,
+            options: &order.options,
+        });
+    }
+    let Some(ordering) = ordering else {
+        return Ok(None);
+    };
+    if order_exprs.len() != 1 {
         return Err(
             "pgvector search requires exactly one distance expression in ORDER BY".to_string(),
         );
-    };
-    if !matches!(
-        order.options.sort,
-        None | Some(sqlparser::ast::OrderBySort::Asc)
-    ) {
-        return Err("pgvector nearest-neighbour ORDER BY must be ascending".to_string());
     }
+    Ok(Some(ordering))
+}
 
-    let SqlExpr::BinaryOp { left, op, right } = &order.expr else {
-        return Err("ORDER BY must contain a pgvector distance operator".to_string());
+/// The projected expression an ORDER BY item names by output name or position,
+/// or the item itself when it names none. As in PostgreSQL, a name that two
+/// different outputs carry is ambiguous; it is an error here when one of them
+/// is a distance.
+fn ordered_output<'a>(
+    expr: &'a SqlExpr,
+    projection: &'a [SelectItem],
+) -> Result<&'a SqlExpr, String> {
+    let named = match expr {
+        SqlExpr::Identifier(name) => {
+            let mut outputs = projection
+                .iter()
+                .filter(|item| {
+                    output_name(item).is_some_and(|output| same_identifier(output, name))
+                })
+                .filter_map(output_expr);
+            let first = outputs.next();
+            if let Some(first) = first {
+                let is_distance = |expr: &SqlExpr| pgvector_distance_expr(expr).is_some();
+                for other in outputs {
+                    if other != first && (is_distance(first) || is_distance(other)) {
+                        return Err(coded_error(
+                            "42702",
+                            format!("ORDER BY {name} is ambiguous"),
+                        ));
+                    }
+                }
+            }
+            first
+        }
+        SqlExpr::Value(value) => match &value.value {
+            Value::Number(position, _) => position
+                .parse::<usize>()
+                .ok()
+                .and_then(|position| projection.get(position.checked_sub(1)?))
+                .and_then(output_expr),
+            _ => None,
+        },
+        _ => None,
     };
-    debug_assert_eq!(pgvector_metric(op), Some(metric));
+    Ok(named.unwrap_or(expr))
+}
+
+fn output_expr(item: &SelectItem) -> Option<&SqlExpr> {
+    match item {
+        SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => Some(expr),
+        _ => None,
+    }
+}
+
+/// The name a projected item has in the result: its alias, or its column's name.
+fn output_name(item: &SelectItem) -> Option<&sqlparser::ast::Ident> {
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias),
+        SelectItem::UnnamedExpr(SqlExpr::Identifier(name)) => Some(name),
+        SelectItem::UnnamedExpr(SqlExpr::CompoundIdentifier(parts)) => parts.last(),
+        _ => None,
+    }
+}
+
+/// PostgreSQL folds an unquoted identifier to lower case and keeps a quoted one.
+fn same_identifier(a: &sqlparser::ast::Ident, b: &sqlparser::ast::Ident) -> bool {
+    let folded = |ident: &sqlparser::ast::Ident| match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_ascii_lowercase(),
+    };
+    folded(a) == folded(b)
+}
+
+/// `expr` as a pgvector distance: its metric and its two operands. A cast to a
+/// floating-point type keeps the order; any other cast changes what the
+/// statement sorts by, so such an expression is not the distance.
+fn pgvector_distance_expr(
+    expr: &SqlExpr,
+) -> Option<(proximadb_distance_types::DistanceMetric, &SqlExpr, &SqlExpr)> {
+    match expr {
+        SqlExpr::Nested(expr) => pgvector_distance_expr(expr),
+        SqlExpr::Cast {
+            expr,
+            data_type:
+                DataType::Float(_)
+                | DataType::Float4
+                | DataType::Float8
+                | DataType::Real
+                | DataType::Double(_)
+                | DataType::DoublePrecision,
+            ..
+        } => pgvector_distance_expr(expr),
+        SqlExpr::BinaryOp { left, op, right } => {
+            pgvector_metric(op).map(|metric| (metric, left.as_ref(), right.as_ref()))
+        }
+        _ => None,
+    }
+}
+
+/// The vector column and the query vector of a pgvector distance.
+fn pgvector_operands(left: &SqlExpr, right: &SqlExpr) -> Result<(String, Vec<f32>), String> {
     let vector_column = sql_column_name(left)
         .ok_or_else(|| "pgvector distance left operand must be a vector column".to_string())?;
     let query_vector = parse_vector_expr(right)?;
     if query_vector.is_empty() {
         return Err("pgvector query vector must not be empty".to_string());
     }
-
-    let top_k = match query.limit_clause.as_ref() {
-        None => 10,
-        Some(LimitClause::LimitOffset {
-            limit: Some(limit),
-            offset: None,
-            limit_by,
-        }) if limit_by.is_empty() => parse_positive_usize(limit, "LIMIT")?,
-        Some(_) => {
-            return Err("pgvector search supports LIMIT without OFFSET or LIMIT BY".to_string());
-        }
-    };
-    let top_k = u32::try_from(top_k)
-        .map_err(|_| "pgvector LIMIT exceeds the supported u32 result cardinality".to_string())?;
-    // Shared server top_k cap (TD-SECSCAN-1 §5).
-    proximadb_search_types::top_k_limit::check_top_k(u64::from(top_k))
-        .map_err(|e| format!("pgvector LIMIT: {e}"))?;
-
-    let filter = select
-        .selection
-        .as_ref()
-        .map(lower_vector_filter)
-        .transpose()?;
-    let output = lower_pgvector_projection(&select.projection, metric)?;
-
-    Ok(Some(PgVectorSelectPlan {
-        search: VectorSearchExpr {
-            collection: name.to_string(),
-            vector_column: Some(vector_column),
-            query_vector,
-            top_k,
-            threshold: None,
-            metric,
-            filter,
-            params: VectorSearchParams::default(),
-        },
-        output,
-    }))
-}
-
-/// Return the metric only when the parsed query's ordering expression is a
-/// pgvector operator. Literal/comment text is deliberately irrelevant to this
-/// routing decision.
-fn pgvector_ordering_metric(
-    query: &SqlQuery,
-) -> Result<Option<proximadb_distance_types::DistanceMetric>, String> {
-    let Some(order_by) = query.order_by.as_ref() else {
-        return Ok(None);
-    };
-    let OrderByKind::Expressions(order_exprs) = &order_by.kind else {
-        return Ok(None);
-    };
-    let metrics = order_exprs
-        .iter()
-        .filter_map(|order| match &order.expr {
-            SqlExpr::BinaryOp { op, .. } => pgvector_metric(op),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if metrics.is_empty() {
-        return Ok(None);
-    }
-    if order_exprs.len() != 1 || metrics.len() != 1 {
-        return Err(
-            "pgvector search requires exactly one distance expression in ORDER BY".to_string(),
-        );
-    }
-    Ok(metrics.first().copied())
+    Ok((vector_column, query_vector))
 }
 
 fn pgvector_metric(operator: &BinaryOperator) -> Option<proximadb_distance_types::DistanceMetric> {
@@ -271,7 +542,8 @@ fn pgvector_metric(operator: &BinaryOperator) -> Option<proximadb_distance_types
 
 fn lower_pgvector_projection(
     projection: &[SelectItem],
-    order_metric: proximadb_distance_types::DistanceMetric,
+    ordering: &PgVectorOrdering<'_>,
+    operands: Operands,
 ) -> Result<Vec<PgVectorOutputColumn>, String> {
     if matches!(projection, [SelectItem::Wildcard(_)]) {
         return Ok(vec![
@@ -304,11 +576,29 @@ fn lower_pgvector_projection(
                     _ => Err(format!("unsupported pgvector projection column: {column}")),
                 };
             }
-            let SqlExpr::BinaryOp { op, .. } = uncast(expr) else {
+            let Some((metric, left, right)) = pgvector_distance_expr(expr) else {
                 return Err(format!("unsupported pgvector projection: {item}"));
             };
-            if pgvector_metric(op) != Some(order_metric) {
+            if metric != ordering.metric {
                 return Err("projected vector distance must use the ORDER BY metric".to_string());
+            }
+            // The search computes one distance per row: the ordering's. Another
+            // column or vector here would be answered with that distance.
+            let same_column = matches!(
+                (sql_column_name(left), sql_column_name(ordering.left)),
+                (Some(projected), Some(ordered)) if projected.eq_ignore_ascii_case(&ordered)
+            );
+            let same_vector = uncast(right) == uncast(ordering.right)
+                || match (parse_vector_expr(right), parse_vector_expr(ordering.right)) {
+                    (Ok(projected), Ok(ordered)) => projected == ordered,
+                    _ => operands == Operands::MayBeUnbound,
+                };
+            if !same_column || !same_vector {
+                return Err(
+                    "projected vector distance must be the distance in ORDER BY: the same column \
+                     and the same query vector"
+                        .to_string(),
+                );
             }
             Ok(PgVectorOutputColumn::Distance(
                 alias.unwrap_or("distance").to_string(),
@@ -320,38 +610,14 @@ fn lower_pgvector_projection(
 pub(super) fn describe_pgvector_select(
     sql: &str,
 ) -> Result<Option<Vec<super::types::FieldDescription>>, String> {
-    let statements = match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
-        Ok(statements) => statements,
-        Err(_) => return Ok(None),
-    };
-    let [Statement::Query(query)] = statements.as_slice() else {
-        return Ok(None);
-    };
-    let Some(metric) = pgvector_ordering_metric(query)? else {
-        return Ok(None);
-    };
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return Err("pgvector operators require a simple SELECT body".to_string());
-    };
-    let Some(order_by) = query.order_by.as_ref() else {
-        return Err("pgvector nearest-neighbour SELECT requires ORDER BY".to_string());
-    };
-    let OrderByKind::Expressions(order_exprs) = &order_by.kind else {
-        return Err("ORDER BY ALL is not valid for pgvector search".to_string());
-    };
-    let [order] = order_exprs.as_slice() else {
-        return Err("pgvector search requires one distance ORDER BY".to_string());
-    };
-    let SqlExpr::BinaryOp { op, .. } = &order.expr else {
-        return Err("ORDER BY must contain a pgvector distance operator".to_string());
-    };
-    debug_assert_eq!(pgvector_metric(op), Some(metric));
-    Ok(Some(
-        lower_pgvector_projection(&select.projection, metric)?
-            .iter()
-            .map(PgVectorOutputColumn::field_description)
-            .collect(),
-    ))
+    with_pgvector_search(sql, |search| {
+        Ok(
+            lower_pgvector_projection(search.projection, &search.ordering, Operands::MayBeUnbound)?
+                .iter()
+                .map(PgVectorOutputColumn::field_description)
+                .collect(),
+        )
+    })
 }
 
 fn sql_column_name(expr: &SqlExpr) -> Option<String> {
@@ -7311,6 +7577,205 @@ mod tests {
         )
         .expect_err("projection and ordering metrics must agree");
         assert!(error.contains("must use the ORDER BY metric"), "{error}");
+    }
+
+    #[test]
+    fn pgvector_ordering_by_alias_or_position_is_the_operator_form() {
+        let select = "SELECT id, embedding <-> '[1,0]'::vector AS distance FROM docs";
+        let operator = format!("{select} ORDER BY embedding <-> '[1,0]' LIMIT 3");
+        let expected = lower_pgvector_select(&operator)
+            .expect("vector SQL must parse")
+            .expect("vector operator must engage");
+        assert_eq!(expected.search.query_vector, vec![1.0, 0.0]);
+        for order in ["distance", "Distance", "\"distance\"", "2", "distance ASC"] {
+            let sql = format!("{select} ORDER BY {order} LIMIT 3");
+            assert_eq!(
+                lower_pgvector_select(&sql),
+                Ok(Some(expected.clone())),
+                "{sql}"
+            );
+            assert_eq!(
+                describe_pgvector_select(&sql).map(|fields| fields.map(|fields| fields.len())),
+                Ok(Some(2)),
+                "describe must make the same routing decision: {sql}"
+            );
+        }
+        // Not the distance: another output, a quoted name that differs in case,
+        // a position outside the list, a qualified name (a column, never an alias).
+        for order in ["id", "1", "\"Distance\"", "3", "0", "docs.distance"] {
+            let sql = format!("{select} ORDER BY {order} LIMIT 3");
+            assert_eq!(lower_pgvector_select(&sql), Ok(None), "{sql}");
+        }
+        for order in ["distance DESC", "distance, id", "distance NULLS FIRST"] {
+            let sql = format!("{select} ORDER BY {order} LIMIT 3");
+            assert!(lower_pgvector_select(&sql).is_err(), "{sql}");
+        }
+        // The other two metrics, by alias.
+        for (operator, metric) in [
+            ("<=>", proximadb_distance_types::DistanceMetric::Cosine),
+            (
+                "<#>",
+                proximadb_distance_types::DistanceMetric::InnerProduct,
+            ),
+        ] {
+            let sql =
+                format!("SELECT embedding {operator} '[1,0]' AS d FROM docs ORDER BY d LIMIT 3");
+            let plan = lower_pgvector_select(&sql)
+                .expect("parses")
+                .expect("engages");
+            assert_eq!(plan.search.metric, metric, "{sql}");
+        }
+    }
+
+    #[test]
+    fn pgvector_projected_distance_must_be_the_ordered_one() {
+        for projected in ["embedding <-> '[0,1]'", "other <-> '[1,0]'"] {
+            let sql = format!(
+                "SELECT id, {projected} AS d FROM docs ORDER BY embedding <-> '[1,0]' LIMIT 3"
+            );
+            let error = lower_pgvector_select(&sql).expect_err("another distance");
+            assert!(error.contains("the same column"), "{error}");
+        }
+        // The same vector written differently is the same distance, and an
+        // unbound parameter is the same operand as itself.
+        let spaced =
+            "SELECT embedding <-> '[1, 0]' AS d FROM docs ORDER BY embedding <-> '[1,0]' LIMIT 3";
+        assert!(matches!(lower_pgvector_select(spaced), Ok(Some(_))));
+        let bound = "SELECT embedding <-> $1 AS d FROM docs ORDER BY d LIMIT 3";
+        assert!(matches!(describe_pgvector_select(bound), Ok(Some(_))));
+        // A column is the same however it is qualified or cased.
+        for column in ["Embedding", "docs.embedding"] {
+            let sql = format!(
+                "SELECT {column} <-> '[1,0]' AS d FROM docs ORDER BY embedding <-> '[1,0]' LIMIT 3"
+            );
+            assert!(matches!(lower_pgvector_select(&sql), Ok(Some(_))), "{sql}");
+        }
+    }
+
+    /// A driver that numbers each use of a vector separately sends `$1` and
+    /// `$2`: they are compared when they have values, not when described.
+    #[test]
+    fn pgvector_operands_without_values_are_compared_when_the_statement_runs() {
+        let sql = "SELECT embedding <-> $1 AS d FROM docs ORDER BY embedding <-> $2 LIMIT 3";
+        assert!(matches!(describe_pgvector_select(sql), Ok(Some(_))));
+        let bound = |projected: &str, ordered: &str| {
+            lower_pgvector_select(&sql.replace("$1", projected).replace("$2", ordered))
+        };
+        assert!(matches!(bound("'[1,0]'", "'[1,0]'"), Ok(Some(_))));
+        assert!(bound("'[0,1]'", "'[1,0]'").is_err());
+        assert!(bound("$1", "'[1,0]'").is_err(), "no value when it runs");
+        // The column is known before Bind.
+        let other = "SELECT other <-> $1 AS d FROM docs ORDER BY embedding <-> $2 LIMIT 3";
+        assert!(describe_pgvector_select(other).is_err());
+    }
+
+    /// The search would drop these clauses and answer another question.
+    #[test]
+    fn pgvector_search_refuses_the_clauses_it_would_drop() {
+        let distance = "embedding <-> '[1,0]'";
+        // {d}: the projection; {o}: the ordering, by name or by operator.
+        for (clause, shape) in [
+            (
+                "does not support WITH",
+                "WITH docs AS (SELECT * FROM docs WHERE id = 'a') \
+                 SELECT {d} FROM docs ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support FETCH",
+                "SELECT {d} FROM docs ORDER BY {o} FETCH FIRST 3 ROWS ONLY",
+            ),
+            (
+                "does not support FOR UPDATE",
+                "SELECT {d} FROM docs ORDER BY {o} LIMIT 3 FOR UPDATE",
+            ),
+            (
+                "does not support DISTINCT",
+                "SELECT DISTINCT {d} FROM docs ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support INTO",
+                "SELECT {d} INTO nearest FROM docs ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support TABLESAMPLE",
+                "SELECT {d} FROM docs TABLESAMPLE BERNOULLI (1) ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support column names in the table alias",
+                "SELECT {d} FROM docs AS t(id, embedding) ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support GROUP BY",
+                "SELECT {d} FROM docs GROUP BY id ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support HAVING",
+                "SELECT {d} FROM docs HAVING true ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support WINDOW",
+                "SELECT {d} FROM docs WINDOW w AS (ORDER BY id) ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support NULLS FIRST",
+                "SELECT {d} FROM docs ORDER BY {o} NULLS FIRST LIMIT 3",
+            ),
+            ("requires a LIMIT", "SELECT {d} FROM docs ORDER BY {o}"),
+            (
+                "requires a LIMIT",
+                "SELECT {d} FROM docs ORDER BY {o} LIMIT ALL",
+            ),
+            (
+                "without OFFSET",
+                "SELECT {d} FROM docs ORDER BY {o} LIMIT 3 OFFSET 1",
+            ),
+        ] {
+            for order in ["d", distance] {
+                let sql = shape
+                    .replace("{d}", &format!("{distance} AS d"))
+                    .replace("{o}", order);
+                for error in [
+                    lower_pgvector_select(&sql).expect_err(&sql),
+                    describe_pgvector_select(&sql).expect_err(&sql),
+                ] {
+                    assert!(
+                        error.starts_with("0A000: ") && error.contains(clause),
+                        "{sql}: {error}"
+                    );
+                }
+                assert!(is_pgvector_knn_select(&sql), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn pgvector_ordering_reads_names_and_casts_as_postgresql_does() {
+        // Two outputs of one name, one of them the distance.
+        for projection in [
+            "embedding <-> '[1,0]' AS d, id AS d",
+            "id AS d, embedding <-> '[1,0]' AS d",
+        ] {
+            let sql = format!("SELECT {projection} FROM docs ORDER BY d LIMIT 3");
+            let error = lower_pgvector_select(&sql).expect_err(&sql);
+            assert!(
+                error.starts_with("42702: ") && error.contains("ambiguous"),
+                "{sql}: {error}"
+            );
+        }
+        let implicit = "SELECT id, embedding <-> '[1,0]' AS id FROM docs ORDER BY id LIMIT 3";
+        assert!(lower_pgvector_select(implicit).is_err());
+        // A floating-point cast keeps the order; text sorts differently.
+        let cast = |ty: &str| {
+            lower_pgvector_select(&format!(
+                "SELECT (embedding <-> '[1,0]')::{ty} AS d FROM docs ORDER BY d LIMIT 3"
+            ))
+        };
+        for ty in ["float8", "float4", "real", "double precision", "float"] {
+            assert!(matches!(cast(ty), Ok(Some(_))), "{ty}");
+        }
+        for ty in ["text", "int"] {
+            assert_eq!(cast(ty), Ok(None), "{ty}");
+        }
     }
 
     #[test]
