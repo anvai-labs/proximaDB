@@ -495,12 +495,27 @@ fn typed_json_value(type_name: &str, value: &serde_json::Value) -> Result<Proxim
             }),
         "float16" => value
             .as_f64()
-            .map(|v| ProximaValue::Float16(v as f32))
-            .ok_or_else(|| ApiError::InvalidArgument("float16 requires a number".to_string())),
+            .ok_or_else(|| ApiError::InvalidArgument("float16 requires a number".to_string()))
+            .and_then(|v| {
+                let narrowed = half::f16::from_f64(v);
+                let as_f32 = narrowed.to_f32();
+                if !v.is_finite() || narrowed.is_infinite() || (v != 0.0 && as_f32 == 0.0) {
+                    return Err(ApiError::InvalidArgument(
+                        "float16 out of range".to_string(),
+                    ));
+                }
+                Ok(ProximaValue::Float16(as_f32))
+            }),
         "float32" => value
             .as_f64()
-            .map(|v| ProximaValue::Float32(v as f32))
-            .ok_or_else(|| ApiError::InvalidArgument("float32 requires a number".to_string())),
+            .ok_or_else(|| ApiError::InvalidArgument("float32 requires a number".to_string()))
+            .and_then(|v| {
+                proximadb_relational_types::cast_value(
+                    &ProximaValue::Float64(v),
+                    &proximadb_data_model::ProximaType::Float32,
+                )
+                .map_err(|_| ApiError::InvalidArgument("float32 out of range".to_string()))
+            }),
         "float64" | "float" | "number" => value
             .as_f64()
             .map(ProximaValue::Float64)

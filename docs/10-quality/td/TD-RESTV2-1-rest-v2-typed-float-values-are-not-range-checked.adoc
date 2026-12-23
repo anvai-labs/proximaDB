@@ -5,11 +5,11 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-12-19).** Observed by the reviewer of PR #2738 on servers built from develop and from that PR's head, identically. Not re-run for this filing. The route and the cast were read on `origin/develop` `2704b53ef` on 2026-12-19.
-| Priority | **MEDIUM.** A wrong value is stored in a success. PostgreSQL answers 22003 for the same value on its write path, and PR #2738 makes the SQL write path do the same; the REST v2 record path keeps the cast. The integer types on the same path are checked, so the omission is specific to the float types.
-| Component | `src/network/rest/v2/records.rs` (`typed_json_value` :427; the `"float32"` arm :500–503, the cast `v as f32` at :502; the `"float16"` arm :496–499 with the same cast at :498; the checked `"int32"` arm :469–471; `rest_value_to_proxima` :389, which dispatches to it at :392); `src/network/rest/v2/mod.rs` (the batch route :147)
+| Status | **Resolved (2026-12-23).** Reproduced red-first on `origin/develop` `5ddceae8c`, fixed in `src/network/rest/v2/records.rs`, and verified green by `api_v2_integration_test::td_restv2_1_typed_float_values_are_range_checked` (CI `rust-integration-test-baseline` lane).
+| Priority | **MEDIUM.** A wrong value was stored in a success. PostgreSQL answers 22003 for the same value on its write path, and PR #2738 made the SQL write path do the same; the REST v2 record path kept the unchecked cast. The integer types on the same path were already checked, so the omission was specific to the float types.
+| Component | `src/network/rest/v2/records.rs` (`typed_json_value`: `"float32"` delegates to `proximadb_relational_types::cast_value`, `"float16"` validates via `half::f16::from_f64`); `src/network/rest/v2/mod.rs` (batch route)
 | Relates to | PR #2738 (the sibling fix on the SQL write path; its follow-up list names this cast), link:TD-PGWIRE-PARITY-2-constant-select-differences-from-postgresql.adoc[TD-PGWIRE-PARITY-2] (the parity reference, PostgreSQL 19.0), link:TD-RESTERR-1-rest-error-body-shapes.adoc[TD-RESTERR-1] (the error body the 400 travels in), link:TD-CONN-1-surface-parity-gaps.adoc[TD-CONN-1] (two surfaces, one value, two answers)
-| Found | 2026-12-19, from the review of PR #2738 (2026-12-18).
+| Found | 2026-12-19, from the review of PR #2738 (2026-12-18). Resolved 2026-12-23.
 |===
 
 == What was observed
@@ -76,3 +76,12 @@ duplication CLAUDE.md #19 retires.
   develop `2704b53ef`.
 . The `PUT …/records/<id>` half of the report is either reproduced on a route
   that exists or dropped from this entry.
+
+== Resolution (2026-12-23)
+
+* **Red-first reproduction on `origin/develop` (`5ddceae8c`):** `api_v2_integration_test::td_restv2_1_typed_float_values_are_range_checked` failed on `{"type": "float32", "value": 1e300}`, receiving `200 OK` (`{"inserted_count":1,"failed_count":0,...}`) instead of `400 Bad Request`.
+* **Fix (`src/network/rest/v2/records.rs::typed_json_value`):**
+  ** `"float32"` delegates directly to `proximadb_relational_types::cast_value(&ProximaValue::Float64(v), &ProximaType::Float32)` (single canonical narrowing rule shared with SQL per CLAUDE.md #19), mapping overflow/underflow errors to `ApiError::InvalidArgument("float32 out of range")`.
+  ** `"float16"` narrows via `half::f16::from_f64(v)` and rejects non-finite inputs, overflow (`narrowed.is_infinite()`), and non-zero underflow (`v != 0.0 && narrowed.to_f32() == 0.0`) with `ApiError::InvalidArgument("float16 out of range")`.
+* **`PUT …/records/<id>` audit:** verified against `src/network/rest/v2/mod.rs:158–160`, `src/network/rest/v2/records.rs`, and `docs/openapi/proximadb-openapi.yaml:536` that `/api/v2/collections/{collection_id}/records/{record_id}` routes `GET` and `DELETE` only — no `PUT` handler exists on that path. That half of the original report is dropped.
+* **Verification test (CI `rust-integration-test-baseline` lane):** `tests/api_v2_integration_test.rs::td_restv2_1_typed_float_values_are_range_checked` (pins HTTP 400 + nothing stored for `float32` `1e300`/`1e-50` and `float16` `1e5`/`1e-10`, and HTTP 200 + finite read-back for `float32` `1e-30`/`0.0` and `float16` `1.5`/`0.0`).

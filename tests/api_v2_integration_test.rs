@@ -1580,3 +1580,155 @@ async fn test_v2_api_summary() {
         health.status()
     );
 }
+
+async fn post_typed_float_record(
+    harness: &V2ApiTestHarness,
+    batch_url: &str,
+    record_id: &str,
+    type_name: &str,
+    val: JsonValue,
+    vector: &[f32],
+) -> (reqwest::StatusCode, String) {
+    let resp = harness
+        .http_client
+        .post(batch_url)
+        .json(&json!({
+            "records": [{
+                "id": record_id,
+                "vector": vector,
+                "props": {
+                    "metric": { "type": type_name, "value": val }
+                }
+            }],
+            "upsert": true
+        }))
+        .send()
+        .await
+        .expect("post typed float");
+    let status = resp.status();
+    let body = resp.text().await.expect("body");
+    (status, body)
+}
+
+/// TD-RESTV2-1: typed `float32` and `float16` property values on
+/// `POST /api/v2/collections/{id}/records/batch` must be range-checked and
+/// reject overflow or non-zero underflow with HTTP 400 without storing
+/// anything, while accepting in-range finite values and 0.0.
+#[tokio::test]
+async fn td_restv2_1_typed_float_values_are_range_checked() {
+    let harness = V2ApiTestHarness::new().await.expect("in-process server");
+    let _created = harness
+        .create_collection_with_schema(None, true)
+        .await
+        .expect("create collection");
+    let batch_url = harness.collection_url(&harness.test_collection_name, "/records/batch");
+    let vec_4 = vec![0.25_f32; TEST_DIMENSION as usize];
+
+    // Out-of-range float32 and float16 values must return HTTP 400 and store nothing.
+    let invalid_cases = [
+        ("bad_f32_overflow", "float32", json!(1e300_f64)),
+        ("bad_f32_underflow", "float32", json!(1e-50_f64)),
+        ("bad_f16_overflow", "float16", json!(1e5_f64)),
+        ("bad_f16_underflow", "float16", json!(1e-10_f64)),
+    ];
+    for (record_id, type_name, val) in invalid_cases {
+        let (status, body) = post_typed_float_record(
+            &harness,
+            &batch_url,
+            record_id,
+            type_name,
+            val.clone(),
+            &vec_4,
+        )
+        .await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST,
+            "{record_id} ({type_name} {val}) must answer 400, got {status}: {body}"
+        );
+        assert!(
+            body.contains(&format!("{type_name} out of range")),
+            "{record_id} error body must explain range error, got: {body}"
+        );
+        // Confirm nothing was stored.
+        let get_url = harness.collection_url(
+            &harness.test_collection_name,
+            &format!("/records/{record_id}"),
+        );
+        let get_resp = harness
+            .http_client
+            .get(&get_url)
+            .send()
+            .await
+            .expect("get rejected record");
+        assert_eq!(
+            get_resp.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "rejected record {record_id} must not be stored, got {}",
+            get_resp.status()
+        );
+    }
+
+    // Valid in-range float32 and float16 values (including 0.0) must return HTTP 200
+    // and read back faithfully.
+    let valid_cases = [
+        ("ok_f32_small", "float32", 1e-30_f64, false),
+        ("ok_f32_zero", "float32", 0.0_f64, true),
+        ("ok_f16_normal", "float16", 1.5_f64, false),
+        ("ok_f16_zero", "float16", 0.0_f64, true),
+    ];
+    for (record_id, type_name, val, expect_zero) in valid_cases {
+        let (status, body) = post_typed_float_record(
+            &harness,
+            &batch_url,
+            record_id,
+            type_name,
+            json!(val),
+            &vec_4,
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "{record_id} ({type_name} {val}) must answer 200, got {status}: {body}"
+        );
+        let get_url = harness.collection_url(
+            &harness.test_collection_name,
+            &format!("/records/{record_id}"),
+        );
+        let get_resp = harness
+            .http_client
+            .get(&get_url)
+            .send()
+            .await
+            .expect("get valid record");
+        let get_status = get_resp.status();
+        let get_text = get_resp.text().await.expect("get body");
+        assert!(
+            get_status.is_success(),
+            "GET {record_id}: {get_status} {get_text}"
+        );
+        let get_json: JsonValue = serde_json::from_str(&get_text).expect("get json");
+        let metric = get_json
+            .pointer("/record/props/metric")
+            .or_else(|| get_json.pointer("/props/metric"))
+            .unwrap_or_else(|| panic!("missing props.metric in {get_json}"));
+        let read_val = metric
+            .get("value")
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| panic!("metric.value must be finite JSON number in {get_json}"));
+        assert!(
+            read_val.is_finite(),
+            "{record_id} must read back finite: {read_val}"
+        );
+        if expect_zero {
+            assert_eq!(read_val, 0.0, "{record_id} must read back 0.0");
+        } else {
+            assert!(
+                read_val != 0.0,
+                "{record_id} must read back finite non-zero, got {read_val} ({get_json})"
+            );
+        }
+    }
+
+    harness.cleanup().await;
+}

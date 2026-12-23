@@ -219,16 +219,28 @@ impl VersionedDeletionVector {
             return Err(err("versioned deletion vector: missing or unknown magic"));
         }
         let mut off = VDV_MAGIC.len();
-        let run_count = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let run_count = u32::from_le_bytes(
+            bytes[off..off + 4]
+                .try_into()
+                .map_err(|_| err("versioned deletion vector: truncated run count"))?,
+        );
         off += 4;
         let mut runs = BTreeMap::new();
         for _ in 0..run_count {
             if off + 12 > bytes.len() {
                 return Err(err("versioned deletion vector: truncated run header"));
             }
-            let generation = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            let generation = u64::from_le_bytes(
+                bytes[off..off + 8]
+                    .try_into()
+                    .map_err(|_| err("versioned deletion vector: truncated generation"))?,
+            );
             off += 8;
-            let body_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+            let body_len = u32::from_le_bytes(
+                bytes[off..off + 4]
+                    .try_into()
+                    .map_err(|_| err("versioned deletion vector: truncated body length"))?,
+            ) as usize;
             off += 4;
             if off + body_len > bytes.len() {
                 return Err(err("versioned deletion vector: truncated run body"));

@@ -391,6 +391,7 @@ impl Drop for InFlightSearchGuard {
 use std::collections::HashMap;
 use tracing::{debug, info, trace, warn}; // TD-SEARCH-2: concurrent inter-file scan
 
+#[cfg(test)]
 use crate::core::search::bounded_queue::BoundedPriorityQueue;
 use crate::core::search::results::OptimizedSearchRecord;
 use crate::storage::engines::core::formats::arrow_block::ArrowBlockReader;
@@ -401,6 +402,83 @@ use proximadb_filter_expression::FilterExpression;
 use proximadb_index_traits::{
     IndexHybridQuery, IndexMetadataFilter, IndexSearchEffort, IndexVectorQuery,
 };
+
+/// One SST per-file candidate paired with its exact nanosecond MVCC version
+/// key when known (populated by `search_pax_file_exact`, non-deferred
+/// `try_pax_cascade`, and `deferred::DeferredRehydrate::resolve_with_versions`).
+type VersionedCandidate = (OptimizedSearchRecord, Option<proximadb_records::VersionKey>);
+
+/// Per-segment scan result carrying both scored live candidates and the
+/// segment's newest-copy MVCC index (including tombstones from vectorless
+/// `L0_recovery_*.pax` segments) for cross-segment resolution (TD-SST-1).
+#[derive(Default)]
+struct SegmentScanOutput {
+    candidates: Vec<VersionedCandidate>,
+    versions: proximadb_records::NewestVersionIndex,
+    dead_oid_count: usize,
+}
+
+impl SegmentScanOutput {
+    fn from_plain(records: Vec<OptimizedSearchRecord>) -> Self {
+        Self {
+            candidates: records.into_iter().map(|r| (r, None)).collect(),
+            versions: proximadb_records::NewestVersionIndex::new(),
+            dead_oid_count: 0,
+        }
+    }
+
+    fn from_versioned(candidates: Vec<VersionedCandidate>) -> Self {
+        Self {
+            candidates,
+            versions: proximadb_records::NewestVersionIndex::new(),
+            dead_oid_count: 0,
+        }
+    }
+}
+
+struct DirectSearchOutcome {
+    results: Vec<OptimizedSearchRecord>,
+    suppressed_any: bool,
+    dead_oid_count: usize,
+}
+
+/// Fallback version key reconstructed from an `OptimizedSearchRecord`'s ms
+/// metadata when an exact nanosecond `VersionKey` was not attached (legacy
+/// `.sst` / `.arrow` paths).
+fn version_key_from_hit(hit: &OptimizedSearchRecord) -> proximadb_records::VersionKey {
+    proximadb_records::VersionKey {
+        updated_at_ns: hit
+            .updated_at
+            .filter(|&ms| ms != 0)
+            .or(hit.timestamp)
+            .unwrap_or(i64::MIN)
+            .saturating_mul(1_000_000),
+        tombstone: hit.valid_to_ns == Some(0),
+        version: u64::from(hit.version.unwrap_or(0)),
+    }
+}
+
+/// Upper bound on a single bounded overfetch retry when cross-segment
+/// tombstone/MVCC suppression shrinks a search below `k`.
+const MAX_MVCC_OVERFETCH_K: usize = 4096;
+
+/// Select the top `capacity` candidates by descending score (matching
+/// [`BoundedPriorityQueue`]), preserving each candidate's attached `VersionKey`.
+fn select_top_versioned(
+    mut candidates: Vec<VersionedCandidate>,
+    capacity: usize,
+) -> Vec<VersionedCandidate> {
+    if capacity == 0 {
+        return Vec::new();
+    }
+    candidates.sort_by(|(a, _), (b, _)| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    candidates.truncate(capacity);
+    candidates
+}
 
 /// Per-segment directory choices for one query, keyed by segment URL.
 type DirectoryChoices = std::collections::HashMap<
@@ -818,7 +896,7 @@ impl SstEngine {
         };
         let facts = PaxFooterFacts {
             row_count: usize::try_from(footer.row_count).ok()?,
-            exact_authority: footer.has_f32_tier,
+            exact_authority: footer.has_f32_tier || footer.row_count == 0 || footer.embed_dim == 0,
         };
 
         if PAX_FOOTER_FACTS.len() >= PAX_FOOTER_FACTS_CACHE_MAX {
@@ -964,6 +1042,7 @@ impl SstEngine {
     /// L2-validated (recall 0.932 @ N=100k). Other metrics stay on the generic scan
     /// until the cascade is metric-generalized + re-validated (follow-up).
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(feature = "cold-deletion-vectors"), allow(unused_variables))]
     async fn try_pax_cascade(
         &self,
         sstable_path: &str,
@@ -977,7 +1056,7 @@ impl SstEngine {
         known_size: Option<u64>,
         deferred: Option<&deferred::DeferredRehydrate>,
         shortlist: ShortlistPolicy,
-    ) -> anyhow::Result<Option<Vec<OptimizedSearchRecord>>> {
+    ) -> anyhow::Result<Option<Vec<VersionedCandidate>>> {
         // PR-D L4: one top-k block stash per segment cascade, shared by its
         // Region-D OID resolve and its rehydration (one block wave, not two).
         let return_factor = deferred
@@ -988,196 +1067,175 @@ impl SstEngine {
             // On the heap: held by value, this future sits in every frame up to
             // the search's entry, which then needs more than a thread's default
             // 2 MiB stack in a debug build.
-            Box::pin(self.try_pax_cascade_scoped(
-                sstable_path,
-                query_vector,
-                filter_expression,
-                k,
-                distance_metric,
-                collection_id,
-                collection_root,
-                snapshot_lsn,
-                known_size,
-                deferred,
-                shortlist,
-            )),
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(feature = "cold-deletion-vectors"), allow(unused_variables))]
-    async fn try_pax_cascade_scoped(
-        &self,
-        sstable_path: &str,
-        query_vector: &[f32],
-        filter_expression: Option<&FilterExpression>,
-        k: usize,
-        distance_metric: DistanceMetric,
-        collection_id: &str,
-        collection_root: &str,
-        snapshot_lsn: u64,
-        known_size: Option<u64>,
-        deferred: Option<&deferred::DeferredRehydrate>,
-        shortlist: ShortlistPolicy,
-    ) -> anyhow::Result<Option<Vec<OptimizedSearchRecord>>> {
-        // TD-RDSTRAT-13 PR-B: umbrella wall over the whole cascade — the four
-        // stage timers (probe rank, Region-B, Region-D, rehydrate) decompose
-        // this span; their sum vs this value names any unattributed remainder.
-        let cascade_started = std::time::Instant::now();
-        let _cascade_umbrella = UmbrellaTimer::new(cascade_started);
-        use proximadb_block_format::RankMetric;
-        // Map the query metric to a cascade rank metric. Euclidean + Cosine
-        // carry the SIFT-ratchet recall validation; DotProduct is also routed
-        // (`should_try_pax_cascade`) and mapped, but its filtered-recall
-        // validation is the TD-FPRUNE-1 filtered-ratchet follow-up — exotic
-        // metrics stay on the generic scan.
-        let Some(rank_metric) = (match distance_metric {
-            DistanceMetric::Euclidean => Some(RankMetric::L2),
-            DistanceMetric::Cosine => Some(RankMetric::Cosine),
-            DistanceMetric::DotProduct => Some(RankMetric::DotProduct),
-            _ => None,
-        }) else {
-            return Ok(None);
-        };
-        let fs = self
-            .filesystem()
-            .get_filesystem(sstable_path)
-            .map_err(|e| anyhow::anyhow!("opening PAX segment {sstable_path}: {e}"))?;
-
-        // ADR-062 / TD-RDSTRAT-6: a coalesced-RaBitQ segment takes the
-        // scan-then-rerank path — one RaBitQ-region GET (keep=100% rank) + one
-        // footer GET + a few coalesced survivor-block GETs. Detected by the 4 B
-        // `SEG_HEADER_MAGIC` head; a legacy segment (PBLK head) falls through to
-        // the in-block RaBitQ cascade below (mixed-read). Any I/O error / `None`
-        // also falls through (safe degradation, never an incorrect result).
-        //
-        // Filtered queries: with the ADR-089 P1 gate ON (the default), a
-        // Stage-F metadata pre-scan builds a row allow-set and the cascade
-        // ranks ONLY matching rows (row-accurate — same `evaluate_filter_proxima`
-        // semantics as the exact path). Gate OFF (kill-switch
-        // `PROXIMADB_PAX_FILTERED_CASCADE=0`), a non-coalesced segment, or any
-        // stage-F failure routes the filtered query past the cascade to the
-        // exact materialize-and-rank path below.
-        {
-            use crate::storage::engines::sst::segment_format::{
-                pax_filtered_cascade_enabled, pax_filtered_row_allow,
-                rabitq_search_segment_coalesced_allowed,
-            };
-            // ADR-089 / TD-FPRUNE-1 P1: a filtered query builds a predicate
-            // row allow-set from the Region-D metadata (Stage F) and runs the
-            // cascade restricted to matching rows — instead of declining into
-            // the whole-object exact scan. Default-ON env gate (flipped
-            // 2026-08-31, see `pax_filtered_cascade_enabled`); any stage-F
-            // failure or a non-coalesced segment falls back to the exact path
-            // (fail-safe, never an incorrect result).
-            let row_allow = match filter_expression {
-                Some(filter) if pax_filtered_cascade_enabled() => {
-                    match pax_filtered_row_allow(
-                        fs.as_ref(),
-                        sstable_path,
-                        filter,
-                        self.segment_invariants_cache.as_deref(),
-                        known_size,
-                    )
-                    .await
-                    {
-                        Ok(Some((allow, _stats))) if allow.is_empty() => {
-                            // Provably zero matching rows in THIS segment —
-                            // an empty per-file result (other segments/WAL
-                            // still contribute via the caller's merge).
-                            return Ok(Some(Vec::new()));
-                        }
-                        Ok(Some((allow, _stats))) => Some(allow),
-                        Ok(None) => None, // non-coalesced → exact fallback
-                        Err(e) => {
-                            tracing::warn!(
-                                "stage-F row allow-set failed for {sstable_path} \
-                                 (falling back to exact scan): {e}"
-                            );
-                            None
-                        }
-                    }
-                }
-                _ => None,
-            };
-            // ADR-065: call the coalesced path directly — it reads the 56 B
-            // header-prefix internally (cached) + returns Ok(None) for a non-
-            // coalesced segment, so no separate 4 B magic-detection GET is needed
-            // (collapses the redundant offset-0 prefix read the FS trace found).
-            if filter_expression.is_none() || row_allow.is_some() {
-                // Boxed: the cascade future is large, and it is awaited
-                // under one of two scopes below.
-                let search = Box::pin(rabitq_search_segment_coalesced_allowed(
-                    fs.as_ref(),
-                    sstable_path,
-                    query_vector,
-                    k,
-                    // ADR-104 D4: the survivor pool is the query's shortlist policy.
-                    shortlist,
-                    rank_metric,
-                    self.segment_invariants_cache.as_deref(),
-                    self.survivor_cache.as_deref(),
-                    row_allow.as_ref(),
-                    known_size,
-                ));
-                // O1: with a deferred table, stop after the rerank — the
-                // OIDs come from rehydrating the merged winners.
-                let coalesced_hits = if deferred.is_some() {
-                    crate::storage::engines::sst::segment_format::scope_deferred_topk_oids(search)
-                        .await?
-                } else {
-                    search.await?
+            Box::pin(async move {
+                // TD-RDSTRAT-13 PR-B: umbrella wall over the whole cascade — the four
+                // stage timers (probe rank, Region-B, Region-D, rehydrate) decompose
+                // this span; their sum vs this value names any unattributed remainder.
+                let cascade_started = std::time::Instant::now();
+                let _cascade_umbrella = UmbrellaTimer::new(cascade_started);
+                use proximadb_block_format::RankMetric;
+                // Map the query metric to a cascade rank metric. Euclidean + Cosine
+                // carry the SIFT-ratchet recall validation; DotProduct is also routed
+                // (`should_try_pax_cascade`) and mapped, but its filtered-recall
+                // validation is the TD-FPRUNE-1 filtered-ratchet follow-up — exotic
+                // metrics stay on the generic scan.
+                let Some(rank_metric) = (match distance_metric {
+                    DistanceMetric::Euclidean => Some(RankMetric::L2),
+                    DistanceMetric::Cosine => Some(RankMetric::Cosine),
+                    DistanceMetric::DotProduct => Some(RankMetric::DotProduct),
+                    _ => None,
+                }) else {
+                    return Ok(None);
                 };
-                if let Some(hits) = coalesced_hits {
-                    // TD-DELVEC-1 WI-4 slice 2: merge-on-read on the RaBitQ ANN
-                    // path — warm this segment's deletion vector, then drop hits
-                    // whose row position (`CascadeHit::position`, the global row
-                    // index the coalesced scan scored = the space the DV keys on)
-                    // is deleted as of the scan's snapshot LSN. A cold delete is
-                    // invisible on the cascade path too. Best-effort: no DV store
-                    // or a load failure ⇒ no skipping (degraded, not a query
-                    // failure). Under the default build this filter is cfg'd out.
-                    #[cfg(feature = "cold-deletion-vectors")]
-                    let hits = if let Some(dv) = self.deletion_vector_store.as_ref() {
-                        let _ = dv.load(sstable_path).await;
-                        let mut kept = Vec::with_capacity(hits.len());
-                        for h in hits {
-                            if !dv
-                                .is_deleted_as_of(sstable_path, h.position, snapshot_lsn)
-                                .await
+                let fs = self
+                    .filesystem()
+                    .get_filesystem(sstable_path)
+                    .map_err(|e| anyhow::anyhow!("opening PAX segment {sstable_path}: {e}"))?;
+
+                // ADR-062 / TD-RDSTRAT-6: a coalesced-RaBitQ segment takes the
+                // scan-then-rerank path — one RaBitQ-region GET (keep=100% rank) + one
+                // footer GET + a few coalesced survivor-block GETs. Detected by the 4 B
+                // `SEG_HEADER_MAGIC` head; a legacy segment (PBLK head) falls through to
+                // the in-block RaBitQ cascade below (mixed-read). Any I/O error / `None`
+                // also falls through (safe degradation, never an incorrect result).
+                //
+                // Filtered queries: with the ADR-089 P1 gate ON (the default), a
+                // Stage-F metadata pre-scan builds a row allow-set and the cascade
+                // ranks ONLY matching rows (row-accurate — same `evaluate_filter_proxima`
+                // semantics as the exact path). Gate OFF (kill-switch
+                // `PROXIMADB_PAX_FILTERED_CASCADE=0`), a non-coalesced segment, or any
+                // stage-F failure routes the filtered query past the cascade to the
+                // exact materialize-and-rank path below.
+                {
+                    use crate::storage::engines::sst::segment_format::{
+                        pax_filtered_cascade_enabled, pax_filtered_row_allow,
+                        rabitq_search_segment_coalesced_allowed,
+                    };
+                    // ADR-089 / TD-FPRUNE-1 P1: a filtered query builds a predicate
+                    // row allow-set from the Region-D metadata (Stage F) and runs the
+                    // cascade restricted to matching rows — instead of declining into
+                    // the whole-object exact scan. Default-ON env gate (flipped
+                    // 2026-08-31, see `pax_filtered_cascade_enabled`); any stage-F
+                    // failure or a non-coalesced segment falls back to the exact path
+                    // (fail-safe, never an incorrect result).
+                    let row_allow = match filter_expression {
+                        Some(filter) if pax_filtered_cascade_enabled() => {
+                            match pax_filtered_row_allow(
+                                fs.as_ref(),
+                                sstable_path,
+                                filter,
+                                self.segment_invariants_cache.as_deref(),
+                                known_size,
+                            )
+                            .await
                             {
-                                kept.push(h);
+                                Ok(Some((allow, _stats))) if allow.is_empty() => {
+                                    // Provably zero matching rows in THIS segment —
+                                    // an empty per-file result (other segments/WAL
+                                    // still contribute via the caller's merge).
+                                    return Ok(Some(Vec::new()));
+                                }
+                                Ok(Some((allow, _stats))) => Some(allow),
+                                Ok(None) => None, // non-coalesced → exact fallback
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "stage-F row allow-set failed for {sstable_path} \
+                                 (falling back to exact scan): {e}"
+                                    );
+                                    None
+                                }
                             }
                         }
-                        kept
-                    } else {
-                        hits
+                        _ => None,
                     };
-                    if let Some(deferred) = deferred {
-                        debug!(
-                            target: deferred::TRACE_TARGET,
-                            path = sstable_path,
-                            candidates = hits.len(),
-                            "segment cascade: OID resolve deferred to the merge"
-                        );
-                        crate::observability::io_trace::record_vector_ann_proof();
-                        return Ok(Some(
-                            hits.iter()
-                                .map(|h| deferred.placeholder(sstable_path, h, &distance_metric))
-                                .collect(),
+                    // ADR-065: call the coalesced path directly — it reads the 56 B
+                    // header-prefix internally (cached) + returns Ok(None) for a non-
+                    // coalesced segment, so no separate 4 B magic-detection GET is needed
+                    // (collapses the redundant offset-0 prefix read the FS trace found).
+                    if filter_expression.is_none() || row_allow.is_some() {
+                        // Boxed: the cascade future is large, and it is awaited
+                        // under one of two scopes below.
+                        let search = Box::pin(rabitq_search_segment_coalesced_allowed(
+                            fs.as_ref(),
+                            sstable_path,
+                            query_vector,
+                            k,
+                            // ADR-104 D4: the survivor pool is the query's shortlist policy.
+                            shortlist,
+                            rank_metric,
+                            self.segment_invariants_cache.as_deref(),
+                            self.survivor_cache.as_deref(),
+                            row_allow.as_ref(),
+                            known_size,
                         ));
-                    }
-                    // TD-FPRUNE-1 top-k rehydration: the exact path this cascade
-                    // replaces returns full record metadata (props); the cascade
-                    // ranks from codes and knows only id+score+vector. Fetch the
-                    // k winners' records (position-selective, bounded by the hit
-                    // set) so the filtered response keeps the same shape as the
-                    // exact path. Best-effort: a rehydrate failure degrades to
-                    // metadata-less hits (the pre-flip cascade behavior), never a
-                    // query failure.
-                    let positions: Vec<u32> = hits.iter().map(|h| h.position).collect();
-                    let rehydrated =
+                        // O1: with a deferred table, stop after the rerank — the
+                        // OIDs come from rehydrating the merged winners.
+                        let coalesced_hits = if deferred.is_some() {
+                            crate::storage::engines::sst::segment_format::scope_deferred_topk_oids(
+                                search,
+                            )
+                            .await?
+                        } else {
+                            search.await?
+                        };
+                        if let Some(hits) = coalesced_hits {
+                            // TD-DELVEC-1 WI-4 slice 2: merge-on-read on the RaBitQ ANN
+                            // path — warm this segment's deletion vector, then drop hits
+                            // whose row position (`CascadeHit::position`, the global row
+                            // index the coalesced scan scored = the space the DV keys on)
+                            // is deleted as of the scan's snapshot LSN. A cold delete is
+                            // invisible on the cascade path too. Best-effort: no DV store
+                            // or a load failure ⇒ no skipping (degraded, not a query
+                            // failure). Under the default build this filter is cfg'd out.
+                            #[cfg(feature = "cold-deletion-vectors")]
+                            let hits = if let Some(dv) = self.deletion_vector_store.as_ref() {
+                                let _ = dv.load(sstable_path).await;
+                                let mut kept = Vec::with_capacity(hits.len());
+                                for h in hits {
+                                    if !dv
+                                        .is_deleted_as_of(sstable_path, h.position, snapshot_lsn)
+                                        .await
+                                    {
+                                        kept.push(h);
+                                    }
+                                }
+                                kept
+                            } else {
+                                hits
+                            };
+                            if let Some(deferred) = deferred {
+                                debug!(
+                                    target: deferred::TRACE_TARGET,
+                                    path = sstable_path,
+                                    candidates = hits.len(),
+                                    "segment cascade: OID resolve deferred to the merge"
+                                );
+                                crate::observability::io_trace::record_vector_ann_proof();
+                                return Ok(Some(
+                                    hits.iter()
+                                        .map(|h| {
+                                            (
+                                                deferred.placeholder(
+                                                    sstable_path,
+                                                    h,
+                                                    &distance_metric,
+                                                ),
+                                                None,
+                                            )
+                                        })
+                                        .collect(),
+                                ));
+                            }
+                            // TD-FPRUNE-1 top-k rehydration: the exact path this cascade
+                            // replaces returns full record metadata (props); the cascade
+                            // ranks from codes and knows only id+score+vector. Fetch the
+                            // k winners' records (position-selective, bounded by the hit
+                            // set) so the filtered response keeps the same shape as the
+                            // exact path. Best-effort: a rehydrate failure degrades to
+                            // metadata-less hits (the pre-flip cascade behavior), never a
+                            // query failure.
+                            let positions: Vec<u32> = hits.iter().map(|h| h.position).collect();
+                            let rehydrated =
                         crate::storage::engines::sst::segment_format::read_records_by_positions(
                             fs.as_ref(),
                             sstable_path,
@@ -1195,53 +1253,59 @@ impl SstEngine {
                             );
                             vec![None; positions.len()]
                         });
-                    let records = hits
-                        .into_iter()
-                        .zip(rehydrated)
-                        .map(|(h, rec)| {
-                            let sim = OptimizedSearchRecord::standardized_distance_to_similarity(
-                                h.distance,
-                                &distance_metric,
-                            );
-                            let mut r = OptimizedSearchRecord::new(h.oid, sim);
-                            // `new` leaves `similarity: None`, and the response
-                            // boundary displays `similarity.unwrap_or(0.0)` — set
-                            // it so cascade hits don't render as score 0.0.
-                            r.similarity = Some(sim);
-                            if let Some(v) = h.vector {
-                                r = r.add_vector(v);
-                            }
-                            if let Some(full) = rec {
-                                r.metadata =
+                            let records = hits
+                                .into_iter()
+                                .zip(rehydrated)
+                                .map(|(h, rec)| {
+                                    let sim =
+                                        OptimizedSearchRecord::standardized_distance_to_similarity(
+                                            h.distance,
+                                            &distance_metric,
+                                        );
+                                    let mut r = OptimizedSearchRecord::new(h.oid, sim);
+                                    // `new` leaves `similarity: None`, and the response
+                                    // boundary displays `similarity.unwrap_or(0.0)` — set
+                                    // it so cascade hits don't render as score 0.0.
+                                    r.similarity = Some(sim);
+                                    if let Some(v) = h.vector {
+                                        r = r.add_vector(v);
+                                    }
+                                    let mut version_key = None;
+                                    if let Some(full) = rec {
+                                        r.metadata =
                                     proximadb_records::conversions::proxima_tree_to_value_map(
                                         &full.props,
                                     );
-                                r.vector_id = Some(full.oid.clone());
-                                // Mandate 16a + MVCC: carry the version and
-                                // validity of the PERSISTED copy so the
-                                // service merge can (a) drop a TTL-expired
-                                // row via `is_dead` and (b) order this copy
-                                // against unflushed WAL versions by freshness
-                                // instead of by source priority.
-                                stamp_persisted_version(&mut r, &full);
-                            }
-                            r
-                        })
-                        .collect();
-                    crate::observability::io_trace::record_vector_ann_proof();
-                    return Ok(Some(records));
+                                        r.vector_id = Some(full.oid.clone());
+                                        // Mandate 16a + MVCC: carry the version and
+                                        // validity of the PERSISTED copy so the
+                                        // service merge can (a) drop a TTL-expired
+                                        // row via `is_dead` and (b) order this copy
+                                        // against unflushed WAL versions by freshness
+                                        // instead of by source priority.
+                                        stamp_persisted_version(&mut r, &full);
+                                        version_key = Some(full.version_key());
+                                    }
+                                    (r, version_key)
+                                })
+                                .collect();
+                            crate::observability::io_trace::record_vector_ann_proof();
+                            return Ok(Some(records));
+                        }
+                    }
                 }
-            }
-        }
 
-        // The legacy in-block RaBitQ cascade (whole-read / striped / centroid-prune)
-        // was superseded by coalesced scan-then-rerank (ADR-062 / TD-RDSTRAT-6) and
-        // removed. A non-coalesced RaBitQ segment (none exist after the #1024
-        // default-on flip) or a filtered query falls through to the caller's exact
-        // materialize-and-rank path (`search_pax_file_exact`) — safe degradation,
-        // never an incorrect result.
-        let _ = (collection_id, collection_root);
-        Ok(None)
+                // The legacy in-block RaBitQ cascade (whole-read / striped / centroid-prune)
+                // was superseded by coalesced scan-then-rerank (ADR-062 / TD-RDSTRAT-6) and
+                // removed. A non-coalesced RaBitQ segment (none exist after the #1024
+                // default-on flip) or a filtered query falls through to the caller's exact
+                // materialize-and-rank path (`search_pax_file_exact`) — safe degradation,
+                // never an incorrect result.
+                let _ = (collection_id, collection_root);
+                Ok(None)
+            }),
+        )
+        .await
     }
 
     // pax_rabitq_pool_for_top_k moved to segment_format.rs (PR2: adaptive M,
@@ -1958,7 +2022,7 @@ impl SstEngine {
         collection_id: &str,
         storage_url: &str,
         query_vector: &[f32],
-        k: usize,
+        top_k: usize,
         distance_metric: DistanceMetric,
         filter_expression: Option<&FilterExpression>,
         include_vectors: bool,
@@ -1968,21 +2032,38 @@ impl SstEngine {
         // merged winners; an unresolvable winner re-runs per segment.
         let mut deferred = deferred::maybe_new(
             collection_id,
-            k,
+            top_k,
             &ctx.collection,
             query_vector,
             distance_metric,
         );
+        let mut use_deferred = deferred.is_some();
+        let mut fetch_k = top_k;
+        let mut retried_overfetch = false;
         loop {
-            let retryable = deferred.is_some();
+            let current_deferred = deferred.take().or_else(|| {
+                use_deferred
+                    .then(|| {
+                        deferred::maybe_new(
+                            collection_id,
+                            fetch_k,
+                            &ctx.collection,
+                            query_vector,
+                            distance_metric,
+                        )
+                    })
+                    .flatten()
+            });
+            let retryable = current_deferred.is_some();
             // Boxed: the scan future is large and this loop may run it twice.
             let attempt = Box::pin(self.direct_search_with(
-                deferred.take(),
+                current_deferred,
                 ctx,
                 collection_id,
                 storage_url,
                 query_vector,
-                k,
+                fetch_k,
+                top_k,
                 distance_metric,
                 filter_expression,
                 include_vectors,
@@ -1993,9 +2074,26 @@ impl SstEngine {
                 && deferred::retry_due(retryable, e)
             {
                 deferred::note_retry(collection_id, e);
+                use_deferred = false;
                 continue;
             }
-            return attempt;
+            let outcome = attempt?;
+            // TD-SST-1: if cross-segment tombstones / MVCC supersession
+            // dropped candidates and left fewer than `top_k` live results, do
+            // one bounded overfetch retry sized to backfill past the known dead
+            // OIDs (zero extra work on the normal path with no suppressions).
+            if outcome.suppressed_any && outcome.results.len() < top_k && !retried_overfetch {
+                let target = top_k
+                    .saturating_add(outcome.dead_oid_count.max(top_k))
+                    .min(top_k.saturating_mul(16).max(top_k.saturating_add(256)))
+                    .min(MAX_MVCC_OVERFETCH_K);
+                if target > fetch_k {
+                    fetch_k = target;
+                    retried_overfetch = true;
+                    continue;
+                }
+            }
+            return Ok(outcome.results);
         }
     }
 
@@ -2007,12 +2105,13 @@ impl SstEngine {
         collection_id: &str,
         storage_url: &str,
         query_vector: &[f32],
-        k: usize,
+        fetch_k: usize,
+        final_k: usize,
         distance_metric: DistanceMetric,
         filter_expression: Option<&FilterExpression>,
         include_vectors: bool,
         include_metadata: bool,
-    ) -> Result<Vec<OptimizedSearchRecord>> {
+    ) -> Result<DirectSearchOutcome> {
         let shortlist = shortlist_policy_for(ctx);
         tracing::debug!(
             "[SST] Starting direct search for collection {}, storage_url: {}",
@@ -2037,7 +2136,9 @@ impl SstEngine {
         #[cfg(not(feature = "cold-deletion-vectors"))]
         let snapshot_lsn: u64 = u64::MAX;
 
-        let mut all_candidates = Vec::new();
+        let mut all_candidates: Vec<VersionedCandidate> = Vec::new();
+        let mut global_versions = proximadb_records::NewestVersionIndex::new();
+        let mut total_dead_oids: usize = 0;
 
         // Phase 7.2 warm-path profiling: emit per-phase elapsed
         // timings under the dedicated `sst_warm_phase` target so a
@@ -2103,7 +2204,7 @@ impl SstEngine {
                 storage_url,
                 &sstable_files,
                 query_vector,
-                k,
+                fetch_k,
                 distance_metric,
                 filter_expression,
                 prune_config.force_exact,
@@ -2181,9 +2282,9 @@ impl SstEngine {
                 // TD-PAXDIR-1 D7: concurrent scans polled in one task each
                 // get their own wave unit (`io_trace::scope_concurrent_unit`).
                 crate::observability::io_trace::scope_concurrent_unit(async move {
-                    let result: Result<Vec<OptimizedSearchRecord>, String> = async {
+                    let result: Result<SegmentScanOutput, String> = async {
                         // PAX cascade
-                        let pax_cascade: Option<Vec<OptimizedSearchRecord>> =
+                        let pax_cascade: Option<Vec<VersionedCandidate>> =
                             if Self::should_try_pax_cascade(
                                 sstable_path,
                                 distance_metric,
@@ -2196,7 +2297,7 @@ impl SstEngine {
                                             sstable_path,
                                             query_vector,
                                             filter_expression,
-                                            k,
+                                            fetch_k,
                                             distance_metric,
                                             collection_id,
                                             storage_url,
@@ -2214,41 +2315,44 @@ impl SstEngine {
                                 None
                             };
 
-                        let search_result = if let Some(records) = pax_cascade {
-                            Ok(records)
-                        } else if sstable_path.ends_with(".arrow") {
-                            self.search_arrow_file(
-                                sstable_path,
-                                query_vector,
-                                filter_owned.clone(),
-                                k,
-                                distance_metric,
-                            )
-                            .await
-                        } else if sstable_path.ends_with(".pax") {
-                            self.search_pax_file_exact(
-                                sstable_path,
-                                query_vector,
-                                filter_owned.clone(),
-                                k,
-                                distance_metric,
-                                snapshot_lsn,
-                                prune_config.force_exact,
-                            )
-                            .await
-                        } else {
-                            self.sstable_reader()
-                                .search_with_filter_and_pruning(
+                        let search_result: Result<SegmentScanOutput> =
+                            if let Some(records) = pax_cascade {
+                                Ok(SegmentScanOutput::from_versioned(records))
+                            } else if sstable_path.ends_with(".arrow") {
+                                self.search_arrow_file(
                                     sstable_path,
                                     query_vector,
                                     filter_owned.clone(),
-                                    k,
+                                    fetch_k,
                                     distance_metric,
-                                    Some(&*ctx.collection),
-                                    prune_config,
                                 )
                                 .await
-                        };
+                                .map(SegmentScanOutput::from_plain)
+                            } else if sstable_path.ends_with(".pax") {
+                                self.search_pax_file_exact(
+                                    sstable_path,
+                                    query_vector,
+                                    filter_owned.clone(),
+                                    fetch_k,
+                                    distance_metric,
+                                    snapshot_lsn,
+                                    prune_config.force_exact,
+                                )
+                                .await
+                            } else {
+                                self.sstable_reader()
+                                    .search_with_filter_and_pruning(
+                                        sstable_path,
+                                        query_vector,
+                                        filter_owned.clone(),
+                                        fetch_k,
+                                        distance_metric,
+                                        Some(&*ctx.collection),
+                                        prune_config,
+                                    )
+                                    .await
+                                    .map(SegmentScanOutput::from_plain)
+                            };
 
                         search_result.map_err(|e| format!("{sstable_path}: {e}"))
                     }
@@ -2260,13 +2364,17 @@ impl SstEngine {
             let results = join_all(file_futures).await;
             for (path, result) in results {
                 match result {
-                    Ok(file_results) => {
+                    Ok(file_output) => {
                         debug!(
                             file = path,
-                            n = file_results.len(),
+                            n = file_output.candidates.len(),
+                            dead = file_output.dead_oid_count,
                             "SST parallel per-file result"
                         );
-                        all_candidates.extend(file_results);
+                        all_candidates.extend(file_output.candidates);
+                        global_versions.merge(file_output.versions);
+                        total_dead_oids =
+                            total_dead_oids.saturating_add(file_output.dead_oid_count);
                     }
                     Err(e) => {
                         Self::handle_per_file_scan_failure(path, &e, prune_config.force_exact)?
@@ -2291,7 +2399,7 @@ impl SstEngine {
                 // The generic dispatch below handles every other case — `.arrow`, legacy
                 // `.sst`, AND `.pax` under Dot/other metrics or any cascade miss
                 // (not-PAX / no RaBitQ / error) — so this is additive and mixed-read-safe.
-                let pax_cascade: Option<Vec<OptimizedSearchRecord>> =
+                let pax_cascade: Option<Vec<VersionedCandidate>> =
                     if Self::should_try_pax_cascade(sstable_path, distance_metric, prune_config) {
                         match Self::cascade_or_fallback(
                             crate::storage::engines::sst::segment_format::scope_directory_cells(
@@ -2300,7 +2408,7 @@ impl SstEngine {
                                     sstable_path,
                                     query_vector,
                                     filter_expression,
-                                    k,
+                                    fetch_k,
                                     distance_metric,
                                     collection_id,
                                     storage_url,
@@ -2330,18 +2438,19 @@ impl SstEngine {
 
                 // Dispatch based on file format (Arrow vs ProximaBlocks); the PAX
                 // cascade short-circuits above when it applies.
-                let search_result = if let Some(records) = pax_cascade {
-                    Ok(records)
+                let search_result: Result<SegmentScanOutput> = if let Some(records) = pax_cascade {
+                    Ok(SegmentScanOutput::from_versioned(records))
                 } else if sstable_path.ends_with(".arrow") {
                     // Use ArrowBlockReader for Arrow format files
                     self.search_arrow_file(
                         sstable_path,
                         query_vector,
                         filter_expression.cloned(),
-                        k, // Use exact k
+                        fetch_k,
                         distance_metric,
                     )
                     .await
+                    .map(SegmentScanOutput::from_plain)
                 } else if sstable_path.ends_with(".pax") {
                     // A `.pax` segment the RaBitQ cascade did not cover (non-L2/Cosine
                     // metric, non-RaBitQ quant, or a cascade miss/error). Exact
@@ -2353,7 +2462,7 @@ impl SstEngine {
                         sstable_path,
                         query_vector,
                         filter_expression.cloned(),
-                        k,
+                        fetch_k,
                         distance_metric,
                         snapshot_lsn,
                         prune_config.force_exact,
@@ -2370,14 +2479,14 @@ impl SstEngine {
                         .unwrap_or(false);
                     let use_pipeline = ctx.search_params.enable_pipeline_execution.unwrap_or(false);
 
-                    if use_pipeline {
+                    let legacy = if use_pipeline {
                         trace!("SST: Using pipeline-based execution path (TD-031)");
                         self.sstable_reader()
                             .search_with_pipeline_execution(
                                 sstable_path,
                                 query_vector,
                                 filter_expression.cloned(),
-                                k, // Use exact k
+                                fetch_k,
                                 distance_metric,
                                 Some(&*ctx.collection),
                                 prune_config,
@@ -2390,7 +2499,7 @@ impl SstEngine {
                                 sstable_path,
                                 query_vector,
                                 filter_expression.cloned(),
-                                k, // Use exact k
+                                fetch_k,
                                 distance_metric,
                                 Some(&*ctx.collection),
                                 prune_config,
@@ -2404,7 +2513,7 @@ impl SstEngine {
                                 sstable_path,
                                 query_vector,
                                 filter_expression.cloned(),
-                                k, // Use exact k
+                                fetch_k,
                                 distance_metric,
                                 Some(&*ctx.collection),
                                 prune_config,
@@ -2417,23 +2526,28 @@ impl SstEngine {
                                 sstable_path,
                                 query_vector,
                                 filter_expression.cloned(),
-                                k, // Use exact k
+                                fetch_k,
                                 distance_metric,
                                 Some(&*ctx.collection), // Pass collection for type-safe metadata deserialization
                                 prune_config, // Pass block pruning config for Z-order/centroid pruning
                             )
                             .await
-                    }
+                    };
+                    legacy.map(SegmentScanOutput::from_plain)
                 };
 
                 match search_result {
-                    Ok(results) => {
+                    Ok(file_output) => {
                         debug!(
                             file = %sstable_path,
-                            n = results.len(),
+                            n = file_output.candidates.len(),
+                            dead = file_output.dead_oid_count,
                             "SST per-file result (post-dispatch)"
                         );
-                        all_candidates.extend(results);
+                        all_candidates.extend(file_output.candidates);
+                        global_versions.merge(file_output.versions);
+                        total_dead_oids =
+                            total_dead_oids.saturating_add(file_output.dead_oid_count);
                     }
                     Err(e) => {
                         Self::handle_per_file_scan_failure(
@@ -2457,27 +2571,51 @@ impl SstEngine {
             "phase done"
         );
 
-        // Use bounded priority queue for efficient top-k selection
         let merge_start = std::time::Instant::now();
-        let mut priority_queue =
-            BoundedPriorityQueue::new(deferred::merge_capacity(deferred.as_deref(), k));
-
-        // Insert all candidates into bounded queue
-        for candidate in all_candidates {
-            priority_queue.try_insert(candidate);
-        }
-
-        // Get sorted results from bounded queue
-        let mut all_candidates = priority_queue.into_sorted_vec();
+        let merge_cap = deferred::merge_capacity(deferred.as_deref(), fetch_k);
+        let mut merged_candidates = select_top_versioned(all_candidates, merge_cap);
         // Merge timing excludes the deferred rehydrate: it is the winners'
         // I/O, not the merge (the deferred debug logs carry its own timings).
         let merge_us = merge_start.elapsed().as_micros() as u64;
         if let Some(deferred) = &deferred {
-            all_candidates = deferred
-                .resolve(self, all_candidates, &directory_cells)
+            merged_candidates = deferred
+                .resolve_with_versions(self, merged_candidates, &directory_cells)
                 .await
                 .map_err(anyhow::Error::new)?;
         }
+
+        // Cross-segment MVCC resolution + canonical dead-record filter
+        // (TD-SST-1 / mandate 16a): observe every resolved candidate into the
+        // cross-segment version index, drop older copies shadowed by a newer
+        // live version or tombstone in any segment (including recovery-replayed
+        // tombstone-only PAX segments), drop dead winners, and dedup by OID.
+        let now_ns = proximadb_kernel::time::now_unix_ns();
+        for (hit, key) in &merged_candidates {
+            let version_key = key.unwrap_or_else(|| version_key_from_hit(hit));
+            global_versions.observe(&hit.id, version_key);
+        }
+        let mut suppressed_any = false;
+        let mut positions: HashMap<String, usize> = HashMap::with_capacity(merged_candidates.len());
+        let mut all_candidates: Vec<OptimizedSearchRecord> =
+            Vec::with_capacity(merged_candidates.len());
+        for (hit, key) in merged_candidates {
+            let version_key = key.unwrap_or_else(|| version_key_from_hit(&hit));
+            if !global_versions.is_newest(&hit.id, &version_key) || hit.is_dead(now_ns) {
+                suppressed_any = true;
+                continue;
+            }
+            if let Some(&pos) = positions.get(&hit.id) {
+                suppressed_any = true;
+                if hit.score > all_candidates[pos].score {
+                    all_candidates[pos] = hit;
+                }
+            } else {
+                positions.insert(hit.id.clone(), all_candidates.len());
+                all_candidates.push(hit);
+            }
+        }
+        all_candidates.truncate(final_k);
+
         tracing::info!(
             target: "sst_warm_phase",
             phase = "topk_merge",
@@ -2503,10 +2641,14 @@ impl SstEngine {
             "🏁 SST: Direct search completed - Collection: {}, Results: {}/{}",
             collection_id,
             all_candidates.len(),
-            k
+            final_k
         );
 
-        Ok(all_candidates)
+        Ok(DirectSearchOutcome {
+            results: all_candidates,
+            suppressed_any,
+            dead_oid_count: total_dead_oids,
+        })
     }
 
     /// TD-SEARCH-2 S2: the exact-vs-approximate routing decision, extracted
@@ -2651,7 +2793,7 @@ impl SstEngine {
         let snapshot_lsn: u64 = u64::MAX;
 
         // PAX RaBitQ→SQ8 cascade first for `.pax` under a validated metric.
-        let pax_cascade: Option<Vec<OptimizedSearchRecord>> =
+        let pax_cascade: Option<Vec<VersionedCandidate>> =
             if Self::should_try_pax_cascade(sstable_path, distance_metric, prune_config) {
                 Self::cascade_or_fallback(
                     self.try_pax_cascade(
@@ -2675,7 +2817,7 @@ impl SstEngine {
             };
 
         if let Some(records) = pax_cascade {
-            return Ok(records);
+            return Ok(records.into_iter().map(|(r, _)| r).collect());
         }
 
         // Generic dispatch by extension / execution flag.
@@ -2699,6 +2841,7 @@ impl SstEngine {
                 prune_config.force_exact,
             )
             .await
+            .map(|out| out.candidates.into_iter().map(|(r, _)| r).collect())
         } else if use_pipeline {
             self.sstable_reader()
                 .search_with_pipeline_execution(
@@ -2788,11 +2931,10 @@ impl SstEngine {
     /// caller, any other error is logged and leaves the segment to the generic
     /// scan. One rule for every caller, so none can fall back on the one error it
     /// must return.
-    async fn cascade_or_fallback(
-        cascade: impl std::future::Future<Output = anyhow::Result<Option<Vec<OptimizedSearchRecord>>>>
-        + Send,
+    async fn cascade_or_fallback<T>(
+        cascade: impl std::future::Future<Output = anyhow::Result<Option<T>>> + Send,
         sstable_path: &str,
-    ) -> anyhow::Result<Option<Vec<OptimizedSearchRecord>>> {
+    ) -> anyhow::Result<Option<T>> {
         match cascade.await {
             Err(error) if Self::scan_needs_reingest(&error) => {
                 // One message, not a context: the surfaces print an error
@@ -4048,7 +4190,7 @@ impl SstEngine {
         distance_metric: DistanceMetric,
         snapshot_lsn: u64,
         require_exact_authority: bool,
-    ) -> Result<Vec<OptimizedSearchRecord>> {
+    ) -> Result<SegmentScanOutput> {
         use proximadb_distance_kernel::engine::{SimilarityResult, UnifiedDistanceCompute};
         use std::sync::Arc;
 
@@ -4056,6 +4198,7 @@ impl SstEngine {
 
         let bytes = self.read_pax_body(pax_path).await?;
         if require_exact_authority
+            && crate::storage::engines::sst::segment_format::pax_segment_has_vector_rows(&bytes)
             && !crate::storage::engines::sst::segment_format::pax_segment_has_exact_vector_authority(
                 &bytes,
             )
@@ -4100,8 +4243,11 @@ impl SstEngine {
             let _ = dv.load(pax_path).await;
         }
 
+        let now_ns = proximadb_kernel::time::now_unix_ns();
         let distance_computer = UnifiedDistanceCompute::new(distance_metric);
-        let mut candidates: Vec<OptimizedSearchRecord> =
+        let mut versions = proximadb_records::NewestVersionIndex::new();
+        let mut dead_oids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut scored: Vec<(OptimizedSearchRecord, proximadb_records::VersionKey)> =
             Vec::with_capacity(records.len().min(limit));
 
         for (pos, record) in records.iter().enumerate() {
@@ -4115,6 +4261,18 @@ impl SstEngine {
                     .is_deleted_as_of(pax_path, pos as u32, snapshot_lsn)
                     .await
             {
+                continue;
+            }
+
+            // TD-SST-1 / mandate 16a: observe EVERY decoded row (tombstones,
+            // TTL-expired rows, and rows that fail the metadata filter) BEFORE
+            // filtering or skipping vectorless rows so a newer tombstone or
+            // update in this segment suppresses older live copies in sibling
+            // segments across both exact and approximate scans.
+            let version_key = record.version_key();
+            versions.observe(&record.oid, version_key);
+            if record.is_dead(now_ns) {
+                dead_oids.insert(record.oid.clone());
                 continue;
             }
 
@@ -4151,19 +4309,30 @@ impl SstEngine {
                 ..Default::default()
             };
             stamp_persisted_version(&mut hit, record);
-            candidates.push(hit);
+            scored.push((hit, version_key));
         }
 
-        // Sort by score descending (higher normalized_score = more similar = better).
-        candidates.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        candidates.truncate(limit);
+        // Keep only rows that are still newest within this segment (drops live
+        // rows superseded by a later tombstone/version in the same file).
+        let candidates = select_top_versioned(
+            scored
+                .into_iter()
+                .filter(|(hit, key)| versions.is_newest(&hit.id, key))
+                .map(|(hit, key)| (hit, Some(key)))
+                .collect(),
+            limit,
+        );
 
-        debug!("📦 Exact PAX scan found {} candidates", candidates.len());
-        Ok(candidates)
+        debug!(
+            "📦 Exact PAX scan found {} candidates ({} dead OIDs observed)",
+            candidates.len(),
+            dead_oids.len()
+        );
+        Ok(SegmentScanOutput {
+            candidates,
+            versions,
+            dead_oid_count: dead_oids.len(),
+        })
     }
 }
 

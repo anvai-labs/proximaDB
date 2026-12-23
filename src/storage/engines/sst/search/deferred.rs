@@ -268,17 +268,37 @@ impl DeferredRehydrate {
         Ok(rescored)
     }
 
-    /// Rehydrate the merged winners that are placeholders, in place. Records
+    /// Rehydrate the merged deferred winners in place. Records
     /// from non-cascade paths pass through unchanged. Each segment rehydrates
     /// inside its centroid-directory scope when the directory planned it, so
     /// it reuses the directory-decoded header and footer exactly as the
     /// per-segment path does (no cold header/footer GETs).
+    #[cfg(test)]
     pub(crate) async fn resolve(
         &self,
         engine: &SstEngine,
-        mut records: Vec<OptimizedSearchRecord>,
+        records: Vec<OptimizedSearchRecord>,
         directory_cells: &HashMap<String, Arc<DirectoryChoice>>,
     ) -> Result<Vec<OptimizedSearchRecord>, DeferredResolveError> {
+        let pairs = records.into_iter().map(|r| (r, None)).collect();
+        self.resolve_with_versions(engine, pairs, directory_cells)
+            .await
+            .map(|resolved| resolved.into_iter().map(|(r, _)| r).collect())
+    }
+
+    /// Rehydrate deferred cascade winners in place while carrying each record's
+    /// exact nanosecond [`proximadb_records::VersionKey`] for cross-segment
+    /// MVCC resolution (TD-SST-1). Non-deferred records keep their existing
+    /// keys unchanged.
+    pub(crate) async fn resolve_with_versions(
+        &self,
+        engine: &SstEngine,
+        mut records: Vec<(OptimizedSearchRecord, Option<proximadb_records::VersionKey>)>,
+        directory_cells: &HashMap<String, Arc<DirectoryChoice>>,
+    ) -> Result<
+        Vec<(OptimizedSearchRecord, Option<proximadb_records::VersionKey>)>,
+        DeferredResolveError,
+    > {
         let started = std::time::Instant::now();
         // `resolve` runs once per table, so the table is moved out, not copied.
         let hits = std::mem::take(&mut *self.hits.lock().unwrap_or_else(|p| p.into_inner()));
@@ -288,16 +308,27 @@ impl DeferredRehydrate {
         // keep the best `k` of them before anything is rehydrated.
         if let Some(polish) = &self.polish {
             crate::storage::engines::sst::metrics::PAX_POLISH_SEARCHES.inc();
-            let by_path = self.group_candidates(&records, &hits)?;
+            let plain: Vec<OptimizedSearchRecord> =
+                records.iter().map(|(r, _)| r.clone()).collect();
+            let by_path = self.group_candidates(&plain, &hits)?;
+            let mut keys_by_slot: Vec<Option<proximadb_records::VersionKey>> =
+                records.iter().map(|(_, k)| *k).collect();
             let mut candidates = records
                 .into_iter()
-                .map(|record| (record, None))
+                .map(|(record, _)| (record, None))
                 .collect::<Vec<_>>();
             let rescored = self
                 .rescore(engine, &mut candidates, by_path, directory_cells, polish)
                 .await?;
             crate::storage::engines::sst::metrics::PAX_POLISH_RESCORED.inc_by(rescored as u64);
-            records = take_polished_winners(candidates, polish.k());
+            let winners = take_polished_winners_indexed(candidates, polish.k());
+            records = winners
+                .into_iter()
+                .map(|(slot, rec)| {
+                    let key = keys_by_slot.get_mut(slot).and_then(Option::take);
+                    (rec, key)
+                })
+                .collect();
             debug!(
                 target: TRACE_TARGET,
                 factor = polish.factor(),
@@ -308,7 +339,8 @@ impl DeferredRehydrate {
                 "exact final polish: merged rows re-scored from the exact tier"
             );
         }
-        let by_path = self.group_candidates(&records, &hits)?;
+        let plain: Vec<OptimizedSearchRecord> = records.iter().map(|(r, _)| r.clone()).collect();
+        let by_path = self.group_candidates(&plain, &hits)?;
         let winners: usize = by_path.values().map(Vec::len).sum();
         debug!(
             target: TRACE_TARGET,
@@ -370,7 +402,7 @@ impl DeferredRehydrate {
                         "{path}: row at position {position} has no OID"
                     )));
                 }
-                let record = records.get_mut(slot).ok_or_else(|| {
+                let (record, version_key) = records.get_mut(slot).ok_or_else(|| {
                     DeferredResolveError(format!("merged slot {slot} out of range"))
                 })?;
                 record.id = full.oid.clone();
@@ -378,9 +410,10 @@ impl DeferredRehydrate {
                     proximadb_records::conversions::proxima_tree_to_value_map(&full.props);
                 record.vector_id = Some(full.oid.clone());
                 super::stamp_persisted_version(record, &full);
+                *version_key = Some(full.version_key());
             }
         }
-        if let Some(left) = records.iter().find(|r| r.id.starts_with(&self.prefix)) {
+        if let Some((left, _)) = records.iter().find(|(r, _)| r.id.starts_with(&self.prefix)) {
             return Err(DeferredResolveError(format!(
                 "placeholder {:?} left unresolved",
                 left.id
@@ -398,11 +431,16 @@ impl DeferredRehydrate {
     }
 }
 
-fn take_polished_winners(
-    mut candidates: Vec<(OptimizedSearchRecord, Option<f32>)>,
+fn take_polished_winners_indexed(
+    candidates: Vec<(OptimizedSearchRecord, Option<f32>)>,
     k: usize,
-) -> Vec<OptimizedSearchRecord> {
-    candidates.sort_by(|(a, a_distance), (b, b_distance)| {
+) -> Vec<(usize, OptimizedSearchRecord)> {
+    let mut indexed: Vec<(usize, OptimizedSearchRecord, Option<f32>)> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(slot, (record, distance))| (slot, record, distance))
+        .collect();
+    indexed.sort_by(|(_, a, a_distance), (_, b, b_distance)| {
         // The bounded public score may round two distinct distances to the same
         // value. Prefer the closer exact row at the cut, then keep merge order.
         // A row without an exact distance loses such a tie to one that has it.
@@ -415,10 +453,21 @@ fn take_polished_winners(
                     .total_cmp(&b_distance.unwrap_or(f32::INFINITY))
             })
     });
-    candidates
+    indexed
         .into_iter()
         .take(k)
-        .map(|(record, _)| record)
+        .map(|(slot, record, _)| (slot, record))
+        .collect()
+}
+
+#[cfg(test)]
+fn take_polished_winners(
+    candidates: Vec<(OptimizedSearchRecord, Option<f32>)>,
+    k: usize,
+) -> Vec<OptimizedSearchRecord> {
+    take_polished_winners_indexed(candidates, k)
+        .into_iter()
+        .map(|(_, record)| record)
         .collect()
 }
 
