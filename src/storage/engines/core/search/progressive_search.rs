@@ -1,7 +1,7 @@
 //! Common Progressive Search Implementation
 //!
 //! This module provides shared progressive search logic that can be used by all storage engines
-//! (SST, NOVA, SWIFT, etc.) to implement multi-stage quantization-aware search.
+//! (SST, NOVA, etc.) to implement multi-stage quantization-aware search.
 //!
 //! ## FLEXIBLE QUANTIZATION ARCHITECTURE (2025-08-21):
 //!
@@ -285,35 +285,19 @@ impl ProgressiveSearchExecutor {
                                         metadata: crate::compute::quantization::QuantizationMetadata::default(),
                                     }
                                 }
+                                // Fails closed: a `QuantizationLevel` names no
+                                // codebook, and product quantization has no
+                                // codebook-free encoding. Until 2026-12 this
+                                // hashed the vector into codes tagged
+                                // `codebook_id: None` (TD-QTIER-7 part 2).
                                 QuantizationType::Product => {
-                                    let num_subvectors =
-                                        first_level.num_subvectors.unwrap_or(8) as usize;
-                                    let pq_result = self.quantization_engine.quantize_to_pq(
-                                        &record.vector,
-                                        num_subvectors,
-                                        8,
-                                    )?;
-                                    StorageQuantizedData {
-                                        id: record.id.clone(),
-                                        primary: Some(QuantizedVector {
-                                            data: pq_result,
-                                            quantization_level: proximadb_quantization_model::UnifiedQuantizationLevel {
-                                                level_type: Some(proximadb_quantization_model::QuantizationScheme::Pq(
-                                                    proximadb_quantization_model::ProductQuantization {
-                                                        bits_per_code: 8,
-                                                        num_subvectors: num_subvectors as i32,
-                                                        codebook_id: None,
-                                                        adaptive_subvectors: false,
-                                                    },
-                                                )),
-                                            },
-                                            metadata: crate::compute::quantization::QuantizationMetadata::default(),
-                                        }),
-                                        filter: None,
-                                        fast: None,
-                                        dimension: record.vector.len(),
-                                        metadata: crate::compute::quantization::QuantizationMetadata::default(),
-                                    }
+                                    return Err(anyhow::anyhow!(
+                                        "Product quantization at search time needs a trained \
+                                         codebook and the quantization level `{}` names none; \
+                                         encode PQ at ingest with \
+                                         UnifiedQuantizationEngine::quantize_to_pq",
+                                        first_level.level_id
+                                    ));
                                 }
                                 _ => {
                                     return Err(anyhow::anyhow!(
@@ -707,48 +691,24 @@ impl ProgressiveSearchExecutor {
         Ok(())
     }
 
-    /// Score candidates using product quantization - delegates to unified quantization
+    /// Fails closed: a `QuantizedRepresentation` carries codes and a level id
+    /// but no codebook, and PQ codes cannot be scored without the codebook
+    /// they were encoded with. Until 2026-12 this ranked candidates by their
+    /// code indices (`code / 255`, "a distance proxy"), which is not a
+    /// distance (TD-QTIER-7 part 2). Scoring PQ codes needs
+    /// `UnifiedQuantizationEngine::calculate_distance` with that codebook.
     async fn score_product(
         &self,
-        candidates: &mut [ProgressiveSearchCandidate],
-        query_vector: &[f32],
+        _candidates: &mut [ProgressiveSearchCandidate],
+        _query_vector: &[f32],
         level: &QuantizationLevel,
     ) -> Result<()> {
-        // PQ requires num_subvectors to be specified
-        let num_subvectors = level.num_subvectors.unwrap_or(8) as usize; // Default to 8 subvectors if not specified
-
-        // For PQ, we need to use asymmetric distance computation
-        // This is a simplified version - real PQ would use lookup tables
-        for candidate in candidates {
-            if let Some(pq_repr) = candidate
-                .quantized_vectors
-                .iter()
-                .find(|qv| qv.level_id == level.level_id)
-            {
-                // Simplified PQ distance: treat as compressed vectors
-                // Real implementation would use codebook lookup tables
-                // For now, approximate with direct distance calculation
-                let subvector_dim = query_vector.len() / num_subvectors;
-                let mut total_distance = 0.0f32;
-
-                for i in 0..num_subvectors {
-                    let start = i * subvector_dim;
-                    let end = ((i + 1) * subvector_dim).min(query_vector.len());
-                    let _query_sub = &query_vector[start..end];
-
-                    // Each byte in PQ data represents a codebook index
-                    if i < pq_repr.data.len() {
-                        let codebook_idx = pq_repr.data[i] as usize;
-                        // Simplified: use codebook index as a distance proxy
-                        total_distance += (codebook_idx as f32) / 255.0;
-                    }
-                }
-
-                candidate.score = total_distance / num_subvectors as f32;
-            }
-        }
-
-        Ok(())
+        Err(anyhow::anyhow!(
+            "PQ stage `{}` cannot score: the quantized representations carry no \
+             codebook, and product quantization has no codebook-free distance; encode \
+             and score through UnifiedQuantizationEngine with a trained codebook",
+            level.level_id
+        ))
     }
 
     /// Score candidates using full precision
@@ -983,11 +943,15 @@ impl ProgressiveSearchExecutor {
                         QuantizationType::Scalar => {
                             self.quantization_engine.quantize_to_int8(vector)?
                         }
-                        QuantizationType::Product => self.quantization_engine.quantize_to_pq(
-                            vector,
-                            level.num_subvectors.unwrap_or(8) as usize,
-                            level.bits as u32,
-                        )?,
+                        // Fails closed: the level names no codebook (see
+                        // `prepare_candidates`).
+                        QuantizationType::Product => {
+                            return Err(anyhow::anyhow!(
+                                "Product quantization at search time needs a trained codebook \
+                                 and the quantization level `{}` names none",
+                                level.level_id
+                            ));
+                        }
                         // Future WriteTime variants without a runtime
                         // quantizer fall through to empty; the scorer
                         // dispatches to full-precision in that case.
@@ -1101,5 +1065,36 @@ impl ProgressiveSearchBuilder {
 impl Default for ProgressiveSearchBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compute::quantization::quantization_engine::InMemoryCodebookStore;
+
+    /// A PQ stage has codes but no codebook, so it is an error rather than a
+    /// ranking by code index.
+    #[tokio::test]
+    async fn a_pq_stage_without_a_codebook_fails_closed() -> Result<()> {
+        let distance = Arc::new(UnifiedDistanceCompute::default());
+        let executor = ProgressiveSearchExecutor::new(
+            Arc::new(UnifiedQuantizationEngine::new(
+                distance.clone(),
+                Arc::new(InMemoryCodebookStore::new()),
+            )),
+            distance,
+        );
+        let level = QuantizationLevel {
+            level_id: "pq8".to_string(),
+            quantization_type: QuantizationType::Product,
+            bits: 8,
+            search_priority: 0,
+            num_subvectors: Some(8),
+            min_recall: 0.0,
+        };
+        let refused = executor.score_product(&mut [], &[0.0; 16], &level).await;
+        assert!(refused.is_err_and(|e| e.to_string().contains("no codebook")));
+        Ok(())
     }
 }

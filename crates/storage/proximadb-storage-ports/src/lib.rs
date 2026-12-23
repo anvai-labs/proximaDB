@@ -116,10 +116,13 @@ pub trait QuantizationEnginePort: Send + Sync {
     fn quantize_to_u8(&self, vector: &[f32]) -> Result<(Vec<u8>, f32, f32)>;
     /// 16-bit unsigned scalar quantization → (codes, min, max).
     fn quantize_to_u16(&self, vector: &[f32]) -> Result<(Vec<u16>, f32, f32)>;
-    /// Product quantization → packed codes.
+    /// Product quantization → one byte per subspace, the nearest centroid in
+    /// the trained codebook `codebook_id`. Fails closed when the engine holds
+    /// no trained codebook under that id: there is no codebook-free encoding.
     fn quantize_to_pq(
         &self,
         vector: &[f32],
+        codebook_id: &str,
         num_subvectors: usize,
         bits_per_code: u32,
     ) -> Result<Vec<u8>>;

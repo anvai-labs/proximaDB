@@ -116,6 +116,11 @@ fn kmeans_clustering_with_rng<R: Rng + ?Sized>(
 
     let n = vectors.len();
     let dimension = vectors[0].len();
+    // A vector of another width would either score a prefix of itself (shorter)
+    // or index past the centroid sums below (longer): refuse it.
+    if let Some(width) = vectors.iter().map(|v| v.len()).find(|&w| w != dimension) {
+        anyhow::bail!("k-means vectors differ in width ({dimension} and {width})");
+    }
 
     // ── Pre-allocate all working buffers (reused across iterations) ──
     let mut distances = vec![f32::INFINITY; n];
@@ -175,20 +180,9 @@ fn kmeans_clustering_with_rng<R: Rng + ?Sized>(
             old_centroids_flat[j * dimension..(j + 1) * dimension].copy_from_slice(centroid);
         }
 
-        // Assignment step.
+        // Assignment step: the crate's one nearest-centroid test.
         for (i, vector) in vectors.iter().enumerate() {
-            let mut best_idx = 0;
-            let mut best_dist = f32::INFINITY;
-
-            for (j, centroid) in centroids.iter().enumerate() {
-                let dist = sq_l2(vector, centroid);
-                if dist < best_dist {
-                    best_dist = dist;
-                    best_idx = j;
-                }
-            }
-
-            assignments[i] = best_idx;
+            assignments[i] = nearest_centroid(vector, &centroids).unwrap_or(0);
         }
 
         // Update step — zero sums and counts, then accumulate in place.
@@ -239,22 +233,27 @@ fn kmeans_clustering_with_rng<R: Rng + ?Sized>(
 pub fn kmeans_assign(vectors: &[Vec<f32>], centroids: &[Vec<f32>]) -> Vec<usize> {
     vectors
         .iter()
-        .map(|v| {
-            let mut best_idx = 0;
-            let mut best_dist = f32::INFINITY;
-            for (j, c) in centroids.iter().enumerate() {
-                if c.len() != v.len() {
-                    continue;
-                }
-                let dist = sq_l2(v, c);
-                if dist < best_dist {
-                    best_dist = dist;
-                    best_idx = j;
-                }
-            }
-            best_idx
-        })
+        .map(|v| nearest_centroid(v, centroids).unwrap_or(0))
         .collect()
+}
+
+/// The index of the centroid nearest `vector` by squared L2 (the lower index
+/// on a tie), or `None` when no centroid has the vector's width. The one
+/// nearest-centroid test of the crate: the assignment step of
+/// [`kmeans_clustering`] and [`kmeans_assign`], and the PQ encoders' code
+/// assignment, so a codebook and a cell ordering cannot disagree on "nearest".
+pub fn nearest_centroid(vector: &[f32], centroids: &[Vec<f32>]) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (index, centroid) in centroids.iter().enumerate() {
+        if centroid.len() != vector.len() {
+            continue;
+        }
+        let dist = sq_l2(vector, centroid);
+        if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+            best = Some((index, dist));
+        }
+    }
+    best.map(|(index, _)| index)
 }
 
 #[cfg(test)]
@@ -304,6 +303,33 @@ mod tests {
     fn kmeans_rejects_empty_input_and_zero_k() {
         assert!(kmeans_clustering(&[], 3, 10, 1e-3).is_err());
         assert!(kmeans_clustering(&[vec![1.0]], 0, 10, 1e-3).is_err());
+    }
+
+    /// A ragged input is refused rather than scored on a prefix or indexed
+    /// past the centroid sums.
+    #[test]
+    fn kmeans_refuses_vectors_of_differing_width() {
+        let ragged = vec![vec![1.0, 2.0], vec![3.0]];
+        assert!(kmeans_clustering(&ragged, 1, 3, 1e-3).is_err());
+        let longer = vec![vec![1.0, 2.0], vec![3.0, 4.0, 5.0]];
+        assert!(kmeans_clustering_seeded(&longer, 2, 3, 1e-3, 7).is_err());
+    }
+
+    /// The nearest centroid is the squared-L2 argmin, the lower index on a
+    /// tie, and a vector nothing matches gets `None`.
+    #[test]
+    fn nearest_centroid_is_the_squared_l2_argmin() {
+        let centroids = vec![vec![0.0, 0.0], vec![10.0, 0.0], vec![0.0, 10.0]];
+        assert_eq!(nearest_centroid(&[9.0, 1.0], &centroids), Some(1));
+        assert_eq!(nearest_centroid(&[1.0, 9.0], &centroids), Some(2));
+        // 25 to centroid 0 and centroid 1 alike.
+        assert_eq!(nearest_centroid(&[5.0, 0.0], &centroids), Some(0));
+        assert_eq!(nearest_centroid(&[5.0], &centroids), None);
+        assert_eq!(nearest_centroid(&[5.0, 0.0], &[]), None);
+        // the rooted distance would pick the same centroid: a far point
+        // whose nearest is not the one a different norm would choose
+        let far = [100.5, 0.25];
+        assert_eq!(nearest_centroid(&far, &centroids), Some(1));
     }
 
     #[test]

@@ -117,6 +117,18 @@ pub enum ConversionError {
 /// Result type for conversion operations
 pub type ConversionResult<T> = Result<T, ConversionError>;
 
+/// The error every PQ conversion bucket of [`FormatConverter`] fails with.
+fn pq_conversion_unsupported(segments: usize, bits: usize) -> ConversionError {
+    ConversionError::UnsupportedConversion {
+        from: "FP32".to_string(),
+        to: format!(
+            "QuantizedPQ ({{segments: {segments}, bits: {bits}}}): product quantization needs a \
+             trained codebook and FormatConverter holds no quantization engine; encode with \
+             UnifiedQuantizationEngine::quantize_to_pq against a trained codebook"
+        ),
+    }
+}
+
 impl FormatConverter {
     pub async fn new() -> ConversionResult<Self> {
         Ok(Self {
@@ -149,32 +161,20 @@ impl FormatConverter {
         Ok(result)
     }
 
+    /// Fails closed: product quantization needs a trained codebook, and a
+    /// `FormatConverter` holds no quantization engine or codebook — the
+    /// `StorageFormat::QuantizedPQ` it would convert to names none. Until
+    /// 2026-12 this bucket bin-coded each segment's mean into a code index
+    /// for a codebook that did not exist. Encode PQ through
+    /// `UnifiedQuantizationEngine::quantize_to_pq` with a trained codebook
+    /// instead (TD-QTIER-7 part 2).
     pub async fn to_pq(
         &self,
-        data: &[u8],
+        _data: &[u8],
         segments: usize,
         bits: usize,
     ) -> ConversionResult<Vec<u8>> {
-        let start_time = std::time::Instant::now();
-        trace!(
-            "Converting {} bytes to PQ format (segments: {}, bits: {})",
-            data.len(),
-            segments,
-            bits
-        );
-
-        let float_data = if data.len().is_multiple_of(4) {
-            self.bytes_to_fp32(data)?
-        } else {
-            return Err(ConversionError::InvalidParameters(
-                "PQ conversion requires FP32 input data".to_string(),
-            ));
-        };
-
-        let pq_codes = self.quantize_to_pq(&float_data, segments, bits).await?;
-        let conversion_time = start_time.elapsed().as_micros() as u64;
-        debug!("PQ conversion completed in {}μs", conversion_time);
-        Ok(pq_codes)
+        Err(pq_conversion_unsupported(segments, bits))
     }
 
     pub async fn to_binary(&self, data: &[u8]) -> ConversionResult<Vec<u8>> {
@@ -215,8 +215,7 @@ impl FormatConverter {
                 int8_data.into_iter().map(|i| i as u8).collect()
             }
             (StorageFormat::FP32, StorageFormat::QuantizedPQ { segments, bits }) => {
-                let float_data = self.bytes_to_fp32(data)?;
-                self.quantize_to_pq(&float_data, *segments, *bits).await?
+                return Err(pq_conversion_unsupported(*segments, *bits));
             }
             (StorageFormat::FP32, StorageFormat::Binary) => {
                 let float_data = self.bytes_to_fp32(data)?;
@@ -363,38 +362,6 @@ impl FormatConverter {
             .iter()
             .map(|&value| (value as f32 - zero_point as f32) * scale)
             .collect();
-        Ok(result)
-    }
-
-    async fn quantize_to_pq(
-        &self,
-        data: &[f32],
-        segments: usize,
-        bits: usize,
-    ) -> ConversionResult<Vec<u8>> {
-        if !data.len().is_multiple_of(segments) {
-            return Err(ConversionError::InvalidParameters(format!(
-                "Vector dimension {} not divisible by segments {}",
-                data.len(),
-                segments
-            )));
-        }
-
-        let segment_size = data.len() / segments;
-        let centroids_per_segment = 1 << bits;
-        let mut result = Vec::with_capacity(segments);
-
-        for segment_idx in 0..segments {
-            let segment_start = segment_idx * segment_size;
-            let segment_end = segment_start + segment_size;
-            let segment = &data[segment_start..segment_end];
-            let mean = segment.iter().sum::<f32>() / segment.len() as f32;
-            let quantized_index = ((mean + 1.0) / 2.0 * centroids_per_segment as f32)
-                .clamp(0.0, (centroids_per_segment - 1) as f32)
-                as u8;
-            result.push(quantized_index);
-        }
-
         Ok(result)
     }
 
@@ -552,27 +519,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pq_and_binary_conversions_validate_fp32_input_and_emit_compact_codes() {
+    async fn binary_conversion_emits_compact_codes_and_pq_fails_closed() {
         let converter = FormatConverter::new().await.unwrap();
         let data = fp32_bytes(&[-1.0, -0.5, 0.5, 1.0]);
 
-        assert_eq!(converter.to_pq(&data, 2, 4).await.unwrap().len(), 2);
         assert_eq!(converter.to_binary(&data).await.unwrap(), vec![0b0000_1100]);
 
-        assert!(matches!(
-            converter.to_pq(&[1, 2, 3], 2, 4).await.unwrap_err(),
-            ConversionError::InvalidParameters(message)
-                if message == "PQ conversion requires FP32 input data"
-        ));
         assert!(matches!(
             converter.to_binary(&[1, 2, 3]).await.unwrap_err(),
             ConversionError::InvalidParameters(message)
                 if message == "Binary conversion requires FP32 input data"
         ));
         assert!(matches!(
-            converter.to_pq(&data, 3, 4).await.unwrap_err(),
-            ConversionError::InvalidParameters(message)
-                if message.contains("not divisible by segments")
+            converter.to_pq(&data, 2, 4).await.unwrap_err(),
+            ConversionError::UnsupportedConversion { from, to }
+                if from == "FP32" && to.contains("needs a trained codebook")
         ));
     }
 

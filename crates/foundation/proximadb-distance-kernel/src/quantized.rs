@@ -1928,4 +1928,87 @@ mod tests {
             int8_similarity(&query, &candidate(Some(renorm)), DistanceMetric::Euclidean).await;
         assert_eq!(corrected, plain, "Euclidean must not be renormalized");
     }
+
+    // ------------------------------------------------------------------
+    // PQ — the calculator's branch reaches the kernel's real distance
+    // (TD-QTIER-7 part 2)
+    // ------------------------------------------------------------------
+
+    fn pq_candidate(codes: Vec<u8>, codebook: Vec<Vec<f32>>) -> QuantizedVectorData {
+        QuantizedVectorData {
+            fp32: None,
+            binary: None,
+            int8: None,
+            pq: Some(PQVectorData {
+                codes,
+                codebook,
+                codebook_hash: 0,
+                length_renorm: None,
+            }),
+        }
+    }
+
+    /// The PQ branch must return the metric distance between the f32 query and
+    /// the reconstruction — the kernel's `calculate_pq_distance`, which it
+    /// used to be a second copy of with the sum-of-rooted-subspaces error.
+    #[tokio::test]
+    async fn pq_distance_matches_dequantize_then_exact_for_every_metric() {
+        // 4-d query, 2 subspaces of 2: subvector 0 centroids (0,0),(1,0);
+        // subvector 1 centroids (0,1),(5,5); codes pick (1,0) then (5,5).
+        let query = [1.0f32, 0.0, 0.0, 1.0];
+        let codebook = vec![vec![0.0f32, 0.0, 1.0, 0.0], vec![0.0f32, 1.0, 5.0, 5.0]];
+        let candidate = pq_candidate(vec![1, 1], codebook);
+        let reconstruction = [1.0f32, 0.0, 5.0, 5.0];
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for metric in [
+            DistanceMetric::Euclidean,
+            DistanceMetric::Manhattan,
+            DistanceMetric::DotProduct,
+            DistanceMetric::Cosine,
+        ] {
+            let calculator = QuantizedDistanceCalculator::new(QuantizedDistanceConfig {
+                distance_metric: metric,
+                ..Default::default()
+            })
+            .expect("calculator");
+            let result = calculator
+                .compute_distance(&query, &candidate, SelectedFormat::PQ)
+                .await
+                .expect("PQ distance");
+            let expected = compute.calculate_distance(&query, &reconstruction, &metric);
+            assert!(
+                (result.similarity - expected.raw_value).abs() <= 1e-4,
+                "{metric:?}: calculator {} against dequantize-then-exact {}",
+                result.similarity,
+                expected.raw_value
+            );
+            assert!(matches!(result.method, ComputationMethod::PQApproximation));
+        }
+        // Ranked, not tied: the far reconstruction (0,1,5,5) scores worse than
+        // the near one (1,0,5,5) under Euclidean.
+        let calculator = QuantizedDistanceCalculator::new(QuantizedDistanceConfig::default())
+            .expect("calculator");
+        let far = pq_candidate(
+            vec![0, 1],
+            candidate
+                .pq
+                .as_ref()
+                .map(|p| p.codebook.clone())
+                .unwrap_or_default(),
+        );
+        let near = calculator
+            .compute_distance(&query, &candidate, SelectedFormat::PQ)
+            .await
+            .expect("near");
+        let far = calculator
+            .compute_distance(&query, &far, SelectedFormat::PQ)
+            .await
+            .expect("far");
+        assert!(
+            near.similarity < far.similarity,
+            "{} vs {}",
+            near.similarity,
+            far.similarity
+        );
+    }
 }

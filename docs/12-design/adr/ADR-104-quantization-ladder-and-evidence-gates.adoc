@@ -49,7 +49,8 @@ checklist of what ProximaDB does not yet do, each verified against the tree:
   scores, so a finer rerank tier cannot improve a result today.
 * **Codec menu.** Five codecs feed one plan there. Here TurboQuant is an in-memory
   experiment, there is no multi-bit plane and no prefix scan, the INT8 distance returned 0.0
-  for every pair (since fixed, D8), and product-quantization codes are assigned by hashing.
+  for every pair (since fixed, D8), and product-quantization codes were assigned by hashing (since
+  fixed, D8).
 * **SQL.** Similarity search is an ordinary query there. Over ProximaDB's relational tables
   it materializes every row and scores row by row (`src/services/dml/mod.rs`).
 
@@ -204,8 +205,10 @@ trained codebook, one trainer, and an asymmetric distance computed from lookup t
 NOVA columnar path that trains a codebook and then hashes is corrected. It is advertised
 only after its evidence row is `measured`. A PAX-native product-quantization region is not
 authorized here: it would need a further ADR-062 amendment and must beat D5 on the same
-matrix. Until that change lands the encoder still assigns its codes by hashing, and the
-support table says so. The INT8 distance used to return 0.0 for every pair; the scalar-kernels
+matrix. The encoder used to assign its codes by hashing; since that change they are the
+nearest centroid of a trained codebook, and the evidence row is measured (recall@10 0.440 to
+0.454 on its own at 100,000 rows). REST accepts collection settings
+that name PQ; reading the code found no path from them to this codec. The INT8 distance used to return 0.0 for every pair; the scalar-kernels
 change of this wave replaces it with a real asymmetric distance over the existing affine-u8
 kernels, tested against a dequantize-then-exact oracle (TD-QTIER-7).
 

@@ -42,14 +42,18 @@
 //! - Subquantizers: 8-64 based on dimensions
 //! - Centroids: 256 per subquantizer (8-bit codes)
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use proximadb_storage_ports::QuantizationEnginePort;
 use std::sync::Arc;
 use tracing::debug;
 
 use super::hardware_accelerated::AcceleratedQuantization;
 use proximadb_distance_kernel::DistanceMetric;
-use proximadb_distance_kernel::engine::{SimilarityResult, UnifiedDistanceCompute};
+use proximadb_distance_kernel::engine::{
+    PqDistanceTables, PqSymmetricTables, SimilarityResult, UnifiedDistanceCompute,
+};
+#[cfg(test)]
+use proximadb_distance_kernel::scalar_distance_f64;
 
 // Use internal types (Release 1 - no legacy proto compatibility)
 pub use super::types::{
@@ -95,9 +99,25 @@ pub struct UnifiedQuantizationEngine {
     accelerated: AcceleratedQuantization,
 
     /// Codebook cache for fast lock-free access in async contexts
-    /// Uses DashMap to prevent runtime blocking (critical for async safety)
-    codebook_cache: Arc<dashmap::DashMap<String, Codebook>>,
+    /// Uses DashMap to prevent runtime blocking (critical for async safety).
+    ///
+    /// This is where a trained codebook must be for the synchronous PQ paths —
+    /// [`Self::quantize_to_pq`], [`Self::calculate_pq_distance`] (through
+    /// [`Self::calculate_quantized_distance`]) and `dequantize_sync` — to find
+    /// it: [`Self::train_pq_codebook`] writes it here as well as to the store,
+    /// and every read of the store through this engine refreshes it. A codebook
+    /// that is in the store but not here (an engine built over a populated
+    /// store, before its first async call) fails closed on those paths.
+    codebook_cache: Arc<dashmap::DashMap<String, Arc<Codebook>>>,
+
+    /// Symmetric PQ code-pair tables, per codebook id and metric, built on
+    /// first use from the codebook in `codebook_cache` (TD-QTIER-7 part 2) and
+    /// kept with the training time of the codebook they were built from.
+    symmetric_tables: Arc<dashmap::DashMap<(String, DistanceMetric), SymmetricTablesEntry>>,
 }
+
+/// Code-pair tables and the training time of the codebook behind them.
+type SymmetricTablesEntry = (chrono::DateTime<chrono::Utc>, Arc<PqSymmetricTables>);
 
 /// Trait for codebook storage (can be backed by LSM, VIPER, or external store)
 ///
@@ -268,6 +288,7 @@ impl UnifiedQuantizationEngine {
             codebook_store,
             accelerated: AcceleratedQuantization::new(),
             codebook_cache: Arc::new(dashmap::DashMap::new()),
+            symmetric_tables: Arc::new(dashmap::DashMap::new()),
         }
     }
 
@@ -294,13 +315,7 @@ impl UnifiedQuantizationEngine {
                     .codebook_id
                     .as_ref()
                     .context("PQ quantization requires codebook_id")?;
-
-                let codebook = self
-                    .codebook_store
-                    .get_codebook(codebook_id)
-                    .await?
-                    .context("Codebook not found")?;
-
+                let codebook = self.codebook(codebook_id).await?;
                 self.quantize_pq(vector, &codebook)
             }
 
@@ -364,18 +379,12 @@ impl UnifiedQuantizationEngine {
             }
 
             Some(QuantizationScheme::Pq(pq)) => {
-                // Use asymmetric distance computation for efficiency
+                // Asymmetric: the f32 query against the codes' reconstruction.
                 let codebook_id = pq
                     .codebook_id
                     .as_ref()
                     .context("PQ distance requires codebook_id")?;
-
-                let codebook = self
-                    .codebook_store
-                    .get_codebook(codebook_id)
-                    .await?
-                    .context("Codebook not found")?;
-
+                let codebook = self.codebook(codebook_id).await?;
                 self.calculate_pq_distance_async(query, quantized_vector, &codebook, metric)
             }
 
@@ -414,19 +423,14 @@ impl UnifiedQuantizationEngine {
             if let Some(QuantizationScheme::Pq(pq)) = &first_level.level_type
                 && let Some(codebook_id) = &pq.codebook_id
             {
-                let codebook = self
-                    .codebook_store
-                    .get_codebook(codebook_id)
-                    .await?
-                    .context("Codebook not found")?;
+                let codebook = self.codebook(codebook_id).await?;
 
-                // Precompute distance tables for PQ
-                let distance_tables =
-                    self.precompute_pq_distance_tables(query, &codebook, metric)?;
-
+                // One lookup table per subspace for the whole batch, built from
+                // the f32 kernels; each vector is then `codes.len()` lookups.
+                let tables = self.pq_distance_tables(query, &codebook, metric)?;
                 for (i, quantized) in quantized_batch.iter().enumerate() {
                     distances[i] =
-                        self.lookup_pq_distance(&quantized.data, &distance_tables, metric)?;
+                        SimilarityResult::new(tables.distance(&quantized.data)?, *metric);
                 }
 
                 return Ok(distances);
@@ -441,7 +445,24 @@ impl UnifiedQuantizationEngine {
         Ok(distances)
     }
 
-    /// Train a PQ codebook from training vectors
+    /// Train a PQ codebook from training vectors: one k-means per subspace,
+    /// through the foundation clustering kernel (`kmeans_clustering`, the
+    /// k-means++/Lloyd implementation shared with the IVF paths — there is no
+    /// private k-means here; its start is unseeded, so two trainings on the
+    /// same sample may differ). The trained codebook goes to the store and to
+    /// this engine's synchronous cache, which is where `quantize_to_pq` and
+    /// the symmetric distance read it from.
+    ///
+    /// Subspace `m` covers coordinates `[m·⌈d/M⌉, (m+1)·⌈d/M⌉)`, so the last
+    /// subspace is the short one when `M` does not divide `d` — the layout
+    /// every reader of the codebook derives from the centroids themselves.
+    ///
+    /// Fails closed on input it cannot train from: no vectors, vectors of
+    /// differing or zero width (a short one would be a slice out of range and a
+    /// long one an index out of range inside the kernel), no subspaces, a split
+    /// that leaves the last subspace empty (10 coordinates in 8 subspaces of
+    /// 2 end after the fifth), or a code width above 8 bits (codes are one byte
+    /// each, and `1 << bits` must stay a `usize`).
     pub async fn train_pq_codebook(
         &self,
         training_vectors: &[Vec<f32>],
@@ -449,15 +470,35 @@ impl UnifiedQuantizationEngine {
         bits_per_code: u8,
         codebook_id: &str,
     ) -> Result<()> {
-        if training_vectors.is_empty() {
-            anyhow::bail!("No training vectors provided");
-        }
-
-        let dimension = training_vectors[0].len();
+        let dimension = training_vectors
+            .first()
+            .map(|v| v.len())
+            .context("No training vectors provided")?;
+        ensure!(dimension > 0, "Training vectors have zero width");
+        ensure!(
+            training_vectors.iter().all(|v| v.len() == dimension),
+            "Training vectors differ in width (first is {dimension} wide)"
+        );
+        ensure!(
+            num_subvectors > 0,
+            "PQ needs at least one subspace, got {num_subvectors}"
+        );
+        ensure!(
+            num_subvectors <= dimension,
+            "{num_subvectors} subspaces over {dimension} coordinates would leave a subspace empty"
+        );
+        ensure!(
+            bits_per_code > 0 && bits_per_code <= 8,
+            "PQ codes are one byte each: bits_per_code must be 1..=8, got {bits_per_code}"
+        );
         let subvector_dim = dimension.div_ceil(num_subvectors);
-        let num_centroids = 1 << bits_per_code;
+        ensure!(
+            (num_subvectors - 1) * subvector_dim < dimension,
+            "{num_subvectors} subspaces of {subvector_dim} coordinates leave the last subspace \
+             of {dimension} coordinates empty"
+        );
+        let num_centroids = 1usize << bits_per_code;
 
-        // Initialize centroids for each subspace using k-means++
         let mut centroids = Vec::with_capacity(num_subvectors);
 
         for subspace in 0..num_subvectors {
@@ -506,9 +547,46 @@ impl UnifiedQuantizationEngine {
             },
         };
 
+        self.store_codebook(codebook_id, codebook).await?;
+        Ok(())
+    }
+
+    /// Put the stored codebook `codebook_id` into this engine's synchronous
+    /// cache, so `quantize_to_pq`, `calculate_quantized_distance` and
+    /// `dequantize_sync` can use it. Training does this itself; an engine
+    /// built over a store that already holds its codebooks (after a restart)
+    /// calls this for each. Errors when the store has no such codebook.
+    pub async fn load_codebook(&self, codebook_id: &str) -> Result<()> {
+        self.codebook(codebook_id).await.map(|_| ())
+    }
+
+    /// Read the codebook `codebook_id` from the store into this engine's
+    /// synchronous cache and return it, or the error saying it is not there.
+    /// Every codebook this engine serves through an async path passes through
+    /// here, so the synchronous PQ paths find it.
+    pub async fn codebook(&self, codebook_id: &str) -> Result<Arc<Codebook>> {
+        let codebook = Arc::new(
+            self.codebook_store
+                .get_codebook(codebook_id)
+                .await?
+                .with_context(|| {
+                    format!(
+                        "Codebook `{codebook_id}` not found: train it first (train_pq_codebook)"
+                    )
+                })?,
+        );
+        self.codebook_cache
+            .insert(codebook_id.to_string(), codebook.clone());
+        Ok(codebook)
+    }
+
+    /// Write a codebook to the store and the synchronous cache.
+    async fn store_codebook(&self, codebook_id: &str, codebook: Codebook) -> Result<()> {
         self.codebook_store
             .store_codebook(codebook_id, &codebook)
             .await?;
+        self.codebook_cache
+            .insert(codebook_id.to_string(), Arc::new(codebook));
         Ok(())
     }
 
@@ -589,73 +667,87 @@ impl UnifiedQuantizationEngine {
         self.accelerated.quantize_u16_accelerated(vector)
     }
 
-    /// Quantize vector to Product Quantization
+    /// Quantize a vector to Product Quantization: one byte per subspace, the
+    /// index of that subspace's nearest centroid in the trained codebook
+    /// `codebook_id` (TD-QTIER-7 part 2). The nearest centroid is the argmin
+    /// of the batch f32 kernel's Euclidean distances over the subspace's
+    /// centroids, so the codes are the ones the codebook's own distance
+    /// assigns. `num_subvectors` and `bits_per_code` must agree with the
+    /// codebook (its subspace count and a code width its centroid count fits).
+    ///
+    /// Fails closed when the engine holds no trained codebook under
+    /// `codebook_id`: there is no codebook-free encoding — until 2026-12 this
+    /// hashed each subvector into a code, which scored against nothing.
     pub fn quantize_to_pq(
         &self,
         vector: &[f32],
+        codebook_id: &str,
         num_subvectors: usize,
         bits_per_code: u32,
     ) -> Result<Vec<u8>> {
-        let dimension = vector.len();
-        let subvector_dim = dimension.div_ceil(num_subvectors);
-        let bytes_per_code = bits_per_code.div_ceil(8) as usize;
-        let mut codes = Vec::with_capacity(num_subvectors * bytes_per_code);
-
-        for i in 0..num_subvectors {
-            let start = i * subvector_dim;
-            let end = (start + subvector_dim).min(dimension);
-            let subvector = &vector[start..end];
-
-            // For now, use simple quantization (in production, would use trained codebook)
-            // This is a placeholder that quantizes each subvector to a code
-            let code = self.simple_pq_encode(subvector, bits_per_code)?;
-            codes.extend_from_slice(&code);
+        ensure!(
+            bits_per_code > 0 && bits_per_code <= 8,
+            "PQ codes are one byte each: bits_per_code must be 1..=8, got {bits_per_code}"
+        );
+        let codebook = self.cached_pq_codebook(codebook_id)?;
+        let CodebookData::ProductQuantization { centroids, .. } = &codebook.data else {
+            bail!(
+                "codebook `{codebook_id}` is a {} codebook, not a product-quantization one",
+                codebook_kind(&codebook.data)
+            );
+        };
+        ensure!(
+            centroids.len() == num_subvectors,
+            "codebook `{codebook_id}` has {} subspaces, {num_subvectors} were asked for",
+            centroids.len()
+        );
+        for (subspace, subspace_centroids) in centroids.iter().enumerate() {
+            ensure!(
+                subspace_centroids.len() <= 1usize << bits_per_code,
+                "codebook `{codebook_id}` subspace {subspace} has {} centroids, more than {bits_per_code} bits name",
+                subspace_centroids.len()
+            );
         }
-
-        Ok(codes)
+        encode_pq(vector, centroids, &self.distance_compute)
     }
 
-    /// Simple PQ encoding (placeholder for actual codebook-based encoding)
-    fn simple_pq_encode(&self, subvector: &[f32], bits_per_code: u32) -> Result<Vec<u8>> {
-        let num_centroids = 1 << bits_per_code;
-        let bytes_per_code = (bits_per_code as usize).div_ceil(8);
-
-        // Simple hash-based code assignment (placeholder)
-        let mut hash = 0u32;
-        for &val in subvector {
-            hash = hash.wrapping_mul(31).wrapping_add(val.to_bits());
-        }
-        let code = (hash % num_centroids) as u64;
-
-        // Convert to bytes
-        let mut bytes = vec![0u8; bytes_per_code];
-        for (i, byte) in bytes.iter_mut().enumerate() {
-            *byte = ((code >> (i * 8)) & 0xFF) as u8;
-        }
-
-        Ok(bytes)
+    /// The trained codebook `codebook_id` this engine holds in its
+    /// synchronous cache (a cheap `Arc` clone), or the error saying it must be
+    /// trained first.
+    fn cached_pq_codebook(&self, codebook_id: &str) -> Result<Arc<Codebook>> {
+        self.codebook_cache
+            .get(codebook_id)
+            .map(|entry| entry.value().clone())
+            .with_context(|| {
+                format!(
+                    "PQ codebook `{codebook_id}` is not loaded in this engine: train it first \
+                     (UnifiedQuantizationEngine::train_pq_codebook) — product quantization has \
+                     no codebook-free encoding"
+                )
+            })
     }
 
-    /// Dequantize back to approximate FP32 vector
+    /// Dequantize back to the approximate FP32 vector. PQ fetches its codebook
+    /// from the store first; every other scheme is the synchronous
+    /// [`Self::dequantize_sync`], and one neither implements is an error.
     pub async fn dequantize(&self, quantized_vector: &QuantizedVector) -> Result<Vec<f32>> {
         match &quantized_vector.quantization_level.level_type {
+            Some(QuantizationScheme::Pq(pq)) => {
+                let codebook_id = pq
+                    .codebook_id
+                    .as_ref()
+                    .context("PQ dequantization requires codebook_id")?;
+                let codebook = self.codebook(codebook_id).await?;
+                self.dequantize_pq(&quantized_vector.data, &codebook)
+            }
             None | Some(QuantizationScheme::None(_)) => {
                 self.dequantize_fp32(&quantized_vector.data)
             }
-
-            Some(QuantizationScheme::Scalar(s)) => {
-                self.dequantize_scalar(&quantized_vector.data, s.bits as u8, s.scale, s.offset)
+            Some(QuantizationScheme::Scalar(_)) | Some(QuantizationScheme::Uniform(_)) => {
+                self.dequantize_sync(quantized_vector)
             }
-
-            Some(QuantizationScheme::Uniform(u)) => self.dequantize_uniform(
-                &quantized_vector.data,
-                u.bits as u8,
-                u.scale.unwrap_or(1.0),
-                u.offset.unwrap_or(0.0),
-            ),
-
             _ => {
-                anyhow::bail!(
+                bail!(
                     "Dequantization not implemented for {:?}",
                     quantized_vector.quantization_level
                 )
@@ -665,53 +757,13 @@ impl UnifiedQuantizationEngine {
 
     // Private helper methods
 
-    /// Quantize a vector using Product Quantization by assigning nearest centroid codes.
-    /// Uses inline squared L2 distance instead of the full distance engine for each
-    /// centroid comparison, avoiding the overhead of DistanceResult construction and
-    /// metric dispatch per centroid (~100x faster for 256 centroids × 32 subspaces).
+    /// Quantize a vector using Product Quantization: one code per subspace,
+    /// the nearest centroid of the codebook (see [`encode_pq`]).
     fn quantize_pq(&self, vector: &[f32], codebook: &Codebook) -> Result<QuantizedVector> {
-        let CodebookData::ProductQuantization {
-            centroids,
-            _subvector_dim: subvector_dim,
-        } = &codebook.data
-        else {
-            anyhow::bail!("Invalid codebook type for PQ");
+        let CodebookData::ProductQuantization { centroids, .. } = &codebook.data else {
+            bail!("Invalid codebook type for PQ");
         };
-
-        let n_subspaces = centroids.len();
-        let mut codes = Vec::with_capacity(n_subspaces);
-
-        for (i, centroids_for_subspace) in centroids.iter().enumerate() {
-            let start = i * subvector_dim;
-            let end = (start + subvector_dim).min(vector.len());
-            let subvector = &vector[start..end];
-
-            // Find nearest centroid using inline squared L2 distance.
-            // This avoids per-centroid overhead from calculate_distance() which constructs
-            // a DistanceResult, performs metric dispatch, and normalizes. For PQ assignment,
-            // we only need the argmin — squared L2 preserves ordering.
-            let mut best_idx = 0u8;
-            let mut best_dist = f32::INFINITY;
-
-            for (idx, centroid) in centroids_for_subspace.iter().enumerate() {
-                let dist_sq: f32 = subvector
-                    .iter()
-                    .zip(centroid.iter())
-                    .map(|(&a, &b)| {
-                        let d = a - b;
-                        d * d
-                    })
-                    .sum();
-
-                if dist_sq < best_dist {
-                    best_dist = dist_sq;
-                    best_idx = idx as u8;
-                }
-            }
-
-            codes.push(best_idx);
-        }
-
+        let codes = encode_pq(vector, centroids, &self.distance_compute)?;
         Ok(QuantizedVector {
             data: codes,
             quantization_level: codebook.quantization_level.clone(),
@@ -1076,32 +1128,40 @@ impl UnifiedQuantizationEngine {
         Ok(result)
     }
 
-    /// Reconstruct a vector from PQ codes by concatenating the corresponding centroid vectors.
-    fn dequantize_pq(
-        &self,
-        codes: &[u8],
-        codebook: &Codebook,
-        dimension: usize,
-    ) -> Result<Vec<f32>> {
-        let CodebookData::ProductQuantization {
-            centroids,
-            _subvector_dim: _,
-        } = &codebook.data
-        else {
-            anyhow::bail!("Invalid codebook type for PQ dequantization");
+    /// Reconstruct a vector from PQ codes by concatenating the corresponding
+    /// centroids. The width is the codebook's (the sum of its subspace
+    /// widths), not a caller's guess, and a code count or code the codebook
+    /// does not name is an error rather than a zero-filled coordinate.
+    fn dequantize_pq(&self, codes: &[u8], codebook: &Codebook) -> Result<Vec<f32>> {
+        let CodebookData::ProductQuantization { centroids, .. } = &codebook.data else {
+            bail!(
+                "codebook `{}` is a {} codebook, not a product-quantization one",
+                codebook.id,
+                codebook_kind(&codebook.data)
+            );
         };
-
-        let mut result = Vec::with_capacity(dimension);
-
-        for (i, &code) in codes.iter().enumerate() {
-            if i < centroids.len() && (code as usize) < centroids[i].len() {
-                let centroid = &centroids[i][code as usize];
-                result.extend_from_slice(centroid);
-            }
+        ensure!(
+            codes.len() == centroids.len(),
+            "PQ codes name {} subspaces, codebook `{}` has {}",
+            codes.len(),
+            codebook.id,
+            centroids.len()
+        );
+        let mut result = Vec::with_capacity(
+            centroids
+                .iter()
+                .map(|subspace| subspace.first().map_or(0, Vec::len))
+                .sum(),
+        );
+        for (subspace, &code) in codes.iter().enumerate() {
+            let centroid = centroids[subspace].get(code as usize).with_context(|| {
+                format!(
+                    "PQ code {code} is outside subspace {subspace}'s {} centroids",
+                    centroids[subspace].len()
+                )
+            })?;
+            result.extend_from_slice(centroid);
         }
-
-        // Ensure we have the right dimension
-        result.resize(dimension, 0.0);
         Ok(result)
     }
 
@@ -1172,14 +1232,6 @@ impl UnifiedQuantizationEngine {
                 self.dequantize_scalar(bytes, 8, 1.0, 0.0)
             }
         }
-    }
-
-    /// Retrieve a codebook from the in-memory cache by its identifier.
-    fn get_cached_codebook(&self, codebook_id: &str) -> Option<Codebook> {
-        // Check codebook cache (lock-free, safe for async)
-        self.codebook_cache
-            .get(codebook_id)
-            .map(|entry| entry.clone())
     }
 
     /// Dequantize 4-bit packed values back to f32
@@ -1277,6 +1329,14 @@ impl UnifiedQuantizationEngine {
             .collect()
     }
 
+    /// Asymmetric PQ distance: the f32 `query` against the reconstruction of
+    /// `quantized_vector`'s codes from `codebook`, through the distance
+    /// kernel's per-subspace lookup tables (TD-QTIER-7 part 2). The result is
+    /// the metric distance between the query and the reconstruction, in the
+    /// raw-value convention of `UnifiedDistanceCompute::calculate_distance`;
+    /// `rank_value` is the lower-is-better score for every metric. Served
+    /// metrics and fail-closed rules are the kernel's (`PqMetric`); an input
+    /// it cannot score is an error here, never a plausible-looking distance.
     pub fn calculate_pq_distance_async(
         &self,
         query: &[f32],
@@ -1284,150 +1344,93 @@ impl UnifiedQuantizationEngine {
         codebook: &Codebook,
         metric: &DistanceMetric,
     ) -> Result<SimilarityResult> {
-        let CodebookData::ProductQuantization {
-            centroids,
-            _subvector_dim: subvector_dim,
-        } = &codebook.data
-        else {
-            anyhow::bail!("Invalid codebook type for PQ");
-        };
-
-        let mut total_distance = 0.0;
-
-        for (i, &code) in quantized_vector.data.iter().enumerate() {
-            let start = i * subvector_dim;
-            let end = (start + subvector_dim).min(query.len());
-            let query_subvec = &query[start..end];
-
-            let centroid = &centroids[i][code as usize];
-            let result = self
-                .distance_compute
-                .calculate_distance(query_subvec, centroid, metric);
-
-            total_distance += result.rank_value * result.rank_value; // Square for L2
-        }
-
-        // Create SimilarityResult for the final distance
-        let final_distance = total_distance.sqrt();
-        Ok(SimilarityResult::new(final_distance, *metric))
+        let tables = self.pq_distance_tables(query, codebook, metric)?;
+        Ok(SimilarityResult::new(
+            tables.distance(&quantized_vector.data)?,
+            *metric,
+        ))
     }
 
-    /// Precompute per-subvector distance tables from the query to each centroid for fast PQ lookups.
-    fn precompute_pq_distance_tables(
+    /// Build the distance kernel's lookup tables of `query` against the
+    /// codebook's centroids, viewed per subspace.
+    fn pq_distance_tables(
         &self,
         query: &[f32],
         codebook: &Codebook,
         metric: &DistanceMetric,
-    ) -> Result<Vec<Vec<f32>>> {
-        let CodebookData::ProductQuantization {
-            centroids,
-            _subvector_dim: subvector_dim,
-        } = &codebook.data
-        else {
-            anyhow::bail!("Invalid codebook type for PQ");
+    ) -> Result<PqDistanceTables> {
+        let CodebookData::ProductQuantization { centroids, .. } = &codebook.data else {
+            bail!(
+                "codebook `{}` is a {} codebook, not a product-quantization one",
+                codebook.id,
+                codebook_kind(&codebook.data)
+            );
         };
-
-        let mut tables = Vec::new();
-
-        for (i, centroids_for_subspace) in centroids.iter().enumerate() {
-            let start = i * subvector_dim;
-            let end = (start + subvector_dim).min(query.len());
-            let query_subvec = &query[start..end];
-
-            let mut table = Vec::with_capacity(centroids_for_subspace.len());
-
-            for centroid in centroids_for_subspace {
-                let result =
-                    self.distance_compute
-                        .calculate_distance(query_subvec, centroid, metric);
-                table.push(result.rank_value);
-            }
-
-            tables.push(table);
-        }
-
-        Ok(tables)
+        self.distance_compute
+            .pq_distance_tables(query, &pq_subspace_view(centroids), metric)
     }
 
-    /// Look up precomputed distances for PQ codes and aggregate into a final distance.
-    fn lookup_pq_distance(
-        &self,
-        codes: &[u8],
-        distance_tables: &[Vec<f32>],
-        metric: &DistanceMetric,
-    ) -> Result<SimilarityResult> {
-        let mut total = 0.0;
-
-        for (i, &code) in codes.iter().enumerate() {
-            total += distance_tables[i][code as usize].powi(2);
-        }
-
-        let distance = total.sqrt();
-        Ok(SimilarityResult::new(distance, *metric))
-    }
-
-    /// Calculate distance between Product Quantized vectors
+    /// Symmetric PQ distance: two PQ-coded vectors against each other, both
+    /// reconstructed from `codebook`, through the distance kernel's
+    /// per-subspace code-pair tables (TD-QTIER-7 part 2). Built once per
+    /// codebook id and metric and kept by the engine, so a pair is
+    /// `codes.len()` lookups. Returns the lower-is-better score (the rooted
+    /// L2, the L1, `1 − cos`, or the negated dot product), so it ranks the
+    /// way the former code-index arithmetic appeared to.
     ///
-    /// Implements asymmetric distance computation (ADC) for PQ codes
-    /// with hardware acceleration support
+    /// Fails closed: a code count other than the codebook's subspace count, a
+    /// code outside its subspace's codebook, or a metric the tables cannot
+    /// score returns `INFINITY`, the worst score — never a finite value.
     pub fn calculate_pq_distance(
         &self,
         query_codes: &[u8],
         data_codes: &[u8],
+        codebook: &Codebook,
         metric: &DistanceMetric,
-        num_subvectors: usize,
     ) -> f32 {
-        if query_codes.len() != data_codes.len() {
-            debug!(
-                "⚠️ PQ code length mismatch: {} vs {}",
-                query_codes.len(),
-                data_codes.len()
-            );
-            return f32::INFINITY;
+        let centroids = match &codebook.data {
+            CodebookData::ProductQuantization { centroids, .. } => Ok(centroids.as_slice()),
+            other => Err(anyhow::anyhow!(
+                "codebook `{}` is a {} codebook, not a product-quantization one",
+                codebook.id,
+                codebook_kind(other)
+            )),
+        };
+        let scored = centroids
+            .and_then(|centroids| self.symmetric_tables(codebook, centroids, metric))
+            .and_then(|tables| tables.distance(query_codes, data_codes));
+        match scored {
+            Ok(raw) => SimilarityResult::new(raw, *metric).rank_value,
+            Err(cause) => {
+                debug!("PQ symmetric distance scored worst-possible: {cause:#}");
+                f32::INFINITY
+            }
         }
+    }
 
-        match metric {
-            DistanceMetric::Euclidean | DistanceMetric::Cosine => {
-                // L2 distance between PQ codes
-                let mut sum = 0.0f32;
-                for i in 0..num_subvectors.min(query_codes.len()) {
-                    let q_code = query_codes[i] as f32;
-                    let d_code = data_codes[i] as f32;
-                    let diff = q_code - d_code;
-                    sum += diff * diff;
-                }
-                sum.sqrt()
-            }
-            DistanceMetric::Manhattan => {
-                // L1 distance between PQ codes
-                let mut sum = 0.0f32;
-                for i in 0..num_subvectors.min(query_codes.len()) {
-                    let q_code = query_codes[i] as f32;
-                    let d_code = data_codes[i] as f32;
-                    sum += (q_code - d_code).abs();
-                }
-                sum
-            }
-            DistanceMetric::DotProduct => {
-                // Negative dot product for "lower is better" semantics
-                let mut sum = 0.0f32;
-                for i in 0..num_subvectors.min(query_codes.len()) {
-                    let q_code = query_codes[i] as f32;
-                    let d_code = data_codes[i] as f32;
-                    sum += q_code * d_code;
-                }
-                -sum // Negate so lower values mean more similar
-            }
-            _ => {
-                // Fallback to L2
-                self.calculate_pq_distance(
-                    query_codes,
-                    data_codes,
-                    &DistanceMetric::Euclidean,
-                    num_subvectors,
-                )
+    /// The code-pair tables of `codebook` under `metric`, built on first use and
+    /// again when the codebook under this id has been retrained — by this engine
+    /// or by another one sharing its store.
+    fn symmetric_tables(
+        &self,
+        codebook: &Codebook,
+        centroids: &[Vec<Vec<f32>>],
+        metric: &DistanceMetric,
+    ) -> Result<Arc<PqSymmetricTables>> {
+        let key = (codebook.id.clone(), *metric);
+        if let Some(entry) = self.symmetric_tables.get(&key) {
+            let (trained_at, tables) = entry.value();
+            if *trained_at == codebook.timestamp {
+                return Ok(tables.clone());
             }
         }
+        let tables = Arc::new(
+            self.distance_compute
+                .pq_symmetric_tables(&pq_subspace_view(centroids), metric)?,
+        );
+        self.symmetric_tables
+            .insert(key, (codebook.timestamp, tables.clone()));
+        Ok(tables)
     }
 
     /// Calculate Hamming distance between binary vectors
@@ -1533,12 +1536,27 @@ impl UnifiedQuantizationEngine {
                     .calculate_distance(&query_floats, &data_floats, metric)
                     .rank_value
             }
-            Some(QuantizationScheme::Pq(pq)) => self.calculate_pq_distance(
-                &query.data,
-                &data.data,
-                metric,
-                pq.num_subvectors as usize,
-            ),
+            Some(QuantizationScheme::Pq(pq)) => {
+                // Symmetric: both sides reconstructed from the codebook the
+                // level names, which must be in this engine's cache (the
+                // synchronous path); without it the pair scores worst.
+                let codebook = pq
+                    .codebook_id
+                    .as_deref()
+                    .or(query.metadata.codebook_id.as_deref())
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("the quantization level names no codebook"))
+                    .and_then(|id| self.cached_pq_codebook(id));
+                match codebook {
+                    Ok(codebook) => {
+                        self.calculate_pq_distance(&query.data, &data.data, &codebook, metric)
+                    }
+                    Err(cause) => {
+                        debug!("⚠️ PQ distance unscoreable ({cause:#}); scoring worst");
+                        f32::INFINITY
+                    }
+                }
+            }
             Some(QuantizationScheme::Binary(_)) => {
                 self.calculate_hamming_distance(&query.data, &data.data) as f32
             }
@@ -1603,19 +1621,15 @@ impl UnifiedQuantizationEngine {
                 self.dequantize_binary(&quantized_vector.data, dimension)
             }
             Some(QuantizationScheme::Pq(pq)) => {
-                // For PQ, we need the codebook which should be cached
-                // Use cached codebook if available, otherwise return error
-                let codebook_id = pq.codebook_id.as_deref().unwrap_or("default");
-                if let Some(codebook) = self.get_cached_codebook(codebook_id) {
-                    // Dimension can be inferred from codebook
-                    let dimension = 128; // This should be stored in metadata or config
-                    self.dequantize_pq(&quantized_vector.data, &codebook, dimension)
-                } else {
-                    anyhow::bail!(
-                        "Codebook {} not found in cache for sync dequantization",
-                        codebook_id
-                    )
-                }
+                // Synchronous, so the codebook must already be in this
+                // engine's cache (training or an async read puts it there);
+                // the width comes from the codebook, not an assumption.
+                let codebook_id = pq
+                    .codebook_id
+                    .as_deref()
+                    .context("PQ dequantization requires codebook_id")?;
+                let codebook = self.cached_pq_codebook(codebook_id)?;
+                self.dequantize_pq(&quantized_vector.data, &codebook)
             }
             Some(QuantizationScheme::Custom(c)) => {
                 // Custom dequantization using cached parameters
@@ -1640,6 +1654,93 @@ impl UnifiedQuantizationEngine {
                  instead of routing through dequantize_sync.",
             ),
         }
+    }
+}
+
+/// Nearest-centroid PQ encoding against `centroids` (`[subspace][code][width]`):
+/// one byte per subspace, the code of the subspace's centroid nearest to that
+/// subspace of `vector`. Nearest is the argmin of the batch f32 kernel's
+/// Euclidean distances over the subspace's centroids (the root does not change
+/// the argmin), so the code is the one the codebook's own distance assigns.
+/// The subspace layout is the codebook's: subspace `m` takes the next
+/// `centroids[m][0].len()` coordinates, and the widths must add up to the
+/// vector's width. Ties go to the lower code.
+fn encode_pq(
+    vector: &[f32],
+    centroids: &[Vec<Vec<f32>>],
+    compute: &UnifiedDistanceCompute,
+) -> Result<Vec<u8>> {
+    let mut codes = Vec::with_capacity(centroids.len());
+    let mut offset = 0usize;
+    for (subspace, subspace_centroids) in centroids.iter().enumerate() {
+        let width = checked_pq_subspace(subspace, subspace_centroids)?;
+        let end = offset + width;
+        ensure!(
+            end <= vector.len(),
+            "vector of width {} is shorter than the codebook's subspaces need",
+            vector.len()
+        );
+        let centroid_views: Vec<&[f32]> = subspace_centroids.iter().map(Vec::as_slice).collect();
+        let distances = compute.batch_distance_pooled_simd(
+            &vector[offset..end],
+            &centroid_views,
+            &DistanceMetric::Euclidean,
+        );
+        let nearest = distances
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.raw_value.total_cmp(&b.raw_value))
+            .map(|(code, _)| code)
+            .context("PQ subspace has no centroids")?;
+        codes.push(u8::try_from(nearest).with_context(|| {
+            format!("PQ subspace {subspace}: code {nearest} does not fit in a byte")
+        })?);
+        offset = end;
+    }
+    ensure!(
+        offset == vector.len(),
+        "vector of width {} does not split evenly over the codebook's {} subspaces ({} coordinates)",
+        vector.len(),
+        centroids.len(),
+        offset
+    );
+    Ok(codes)
+}
+
+/// Validate one codebook subspace — at least one centroid, every centroid the
+/// same non-zero width — and return that width.
+fn checked_pq_subspace(subspace: usize, centroids: &[Vec<f32>]) -> Result<usize> {
+    let width = centroids
+        .first()
+        .with_context(|| format!("codebook subspace {subspace} has no centroids"))?
+        .len();
+    ensure!(
+        width > 0,
+        "codebook subspace {subspace} has zero-width centroids"
+    );
+    ensure!(
+        centroids.iter().all(|centroid| centroid.len() == width),
+        "codebook subspace {subspace}: centroids differ in width"
+    );
+    Ok(width)
+}
+
+/// The codebook's centroids in the distance kernel's per-subspace view
+/// (`[subspace][code]`), borrowed, no copy.
+fn pq_subspace_view(centroids: &[Vec<Vec<f32>>]) -> Vec<Vec<&[f32]>> {
+    centroids
+        .iter()
+        .map(|subspace| subspace.iter().map(Vec::as_slice).collect())
+        .collect()
+}
+
+/// The kind of a codebook's data, for error messages.
+fn codebook_kind(data: &CodebookData) -> &'static str {
+    match data {
+        CodebookData::ProductQuantization { .. } => "product-quantization",
+        CodebookData::Scalar { .. } => "scalar",
+        CodebookData::Binary { .. } => "binary",
+        CodebookData::Custom(_) => "custom",
     }
 }
 
@@ -1691,6 +1792,50 @@ impl CodebookStore for InMemoryCodebookStore {
 }
 
 // --- Tests inlined from tests/unit/compute/unified_quantization_tests.rs ---
+
+// Slice D — QuantizationEnginePort impl: exposes the level-specific quantize_to_*
+// surface (primitive in/out) as a storage dependency-inversion port so `src/storage`
+// can hold `Arc<dyn QuantizationEnginePort>` instead of reaching up into this
+// modality crate. Fully-qualified calls delegate to the inherent methods (no
+// recursion). See crates/storage/proximadb-storage-ports/src/lib.rs.
+impl QuantizationEnginePort for UnifiedQuantizationEngine {
+    fn quantize_to_binary(&self, vector: &[f32]) -> Result<Vec<u8>> {
+        UnifiedQuantizationEngine::quantize_to_binary(self, vector)
+    }
+    fn quantize_to_int8(&self, vector: &[f32]) -> Result<Vec<u8>> {
+        UnifiedQuantizationEngine::quantize_to_int8(self, vector)
+    }
+    fn quantize_to_u4(&self, vector: &[f32]) -> Result<(Vec<u8>, f32, f32, usize)> {
+        UnifiedQuantizationEngine::quantize_to_u4(self, vector)
+    }
+    fn quantize_to_u6(&self, vector: &[f32]) -> Result<(Vec<u8>, f32, f32, usize)> {
+        UnifiedQuantizationEngine::quantize_to_u6(self, vector)
+    }
+    fn quantize_to_u8(&self, vector: &[f32]) -> Result<(Vec<u8>, f32, f32)> {
+        UnifiedQuantizationEngine::quantize_to_u8(self, vector)
+    }
+    fn quantize_to_u16(&self, vector: &[f32]) -> Result<(Vec<u16>, f32, f32)> {
+        UnifiedQuantizationEngine::quantize_to_u16(self, vector)
+    }
+    fn quantize_to_pq(
+        &self,
+        vector: &[f32],
+        codebook_id: &str,
+        num_subvectors: usize,
+        bits_per_code: u32,
+    ) -> Result<Vec<u8>> {
+        UnifiedQuantizationEngine::quantize_to_pq(
+            self,
+            vector,
+            codebook_id,
+            num_subvectors,
+            bits_per_code,
+        )
+    }
+    fn calculate_hamming_distance(&self, a: &[u8], b: &[u8]) -> u32 {
+        UnifiedQuantizationEngine::calculate_hamming_distance(self, a, b)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1922,40 +2067,509 @@ mod tests {
         assert_eq!(engine.calculate_hamming_distance(&a, &b), u32::MAX);
     }
 
-    #[test]
-    fn test_pq_distance_calculation() {
-        let _ = proximadb_hardware::hardware_capabilities(); // OnceLock auto-init
-        let distance_compute = Arc::new(UnifiedDistanceCompute::default());
-        let codebook_store = Arc::new(InMemoryCodebookStore::new());
-        let engine = UnifiedQuantizationEngine::new(distance_compute, codebook_store);
+    // ------------------------------------------------------------------
+    // PQ — nearest-centroid codes, and the distance of the reconstruction
+    // (TD-QTIER-7 part 2). Until 2026-12 `quantize_to_pq` hashed each
+    // subvector into a code and the public distances compared code indices.
+    // ------------------------------------------------------------------
 
-        // Test basic PQ distance
-        let query_codes = vec![0u8, 1, 2, 3];
-        let data_codes = vec![0u8, 1, 2, 3];
-        let distance =
-            engine.calculate_pq_distance(&query_codes, &data_codes, &DistanceMetric::Euclidean, 4);
-        assert_eq!(distance, 0.0); // Same codes should have 0 distance
+    /// Deterministic xor-shift noise; one generator for every PQ fixture.
+    fn pq_noise(state: &mut u32) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state
+    }
 
-        // Test different codes
-        let query_codes = vec![0u8, 0, 0, 0];
-        let data_codes = vec![10u8, 10, 10, 10];
-        let distance =
-            engine.calculate_pq_distance(&query_codes, &data_codes, &DistanceMetric::Euclidean, 4);
-        assert!(distance > 0.0);
+    fn pq_noise_vec(state: &mut u32, len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|_| (pq_noise(state) % 2001) as f32 / 1000.0 - 1.0)
+            .collect()
+    }
 
-        // Test L1 distance
-        let query_codes = vec![0u8, 1, 2, 3];
-        let data_codes = vec![4u8, 5, 6, 7];
-        let l1_distance =
-            engine.calculate_pq_distance(&query_codes, &data_codes, &DistanceMetric::Manhattan, 4);
-        assert_eq!(l1_distance, 16.0); // Sum of |4-0| + |5-1| + |6-2| + |7-3| = 16
+    fn pq_level(id: &str, subspaces: usize) -> UnifiedQuantizationLevel {
+        UnifiedQuantizationLevel {
+            level_type: Some(QuantizationScheme::Pq(ProductQuantization {
+                bits_per_code: 8,
+                num_subvectors: subspaces as i32,
+                codebook_id: Some(id.to_string()),
+                adaptive_subvectors: false,
+            })),
+        }
+    }
 
-        // Test dot product
-        let query_codes = vec![1u8, 2, 3, 4];
-        let data_codes = vec![2u8, 3, 4, 5];
-        let dot_product =
-            engine.calculate_pq_distance(&query_codes, &data_codes, &DistanceMetric::DotProduct, 4);
-        assert_eq!(dot_product, -40.0); // -(1*2 + 2*3 + 3*4 + 4*5) = -40
+    fn pq_codebook(id: &str, centroids: Vec<Vec<Vec<f32>>>) -> Codebook {
+        let subvector_dim = centroids[0][0].len();
+        Codebook {
+            id: id.to_string(),
+            quantization_level: pq_level(id, centroids.len()),
+            timestamp: chrono::Utc::now(),
+            training_config: TrainingConfig {
+                num_training_vectors: 0,
+                iterations: 0,
+                convergence_threshold: 0.0,
+                seed: None,
+            },
+            data: CodebookData::ProductQuantization {
+                centroids,
+                _subvector_dim: subvector_dim,
+            },
+        }
+    }
+
+    /// A random codebook: `subspaces` subspaces, `count` centroids each, every
+    /// centroid `width` wide, values in [-1, 1).
+    fn random_pq_codebook(
+        id: &str,
+        subspaces: usize,
+        width: usize,
+        count: usize,
+        seed: u32,
+    ) -> Codebook {
+        let mut state = seed;
+        pq_codebook(
+            id,
+            (0..subspaces)
+                .map(|_| {
+                    (0..count)
+                        .map(|_| pq_noise_vec(&mut state, width))
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+
+    fn pq_vector(codes: Vec<u8>, level: &UnifiedQuantizationLevel) -> QuantizedVector {
+        QuantizedVector {
+            data: codes,
+            quantization_level: level.clone(),
+            metadata: QuantEngineQuantizationMetadata {
+                codebook_id: match &level.level_type {
+                    Some(QuantizationScheme::Pq(pq)) => pq.codebook_id.clone(),
+                    _ => None,
+                },
+                ..Default::default()
+            },
+        }
+    }
+
+    /// The f64 reconstruction of `codes`: the centroids concatenated.
+    fn pq_reconstruct(codes: &[u8], codebook: &Codebook) -> Vec<f64> {
+        let CodebookData::ProductQuantization { centroids, .. } = &codebook.data else {
+            panic!("not a PQ codebook");
+        };
+        codes
+            .iter()
+            .enumerate()
+            .flat_map(|(m, &code)| {
+                centroids[m][code as usize]
+                    .iter()
+                    .map(|&x| f64::from(x))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Scalar f64 oracle with the kernel's raw-value meaning: the distance
+    /// kernel's public reference, which shares no code with the SIMD paths.
+    fn pq_oracle(left: &[f64], right: &[f64], metric: &DistanceMetric) -> f64 {
+        scalar_distance_f64(left, right, metric).expect("a metric the oracle defines")
+    }
+
+    fn pq_close(actual: f32, expected: f64, what: &str) {
+        let error = (f64::from(actual) - expected).abs();
+        assert!(
+            error <= 1e-4 || error <= 1e-4 * expected.abs(),
+            "{what}: {actual} against dequantize-then-exact {expected} (error {error})"
+        );
+    }
+
+    fn pq_metrics() -> [DistanceMetric; 4] {
+        [
+            DistanceMetric::Euclidean,
+            DistanceMetric::Manhattan,
+            DistanceMetric::DotProduct,
+            DistanceMetric::Cosine,
+        ]
+    }
+
+    /// An engine whose store holds `codebook` and whose synchronous cache
+    /// has loaded it — the state training leaves behind.
+    async fn engine_holding(codebook: &Codebook) -> Result<UnifiedQuantizationEngine> {
+        let store = Arc::new(InMemoryCodebookStore::new());
+        store.store_codebook(&codebook.id, codebook).await?;
+        let engine =
+            UnifiedQuantizationEngine::new(Arc::new(UnifiedDistanceCompute::default()), store);
+        engine.load_codebook(&codebook.id).await?;
+        Ok(engine)
+    }
+
+    /// The codes are the nearest centroid of every subspace, for a codebook
+    /// small enough to check by hand, on the synchronous entry point and on
+    /// the level-based `quantize` path alike; ties go to the lower code.
+    #[tokio::test]
+    async fn pq_codes_are_the_nearest_centroid_of_an_explicit_codebook() -> Result<()> {
+        let codebook = pq_codebook(
+            "explicit",
+            vec![
+                vec![vec![0.0, 0.0], vec![10.0, 0.0], vec![0.0, 10.0]],
+                vec![vec![1.0, 1.0], vec![-1.0, 1.0], vec![5.0, 5.0]],
+            ],
+        );
+        let engine = engine_holding(&codebook).await?;
+        let id = codebook.id.as_str();
+        // (9, 1): 2 to centroid 1, 82 to 0, 182 to 2. (0.9, 1.2): 0.05 to 0.
+        assert_eq!(
+            engine.quantize_to_pq(&[9.0, 1.0, 0.9, 1.2], id, 2, 8)?,
+            vec![1, 0]
+        );
+        // (1, 9): 2 to centroid 2. (4, 4): 2 to centroid 2.
+        assert_eq!(
+            engine.quantize_to_pq(&[1.0, 9.0, 4.0, 4.0], id, 2, 8)?,
+            vec![2, 2]
+        );
+        // (5, 0): 25 to centroids 0 and 1 alike — the lower code wins.
+        assert_eq!(
+            engine.quantize_to_pq(&[5.0, 0.0, 1.0, 1.0], id, 2, 8)?,
+            vec![0, 0]
+        );
+        let level = pq_level(id, 2);
+        assert_eq!(
+            engine.quantize(&[9.0, 1.0, 0.9, 1.2], &level).await?.data,
+            vec![1, 0]
+        );
+        // Widths and code widths must agree with the codebook.
+        let short = engine
+            .quantize_to_pq(&[9.0, 1.0, 0.9], id, 2, 8)
+            .unwrap_err();
+        assert!(short.to_string().contains("width 3"), "{short:#}");
+        let narrow = engine
+            .quantize_to_pq(&[9.0, 1.0, 0.9, 1.2], id, 2, 1)
+            .unwrap_err();
+        assert!(
+            narrow.to_string().contains("more than 1 bits"),
+            "{narrow:#}"
+        );
+        let miscounted = engine
+            .quantize_to_pq(&[9.0, 1.0, 0.9, 1.2], id, 4, 8)
+            .unwrap_err();
+        assert!(
+            miscounted
+                .to_string()
+                .contains("has 2 subspaces, 4 were asked"),
+            "{miscounted:#}"
+        );
+        Ok(())
+    }
+
+    /// The asynchronous distance is the metric distance between the f32 query
+    /// and the reconstruction, for every served metric, within 1e-4 of a
+    /// scalar f64 dequantize-then-exact oracle — and so is the batch path.
+    #[tokio::test]
+    async fn pq_asymmetric_distance_matches_dequantize_then_exact() -> Result<()> {
+        let codebook = random_pq_codebook("pq_async", 3, 5, 16, 0x9e37_79b9);
+        let engine = engine_holding(&codebook).await?;
+        let mut state = 0x85eb_ca6b;
+        let query = pq_noise_vec(&mut state, 15);
+        let codes: Vec<u8> = (0..3).map(|_| (pq_noise(&mut state) % 16) as u8).collect();
+        let other: Vec<u8> = (0..3).map(|_| (pq_noise(&mut state) % 16) as u8).collect();
+        let level = pq_level("pq_async", 3);
+        let quantized = pq_vector(codes.clone(), &level);
+        let quantized_other = pq_vector(other.clone(), &level);
+        let query_f64: Vec<f64> = query.iter().map(|&x| f64::from(x)).collect();
+        let reconstruction = pq_reconstruct(&codes, &codebook);
+        let other_f64 = pq_reconstruct(&other, &codebook);
+        let dot = DistanceMetric::DotProduct;
+        for metric in pq_metrics() {
+            let single = engine
+                .calculate_distance(&query, &quantized, &metric)
+                .await?;
+            pq_close(
+                single.raw_value,
+                pq_oracle(&query_f64, &reconstruction, &metric),
+                &format!("{metric:?}: asymmetric PQ distance"),
+            );
+            // lower is more similar, for the dot product too
+            let expected_rank = if metric == dot {
+                -single.raw_value
+            } else {
+                single.raw_value
+            };
+            assert_eq!(single.rank_value, expected_rank, "{metric:?}: rank value");
+
+            let batch = engine
+                .calculate_batch_distances(
+                    &query,
+                    &[quantized.clone(), quantized_other.clone()],
+                    &metric,
+                )
+                .await?;
+            pq_close(
+                batch[0].raw_value,
+                single.raw_value as f64,
+                &format!("{metric:?}: batch equals single"),
+            );
+            pq_close(
+                batch[1].raw_value,
+                pq_oracle(&query_f64, &other_f64, &metric),
+                &format!("{metric:?}: batch second vector"),
+            );
+        }
+        // A metric the tables cannot serve is an error, not a fallback number.
+        let refused = engine
+            .calculate_distance(&query, &quantized, &DistanceMetric::Jaccard)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("Jaccard"), "{refused:#}");
+        Ok(())
+    }
+
+    /// The symmetric distance is the metric distance between the two
+    /// reconstructions, and the engine's own dispatch reaches it. Unscorable
+    /// input scores worst (`INFINITY`), never a code-index number.
+    #[tokio::test]
+    async fn pq_symmetric_distance_matches_dequantize_then_exact() -> Result<()> {
+        let codebook = random_pq_codebook("pq_sym", 4, 4, 32, 0x27d4_eb2f);
+        let engine = engine_holding(&codebook).await?;
+        let a: Vec<u8> = (0..4).map(|i| (i * 7) as u8).collect();
+        let b: Vec<u8> = (0..4).map(|i| ((i * 11 + 5) % 32) as u8).collect();
+        let (ra, rb) = (pq_reconstruct(&a, &codebook), pq_reconstruct(&b, &codebook));
+        let level = pq_level("pq_sym", 4);
+        let dot = DistanceMetric::DotProduct;
+        for metric in pq_metrics() {
+            let actual = engine.calculate_pq_distance(&a, &b, &codebook, &metric);
+            let raw = pq_oracle(&ra, &rb, &metric);
+            pq_close(
+                actual,
+                if metric == dot { -raw } else { raw },
+                &format!("{metric:?}: symmetric PQ distance"),
+            );
+            // the second call hits the engine's cached tables and agrees
+            assert_eq!(
+                engine.calculate_pq_distance(&a, &b, &codebook, &metric),
+                actual
+            );
+            // `calculate_quantized_distance` dispatches here for two PQ vectors
+            let (qa, qb) = (pq_vector(a.clone(), &level), pq_vector(b.clone(), &level));
+            assert_eq!(
+                engine.calculate_quantized_distance(&qa, &qb, &metric),
+                actual,
+                "{metric:?}"
+            );
+        }
+        for (bad_a, bad_b, what) in [
+            (vec![0u8, 0, 0, 32], b.clone(), "code outside the codebook"),
+            (
+                vec![0u8, 0],
+                b.clone(),
+                "code count differs from the codebook",
+            ),
+            (vec![0u8, 0, 0], vec![0u8, 0, 0, 0], "code counts differ"),
+        ] {
+            assert_eq!(
+                engine.calculate_pq_distance(&bad_a, &bad_b, &codebook, &DistanceMetric::Euclidean),
+                f32::INFINITY,
+                "{what}"
+            );
+        }
+        assert_eq!(
+            engine.calculate_pq_distance(&a, &b, &codebook, &DistanceMetric::Jaccard),
+            f32::INFINITY,
+            "unsupported metric"
+        );
+        // the dot product's worst score is still the largest rank value, not -inf
+        assert_eq!(
+            engine.calculate_pq_distance(&[0, 0, 0, 32], &b, &codebook, &dot),
+            f32::INFINITY
+        );
+        Ok(())
+    }
+
+    /// Without a trained codebook nothing pretends: the encoder refuses, the
+    /// asynchronous paths name the missing codebook, and the synchronous
+    /// distance scores worst instead of comparing code indices.
+    #[tokio::test]
+    async fn pq_paths_fail_closed_without_a_trained_codebook() -> Result<()> {
+        let engine = create_test_engine();
+        let refused = engine
+            .quantize_to_pq(&[0.0; 8], "never_trained", 2, 8)
+            .unwrap_err();
+        assert!(refused.to_string().contains("train"), "{refused:#}");
+
+        let level = pq_level("never_trained", 2);
+        let orphan = pq_vector(vec![3, 200], &level);
+        // The former code-index arithmetic scored this vector against itself 0.0.
+        assert_eq!(
+            engine.calculate_quantized_distance(&orphan, &orphan, &DistanceMetric::Euclidean),
+            f32::INFINITY
+        );
+        let named = engine
+            .calculate_distance(&[0.0; 8], &orphan, &DistanceMetric::Euclidean)
+            .await
+            .unwrap_err();
+        assert!(
+            named.to_string().contains("never_trained") && named.to_string().contains("train"),
+            "{named:#}"
+        );
+        assert!(engine.dequantize(&orphan).await.is_err());
+        assert!(engine.load_codebook("never_trained").await.is_err());
+        Ok(())
+    }
+
+    /// Input the trainer cannot train from is an error, not a panic: a short
+    /// vector was a slice out of range and a long one an index out of range
+    /// inside the k-means kernel.
+    #[tokio::test]
+    async fn train_pq_codebook_fails_closed_on_untrainable_input() -> Result<()> {
+        let engine = create_test_engine();
+        let good: Vec<Vec<f32>> = (0..16).map(|i| vec![i as f32; 8]).collect();
+        engine.train_pq_codebook(&good, 2, 8, "ok").await?;
+        let mut ragged = good.clone();
+        ragged[3] = vec![0.0; 7];
+        assert!(
+            engine
+                .train_pq_codebook(&ragged, 2, 8, "ragged")
+                .await
+                .is_err()
+        );
+        let mut long = good.clone();
+        long[3] = vec![0.0; 9];
+        assert!(engine.train_pq_codebook(&long, 2, 8, "long").await.is_err());
+        assert!(
+            engine.train_pq_codebook(&good, 0, 8, "x").await.is_err(),
+            "no subspaces"
+        );
+        assert!(
+            engine.train_pq_codebook(&good, 9, 8, "x").await.is_err(),
+            "more subspaces than coordinates"
+        );
+        for (width, subspaces) in [(10, 8), (4, 3)] {
+            let vectors: Vec<Vec<f32>> = (0..16).map(|i| vec![i as f32; width]).collect();
+            assert!(
+                engine
+                    .train_pq_codebook(&vectors, subspaces, 8, "x")
+                    .await
+                    .is_err(),
+                "{width} coordinates in {subspaces} subspaces leave the last one empty"
+            );
+        }
+        assert!(
+            engine.train_pq_codebook(&good, 2, 9, "x").await.is_err(),
+            "9-bit codes"
+        );
+        assert!(
+            engine.train_pq_codebook(&good, 2, 0, "x").await.is_err(),
+            "0-bit codes"
+        );
+        assert!(
+            engine.train_pq_codebook(&[], 2, 8, "x").await.is_err(),
+            "no vectors"
+        );
+        Ok(())
+    }
+
+    /// Two engines share a store and one retrains the codebook: the other's
+    /// code-pair tables follow once it reads the codebook again, instead of
+    /// scoring new codes with the old centroids.
+    #[tokio::test]
+    async fn pq_symmetric_distance_follows_a_codebook_retrained_by_another_engine() -> Result<()> {
+        let store = Arc::new(InMemoryCodebookStore::new());
+        let engine = |store: &Arc<InMemoryCodebookStore>| {
+            UnifiedQuantizationEngine::new(
+                Arc::new(UnifiedDistanceCompute::default()),
+                store.clone(),
+            )
+        };
+        let (reader, trainer) = (engine(&store), engine(&store));
+        // Two points far apart, so each is a centroid; the second set is ten
+        // times wider, and so are its distances.
+        let points = |scale: f32| -> Vec<Vec<f32>> {
+            (0..16).map(|i| vec![(i % 2) as f32 * scale; 4]).collect()
+        };
+        let metric = DistanceMetric::Euclidean;
+        let mut spans = Vec::new();
+        for scale in [1.0, 10.0] {
+            let vectors = points(scale);
+            trainer.train_pq_codebook(&vectors, 2, 1, "shared").await?;
+            let codebook = reader.codebook("shared").await?;
+            let low = reader.quantize_to_pq(&vectors[0], "shared", 2, 1)?;
+            let high = reader.quantize_to_pq(&vectors[1], "shared", 2, 1)?;
+            spans.push(reader.calculate_pq_distance(&low, &high, &codebook, &metric));
+        }
+        assert!((spans[0] - 2.0).abs() < 1e-4, "{spans:?}");
+        assert!((spans[1] - 20.0).abs() < 1e-3, "{spans:?}");
+        Ok(())
+    }
+
+    /// Train, encode and score in one process, through the public entry
+    /// points: the synchronous encoder finds the codebook training left in
+    /// the engine, every vector is its own nearest neighbour by asymmetric PQ
+    /// distance, and the symmetric dispatch agrees with it.
+    #[tokio::test]
+    async fn pq_train_encode_and_score_in_one_process() -> Result<()> {
+        // 16 well-separated clusters of 16 points in 8-d: two subspaces of 4,
+        // 256 training points for 256 centroids per subspace, so the
+        // reconstruction is close to exact.
+        let mut state = 0x5041_5853;
+        let mut vectors = Vec::with_capacity(256);
+        for _ in 0..16 {
+            let anchor: Vec<f32> = (0..8)
+                .map(|_| (pq_noise(&mut state) % 1000) as f32 / 10.0)
+                .collect();
+            for _ in 0..16 {
+                vectors.push(
+                    anchor
+                        .iter()
+                        .map(|&x| x + (pq_noise(&mut state) % 21) as f32 / 10.0 - 1.0)
+                        .collect(),
+                );
+            }
+        }
+        let engine = create_test_engine();
+        engine
+            .train_pq_codebook(&vectors, 2, 8, "one_process")
+            .await?;
+
+        // No async step between training and encoding: the cache is written.
+        let codes: Vec<Vec<u8>> = vectors
+            .iter()
+            .map(|v| engine.quantize_to_pq(v, "one_process", 2, 8))
+            .collect::<Result<_>>()?;
+        assert!(codes.iter().all(|c| c.len() == 2));
+        let level = pq_level("one_process", 2);
+        let quantized: Vec<QuantizedVector> =
+            codes.into_iter().map(|c| pq_vector(c, &level)).collect();
+
+        let euclidean = DistanceMetric::Euclidean;
+        for (i, vector) in vectors.iter().enumerate() {
+            let distances = engine
+                .calculate_batch_distances(vector, &quantized, &euclidean)
+                .await?;
+            let (best, own) = distances
+                .iter()
+                .enumerate()
+                .map(|(j, d)| (j, d.rank_value))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .context("no distances")?;
+            assert_eq!(best, i, "vector {i} is not its own nearest by PQ distance");
+            assert!(own < 1.0, "vector {i}: own reconstruction is {own} away");
+        }
+        // The symmetric dispatch reconstructs both sides; it differs from the
+        // asymmetric distance by vector 0's own reconstruction error only.
+        let symmetric =
+            engine.calculate_quantized_distance(&quantized[0], &quantized[1], &euclidean);
+        let asymmetric = engine
+            .calculate_distance(&vectors[0], &quantized[1], &euclidean)
+            .await?
+            .raw_value;
+        assert!(symmetric.is_finite() && symmetric > 0.0, "{symmetric}");
+        assert!(
+            (symmetric - asymmetric).abs() < 2.0,
+            "{symmetric} vs {asymmetric}"
+        );
+        // ...and the same engine still refuses an id it has not trained.
+        assert!(engine.quantize_to_pq(&vectors[0], "other", 2, 8).is_err());
+        Ok(())
     }
 
     // --- Tests inlined from tests/unit/compute/test_unified_modules_coverage.rs ---
@@ -2431,42 +3045,5 @@ mod tests {
         assert_eq!(top_5_quantized[0], top_5_raw[0]);
 
         Ok(())
-    }
-}
-
-// Slice D — QuantizationEnginePort impl: exposes the level-specific quantize_to_*
-// surface (primitive in/out) as a storage dependency-inversion port so `src/storage`
-// can hold `Arc<dyn QuantizationEnginePort>` instead of reaching up into this
-// modality crate. Fully-qualified calls delegate to the inherent methods (no
-// recursion). See crates/storage/proximadb-storage-ports/src/lib.rs.
-impl QuantizationEnginePort for UnifiedQuantizationEngine {
-    fn quantize_to_binary(&self, vector: &[f32]) -> Result<Vec<u8>> {
-        UnifiedQuantizationEngine::quantize_to_binary(self, vector)
-    }
-    fn quantize_to_int8(&self, vector: &[f32]) -> Result<Vec<u8>> {
-        UnifiedQuantizationEngine::quantize_to_int8(self, vector)
-    }
-    fn quantize_to_u4(&self, vector: &[f32]) -> Result<(Vec<u8>, f32, f32, usize)> {
-        UnifiedQuantizationEngine::quantize_to_u4(self, vector)
-    }
-    fn quantize_to_u6(&self, vector: &[f32]) -> Result<(Vec<u8>, f32, f32, usize)> {
-        UnifiedQuantizationEngine::quantize_to_u6(self, vector)
-    }
-    fn quantize_to_u8(&self, vector: &[f32]) -> Result<(Vec<u8>, f32, f32)> {
-        UnifiedQuantizationEngine::quantize_to_u8(self, vector)
-    }
-    fn quantize_to_u16(&self, vector: &[f32]) -> Result<(Vec<u16>, f32, f32)> {
-        UnifiedQuantizationEngine::quantize_to_u16(self, vector)
-    }
-    fn quantize_to_pq(
-        &self,
-        vector: &[f32],
-        num_subvectors: usize,
-        bits_per_code: u32,
-    ) -> Result<Vec<u8>> {
-        UnifiedQuantizationEngine::quantize_to_pq(self, vector, num_subvectors, bits_per_code)
-    }
-    fn calculate_hamming_distance(&self, a: &[u8], b: &[u8]) -> u32 {
-        UnifiedQuantizationEngine::calculate_hamming_distance(self, a, b)
     }
 }

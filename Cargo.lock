@@ -8719,6 +8719,7 @@ dependencies = [
  "chacha20",
  "chrono",
  "faer",
+ "proximadb-clustering-kernel",
  "proximadb-hardware",
  "proximadb-kernel",
  "proximadb-proto",
