@@ -42,7 +42,7 @@ Every row below cites what was read or measured. "Unverified" means this review 
 
 | P3
 | **Scope against capacity.** The support contract's next maturity step is to move from "broad but uneven" to "narrow but reliable" (`SUPPORTED_SURFACE.adoc`, Near-Term Exit Criteria).
-| Measured: 885,738 lines of Rust in `src/`, 617,532 in `crates/`, 154,011 in `tests/`; 103 ADRs before this one; 365 open-directory TDs, 311 of them Open or Partial by first status word; 343 distinct `PROXIMADB_*` names in Rust; 43 features in the root manifest; of the 2,256 commits on `develop` in the last 120 days, 2,101 have a human author — all but one of them the owner, under three name spellings — 84 are authored by a coding agent and 71 by the dependency bot. Outside the corridor: the observability engine crate (23,916 lines, the largest modality crate), the federated path (20,949), `src/cluster` (15,687, frozen by ADR-084), the RL planner (6,444), RAPTOR (about 20,000 across three places, deletion decided 2026-10-17).
+| Measured: 885,738 lines of Rust in `src/`, 617,532 in `crates/`, 154,011 in `tests/`; 103 ADRs before this one; about 365 per-file TDs, about 310 of them Open or Partial by the first word of their status; 343 distinct `PROXIMADB_*` names in Rust; 43 features besides `default` in the root manifest; of the 2,256 commits on `develop` in the last 120 days, 2,101 have a human author — all but one of them the owner, under three name spellings — 84 are authored by a coding agent and 71 by the dependency bot. Outside the corridor: the observability engine crate (23,916 lines, the largest modality crate), the federated path (20,949), `src/cluster` (15,687, frozen by ADR-084), the RL planner (6,444), RAPTOR (about 20,000 across three places, deletion decided 2026-10-17).
 
 | P4
 | **"Object-storage-native" rests on a block volume for every relational write.** ADR-098 D3 (Accepted) declares two durability modes: `local_volume`, and `object_store_serverless`, in which the vector WAL object is durable on the object store while "The relational WAL remains local". ADR-095 D1 keeps the uncheckpointed relational WAL on a cloud block volume. On a single-zone volume (AWS EBS, Azure Premium SSD v2 or Ultra) losing the zone gives an RPO equal to the archive lag; Azure Premium SSD ZRS and GCP regional PD replicate across zones and give RPO 0. Coordination across nodes is commercial (ADR-084 D2).
@@ -318,9 +318,9 @@ From abstracts in the local arXiv corpus; full texts were not read.
 |===
 | Decision | Work | Owner TD
 | D1 | Corridor service-level target (S13); M1 on a table with an embedding (TD-SEAM-5, TD-SEAM-6); exit criteria become ratchets (S7) | TD-SHAPE-1 (S13, S7), TD-ICEPROJ-1, TD-CTXCORR-1, TD-SEAM-5, TD-SEAM-6
-| D2 | SQL-read corridor; its entry into the corridor file (S1); roadmap reorder (S7) | TD-USUB-2, TD-USUB-3, TD-SQLCOLL-1, TD-XMODAL-4, TD-PGWIRE-CONTAINER-1; TD-SHAPE-1 (S1, S7)
-| D3 | Corridor profile, freeze list, WIP ratchet, stop rule; RAPTOR deletion | TD-SHAPE-1 (S1–S3); TD-HELIX-1..3; TD-FEDPATH-1; TD-152
-| D4 | WAL authority measurement, then convergence | TD-WAL-2
+| D2 | SQL-read corridor; its entry into the corridor file (S1); roadmap reorder (S7); ADR-095's acceptance at PG-OLTP-1 (S11) | TD-USUB-2, TD-USUB-3, TD-SQLCOLL-1, TD-XMODAL-4, TD-PGWIRE-CONTAINER-1; TD-SHAPE-1 (S1, S7, S11)
+| D3 | Corridor profile, freeze list, WIP ratchet, stop rule (S1–S3); HELIX fixed (TD-HELIX-1..3) or demoted (S2); the legacy federated path (TD-FEDPATH-1); RAPTOR deletion (TD-152) | TD-SHAPE-1 (S1–S3); TD-HELIX-1..3; TD-FEDPATH-1; TD-152
+| D4 | WAL authority measurement, then convergence (TD-WAL-2); mandate 18a wording in the seeds (S12) | TD-WAL-2, TD-SHAPE-1 (S12)
 | D5 | Read token; BM25 as a flush-built projection | TD-LTAP-2 (ADR-046's tracker); TD-SHAPE-1 (S4)
 | D6 | Durability classes | TD-SPINE-5
 | D7 | Access predicate in candidate generation; negative controls | TD-HYBRID-1, TD-TENANT-2; TD-SHAPE-1 (S5)

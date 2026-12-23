@@ -26,11 +26,11 @@ the filing convention, verify each premise against current source before startin
 | S1
 | D3, D2
 | A **corridor profile**: one named feature set that builds what the MVP corridor and the SQL-read slice need. The release smoke and the default CI lanes run on it. When D2's TDs close, the SQL-read slice enters `MVP_TRUST_CORRIDOR.toml` with its suite and its support-contract row.
-| `make release-check` builds and passes on the profile; the profile's feature list is the one the release-build-features guard reads.
+| `make release-check` builds and passes on the profile; the profile's feature list is the one the release-build-features guard reads. Once D2's TDs are closed, the corridor file lists the SQL-read slice.
 
 | S2
 | D3
-| A **freeze list** recorded in one place (the support contract's tier notes), with the frozen surfaces out of the default test lanes. Frozen is not deleted.
+| A **freeze list** recorded in one place (the support contract's tier notes), with the frozen surfaces out of the default test lanes. Frozen is not deleted. If HELIX recall is not fixed under TD-HELIX-1..3, its demotion is recorded here.
 | Each listed surface carries the marker; `ci-lane-coverage-check` accepts their absence from default lanes by rule, not by baseline entry.
 
 | S3
@@ -56,7 +56,7 @@ the filing convention, verify each premise against current source before startin
 | S7
 | D9.1, D1, D2
 | Rename the roadmap's milestones to **named gates** and add the gates-closed line to the release-note template. Tags `v0.5.0`–`v0.7.0` exist while roadmap v0.5–v0.7 are open. Apply the reorder D1 and D2 decide: the SQL-read rows move ahead of the remaining OLTP rows, and the PG-OLTP level and the TPC counts are listed as ratchets, not exit criteria, in the roadmap and in the PRD's "Must have for v1.0" table (`docs/00-product/PRD.adoc`).
-| `ROADMAP.adoc` uses gate names; `README.adoc` and the diagrams that quote release themes agree.
+| `ROADMAP.adoc` uses gate names; `README.adoc` and the diagrams that quote release themes agree. The roadmap and the PRD table list the PG-OLTP level and the TPC counts as ratchets, and the SQL-read rows precede the remaining OLTP rows.
 
 | S8
 | D9.3, D9.4
@@ -70,8 +70,8 @@ the filing convention, verify each premise against current source before startin
 
 | S10
 | §6
-| **Residual drift not fixed with ADR-105.** SWIFT (deleted by #2764) is still named as an available or experimental engine in files this change did not edit: dated design snapshots under `docs/12-design` and `docs/06-internals`; the OpenAPI description of the `engine` field (`docs/openapi/proximadb-openapi.yaml`, generated from the handler comment in `src/network/rest/v2/collections.rs`); `clients/python-embedded/README.md` and `clients/nodejs-embedded/README.md`; other documents outside `docs/` (`demo/MIGRATION_GUIDE.md`, `clients/python/ENUM_CONSTANTS_REFERENCE.md`, `roadmap/`, a cover image under `assets/`); comments and docstrings in the Python, Go, Rust and Java-embedded clients, `scripts/`, `config/simd.toml`, `ui/src/components/DiagnosticsTab.tsx`, `config/cloud-s3.toml`, `config/onprem-nvme.toml`, `benches/`, `tests/`, `examples/`, `src/storage/engines/factory.rs`, `crates/storage/proximadb-storage-ports/src/capabilities.rs` and the root manifest. The same pages often still list VIPER. `docs/12-design/SYSTEM_MAP_2026_05_30.adoc` still lists DiskANN, Annoy and LSH among the indexes, although `src/index/diskann` is gone and #2764 retired the legacy LSH and Annoy indexes. Ledger rows TD-024 ("SWIFT engine incomplete") and TD-152 ("Retire SWIFT + RAPTOR") are Open although SWIFT is deleted. `MVP_TRUST_CORRIDOR.toml` lists two binary targets while the v0.7.0 notes add macOS Apple Silicon to the supported matrix.
-| Outside `docs/history`, release notes, ADRs and TDs, no document, description string or comment found by `git grep -i -w swift` presents SWIFT as an engine a server can create (code that handles the retained `Swift` wire value is not drift; a search on 2026-12-22 also found a planner path file named for the engine, `src/query/rl_planner/paths/swift_paths.rs`, which this review did not open). The OpenAPI description is regenerated; TD-024 is closed and TD-152 narrowed to RAPTOR; the system map's index list matches `src/index`.
+| **Residual drift not fixed with ADR-105.** SWIFT (deleted by #2764) is still named as an available or experimental engine in files this change did not edit: dated design snapshots under `docs/12-design` and `docs/06-internals`; the OpenAPI description of the `engine` field (`docs/openapi/proximadb-openapi.yaml`, generated from the handler comment in `src/network/rest/v2/collections.rs`); `clients/python-embedded/README.md` and `clients/nodejs-embedded/README.md`; other documents outside `docs/` (`demo/MIGRATION_GUIDE.md`, `clients/python/ENUM_CONSTANTS_REFERENCE.md`, `roadmap/`, a cover image under `assets/`); comments, docstrings, option lists and engine arrays in every client (the embedded ones and their generated schema included), the embedded binding crate, READMEs under `src/`, `scripts/`, `config/simd.toml`, `ui/src/components/DiagnosticsTab.tsx`, `config/cloud-s3.toml`, `config/onprem-nvme.toml`, `benches/`, `tests/`, `examples/`, Rust sources (for example `src/storage/engines/factory.rs` and `crates/storage/proximadb-storage-ports/src/capabilities.rs`) and the root manifest. The same pages often still list VIPER. `docs/12-design/SYSTEM_MAP_2026_05_30.adoc` still lists DiskANN, Annoy and LSH among the indexes, although `src/index/diskann` is gone and #2764 retired the legacy LSH and Annoy indexes. Ledger rows TD-024 ("SWIFT engine incomplete") and TD-152 ("Retire SWIFT + RAPTOR") are Open although SWIFT is deleted. `MVP_TRUST_CORRIDOR.toml` lists two binary targets while the v0.7.0 notes add macOS Apple Silicon to the supported matrix.
+| Outside `docs/history`, release notes, ADRs and TDs, no document, description string, option list or comment found by `git grep -i -w swift` presents SWIFT as an engine a server can create (code that handles the retained `Swift` wire value is not drift; a search on 2026-12-22 also found a planner path file named for the engine, `src/query/rl_planner/paths/swift_paths.rs`, which this review did not open). The OpenAPI description is regenerated; TD-024 is closed and TD-152 narrowed to RAPTOR; the system map's index list matches `src/index`.
 
 | S11
 | D9.2
@@ -79,13 +79,13 @@ the filing convention, verify each premise against current source before startin
 | None of the four reads Proposed without a dated note saying why it stays.
 
 | S12
-| D9.5
-| **Mandate 8 gains the pre-GA carve-out** (owner decision 2026-11-20, cited in ADR-099) in every rule seed that states the migration rule (`AGENT.md.seed`, `CLAUDE.md.seed` and `GEMINI.md.seed` today; `AGENTS.md.seed` does not state it), and each default-OFF gate gets a promote-or-delete date in the env-gate registry (with TD-ENVGATE-1).
-| The seeds state one migration rule; the registry has no default-OFF row without a date.
+| D9.5, D4
+| **Mandate 8 gains the pre-GA carve-out** (owner decision 2026-11-20, cited in ADR-099) in every rule seed that states the migration rule (`AGENT.md.seed`, `CLAUDE.md.seed` and `GEMINI.md.seed` today; `AGENTS.md.seed` does not state it), and each default-OFF gate gets a promote-or-delete date in the env-gate registry (with TD-ENVGATE-1). Mandate 18a in `CLAUDE.md.seed` and `GEMINI.md.seed` names the WAL authority that D4 decides.
+| The seeds state one migration rule; the registry has no default-OFF row without a date; mandate 18a and ADR-097 S2 name the same WAL authority.
 
 | S13
 | D1
-| **One corridor service-level target**: a recall floor, a p95 latency and a cost per thousand queries on one named cloud object store, stated before any cross-system number is published. TD-ICEPROJ-1's first work item already pins the latency target and the recall floor for its bake-off, and TD-CTXCORR-1 owns the workload; what this slice adds is the cost target and the statement of all three as one published corridor target. Neither TD has a pinned value today.
+| **One corridor service-level target**: a recall floor, a p95 latency and a cost per thousand queries on one named cloud object store, stated before any cross-system number is published. TD-ICEPROJ-1's first work item already owns pinning the latency target and the recall floor for its bake-off, and TD-CTXCORR-1 owns the workload; what this slice adds is the cost target and the statement of all three as one published corridor target. Neither TD has a pinned value today.
 | The target is written in the support contract and the corridor benchmark's publication gate checks a run against it.
 |===
 
