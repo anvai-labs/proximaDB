@@ -34,6 +34,7 @@ use serde::Serialize;
 
 use crate::compute::distance_computation::DistanceMetric;
 use crate::core::search::{BlockPruneConfig, BlockPruneMode, SearchMode, SearchParams};
+use crate::core::{SstConfig, config::CompactionConfig};
 use crate::observability::io_trace::{self, IoTraceSnapshot, PAX_TIER_COUNT, VectorAccessPath};
 use crate::proto::proximadb_v1::{
     Collection, CollectionConfig, FilterableColumnSpec, SqlValue, StorageAssignment, StorageEngine,
@@ -41,9 +42,12 @@ use crate::proto::proximadb_v1::{
 };
 use crate::storage::engines::sst::SstEngine;
 use crate::storage::engines::sst::segment_format::CacheTier;
+use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
 use crate::storage::traits::{
-    FlushParameters, StorageQueryContext, StorageQueryMetadata, UnifiedStorageEngine,
+    CompactionParameters, FlushParameters, StorageQueryContext, StorageQueryMetadata,
+    UnifiedStorageEngine,
 };
+use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
 
 // ---------------------------------------------------------------------------
 // Corpus loading
@@ -1273,13 +1277,45 @@ impl Corpus {
         storage_base: String,
         batch_size: usize,
     ) -> Result<Flushed> {
-        let dimension = self.dimension();
-        ensure!(dimension > 0, "corpus '{}' has no rows", self.name);
         let engine = SstEngine::new()
             .await
             .with_context(|| format!("start the SST engine for '{}'", self.name))?;
+        self.flush_on(engine, &self.name, metric, storage_base, batch_size)
+            .await
+    }
+
+    /// [`Corpus::flush`], then the operator's full compaction into one segment.
+    /// A background compaction bounds its inputs by the memory free at that
+    /// moment, so two arms can end in different layouts; this cannot.
+    pub async fn flush_and_compact(
+        &self,
+        metric: DistanceMetric,
+        storage_base: String,
+        batch_size: usize,
+    ) -> Result<Flushed> {
+        // Compaction accepts a decimal object id only.
+        let engine = harness_engine()
+            .await
+            .with_context(|| format!("start the SST engine for '{}'", self.name))?;
+        let mut flushed = self
+            .flush_on(engine, "1", metric, storage_base, batch_size)
+            .await?;
+        flushed.compact_to_one_segment().await?;
+        Ok(flushed)
+    }
+
+    async fn flush_on(
+        &self,
+        engine: SstEngine,
+        id: &str,
+        metric: DistanceMetric,
+        storage_base: String,
+        batch_size: usize,
+    ) -> Result<Flushed> {
+        let dimension = self.dimension();
+        ensure!(dimension > 0, "corpus '{}' has no rows", self.name);
         let mut collection = sst_collection(
-            &self.name,
+            id,
             dimension,
             metric,
             vec!["compaction:off".to_string()],
@@ -1315,6 +1351,26 @@ impl Corpus {
             l0_segments: rows.div_ceil(batch),
         })
     }
+}
+
+/// The default engine, except that a compaction takes every segment it is given
+/// in one pass. By default it admits what a share of the free memory allows and
+/// stops a group at a target size, so what the merged segment is made of would
+/// depend on the load of the machine and on the size of a row.
+async fn harness_engine() -> Result<SstEngine> {
+    let config = SstConfig {
+        compaction_config: Some(CompactionConfig {
+            memory_amplification_factor: 1.0,
+            memory_budget_fraction: 1.0,
+            available_memory_fraction: 1.0,
+            consolidate_target_file_size_mb: Some(1 << 20),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let filesystem = FilesystemFactory::create(FilesystemConfig::default()).await?;
+    let distance = UnifiedDistanceCompute::default();
+    SstEngine::new_with_config(config, Arc::new(filesystem), Arc::new(distance)).await
 }
 
 /// The most uncompacted L0 segments a harness flush will create: one below the
@@ -1463,6 +1519,39 @@ pub struct Flushed {
     pub collection: Collection,
     pub flush_s: f64,
     pub l0_segments: usize,
+}
+
+impl Flushed {
+    /// Run the operator's full compaction and check that one segment is left.
+    pub async fn compact_to_one_segment(&mut self) -> Result<()> {
+        let result = self
+            .engine
+            .do_compact(&CompactionParameters {
+                collection_id: Some(self.collection.id.clone()),
+                force: true,
+                synchronous: true,
+                timeout_ms: Some(1_800_000),
+                collection_config: Some(self.collection.clone()),
+                full: true,
+                full_target_segments: Some(1),
+                ..Default::default()
+            })
+            .await
+            .context("full compaction")?;
+        let count = |name: &str| {
+            result
+                .engine_metrics
+                .get(name)
+                .and_then(|value| value.as_u64())
+        };
+        ensure!(
+            result.success && count("segments_after") == Some(1) && count("passes") == Some(1),
+            "expected one pass into one segment: {:?}",
+            result.engine_metrics
+        );
+        self.l0_segments = 1;
+        Ok(())
+    }
 }
 
 /// Run every query of `corpus` against `flushed` through the real dispatch in

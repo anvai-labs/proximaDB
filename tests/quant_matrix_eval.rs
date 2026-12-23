@@ -504,6 +504,79 @@ async fn measure_default_parquet(with_polish: bool) -> Result<()> {
     measure_precision_arms(flushed, &corpus, top_k(), metric, with_polish).await
 }
 
+/// The survivors a segment keeps, swept on a Parquet corpus: the engine's
+/// default and the same pinned sizes, so that two builds are compared like with
+/// like. The survivor range cache must be disarmed, as for the pool sweep.
+///
+/// `compacted` measures the corpus after the engine merged its segments into
+/// one. The shortlist is kept per segment, so a pinned size keeps fewer rows in
+/// all there.
+async fn measure_shortlist(
+    corpus: &Corpus,
+    top_k: usize,
+    metric: DistanceMetric,
+    compacted: bool,
+) -> Result<()> {
+    let mut multipliers = vec![None, Some(20), Some(10), Some(5), Some(2)];
+    if compacted {
+        multipliers.splice(1..1, [Some(500), Some(100), Some(50)]);
+    }
+    let ground_truth = corpus.ground_truth(top_k, metric)?;
+    harness::set_gate("PROXIMADB_PAX_RERANK_QUANT", Some("sq8"));
+    harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
+    let dir = tempfile::TempDir::new()?;
+    let base = format!(
+        "file://{}",
+        dir.path().join("quant_matrix_shortlist").display()
+    );
+    let flushed = if compacted {
+        corpus.flush_and_compact(metric, base, 20_000).await?
+    } else {
+        corpus.flush(metric, base, 20_000).await?
+    };
+    for multiplier in multipliers {
+        let pool = multiplier.map(|multiplier: usize| (multiplier * top_k).to_string());
+        harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", pool.as_deref());
+        let header = harness::cell_header(corpus, &flushed, top_k, metric, "warm");
+        let warm = harness::measure_warm(&flushed, corpus, &ground_truth, top_k, metric).await?;
+        let header = CellHeader {
+            tier1: "rabitq".into(),
+            rerank_tier: "sq8".into(),
+            // After compaction the engine sizes its default from the rows of the
+            // cells it probes, a count the harness does not see.
+            pool_m: header.pool_m.filter(|_| pool.is_some() || !compacted),
+            ..header
+        };
+        emit_cell(header, warm)?;
+    }
+    harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
+    Ok(())
+}
+
+/// The shortlist sweep on a Parquet corpus (cosine), nine segments.
+#[tokio::test]
+#[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
+async fn quant_matrix_parquet_shortlist_eval() -> Result<()> {
+    shortlist_on_parquet(false).await
+}
+
+async fn shortlist_on_parquet(compacted: bool) -> Result<()> {
+    let _serial = harness::serial_leg();
+    harness::require_survivor_cache(false)?;
+    let Some(corpus) = load_parquet_corpus()? else {
+        return Ok(());
+    };
+    measure_shortlist(&corpus, top_k(), DistanceMetric::Cosine, compacted).await
+}
+
+/// The shortlist sweep on a Parquet corpus (cosine) after a full compaction
+/// into one segment.
+#[tokio::test]
+#[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
+async fn quant_matrix_parquet_shortlist_compacted_eval() -> Result<()> {
+    shortlist_on_parquet(true).await
+}
+
 /// ADR-104 D7, mode 3: the exact final polish through the engine, on one
 /// flush. The default cascade's SQ8 rerank first (its cold cell too), then a
 /// collection that names a polish of the top `c·k` for `c` = 2 and 4 — the
