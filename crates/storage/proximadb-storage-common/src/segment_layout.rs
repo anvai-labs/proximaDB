@@ -776,7 +776,7 @@ pub(crate) fn write_block_entry(
     output: &mut Vec<u8>,
     block: &FooterBlockEntry,
     stats: Option<&FooterRowGroupStats>,
-) {
+) -> Result<()> {
     output.extend_from_slice(&block.offset.to_le_bytes());
     output.extend_from_slice(&block.size.to_le_bytes());
     output.extend_from_slice(&block.row_count.to_le_bytes());
@@ -784,7 +784,8 @@ pub(crate) fn write_block_entry(
         Some(s) => {
             output.push(StatsKind::MinMax as u8);
             let payload = s.to_bytes();
-            let len = u32::try_from(payload.len()).expect("row-group stats payload fits u32");
+            let len = u32::try_from(payload.len())
+                .map_err(|_| anyhow::anyhow!("row-group stats payload exceeds u32"))?;
             output.extend_from_slice(&len.to_le_bytes());
             output.extend_from_slice(&payload);
         }
@@ -793,6 +794,7 @@ pub(crate) fn write_block_entry(
             output.extend_from_slice(&0u32.to_le_bytes());
         }
     }
+    Ok(())
 }
 
 /// Returns the per-entry stats payloads (index-aligned with the entries).
@@ -1006,7 +1008,7 @@ impl SegmentFooterIndex {
                 &mut buf,
                 b,
                 self.block_stats.get(i).and_then(|s| s.as_ref()),
-            );
+            )?;
         }
         // Optional trailing sections (single version-1 footer layout —
         // pre-release: no versioned files on disk; versioning re-engages at

@@ -813,14 +813,8 @@ impl ProximaDB {
         // Phase 2H wiring (drainer half): spawn the drainer only when
         // queue_client is Some — otherwise async ingest degrades to
         // inline embed in the REST handler.
-        let drainer = if let Some(ref qc) = queue_client {
-            // resolved_queue is always Some when queue_client is Some
-            // (they're built from the same condition), so unwrapping
-            // here is safe.
-            #[allow(clippy::expect_used)]
-            let rq = resolved_queue
-                .as_ref()
-                .expect("queue_client → resolved_queue");
+        let drainer = if let (Some(qc), Some(rq)) = (queue_client.as_ref(), resolved_queue.as_ref())
+        {
             // BulkLoader's per-engine bulk-load fallback uses this
             // as the storage root when an override needs a base_path.
             // The canonical source is `config.storage.storage_locations[0].url`

@@ -100,7 +100,7 @@ pub fn fit_calibration(rotated: &[f32], n: usize, dim: usize) -> Option<Calibrat
     debug_assert_eq!(rotated.len(), n * dim);
 
     let a = (dim as f64 - 1.0) / 2.0;
-    let beta = Beta::new(a, a).expect("Beta((d-1)/2, (d-1)/2) is valid for any d >= 2");
+    let beta = Beta::new(a, a).ok()?;
     // Beta is on [0, 1]; canonical marginal is shifted to [-1, 1].
     let qc_lo = (2.0 * beta.inverse_cdf(TQPLUS_P_LO) - 1.0) as f32;
     let qc_hi = (2.0 * beta.inverse_cdf(TQPLUS_P_HI) - 1.0) as f32;
@@ -299,5 +299,11 @@ mod tests {
         assert_eq!(TQPLUS_MIN_SAMPLES, 1000);
         assert_eq!(TQPLUS_P_LO, 0.05);
         assert_eq!(TQPLUS_P_HI, 0.95);
+    }
+
+    #[test]
+    fn fit_calibration_returns_none_when_dim_below_two() {
+        let rotated = vec![0.0f32; TQPLUS_MIN_SAMPLES];
+        assert!(fit_calibration(&rotated, TQPLUS_MIN_SAMPLES, 1).is_none());
     }
 }

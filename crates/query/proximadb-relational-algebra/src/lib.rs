@@ -807,14 +807,12 @@ impl LogicalNode {
             LogicalNode::Distinct { input } => input.validate(),
             LogicalNode::AssertMaxOneRow { input } => input.validate(),
             LogicalNode::Union { inputs, .. } => {
-                if inputs.is_empty() {
+                let Some((first, rest)) = inputs.split_first() else {
                     return Ok(());
-                }
-                let mut iter = inputs.iter();
-                let first = iter.next().unwrap();
+                };
                 first.validate()?;
                 let first_schema = first.output_schema();
-                for (idx_input, other) in iter.enumerate() {
+                for other in rest {
                     other.validate()?;
                     let other_schema = other.output_schema();
                     if first_schema.len() != other_schema.len() {
@@ -837,7 +835,6 @@ impl LogicalNode {
                             });
                         }
                     }
-                    let _ = idx_input;
                 }
                 Ok(())
             }

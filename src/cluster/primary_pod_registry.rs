@@ -568,7 +568,7 @@ pub fn consult_for_write(
 ///     "pod-1",
 ///     "acme",
 ///     "widgets",
-///     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64,
+///     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64,
 /// ).await?;
 /// if !decision.is_allowed() {
 ///     return Err(Error::Misrouted { target_pod: decision.target_pod() });

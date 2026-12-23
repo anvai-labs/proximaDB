@@ -41,7 +41,7 @@ use crate::catalog::CatalogManager;
 /// Mirrors the Iceberg-publish-failure counter (TD-USUB-9), including its
 /// lazy-and-tolerant registration: observability must never take down a DDL path,
 /// so a construction error yields `None` and a duplicate registration leaves a
-/// working-but-unexported counter. No `.expect()` — this is `src/` (mandate #4).
+/// working-but-unexported counter. No panicking expect — this is `src/` (mandate #4).
 ///
 /// **This counter is a smoke alarm, not a fix.** Guaranteed cleanup needs an
 /// orphan reaper that can find these objects without a catalog entry; see

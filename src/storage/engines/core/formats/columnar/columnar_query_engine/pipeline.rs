@@ -190,20 +190,15 @@ impl ScoreOperator {
                     })
                     .collect()
             } else if let Some(list) = col.as_any().downcast_ref::<ListArray>() {
-                (0..num_rows)
-                    .map(|i| {
-                        let arr = list.value(i);
-                        #[expect(
-                            clippy::expect_used,
-                            reason = "schema enforces Float32 elements in this list column"
-                        )]
-                        let fa = arr
-                            .as_any()
-                            .downcast_ref::<Float32Array>()
-                            .expect("List should contain Float32Array elements");
-                        (0..fa.len()).map(|j| fa.value(j)).collect()
-                    })
-                    .collect()
+                let mut rows = Vec::with_capacity(num_rows);
+                for i in 0..num_rows {
+                    let arr = list.value(i);
+                    let fa = arr.as_any().downcast_ref::<Float32Array>().ok_or_else(|| {
+                        anyhow::anyhow!("List column must contain Float32Array elements")
+                    })?;
+                    rows.push((0..fa.len()).map(|j| fa.value(j)).collect());
+                }
+                rows
             } else {
                 return Ok(vec![0.0; num_rows]);
             }
