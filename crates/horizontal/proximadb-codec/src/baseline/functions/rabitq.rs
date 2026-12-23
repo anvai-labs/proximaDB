@@ -28,6 +28,18 @@
 //! `‖residual‖² − 2·‖residual‖·⟨q̃,x̄⟩·inv_factor` (lower = nearer; the constant
 //! `‖q‖²` term is dropped). See [`RaBitQCode::l2_rank_score`].
 //!
+//! # Second bit plane
+//!
+//! A code may hold a second plane, [`RaBitQPlanes::Two`], named by a bit of the
+//! stored seed. The sign plane alone gives every coordinate the same magnitude;
+//! with the second plane a coordinate takes one of four levels, `±inner` or
+//! `±outer`, the Lloyd–Max levels of a normal distribution, which the
+//! coordinates of a rotated unit residual follow closely. The plane stores
+//! `sign XNOR outer`, because then the level of coordinate `i` is
+//! `BASE·s₁ᵢ + STEP·s₂ᵢ` with `s₁, s₂ = ±1` read from the two planes, and the
+//! estimate is two passes of the one-plane dot product. The row keeps its two
+//! scalars: `inv_factor` is the reciprocal cosine against the four-level vector.
+//!
 //! The estimators and [`QueryLut`] are independent of the rotation kind. Params
 //! live in the PAX `VectorParamBlock` (centroid + seed), mirroring SQ8.
 
@@ -35,7 +47,51 @@ use anyhow::{Result, bail};
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use super::rotation::Rotation;
+use super::rotation::{RABITQ_TWO_PLANE_BIT, Rotation};
+
+/// How many bit planes a code holds. The stored seed says which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RaBitQPlanes {
+    /// The sign plane alone.
+    #[default]
+    One,
+    /// The sign plane and the magnitude plane (see the module docs).
+    Two,
+}
+
+impl RaBitQPlanes {
+    /// The planes of the codes a stored seed belongs to.
+    pub fn of_seed(seed: u64) -> Self {
+        if seed & RABITQ_TWO_PLANE_BIT == 0 {
+            Self::One
+        } else {
+            Self::Two
+        }
+    }
+
+    /// `seed` with the marker of these planes.
+    pub fn mark_seed(self, seed: u64) -> u64 {
+        match self {
+            Self::One => seed & !RABITQ_TWO_PLANE_BIT,
+            Self::Two => seed | RABITQ_TWO_PLANE_BIT,
+        }
+    }
+
+    /// Bytes of packed bits per code: one or two planes of `ceil(dim/8)`.
+    pub fn bits_len(self, dim: usize) -> usize {
+        match self {
+            Self::One => packed_len(dim),
+            Self::Two => 2 * packed_len(dim),
+        }
+    }
+}
+
+/// Four-level quantizer of a standard normal (Lloyd–Max): the boundary between
+/// the inner and the outer level, and the two levels as `BASE ∓ STEP`
+/// (0.4528 and 1.5104). A unit vector's coordinates are these divided by `√D`.
+const OUTER_BOUNDARY: f32 = 0.9817;
+const LEVEL_BASE: f32 = 0.9816;
+const LEVEL_STEP: f32 = 0.5288;
 
 /// Per-column RaBitQ parameters: the centroid all vectors are centered by, the
 /// rotation seed, and the dimensionality. The rotation itself is derived on
@@ -50,7 +106,8 @@ pub struct RaBitQParams {
 /// One vector's RaBitQ code: packed sign bits + the two corrective scalars.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RaBitQCode {
-    /// `ceil(dim/8)` bytes; bit `i` set ⇒ rotated unit-residual dim `i` ≥ 0.
+    /// The sign plane, `ceil(dim/8)` bytes: bit `i` set ⇒ rotated unit-residual
+    /// dim `i` ≥ 0. A two-plane code appends its second plane, of equal length.
     pub bits: Vec<u8>,
     /// `‖vector − centroid‖`.
     pub dist_to_centroid: f32,
@@ -115,7 +172,8 @@ pub fn build_rotation_cached(dim: usize, seed: u64) -> Result<Arc<Rotation>> {
 
 /// Coarse full-vector reconstruction from a binary code (lossy — RaBitQ is a
 /// search representation, not an exact codec). Rebuilds `centroid + ‖r‖ · Rᵀx̄`
-/// where `x̄ᵢ = ±1/√D`. Direction is preserved far better than magnitude.
+/// where `x̄ᵢ = ±1/√D`. Direction is preserved far better than magnitude. Only the
+/// sign plane is read, whatever the code holds.
 pub fn reconstruct(
     code: &RaBitQCode,
     params: &RaBitQParams,
@@ -173,7 +231,7 @@ fn packed_len(dim: usize) -> usize {
 /// zeroed code, exactly as before the rotation type was introduced.
 pub fn encode(vector: &[f32], params: &RaBitQParams, rotation: &Rotation) -> RaBitQCode {
     let mut scratch = RaBitQEncodeScratch::new(params.dim);
-    let mut bits = vec![0u8; packed_len(params.dim)];
+    let mut bits = vec![0u8; RaBitQPlanes::of_seed(params.seed).bits_len(params.dim)];
     let encoded = encode_into(vector, params, rotation, &mut bits, &mut scratch);
     let (dist_to_centroid, inv_factor) = encoded.unwrap_or((0.0, 0.0));
     RaBitQCode {
@@ -187,6 +245,7 @@ pub fn encode(vector: &[f32], params: &RaBitQParams, rotation: &Rotation) -> RaB
 ///
 /// The arithmetic order intentionally matches [`encode`] so the optimized
 /// segment writer remains byte-identical to the established on-disk format.
+/// `params.seed` says how many planes to write, and `bits` holds exactly those.
 /// Returns `(distance_to_centroid, inverse_factor)`.
 pub fn encode_into(
     vector: &[f32],
@@ -209,11 +268,12 @@ pub fn encode_into(
     if rotation.dim() != dim {
         bail!("RaBitQ rotation dim {} != dim {dim}", rotation.dim());
     }
-    if bits.len() != packed_len(dim) {
+    let planes = RaBitQPlanes::of_seed(params.seed);
+    if bits.len() != planes.bits_len(dim) {
         bail!(
             "RaBitQ output length {} != packed length {}",
             bits.len(),
-            packed_len(dim)
+            planes.bits_len(dim)
         );
     }
 
@@ -249,10 +309,46 @@ pub fn encode_into(
         abs_sum += val.abs();
     }
     let inv_sqrt_d = 1.0 / (dim as f32).sqrt();
-    let factor = inv_sqrt_d * abs_sum; // ⟨x̄, õ⟩ ∈ [0,1]
+    if planes == RaBitQPlanes::Two {
+        abs_sum = encode_second_plane(&scratch.rotated, inv_sqrt_d, bits);
+    }
+    let factor = inv_sqrt_d * abs_sum; // ⟨x̄, õ⟩, in [0,1] for one plane
     let inv_factor = if factor > 1e-6 { 1.0 / factor } else { 0.0 };
 
     Ok((dist_to_centroid, inv_factor))
+}
+
+/// Write the second plane behind the sign plane already in `bits`, and return
+/// `Σ|õᵢ|·levelᵢ`, the four-level counterpart of the sign plane's `Σ|õᵢ|`.
+fn encode_second_plane(rotated: &[f32], inv_sqrt_d: f32, bits: &mut [u8]) -> f32 {
+    let boundary = OUTER_BOUNDARY * inv_sqrt_d;
+    let (_, second) = bits.split_at_mut(packed_len(rotated.len()));
+    let mut weighted = 0.0f32;
+    for (i, &val) in rotated.iter().enumerate() {
+        let outer = val.abs() >= boundary;
+        if outer == (val >= 0.0) {
+            second[i / 8] |= 1u8 << (i % 8);
+        }
+        let level = if outer {
+            LEVEL_BASE + LEVEL_STEP
+        } else {
+            LEVEL_BASE - LEVEL_STEP
+        };
+        weighted += val.abs() * level;
+    }
+    weighted
+}
+
+/// `⟨x̄, q̃⟩` of a packed code from `dot`, the product of one plane with the
+/// query. The planes are told apart by length alone: a one-plane code is
+/// `plane_len` bytes. `None` for any other length.
+#[inline(always)]
+fn dot_of_planes(bits: &[u8], plane_len: usize, dot: impl Fn(&[u8]) -> f32) -> Option<f32> {
+    if bits.len() == plane_len {
+        return Some(dot(bits));
+    }
+    let (first, second) = bits.split_at_checked(plane_len)?;
+    (second.len() == plane_len).then(|| LEVEL_BASE * dot(first) + LEVEL_STEP * dot(second))
 }
 
 /// Rotate a query's residual once per query: `q̃ = R · (query − centroid)`.
@@ -272,13 +368,13 @@ impl RaBitQCode {
     /// auto-vectorizes — the prior per-dim `if set { += q } else { -= q }` was a
     /// data-dependent branch (128 mispredicted branches/code) that dominated the
     /// cascade search cost (~90% at N=100k).
-    fn binary_dot(&self, q_rotated: &[f32]) -> f32 {
+    fn binary_dot(bits: &[u8], q_rotated: &[f32]) -> f32 {
         let dim = q_rotated.len();
         let inv_sqrt_d = 1.0 / (dim as f32).sqrt();
         let mut acc = 0.0f32;
         let n_full_bytes = dim / 8;
         for b in 0..n_full_bytes {
-            let byte = self.bits[b];
+            let byte = bits[b];
             let qs = &q_rotated[b * 8..b * 8 + 8];
             // Branchless: bit → sign ±1.0, multiply-add. The fixed 8-iter loop
             // over contiguous `qs` lets the compiler unroll + vectorize.
@@ -289,7 +385,7 @@ impl RaBitQCode {
         }
         // Tail (dim not a multiple of 8).
         for i in (n_full_bytes * 8)..dim {
-            let sign = 2.0 * ((self.bits[i >> 3] >> (i & 7)) & 1) as f32 - 1.0;
+            let sign = 2.0 * ((bits[i >> 3] >> (i & 7)) & 1) as f32 - 1.0;
             acc += sign * q_rotated[i];
         }
         acc * inv_sqrt_d
@@ -297,7 +393,10 @@ impl RaBitQCode {
 
     /// Estimated `⟨residual_unit, q̃⟩` via the RaBitQ corrective factor.
     pub fn estimate_unit_ip(&self, q_rotated: &[f32]) -> f32 {
-        self.binary_dot(q_rotated) * self.inv_factor
+        dot_of_planes(&self.bits, packed_len(q_rotated.len()), |plane| {
+            Self::binary_dot(plane, q_rotated)
+        })
+        .map_or(f32::NEG_INFINITY, |dot| dot * self.inv_factor)
     }
 
     /// L2 ranking score against a rotated query (lower = nearer). The shared
@@ -404,6 +503,14 @@ impl QueryLut {
         (2.0 * dot - self.sum_q) * self.inv_sqrt_d
     }
 
+    /// [`RaBitQCode::estimate_unit_ip`] by lookup; `None` for bits of another
+    /// width than the query's one or two planes.
+    #[inline(always)]
+    fn unit_ip(&self, inv_factor: f32, bits: &[u8]) -> Option<f32> {
+        dot_of_planes(bits, self.n_bytes, |plane| self.binary_dot(plane))
+            .map(|dot| dot * inv_factor)
+    }
+
     /// L2 rank score (lower = nearer). Same formula as
     /// [`RaBitQCode::l2_rank_score`] but via the LUT.
     #[inline(always)]
@@ -430,11 +537,9 @@ impl QueryLut {
         inv_factor: f32,
         bits: &[u8],
     ) -> Option<f32> {
-        if bits.len() != self.n_bytes {
-            return None;
-        }
-        let ip = self.binary_dot(bits) * inv_factor;
-        Some(dist_to_centroid * dist_to_centroid - 2.0 * dist_to_centroid * ip)
+        let r = dist_to_centroid;
+        self.unit_ip(inv_factor, bits)
+            .map(|ip| r * r - 2.0 * r * ip)
     }
 
     /// Inner-product rank score directly from the packed code fields.
@@ -445,11 +550,7 @@ impl QueryLut {
         inv_factor: f32,
         bits: &[u8],
     ) -> Option<f32> {
-        if bits.len() != self.n_bytes {
-            return None;
-        }
-        let ip = self.binary_dot(bits) * inv_factor;
-        Some(-dist_to_centroid * ip)
+        Some(-dist_to_centroid * self.unit_ip(inv_factor, bits)?)
     }
 }
 
@@ -893,6 +994,100 @@ mod tests {
         assert!(
             lut.l2_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits[..16])
                 .is_none()
+        );
+    }
+
+    fn wave(seed: usize, dim: usize) -> Vec<f32> {
+        (0..dim)
+            .map(|i| ((i * 31 + seed * 17) as f32 * 0.713).sin() + (seed as f32 * 0.37).cos() * 0.2)
+            .collect()
+    }
+
+    /// The second plane leaves the sign plane and the distance as they are, and
+    /// the score read from the two planes is the four-level estimate computed
+    /// from its definition.
+    #[test]
+    fn two_planes_score_the_four_level_estimate() {
+        for dim in [64usize, 100, 128, 384] {
+            let vectors: Vec<Vec<f32>> = (0..40).map(|s| wave(s, dim)).collect();
+            let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+            let one = fit_params(&refs, dim, RABITQ_SEED_BASE_V2 ^ 20);
+            let mut two = one.clone();
+            two.seed = RaBitQPlanes::Two.mark_seed(one.seed);
+            let rotation = build_rotation(dim, one.seed).unwrap();
+            let two_rotation = build_rotation(dim, two.seed).unwrap();
+            let query = wave(99, dim);
+            let q_rotated = rotate_query(&query, &two, &two_rotation).unwrap();
+            let lut = QueryLut::build(&q_rotated);
+            let scale = 1.0 / (dim as f32).sqrt();
+
+            for vector in &vectors {
+                let sign = encode(vector, &one, &rotation);
+                let code = encode(vector, &two, &two_rotation);
+                let plane_len = dim.div_ceil(8);
+                assert_eq!(code.bits.len(), 2 * plane_len);
+                assert_eq!(code.bits[..plane_len], sign.bits[..]);
+                assert_eq!(code.dist_to_centroid, sign.dist_to_centroid);
+
+                let residual: Vec<f32> = vector
+                    .iter()
+                    .zip(&one.centroid)
+                    .map(|(a, b)| a - b)
+                    .collect();
+                let norm = residual.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let unit: Vec<f32> = residual.iter().map(|x| x / norm).collect();
+                let rotated = rotation.apply(&unit).unwrap();
+                let level = |x: f32| {
+                    let size = if x.abs() >= 0.9817 * scale {
+                        1.5104
+                    } else {
+                        0.4528
+                    };
+                    size * scale * if x >= 0.0 { 1.0 } else { -1.0 }
+                };
+                let with_query: f32 = rotated
+                    .iter()
+                    .zip(&q_rotated)
+                    .map(|(&x, q)| level(x) * q)
+                    .sum();
+                let with_self: f32 = rotated.iter().map(|&x| level(x) * x).sum();
+                let expected = norm * norm - 2.0 * norm * with_query / with_self;
+                let tolerance = 1e-3 * (1.0 + expected.abs());
+                assert!((lut.l2_rank_score(&code) - expected).abs() < tolerance);
+                assert!((code.l2_rank_score(&q_rotated) - expected).abs() < tolerance);
+                let ip = -norm * with_query / with_self;
+                assert!((lut.ip_rank_score(&code) - ip).abs() < tolerance);
+            }
+        }
+    }
+
+    /// The four-level estimate is closer to the true inner product than the sign
+    /// estimate, which is what the extra bytes are for.
+    #[test]
+    fn a_second_plane_lowers_the_estimation_error() {
+        let dim = 128;
+        let vectors: Vec<Vec<f32>> = (0..200).map(|s| wave(s, dim)).collect();
+        let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+        let query = wave(777, dim);
+        let error = |planes: RaBitQPlanes| -> f32 {
+            let params = fit_params(&refs, dim, planes.mark_seed(RABITQ_SEED_BASE_V2 ^ 20));
+            let rotation = build_rotation(dim, params.seed).unwrap();
+            let q = rotate_query(&query, &params, &rotation).unwrap();
+            vectors
+                .iter()
+                .map(|v| {
+                    let residual = v.iter().zip(&params.centroid).map(|(a, b)| a - b);
+                    let centred = query.iter().zip(&params.centroid).map(|(a, b)| a - b);
+                    let truth: f32 = residual.zip(centred).map(|(a, b)| a * b).sum();
+                    let code = encode(v, &params, &rotation);
+                    (code.dist_to_centroid * code.estimate_unit_ip(&q) - truth).powi(2)
+                })
+                .sum()
+        };
+        let (one, two) = (error(RaBitQPlanes::One), error(RaBitQPlanes::Two));
+        assert!(
+            two < 0.5 * one,
+            "squared error: two planes {two}, one plane {one}"
         );
     }
 }

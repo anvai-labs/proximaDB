@@ -15,8 +15,11 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
+use proximadb_block_format::code_stride;
 use proximadb_codec::RaBitQParams;
-use proximadb_codec::functions::rabitq::{RaBitQEncodeScratch, build_rotation, encode_into};
+use proximadb_codec::functions::rabitq::{
+    RaBitQEncodeScratch, RaBitQPlanes, build_rotation, encode_into,
+};
 use proximadb_codec::functions::sq8::{Sq8Params, quantize_one};
 
 const VECTOR_BUFFER_BYTES: usize = 1024 * 1024;
@@ -268,7 +271,7 @@ impl DiskVectorSpool {
         let mut input = vector_reader(&self.vectors_path)?;
         let mut vector = vec![0.0f32; self.dim];
         let mut input_bytes = vec![0u8; self.dim * std::mem::size_of::<f32>()];
-        let mut code = vec![0u8; 8 + self.dim.div_ceil(8)];
+        let mut code = vec![0u8; code_stride(dim, RaBitQPlanes::of_seed(seed))];
         for row in 0..self.row_count as usize {
             read_vector_row(&mut input, &mut input_bytes, &mut vector)?;
             code.fill(0);

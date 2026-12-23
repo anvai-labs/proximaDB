@@ -2378,6 +2378,31 @@ mod tests {
         );
     }
 
+    /// TD-QTIER-5: the `pax_rabitq_planes:2` tag gives the flushed and the
+    /// compacted segment a second bit plane; without it both have one.
+    #[tokio::test]
+    async fn pax_rabitq_planes_tag_reaches_flush_and_compaction() {
+        use proximadb_block_format::{CoalescedRaBitQHeader, RaBitQPlanes};
+        let planes = |segment: &[u8]| {
+            let footer = footer(segment);
+            let header = CoalescedRaBitQHeader::parse(&segment[footer.rabitq_off as usize..]);
+            RaBitQPlanes::of_seed(header.expect("RaBitQ region header").seed)
+        };
+        let config = |tags: &[&str]| CollectionConfig {
+            tags: tags.iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        };
+        for (id, tag, expected) in [
+            (261, "pax_rabitq_planes:2", RaBitQPlanes::Two),
+            (263, "pax_rabitq_planes:1", RaBitQPlanes::One),
+        ] {
+            let flushed = flush_via_materializer(id, config(&["compaction:off", tag]), 1).await;
+            assert_eq!(planes(&flushed.only_segment()), expected, "flush, {tag}");
+            let merged = compacted_segment(id + 1, config(&["l0_threshold:2", tag])).await;
+            assert_eq!(planes(&merged), expected, "compaction, {tag}");
+        }
+    }
+
     #[tokio::test]
     async fn compaction_keeps_the_raw_f32_base_for_pax_vector_format_off() {
         use crate::storage::engines::sst::segment_format::pax_segment_has_exact_vector_authority;

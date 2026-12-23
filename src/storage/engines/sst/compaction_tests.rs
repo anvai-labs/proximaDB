@@ -2050,6 +2050,41 @@ async fn spill_declines_an_sq8_collection_without_an_error() -> anyhow::Result<(
     Ok(())
 }
 
+/// The output of a spill compaction whose inputs and collection use `quant`.
+async fn spill_compacted(quant: proximadb_block_format::VectorQuant) -> anyhow::Result<Vec<u8>> {
+    let fixture = spill_quant_fixture(quant, false, quant).await?;
+    let result = fixture
+        .compaction
+        .perform_compaction_with_plan(&fixture.task, fixture.plan)
+        .await;
+    let rendered = format!("{result:?}");
+    anyhow::ensure!(
+        result.is_ok() && !rendered.contains("Declined"),
+        "the {quant:?} spill must compact: {rendered}"
+    );
+    Ok(std::fs::read(&fixture.output)?)
+}
+
+/// TD-QTIER-5: a spill compaction writes the collection's own RaBitQ base, so a
+/// large two-plane collection does not lose its second plane to the first merge
+/// that exceeds the memory budget.
+#[tokio::test]
+async fn spill_keeps_the_second_bit_plane() -> anyhow::Result<()> {
+    use crate::storage::engines::sst::segment_format::read_segment_records;
+    use proximadb_block_format::{RaBitQPlanes, RaBitQRegion, VectorQuant};
+    use proximadb_storage_common::segment_layout::SegmentHeaderPrefix;
+    let two = VectorQuant::RaBitQTwoPlane;
+    let bytes = spill_compacted(two).await?;
+    let header = SegmentHeaderPrefix::parse(&bytes)?;
+    let region = &bytes[header.rabitq_off as usize..][..header.rabitq_len as usize];
+    let region = RaBitQRegion::from_bytes(region)?;
+    assert_eq!(RaBitQPlanes::of_seed(region.header.seed), RaBitQPlanes::Two);
+    // Every row's codes decode at the two-plane width.
+    let records = read_segment_records(&bytes, &[], &[], None)?;
+    assert_eq!(records.len(), region.n_rows());
+    Ok(())
+}
+
 /// A RawF32 collection's spill compaction keeps exactness: RaBitQ + the exact
 /// tier when every input is exact (only the encoding cost changes).
 #[tokio::test]
@@ -2058,17 +2093,7 @@ async fn spill_keeps_the_exact_tier_for_a_raw_f32_collection() -> anyhow::Result
         pax_segment_has_exact_vector_authority, read_segment_records,
     };
     use proximadb_block_format::VectorQuant;
-    let fixture = spill_quant_fixture(VectorQuant::RawF32, false, VectorQuant::RawF32).await?;
-    let result = fixture
-        .compaction
-        .perform_compaction_with_plan(&fixture.task, fixture.plan)
-        .await;
-    let rendered = format!("{result:?}");
-    assert!(
-        result.is_ok() && !rendered.contains("Declined"),
-        "an all-exact RawF32 spill must compact: {rendered}"
-    );
-    let bytes = std::fs::read(&fixture.output)?;
+    let bytes = spill_compacted(VectorQuant::RawF32).await?;
     assert!(
         pax_segment_has_exact_vector_authority(&bytes),
         "the spill output must carry the exact tier"

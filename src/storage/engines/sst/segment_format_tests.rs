@@ -4692,6 +4692,138 @@ async fn ivf_probe_compaction_gate_and_v3_read_compat() {
     }
 }
 
+/// TD-QTIER-5: a second bit plane reaches the cascade through the flush writer
+/// and the compaction writer, scanned whole and probed by cell, and costs its
+/// own bytes and no request: the two planes of a row are read together.
+#[tokio::test]
+#[serial]
+async fn a_second_bit_plane_is_read_with_its_row() {
+    enable_coalesced_rabitq();
+    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
+    use proximadb_block_format::{CoalescedRaBitQHeader, RaBitQPlanes};
+    use proximadb_storage_common::coarse_directory::CoarseDirectory;
+    use proximadb_storage_common::segment_layout::SegmentHeaderPrefix;
+
+    const DIM: usize = 64;
+    const N: usize = 600;
+    const K: usize = 10;
+    const PLANE: u64 = 8;
+    unsafe {
+        std::env::set_var("PROXIMADB_PAX_WRITE_A0_TRAIN", "1");
+        std::env::set_var("PROXIMADB_IVF_K", "8");
+        std::env::set_var("PROXIMADB_TRACE_GETS", "1");
+        std::env::set_var("PROXIMADB_PAX_PREFIX_PREFETCH_BYTES", "0");
+        std::env::set_var("PROXIMADB_PAX_READ_COARSE_NPROBE", "3");
+        std::env::set_var("PROXIMADB_PAX_RABITQ_POOL", "60");
+    }
+    let vector = |i: usize| -> Vec<f32> {
+        (0..DIM)
+            .map(|d| ((i * 131 + d * 17 + i * d) as f32 * 0.37).sin() + (i % 8) as f32)
+            .collect()
+    };
+    let records: Vec<ProximaRecord> = (0..N)
+        .map(|i| rec(&format!("r{i}"), 1000 + i as i64, vector(i)))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let fs = LocalFileSystem::new_with_encryption(LocalConfig::default(), None)
+        .await
+        .unwrap();
+    let query = vector(137);
+
+    for (compacted, probe) in [(false, false), (true, false), (true, true)] {
+        let gate = if probe { "1" } else { "0" };
+        unsafe { std::env::set_var("PROXIMADB_PAX_READ_COARSE_PROBE", gate) };
+        let mut seen = Vec::new();
+        for quant in [VectorQuant::RaBitQ, VectorQuant::RaBitQTwoPlane] {
+            let path = dir
+                .path()
+                .join(format!("{quant:?}_{compacted}_{probe}.pax"));
+            if compacted {
+                let sq8 = VectorQuant::Sq8;
+                write_pax_segment_compacted(
+                    &path,
+                    &records,
+                    "col",
+                    1,
+                    quant,
+                    sq8,
+                    false,
+                    Some(16 * 1024),
+                    None,
+                )
+            } else {
+                write_pax_segment(&path, &records, "col", 1, quant, Some(16 * 1024), None)
+            }
+            .unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let header = SegmentHeaderPrefix::parse(&bytes).unwrap();
+            let region = &bytes[header.rabitq_off as usize..][..header.rabitq_len as usize];
+            let stored = CoalescedRaBitQHeader::parse(region).unwrap();
+            assert_eq!(RaBitQPlanes::of_seed(stored.seed), quant.rabitq_planes());
+            if compacted {
+                let a0 = &bytes[header.a0_off as usize..][..header.a0_len as usize];
+                let cells = CoarseDirectory::parse(a0).unwrap().cells;
+                let rows: u64 = cells.iter().map(|cell| cell.a_len).sum();
+                assert_eq!(rows, (N * stored.code_stride()) as u64);
+            }
+
+            let _ = drain_get_trace();
+            let _ = drain_probe_trace();
+            let segment = path.to_str().unwrap();
+            let hits = rabitq_search_segment_coalesced(
+                &fs,
+                segment,
+                &query,
+                K,
+                RankMetric::L2,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("the cascade serves the segment");
+            assert_eq!(hits[0].oid, "r137", "{quant:?} compacted={compacted}");
+            let probed_rows: u64 = drain_probe_trace().iter().map(|trace| trace.2).sum();
+            assert_eq!(probed_rows > 0, probe, "the route under test was taken");
+            let gets = drain_get_trace();
+            let code_bytes: u64 = gets
+                .iter()
+                .filter(|(tier, _)| {
+                    matches!(tier, CacheTier::InvariantIndex | CacheTier::ProbeIndex)
+                })
+                .map(|(_, bytes)| bytes)
+                .sum();
+            seen.push((gets.len(), header.rabitq_len, probed_rows, code_bytes));
+        }
+        let (one, two) = (seen[0], seen[1]);
+        assert_eq!(two.0, one.0, "requests: {seen:?}");
+        assert_eq!(two.1 - one.1, N as u64 * PLANE, "region size: {seen:?}");
+        assert_eq!(two.2, one.2, "the same cells are probed: {seen:?}");
+        // A probe may read across the gap between two cells: at least the probed
+        // rows, never more than the region.
+        let extra = two.3 - one.3;
+        let least = if probe { one.2 } else { N as u64 };
+        assert_eq!(extra % PLANE, 0, "code bytes read: {seen:?}");
+        assert!(
+            (least..=N as u64).contains(&(extra / PLANE)),
+            "code bytes read: {seen:?}"
+        );
+    }
+    unsafe {
+        for gate in [
+            "PROXIMADB_PAX_WRITE_A0_TRAIN",
+            "PROXIMADB_IVF_K",
+            "PROXIMADB_TRACE_GETS",
+            "PROXIMADB_PAX_PREFIX_PREFETCH_BYTES",
+            "PROXIMADB_PAX_READ_COARSE_NPROBE",
+            "PROXIMADB_PAX_RABITQ_POOL",
+            "PROXIMADB_PAX_READ_COARSE_PROBE",
+        ] {
+            std::env::remove_var(gate);
+        }
+    }
+}
+
 /// TD-RDSTRAT-8 PR-B (the deferred PR-A recall/GET gate): the coarse probe
 /// (`PROXIMADB_PAX_READ_COARSE_PROBE=1`) ranks the persisted centroids in RAM and reads
 /// only the nprobe nearest cells — holding recall on clustered data while

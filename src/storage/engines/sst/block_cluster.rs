@@ -268,7 +268,12 @@ fn ivf_fine_cell_count(n_usable: usize, dim: usize, destination: Option<&str>) -
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|n| *n > 0)
         .unwrap_or_else(|| {
-            let per_row = proximadb_block_format::code_stride(dim as u32) + dim;
+            // A cell is sized for one-plane codes whatever the collection
+            // writes: a second plane then makes a cell's read `dim/8` bytes per
+            // row larger and leaves the clustering, hence the comparison with a
+            // one-plane segment of the same rows, unchanged.
+            let planes = proximadb_block_format::RaBitQPlanes::One;
+            let per_row = proximadb_block_format::code_stride(dim as u32, planes) + dim;
             ((n_usable * per_row) / (iop_target / 2).max(1)).clamp(2, 4096)
         })
 }

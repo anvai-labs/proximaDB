@@ -1598,7 +1598,40 @@ fn collection_pax_format_tag(
 /// (defensive against a typo'd config); only the deployment default (no config,
 /// no env) is RaBitQ. The kill-switch / opt-out are mirrored here (not just at
 /// the flush call site) so the precedence is unit-testable.
+///
+/// A collection that resolves to RaBitQ and carries the tag
+/// `pax_rabitq_planes:2` stores a second bit plane per row (TD-QTIER-5).
 pub(crate) fn resolve_pax_vector_quant(
+    collection_config: Option<&crate::proto::proximadb_v1::Collection>,
+) -> proximadb_block_format::VectorQuant {
+    use proximadb_block_format::VectorQuant;
+    let base = resolve_pax_base_quant(collection_config);
+    let tags = collection_config
+        .and_then(|c| c.config.as_ref())
+        .map_or(&[][..], |config| config.tags.as_slice());
+    if base == VectorQuant::RaBitQ && wants_two_rabitq_planes(tags) {
+        return VectorQuant::RaBitQTwoPlane;
+    }
+    base
+}
+
+/// Tag naming how many RaBitQ bit planes a collection's segments store: `1` or
+/// `2`. Any other value is ignored, and the last recognised tag wins.
+const PAX_RABITQ_PLANES_TAG_PREFIX: &str = "pax_rabitq_planes:";
+
+fn wants_two_rabitq_planes(tags: &[String]) -> bool {
+    tags.iter()
+        .rev()
+        .filter_map(|tag| tag.strip_prefix(PAX_RABITQ_PLANES_TAG_PREFIX))
+        .find_map(|value| match value.trim() {
+            "1" => Some(false),
+            "2" => Some(true),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+fn resolve_pax_base_quant(
     collection_config: Option<&crate::proto::proximadb_v1::Collection>,
 ) -> proximadb_block_format::VectorQuant {
     use proximadb_block_format::VectorQuant;
@@ -1759,7 +1792,7 @@ pub(crate) fn resolve_pax_f32_tier_decision(
     }
     match f32_tier_env_decision(std::env::var("PROXIMADB_PAX_F32_TIER").ok().as_deref()) {
         Some(on) => F32TierDecision::Env(on),
-        None => F32TierDecision::Default(quant == proximadb_block_format::VectorQuant::RaBitQ),
+        None => F32TierDecision::Default(quant.is_rabitq()),
     }
 }
 
@@ -3049,6 +3082,47 @@ mod tests {
             resolve_pax_vector_quant(Some(&coll_rabitq)),
             VectorQuant::RaBitQ
         );
+        // TD-QTIER-5: the planes tag selects the two-plane code of a RaBitQ
+        // collection and nothing else; the last recognised value wins.
+        for (quant, tags, expected) in [
+            (
+                None,
+                &["pax_rabitq_planes:2"][..],
+                VectorQuant::RaBitQTwoPlane,
+            ),
+            (
+                Some("rabitq"),
+                &["pax_rabitq_planes:2"],
+                VectorQuant::RaBitQTwoPlane,
+            ),
+            (
+                None,
+                &["pax_rabitq_planes:2", "pax_rabitq_planes:3"],
+                VectorQuant::RaBitQTwoPlane,
+            ),
+            (
+                None,
+                &["pax_rabitq_planes:2", "pax_rabitq_planes:1"],
+                VectorQuant::RaBitQ,
+            ),
+            (Some("sq8"), &["pax_rabitq_planes:2"], VectorQuant::Sq8),
+            (
+                None,
+                &["pax_vector_format:off", "pax_rabitq_planes:2"],
+                VectorQuant::RawF32,
+            ),
+        ] {
+            let collection = Collection {
+                config: Some(CollectionConfig {
+                    pax_vector_quant: quant.map(str::to_string),
+                    tags: tags.iter().map(ToString::to_string).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let resolved = resolve_pax_vector_quant(Some(&collection));
+            assert_eq!(resolved, expected, "{quant:?} {tags:?}");
+        }
         // unrecognized per-collection value → Auto (defensive), NOT the RaBitQ default
         let coll_bad = Collection {
             config: Some(CollectionConfig {

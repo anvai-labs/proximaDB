@@ -21,6 +21,7 @@
 
 use anyhow::Result;
 use crc32fast::Hasher as Crc32;
+use proximadb_codec::functions::rabitq::RaBitQPlanes;
 use proximadb_codec::{
     AccessTemperature, CompressionProfile, DataAnalysis, DataDomain, DictionaryScope,
     ProximaScheme, SelectionContext, StrategyRegistry, TypeId, WorkloadProfile, functions,
@@ -194,9 +195,27 @@ pub enum VectorQuant {
     Sq8,
     /// RaBitQ (~30×, lossy 1-bit) — requires a decoupled f32 rerank tier for recall.
     RaBitQ,
+    /// RaBitQ with a second bit plane per row (`dim/8` more bytes) in the coalesced
+    /// region. A column encoded inside its block has the sign plane only.
+    RaBitQTwoPlane,
     /// FP16 (2×, near-lossless). Suitable as a tier-2 rerank column when higher
     /// fidelity than SQ8 is needed (recall ~0.999 vs ~0.98).
     Fp16,
+}
+
+impl VectorQuant {
+    /// The base column is a RaBitQ code, with one plane or two.
+    pub fn is_rabitq(self) -> bool {
+        matches!(self, Self::RaBitQ | Self::RaBitQTwoPlane)
+    }
+
+    /// The planes of this encoding's coalesced region.
+    pub fn rabitq_planes(self) -> RaBitQPlanes {
+        match self {
+            Self::RaBitQTwoPlane => RaBitQPlanes::Two,
+            _ => RaBitQPlanes::One,
+        }
+    }
 }
 
 pub struct PaxBlockWriter {
@@ -1131,7 +1150,7 @@ impl PaxBlockWriter {
         let has_data = dim > 0 && !flat.is_empty();
         // P3 Phase D: explicit per-collection strategy wins; Auto falls back to env.
         let (use_rabitq, use_sq8) = match self.quant {
-            VectorQuant::RaBitQ => (has_data, false),
+            VectorQuant::RaBitQ | VectorQuant::RaBitQTwoPlane => (has_data, false),
             VectorQuant::Sq8 => (false, has_data),
             VectorQuant::RawF32 | VectorQuant::Fp16 => (false, false),
             VectorQuant::Auto => {

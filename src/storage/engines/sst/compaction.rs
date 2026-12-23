@@ -218,6 +218,18 @@ impl SstCompactionTask {
             .unwrap_or_else(|| super::flush::resolve_pax_vector_quant(None))
     }
 
+    /// The RaBitQ base a local-spill compaction writes: the collection's own when
+    /// it resolves to RaBitQ, so its bit planes survive, and the default otherwise
+    /// (an exact raw-f32 collection keeps its values in the f32 tier).
+    fn spill_rabitq_quant(&self) -> proximadb_block_format::VectorQuant {
+        let quant = self.resolved_vector_quant();
+        if quant.is_rabitq() {
+            quant
+        } else {
+            proximadb_block_format::VectorQuant::RaBitQ
+        }
+    }
+
     /// Base quant and exact-tier decision for this task's PAX output, given
     /// what its inputs declare (the intersection rule). Mirrors flush: a RawF32
     /// base is already exact, so it never adds the duplicate tier. A RawF32
@@ -2929,7 +2941,7 @@ impl Compaction {
             ))
         })?;
         let f32_tier = match task.resolved_vector_quant() {
-            VectorQuant::RaBitQ => input_tiers.f32_tier,
+            quant if quant.is_rabitq() => input_tiers.f32_tier,
             VectorQuant::RawF32 if input_tiers.f32_tier => true,
             VectorQuant::RawF32 => return Ok(Err(CompactionDeclineReason::SpillInputsNotExact)),
             _ => return Ok(Err(CompactionDeclineReason::SpillBaseQuantUnsupported)),
@@ -3259,6 +3271,7 @@ impl Compaction {
                     &collection_id,
                     schema_fingerprint,
                     1,
+                    task.spill_rabitq_quant(),
                     proximadb_block_format::VectorQuant::Sq8,
                     f32_tier,
                     // TD-PAXRG-1: honour the producer-resolved rg switch

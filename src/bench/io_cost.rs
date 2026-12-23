@@ -34,6 +34,7 @@ use serde::Serialize;
 
 use crate::compute::distance_computation::DistanceMetric;
 use crate::core::search::{BlockPruneConfig, BlockPruneMode, SearchMode, SearchParams};
+use crate::core::{SstConfig, config::CompactionConfig};
 use crate::observability::io_trace::{self, IoTraceSnapshot, PAX_TIER_COUNT, VectorAccessPath};
 use crate::proto::proximadb_v1::{
     Collection, CollectionConfig, FilterableColumnSpec, SqlValue, StorageAssignment, StorageEngine,
@@ -41,9 +42,12 @@ use crate::proto::proximadb_v1::{
 };
 use crate::storage::engines::sst::SstEngine;
 use crate::storage::engines::sst::segment_format::CacheTier;
+use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
 use crate::storage::traits::{
-    FlushParameters, StorageQueryContext, StorageQueryMetadata, UnifiedStorageEngine,
+    CompactionParameters, FlushParameters, StorageQueryContext, StorageQueryMetadata,
+    UnifiedStorageEngine,
 };
+use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
 
 // ---------------------------------------------------------------------------
 // Corpus loading
@@ -1273,16 +1277,62 @@ impl Corpus {
         storage_base: String,
         batch_size: usize,
     ) -> Result<Flushed> {
+        self.flush_with_tags(metric, storage_base, batch_size, &[])
+            .await
+    }
+
+    /// [`Corpus::flush`] into a collection that also carries `tags`, for an arm
+    /// whose difference is written into the segment.
+    pub async fn flush_with_tags(
+        &self,
+        metric: DistanceMetric,
+        storage_base: String,
+        batch_size: usize,
+        tags: &[&str],
+    ) -> Result<Flushed> {
+        self.flush_as(&self.name, metric, storage_base, batch_size, tags)
+            .await
+    }
+
+    /// [`Corpus::flush_with_tags`], then the operator's full compaction into one
+    /// segment. A background compaction bounds its inputs by the memory free at
+    /// that moment, so it can leave two arms with different layouts; this cannot.
+    pub async fn flush_and_compact(
+        &self,
+        metric: DistanceMetric,
+        storage_base: String,
+        batch_size: usize,
+        tags: &[&str],
+    ) -> Result<Flushed> {
+        // Compaction accepts a decimal object id only.
+        let mut flushed = self
+            .flush_as("1", metric, storage_base, batch_size, tags)
+            .await?;
+        flushed.compact_to_one_segment().await?;
+        Ok(flushed)
+    }
+
+    async fn flush_as(
+        &self,
+        id: &str,
+        metric: DistanceMetric,
+        storage_base: String,
+        batch_size: usize,
+        tags: &[&str],
+    ) -> Result<Flushed> {
         let dimension = self.dimension();
         ensure!(dimension > 0, "corpus '{}' has no rows", self.name);
-        let engine = SstEngine::new()
+        let engine = harness_engine()
             .await
             .with_context(|| format!("start the SST engine for '{}'", self.name))?;
         let mut collection = sst_collection(
-            &self.name,
+            id,
             dimension,
             metric,
-            vec!["compaction:off".to_string()],
+            std::iter::once("compaction:off")
+                .chain(tags.iter().copied())
+                .map(str::to_string)
+                .collect(),
             storage_base,
         );
         // Declared filterable columns are shredded at flush, which is what
@@ -1314,6 +1364,59 @@ impl Corpus {
             flush_s,
             l0_segments: rows.div_ceil(batch),
         })
+    }
+}
+
+/// The default engine, except that a compaction takes every segment it is given
+/// in one pass. By default it admits what a share of the free memory allows and
+/// stops a group at a target size, so what the merged segment is made of would
+/// depend on the load of the machine and on the size of a row.
+async fn harness_engine() -> Result<SstEngine> {
+    let config = SstConfig {
+        compaction_config: Some(CompactionConfig {
+            memory_amplification_factor: 1.0,
+            memory_budget_fraction: 1.0,
+            available_memory_fraction: 1.0,
+            consolidate_target_file_size_mb: Some(1 << 20),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let filesystem = FilesystemFactory::create(FilesystemConfig::default()).await?;
+    let distance = UnifiedDistanceCompute::default();
+    SstEngine::new_with_config(config, Arc::new(filesystem), Arc::new(distance)).await
+}
+
+impl Flushed {
+    /// Run the operator's full compaction and check that one segment is left.
+    pub async fn compact_to_one_segment(&mut self) -> Result<()> {
+        let result = self
+            .engine
+            .do_compact(&CompactionParameters {
+                collection_id: Some(self.collection.id.clone()),
+                force: true,
+                synchronous: true,
+                timeout_ms: Some(1_800_000),
+                collection_config: Some(self.collection.clone()),
+                full: true,
+                full_target_segments: Some(1),
+                ..Default::default()
+            })
+            .await
+            .context("full compaction")?;
+        let count = |name: &str| {
+            result
+                .engine_metrics
+                .get(name)
+                .and_then(|value| value.as_u64())
+        };
+        ensure!(
+            result.success && count("segments_after") == Some(1) && count("passes") == Some(1),
+            "expected one pass into one segment: {:?}",
+            result.engine_metrics
+        );
+        self.l0_segments = 1;
+        Ok(())
     }
 }
 
@@ -1727,6 +1830,84 @@ mod tests {
             ["v1", "v2"].map(String::from).into(),
             [("v1", 0), ("v2", 1)].into_iter().collect(),
         )
+    }
+
+    /// TD-QTIER-5: segments with one and with two bit planes answer one search
+    /// together, and a compaction gives all of them the collection's own.
+    #[tokio::test]
+    async fn one_and_two_plane_segments_are_searched_and_compacted_together() -> Result<()> {
+        use proximadb_block_format::{CoalescedRaBitQHeader, RaBitQPlanes};
+        use proximadb_storage_common::segment_layout::SegmentHeaderPrefix;
+        const HALF: usize = 1_500;
+        let metric = DistanceMetric::Euclidean;
+        let vector = |row: usize| -> Vec<f32> {
+            let phase = row as f32 * 0.37;
+            (0..32)
+                .map(|d| (phase + d as f32 * (1.0 + phase * 0.11)).sin())
+                .collect()
+        };
+        let rows = 2 * HALF;
+        let corpus = Corpus {
+            base: (0..rows).map(vector).collect(),
+            ids: (0..rows).map(|row| format!("v{row}")).collect(),
+            queries: (0..20).map(|q| vector(q * 149 + 7)).collect(),
+            ..Default::default()
+        };
+        let truth = corpus.ground_truth(10, metric)?;
+        let dir = tempfile::TempDir::new()?;
+        // The planes of every segment on disk.
+        let planes = || -> Result<Vec<RaBitQPlanes>> {
+            let mut planes = Vec::new();
+            let mut dirs = vec![dir.path().to_path_buf()];
+            while let Some(next) = dirs.pop() {
+                for entry in std::fs::read_dir(next)? {
+                    let path = entry?.path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                    } else if path.extension().is_some_and(|extension| extension == "pax") {
+                        let bytes = std::fs::read(path)?;
+                        let region = SegmentHeaderPrefix::parse(&bytes)?.rabitq_off as usize;
+                        let header = CoalescedRaBitQHeader::parse(&bytes[region..])?;
+                        planes.push(RaBitQPlanes::of_seed(header.seed));
+                    }
+                }
+            }
+            planes.sort_by_key(|planes| *planes == RaBitQPlanes::Two);
+            Ok(planes)
+        };
+        let tagged = |planes: &str| {
+            let tags = vec!["compaction:off".into(), planes.into()];
+            let base = format!("file://{}", dir.path().display());
+            sst_collection("1", 32, metric, tags, base)
+        };
+        let mut records = corpus.records();
+        let second_half = records.split_off(HALF);
+        let mut flushed = Flushed {
+            engine: harness_engine().await?,
+            collection: tagged("pax_rabitq_planes:1"),
+            flush_s: 0.0,
+            l0_segments: 2,
+        };
+        flush_batch(&flushed.engine, &flushed.collection, records).await?;
+        flushed.collection = tagged("pax_rabitq_planes:2");
+        flush_batch(&flushed.engine, &flushed.collection, second_half).await?;
+        assert_eq!(planes()?, [RaBitQPlanes::One, RaBitQPlanes::Two]);
+        let mixed = measure_cell_against(&flushed, &corpus, &truth, 10, metric).await?;
+        assert!(
+            mixed.recall_at_k() >= 0.95,
+            "mixed: {}",
+            mixed.recall_at_k()
+        );
+
+        flushed.compact_to_one_segment().await?;
+        assert_eq!(planes()?, [RaBitQPlanes::Two]);
+        let merged = measure_cell_against(&flushed, &corpus, &truth, 10, metric).await?;
+        assert!(
+            merged.recall_at_k() >= 0.95,
+            "merged: {}",
+            merged.recall_at_k()
+        );
+        Ok(())
     }
 
     /// The out-of-corpus counter, with its control: every leg asserts it is

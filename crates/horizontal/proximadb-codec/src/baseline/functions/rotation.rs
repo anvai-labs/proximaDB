@@ -26,6 +26,10 @@
 //! [`RABITQ_SEED_BASE_V1`] is the dense rotation that preceded it. This build
 //! rejects a v1 (or unrecognised) seed instead of ranking codes with a rotation
 //! they were not written with — see [`validate_seed`].
+//!
+//! [`RABITQ_TWO_PLANE_BIT`] in the seed says that every row holds a second bit
+//! plane. It does not change the rotation: a vector's sign bits are the same
+//! with and without the second plane.
 
 use anyhow::{Result, bail};
 
@@ -40,6 +44,16 @@ pub const RABITQ_SEED_BASE_V1: u64 = 0x9E37_79B9_7F4A_7C15;
 /// [`RABITQ_SEED_BASE_V1`] in bit 63 only, so the base stays recognisable in a
 /// stored `base ^ column_id` seed (column ids are non-negative `i32`).
 pub const RABITQ_SEED_BASE_V2: u64 = RABITQ_SEED_BASE_V1 ^ (1u64 << 63);
+
+/// Set in a stored seed whose codes hold two bit planes per row. It lies outside
+/// the 32 bits a column id occupies, and a reader that does not know it finds no
+/// known base in the seed and rejects the codes instead of misreading the rows.
+pub const RABITQ_TWO_PLANE_BIT: u64 = 1 << 62;
+
+/// The part of a stored seed that selects the rotation.
+fn rotation_seed(seed: u64) -> u64 {
+    seed & !RABITQ_TWO_PLANE_BIT
+}
 
 /// Smallest Hadamard block that replaces the dense matrix. Below it (96-d,
 /// 100-d, …) the dense rotation is kept and those dimensions encode as before.
@@ -149,7 +163,7 @@ fn carries_base(seed: u64, base: u64) -> bool {
 /// neighbours). Every reader must reach a rotation through
 /// [`Rotation::build`] or this function before ranking stored codes.
 pub fn validate_seed(seed: u64) -> Result<(), UnsupportedRotationSeed> {
-    if carries_base(seed, RABITQ_SEED_BASE_V2) {
+    if carries_base(rotation_seed(seed), RABITQ_SEED_BASE_V2) {
         return Ok(());
     }
     Err(UnsupportedRotationSeed { seed })
@@ -209,6 +223,7 @@ impl Rotation {
             bail!("RaBitQ rotation dim {dim} exceeds the u32 segment dimension");
         }
         validate_seed(seed)?;
+        let seed = rotation_seed(seed);
         Ok(match kind_for_dim(dim) {
             RotationKind::Dense => Self {
                 dim,

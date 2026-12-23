@@ -1224,14 +1224,23 @@ fn decode_dictionary_str_col(data: &[u8], count: usize) -> Result<Vec<Option<Str
 /// `entry` supplies the dimension, the quant kind, and (for SQ8) the affine
 /// params. Each present row is a fixed-size slice at `i * stride`; absent rows
 /// (validity bit clear) are returned as `None` regardless of their zeroed slot.
-/// Parse the per-row RaBitQ codes from a stripe (validity bitmap + per row
-/// `[dist f32][inv_factor f32][bits ceil(dim/8)]`). Absent rows → `None`.
+/// Parse the per-row RaBitQ codes from an in-block stripe, which holds the sign
+/// plane alone (validity bitmap + per row `[dist f32][inv_factor f32]
+/// [bits ceil(dim/8)]`). Absent rows → `None`.
 pub(crate) fn parse_rabitq_codes(
     data: &[u8],
     count: usize,
     dim: usize,
 ) -> Result<Vec<Option<RaBitQCode>>> {
-    let bits_len = dim.div_ceil(8);
+    parse_rabitq_rows(data, count, dim.div_ceil(8))
+}
+
+/// [`parse_rabitq_codes`] for rows of `bits_len` packed bytes.
+pub(crate) fn parse_rabitq_rows(
+    data: &[u8],
+    count: usize,
+    bits_len: usize,
+) -> Result<Vec<Option<RaBitQCode>>> {
     let stride = 8 + bits_len;
     let bm_len = count.div_ceil(8);
     if data.len() < bm_len {

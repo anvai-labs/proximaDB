@@ -427,7 +427,7 @@ fn write_pax_segment_full_internal(
     // segment-level SQ8 codes (denoised, projection-free, flush-safe). The
     // non-coalesced path keeps the sign-bit bootstrap (block granularity absorbs
     // scattering, so it doesn't need the stronger order).
-    let coalesced = quant == VectorQuant::RaBitQ && coalesced_rabitq_enabled();
+    let coalesced = quant.is_rabitq() && coalesced_rabitq_enabled();
     let plan = if cluster {
         // TD-WLP-4/WLP-9 eval opt-in (`PROXIMADB_PAX_FLUSH_CLUSTER=ivf`): apply
         // the compaction-grade PCA+IVF re-cluster at flush instead of the
@@ -715,7 +715,7 @@ fn write_pax_segment_compacted_internal(
     // The probe plan persists the SAME IOP-derived PCA/IVF plan the single-level
     // path computes (no second quantizer); it falls back to the plain single-level
     // plan whenever the model can't be trained (fail-safe, never a worse segment).
-    let coalesced = quant == VectorQuant::RaBitQ && coalesced_rabitq_enabled();
+    let coalesced = quant.is_rabitq() && coalesced_rabitq_enabled();
     let t_cluster_plan = std::time::Instant::now();
     let mut probe_model = None;
     let plan = if cluster {
@@ -790,6 +790,7 @@ pub(crate) fn pax_spill_compaction_writer(
     collection_id: &str,
     schema_fingerprint: u64,
     embedding_count: usize,
+    rabitq_quant: VectorQuant,
     rerank_quant: VectorQuant,
     f32_tier: bool,
     rg_layout: bool,
@@ -801,6 +802,9 @@ pub(crate) fn pax_spill_compaction_writer(
     if !coalesced_rabitq_enabled() {
         anyhow::bail!("local-spill compaction requires the coalesced RaBitQ PAX layout");
     }
+    if !rabitq_quant.is_rabitq() {
+        anyhow::bail!("local-spill compaction writes a RaBitQ base, not {rabitq_quant:?}");
+    }
     let cluster = crate::storage::engines::sst::block_cluster::block_cluster_enabled();
     let mut writer = PaxSegmentWriter::new(
         path,
@@ -811,7 +815,7 @@ pub(crate) fn pax_spill_compaction_writer(
         embedding_count.max(1),
         target_block,
     )
-    .with_quant(VectorQuant::RaBitQ)
+    .with_quant(rabitq_quant)
     // TD-PAXRG-1: exact tier from the INTERSECTION rule — the caller resolves
     // `pax_compaction_input_tiers(&port, &task.input_files)`; under rg_layout the tier
     // emits as Region C on the spill twin (f32 spool + header/copy).
@@ -886,11 +890,11 @@ fn write_pax_segment_ordered(
     // file-level header region for RaBitQ-quantized writes (default ON per the
     // ADR-061 pre-GA in-place amendment; `PROXIMADB_PAX_COALESCED_RABITQ=0` opts
     // out to the legacy in-block RaBitQ layout for mixed-read / measurement).
-    .with_coalesced_rabitq(quant == VectorQuant::RaBitQ && coalesced_rabitq_enabled())
+    .with_coalesced_rabitq(quant.is_rabitq() && coalesced_rabitq_enabled())
     // TD-PAXRG-1: row-group Region D — requires the coalesced layout
     // (Regions A/B are the premise of the wedge); resolved upstream
     // (per-collection tag > env > default OFF).
-    .with_rg_layout(rg_layout && quant == VectorQuant::RaBitQ && coalesced_rabitq_enabled())
+    .with_rg_layout(rg_layout && quant.is_rabitq() && coalesced_rabitq_enabled())
     .with_expected_rows(records.len());
     // TD-DELVEC-1 WI-3a: capture the OID→position resolver (footer region, WI-2c)
     // so a cold-resident delete (WI-3b) can set a deletion-vector bit without
@@ -949,7 +953,7 @@ fn write_pax_segment_ordered(
             "[PAX write] n={n} quant={q:?} coalesced={c} | encode {enc:.0} ms  finalize {fin:.0} ms  | total {tot:.0} ms",
             n = records.len(),
             q = quant,
-            c = quant == VectorQuant::RaBitQ && coalesced_rabitq_enabled(),
+            c = quant.is_rabitq() && coalesced_rabitq_enabled(),
             enc = encode_ms,
             fin = finalize_ms,
             tot = encode_ms + finalize_ms,
@@ -5108,7 +5112,7 @@ async fn coarse_probe_survivors(
     // 4. Ranged-read the probed cells' Region-A code extents. The default
     //    remains gap-zero. The proof gate can admit bounded gap over-read, but
     //    the ranker receives only the selected slices so nprobe never changes.
-    let stride = proximadb_block_format::code_stride(dim as u32) as u64;
+    let stride = rq_header.code_stride() as u64;
     let selected: Vec<ProbeCellSlice> = probed
         .iter()
         .map(|&cell_index| {
@@ -5625,7 +5629,7 @@ async fn rank_probed_rows_morsels_inner(
     }
     let total_rows: usize = runs.iter().try_fold(0usize, |total, run| {
         total
-            .checked_add(run.byte_len / proximadb_block_format::code_stride(header.dim))
+            .checked_add(run.byte_len / header.code_stride())
             .ok_or_else(|| anyhow::anyhow!("coarse-probe row count overflow"))
     })?;
     if total_rows == 0 || pool == 0 {

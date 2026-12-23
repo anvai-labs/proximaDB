@@ -20,10 +20,17 @@
 //! [n_rows: u32][dim: u32][seed: u64]            ← REGION_FIXED_HEADER_LEN (16 B)
 //! [centroid: dim × f32]                          ← one reference point, once
 //! [validity bitmap: ceil(n_rows/8) bytes]
-//! [per row: dist_to_centroid f32 | inv_factor f32 | bits ceil(dim/8)] × n_rows
+//! [per row: dist_to_centroid f32 | inv_factor f32 | bits] × n_rows
 //! ```
 //!
-//! The `[bitmap][per-row codes]` tail is byte-identical to a legacy per-block
+//! `bits` is the sign plane, `ceil(dim/8)` bytes, or the sign plane followed by a
+//! second plane of the same length; the stored seed says which
+//! ([`RaBitQPlanes::of_seed`]). Both planes of a row lie together, so a ranged
+//! read of some rows stays one read whatever the region holds. A build that does
+//! not know the second plane finds no known base in the seed and rejects the
+//! region.
+//!
+//! The one-plane `[bitmap][per-row codes]` tail is byte-identical to a legacy per-block
 //! RaBitQ stripe, so the existing [`crate::reader::parse_rabitq_codes`] decodes
 //! it unchanged; only the centroid moves out of the per-block `VectorParamBlock`
 //! trailer into this region header. Decoding is position-independent given
@@ -40,13 +47,13 @@ use anyhow::{Result, bail};
 #[cfg(test)]
 use proximadb_codec::functions::rabitq::encode;
 use proximadb_codec::functions::rabitq::{
-    QueryLut, RaBitQEncodeScratch, build_rotation, build_rotation_cached, encode_into, fit_params,
-    rank_candidates, rank_candidates_ip, rotate_query,
+    QueryLut, RaBitQEncodeScratch, RaBitQPlanes, build_rotation, build_rotation_cached,
+    encode_into, fit_params, rank_candidates, rank_candidates_ip, rotate_query,
 };
 use proximadb_codec::functions::rotation::{Rotation, validate_seed};
 use proximadb_codec::{RaBitQCode, RaBitQParams};
 
-use crate::reader::{RankMetric, parse_rabitq_codes};
+use crate::reader::{RankMetric, parse_rabitq_rows};
 
 /// `[n_rows u32][dim u32][seed u64]` — the fixed part of the region header, before
 /// the centroid. The centroid (`dim × f32`) follows immediately.
@@ -69,10 +76,8 @@ pub fn region_header_len(dim: u32) -> usize {
 
 /// Total region byte length for `n_rows` vectors of `dim` (validity bitmap +
 /// per-row `dist|inv|bits`). Used by the writer to reserve/size the region.
-pub fn region_len(dim: u32, n_rows: usize) -> usize {
-    let bits_len = (dim as usize).div_ceil(8);
-    let stride = 8 + bits_len;
-    region_header_len(dim) + n_rows.div_ceil(8) + n_rows * stride
+pub fn region_len(dim: u32, n_rows: usize, planes: RaBitQPlanes) -> usize {
+    region_header_len(dim) + n_rows.div_ceil(8) + n_rows * code_stride(dim, planes)
 }
 
 /// The region header parsed from its bytes — cheap (no code decode). The read
@@ -113,6 +118,11 @@ impl CoalescedRaBitQHeader {
             seed,
             centroid,
         })
+    }
+
+    /// Bytes per row in this region's code area.
+    pub fn code_stride(&self) -> usize {
+        code_stride(self.dim, RaBitQPlanes::of_seed(self.seed))
     }
 
     /// Build the codec params (centroid + rotation seed) for query rotation.
@@ -171,11 +181,11 @@ pub fn encode_region(
     let present: Vec<&[f32]> = vectors.iter().filter_map(|o| *o).collect();
     let params = fit_params(&present, dim_us, seed);
     let rotation = build_rotation(dim_us, seed)?;
-    let bits_len = dim_us.div_ceil(8);
-    let stride = 8 + bits_len;
+    let planes = RaBitQPlanes::of_seed(seed);
+    let stride = code_stride(dim, planes);
     let n = vectors.len();
 
-    let mut buf = Vec::with_capacity(region_len(dim, n));
+    let mut buf = Vec::with_capacity(region_len(dim, n, planes));
     buf.extend_from_slice(&(n as u32).to_le_bytes());
     buf.extend_from_slice(&dim.to_le_bytes());
     buf.extend_from_slice(&seed.to_le_bytes());
@@ -194,7 +204,7 @@ pub fn encode_region(
     // in place with one reusable scratch buffer per worker. The former
     // `Vec<Vec<u8>>` retained one allocation per row before concatenation.
     let codes_off = buf.len();
-    buf.resize(region_len(dim, n), 0u8);
+    buf.resize(region_len(dim, n, planes), 0u8);
     let codes = &mut buf[codes_off..];
     // TD-FLUSH-5: pass 2 (per-row encode) is embarrassingly parallel — row
     // i's bytes depend only on vectors[i] + the shared immutable
@@ -262,12 +272,13 @@ pub struct RaBitQRegion {
 
 impl RaBitQRegion {
     /// Parse a region buffer into header + codes. Reuses the canonical
-    /// [`parse_rabitq_codes`] over the `[bitmap][codes]` tail. Fails closed for
+    /// [`parse_rabitq_rows`] over the `[bitmap][codes]` tail. Fails closed for
     /// a region written by a rotation this build does not apply.
     pub fn from_bytes(region: &[u8]) -> Result<Self> {
         let header = CoalescedRaBitQHeader::parse(region)?;
         let payload = &region[region_header_len(header.dim)..];
-        let codes = parse_rabitq_codes(payload, header.n_rows as usize, header.dim as usize)?;
+        let bits_len = RaBitQPlanes::of_seed(header.seed).bits_len(header.dim as usize);
+        let codes = parse_rabitq_rows(payload, header.n_rows as usize, bits_len)?;
         let rotation = build_rotation_cached(header.dim as usize, header.seed)?;
         Ok(Self {
             header,
@@ -393,8 +404,8 @@ impl RaBitQRegion {
 }
 
 /// Per-row code stride in a coalesced region: `dist f32 | inv f32 | bits`.
-pub fn code_stride(dim: u32) -> usize {
-    8 + (dim as usize).div_ceil(8)
+pub fn code_stride(dim: u32, planes: RaBitQPlanes) -> usize {
+    8 + planes.bits_len(dim as usize)
 }
 
 /// TD-RDSTRAT-8 PR-B coarse probe: rank a **subset** of rows without reading the
@@ -402,7 +413,7 @@ pub fn code_stride(dim: u32) -> usize {
 /// (`[rabitq_off, rabitq_off + region_header_len(dim))`); `runs` are the probed
 /// cells' code bytes fetched via ranged GETs into their `a_off/a_len` extents.
 /// Each run is `(global_row_start, bytes)` where `bytes` is exactly
-/// `rows × code_stride(dim)` contiguous row codes starting at `global_row_start`
+/// `rows × header.code_stride()` contiguous row codes starting at `global_row_start`
 /// (byte-identical to that slice of the region's code area).
 ///
 /// Probed rows are **always present** — A0 cells cover only usable (embedded)
@@ -442,7 +453,7 @@ pub fn rank_probed_rows_allowed(
             query.len()
         );
     }
-    let stride = code_stride(header.dim);
+    let stride = header.code_stride();
     let total_rows = runs.iter().try_fold(0usize, |total, (_, bytes)| {
         if bytes.len() % stride != 0 {
             bail!(
@@ -510,7 +521,7 @@ pub fn rank_probed_rows_allowed(
 pub struct PreparedProbeRank {
     lut: std::sync::Arc<QueryLut>,
     metric: RankMetric,
-    /// `code_stride(header.dim)` — the packed row width the LUT was built for.
+    /// `header.code_stride()` — the packed row width the LUT was built for.
     stride: usize,
 }
 
@@ -528,7 +539,7 @@ impl PreparedProbeRank {
         Ok(Self {
             lut: std::sync::Arc::new(lut),
             metric,
-            stride: code_stride(header.dim),
+            stride: header.code_stride(),
         })
     }
 }
@@ -536,7 +547,7 @@ impl PreparedProbeRank {
 /// TD-RDSTRAT-13 C2: a 'static, `Send` probed-run descriptor so morsel workers
 /// can own their slice without borrowing the caller's fetch buffers. `bytes`
 /// is the WHOLE fetched buffer (shared, zero-copy); `[byte_start, byte_start +
-/// byte_len)` is this run's row-code span (exactly `rows × code_stride(dim)`).
+/// byte_len)` is this run's row-code span (exactly `rows × header.code_stride()`).
 #[derive(Clone)]
 pub struct ProbedRun {
     pub row_start: usize,
@@ -969,7 +980,7 @@ mod tests {
         let parsed = RaBitQRegion::from_bytes(&region).unwrap();
         let query = corpus[10].clone();
 
-        let stride = code_stride(DIM as u32);
+        let stride = code_stride(DIM as u32, RaBitQPlanes::One);
         let codes_base = region_header_len(DIM as u32) + N.div_ceil(8);
         let full = parsed.rank(&query, RankMetric::L2, N);
 
@@ -1021,7 +1032,7 @@ mod tests {
         let (region, _) = encode_region(&vectors, DIM as u32, RABITQ_SEED_BASE ^ 91).unwrap();
         let header = CoalescedRaBitQHeader::parse(&region).unwrap();
         let parsed = RaBitQRegion::from_bytes(&region).unwrap();
-        let stride = code_stride(DIM as u32);
+        let stride = code_stride(DIM as u32, RaBitQPlanes::One);
         let codes_base = region_header_len(DIM as u32) + N.div_ceil(8);
         let all_bytes = &region[codes_base..codes_base + N * stride];
         for metric in [RankMetric::L2, RankMetric::Cosine, RankMetric::DotProduct] {
@@ -1059,7 +1070,11 @@ mod tests {
             let owned: Vec<Vec<f32>> = (0..n).map(|i| synth_vec(i as u64, dim as usize)).collect();
             let vectors: Vec<Option<&[f32]>> = owned.iter().map(|v| Some(v.as_slice())).collect();
             let (region, _) = encode_region(&vectors, dim, RABITQ_SEED_BASE ^ 20).unwrap();
-            assert_eq!(region.len(), region_len(dim, n), "dim={dim} n={n}");
+            assert_eq!(
+                region.len(),
+                region_len(dim, n, RaBitQPlanes::One),
+                "dim={dim} n={n}"
+            );
         }
     }
 
@@ -1107,7 +1122,7 @@ mod tests {
         let vectors: Vec<Option<&[f32]>> = corpus.iter().map(|v| Some(v.as_slice())).collect();
         let (region, _) = encode_region(&vectors, dim as u32, RABITQ_SEED_BASE ^ 20).unwrap();
         let header = CoalescedRaBitQHeader::parse(&region).unwrap();
-        let stride = code_stride(dim as u32);
+        let stride = code_stride(dim as u32, RaBitQPlanes::One);
         let codes_base = region_header_len(dim as u32) + n.div_ceil(8);
         // Uneven runs (cell sizes vary; gaps between probed cells).
         let mut runs = Vec::new();
@@ -1210,7 +1225,7 @@ mod tests {
         let vectors: Vec<Option<&[f32]>> = corpus.iter().map(|v| Some(v.as_slice())).collect();
         let (region, _) = encode_region(&vectors, DIM as u32, RABITQ_SEED_BASE ^ 77).unwrap();
         let header = CoalescedRaBitQHeader::parse(&region).unwrap();
-        let stride = code_stride(DIM as u32);
+        let stride = code_stride(DIM as u32, RaBitQPlanes::One);
         let codes_base = region_header_len(DIM as u32) + N.div_ceil(8);
         // Overwrite every packed row with row 0's bytes → identical scores.
         let row_bytes = region[codes_base..codes_base + stride].to_vec();
@@ -1258,7 +1273,7 @@ mod tests {
     #[test]
     fn plan_rank_morsels_partitions_are_balanced_and_exact() {
         const DIM: usize = 64;
-        let stride = code_stride(DIM as u32);
+        let stride = code_stride(DIM as u32, RaBitQPlanes::One);
         let runs: Vec<ProbedRun> = (0..31usize)
             .map(|i| {
                 let rows = 1 + (i * 7) % 23;
@@ -1289,5 +1304,62 @@ mod tests {
         }
         assert!(plan_rank_morsels(&[], 4).is_empty());
         assert_eq!(plan_rank_morsels(&runs, 0).len(), 0);
+    }
+
+    /// A two-plane region has the length and stride its header states, ranks the
+    /// same rows through every entry point, and is refused by a reader that does
+    /// not know the marker.
+    #[test]
+    fn a_two_plane_region_ranks_alike_through_every_entry_point() {
+        const DIM: usize = 100;
+        const N: usize = 5000; // past the parallel-encode threshold
+        let corpus: Vec<Vec<f32>> = (0..N).map(|i| synth_vec(i as u64, DIM)).collect();
+        let vectors: Vec<Option<&[f32]>> = corpus.iter().map(|v| Some(v.as_slice())).collect();
+        let one_seed = RABITQ_SEED_BASE ^ 20;
+        let two_seed = RaBitQPlanes::Two.mark_seed(one_seed);
+        let (one, _) = encode_region(&vectors, DIM as u32, one_seed).unwrap();
+        let (two, _) = encode_region(&vectors, DIM as u32, two_seed).unwrap();
+        assert_eq!(two.len(), region_len(DIM as u32, N, RaBitQPlanes::Two));
+        assert_eq!(two.len() - one.len(), N * DIM.div_ceil(8));
+        // A build without the marker compares the whole high half of the seed.
+        assert_ne!((two_seed ^ RABITQ_SEED_BASE) >> 32, 0);
+
+        let region = RaBitQRegion::from_bytes(&two).unwrap();
+        let stride = region.header.code_stride();
+        assert_eq!(stride, 8 + 2 * DIM.div_ceil(8));
+        let codes_at = region_header_len(DIM as u32) + N.div_ceil(8);
+        let split = 1777;
+        let runs = [
+            (0, &two[codes_at..codes_at + split * stride]),
+            (split, &two[codes_at + split * stride..]),
+        ];
+        for metric in [RankMetric::L2, RankMetric::Cosine] {
+            let query = synth_vec(9_999, DIM);
+            let ranked = region.rank(&query, metric, 50);
+            assert_eq!(ranked.len(), 50);
+            assert_eq!(
+                rank_probed_rows(&region.header, &runs, &query, metric, 50).unwrap(),
+                ranked
+            );
+            let scored = region.rank_range_scored(&query, metric, 50, 0..N);
+            assert_eq!(scored.iter().map(|s| s.0).collect::<Vec<_>>(), ranked);
+            let prepared = PreparedProbeRank::build(&region.header, &query, metric).unwrap();
+            let bytes: std::sync::Arc<[u8]> = two.clone().into();
+            let run = ProbedRun {
+                row_start: 0,
+                bytes,
+                byte_start: codes_at,
+                byte_len: N * stride,
+            };
+            let top = rank_run_group_top(&prepared, &[run], None, 50).unwrap();
+            assert_eq!(top.iter().map(|s| s.0).collect::<Vec<_>>(), ranked);
+            assert_ne!(
+                RaBitQRegion::from_bytes(&one)
+                    .unwrap()
+                    .rank(&query, metric, 50),
+                ranked,
+                "the second plane is read"
+            );
+        }
     }
 }

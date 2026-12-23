@@ -17,6 +17,8 @@
 //!                                           the filter-column region off and on
 //!   `quant_matrix_parquet_corpus_eval`      a Parquet corpus (for example the
 //!                                           384-d Hacker News MiniLM export)
+//!   `quant_matrix_two_plane[_compacted]_{eval,parquet}`  D5 one and two bit planes against the
+//!                                           shortlist size, one flush each
 //!   `quant_matrix_polish_eval` / `_parquet`  D7 the exact final polish of the top c·k
 //!                                           (c = 2 and 4) against the SQ8 rerank
 //!
@@ -80,7 +82,7 @@ use proximadb::compute::quantization::{
     CodebookData, InMemoryCodebookStore, UnifiedQuantizationEngine,
 };
 use proximadb_codec::functions::rabitq::{
-    RaBitQCode, RaBitQParams, encode, fit_params, rotate_query,
+    RaBitQCode, RaBitQParams, RaBitQPlanes, encode, fit_params, rotate_query,
 };
 use proximadb_codec::functions::rotation::Rotation;
 use rayon::prelude::*;
@@ -329,6 +331,101 @@ async fn quant_matrix_pool_sweep_eval() -> Result<()> {
     }
     pin(None);
     Ok(())
+}
+
+/// TD-QTIER-5 / ADR-104 D5: does a second bit plane give the sign plane's recall
+/// for fewer bytes? One flush per code, each measured at the default shortlist
+/// and at the same pinned sizes, so an arm of one code can be compared with any
+/// arm of the other. The survivor range cache must be disarmed, as for the
+/// shortlist sweep.
+///
+/// `compacted` measures the corpus after the engine merged its segments. The
+/// shortlist is kept per segment, so a pinned size keeps fewer rows in all there,
+/// and the sweep starts higher.
+async fn measure_two_planes(
+    corpus: &Corpus,
+    top_k: usize,
+    metric: DistanceMetric,
+    compacted: bool,
+) -> Result<()> {
+    let mut multipliers = vec![None, Some(20), Some(10), Some(5), Some(2)];
+    if compacted {
+        multipliers.splice(1..1, [Some(500), Some(100), Some(50)]);
+    }
+    let gt = corpus.ground_truth(top_k, metric)?;
+    harness::set_gate("PROXIMADB_PAX_RERANK_QUANT", Some("sq8"));
+    for (tier1, tag) in [
+        ("rabitq", "pax_rabitq_planes:1"),
+        ("rabitq_two_plane", "pax_rabitq_planes:2"),
+    ] {
+        let dir = tempfile::TempDir::new()?;
+        let base = format!("file://{}", dir.path().join(tier1).display());
+        harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
+        let flushed = if compacted {
+            corpus
+                .flush_and_compact(metric, base, 20_000, &[tag])
+                .await?
+        } else {
+            corpus.flush_with_tags(metric, base, 20_000, &[tag]).await?
+        };
+        for multiplier in multipliers.iter().copied() {
+            let pool = multiplier.map(|m: usize| (m * top_k).to_string());
+            harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", pool.as_deref());
+            let header = harness::cell_header(corpus, &flushed, top_k, metric, "warm");
+            let warm = harness::measure_warm(&flushed, corpus, &gt, top_k, metric).await?;
+            let header = CellHeader {
+                tier1: tier1.into(),
+                rerank_tier: "sq8".into(),
+                // After compaction the engine sizes its default from the rows of
+                // the cells it probes, a count the harness does not see.
+                pool_m: header.pool_m.filter(|_| pool.is_some() || !compacted),
+                ..header
+            };
+            emit_cell(header, warm)?;
+        }
+    }
+    harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
+async fn quant_matrix_two_plane_eval() -> Result<()> {
+    two_planes_on_sift(false).await
+}
+
+#[tokio::test]
+#[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
+async fn quant_matrix_two_plane_compacted_eval() -> Result<()> {
+    two_planes_on_sift(true).await
+}
+
+async fn two_planes_on_sift(compacted: bool) -> Result<()> {
+    let Some((_serial, top_k, corpus)) = begin_sift_leg(false)? else {
+        return Ok(());
+    };
+    measure_two_planes(&corpus, top_k, EUCLIDEAN, compacted).await
+}
+
+#[tokio::test]
+#[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
+async fn quant_matrix_two_plane_parquet() -> Result<()> {
+    two_planes_on_parquet(false).await
+}
+
+#[tokio::test]
+#[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
+async fn quant_matrix_two_plane_compacted_parquet() -> Result<()> {
+    two_planes_on_parquet(true).await
+}
+
+async fn two_planes_on_parquet(compacted: bool) -> Result<()> {
+    let _serial = harness::serial_leg();
+    harness::require_survivor_cache(false)?;
+    let Some(corpus) = load_parquet_corpus()? else {
+        return Ok(());
+    };
+    measure_two_planes(&corpus, top_k(), DistanceMetric::Cosine, compacted).await
 }
 
 /// top-k 10 or 100 (`PROXIMADB_SIFT_TOP_K`) on a flush of its own, with the
@@ -581,9 +678,8 @@ struct Coded {
     params: RaBitQParams,
     rotation: Rotation,
     codes: Vec<RaBitQCode>,
-    /// (magnitude-class bits, per-vector factor) for every vector; empty when
-    /// not requested.
-    second_plane: Vec<(Vec<u8>, f32)>,
+    /// The same vectors as the engine's two-plane codes; empty when not requested.
+    two_plane: Vec<RaBitQCode>,
     /// The metric the probe ranks by. It selects the stage-1 estimator the
     /// engine uses for that metric: L2 or the inner-product proxy (cosine).
     metric: DistanceMetric,
@@ -599,11 +695,14 @@ impl Coded {
             .par_iter()
             .map(|vector| encode(vector, &params, &rotation))
             .collect();
-        let second_plane = if with_second_plane {
-            let scale = 1.0 / (dim as f32).sqrt();
+        let two_plane = if with_second_plane {
+            let params = RaBitQParams {
+                seed: RaBitQPlanes::Two.mark_seed(params.seed),
+                ..params.clone()
+            };
             base.par_iter()
-                .map(|vector| second_plane_of(vector, &params, &rotation, scale))
-                .collect::<Result<Vec<_>>>()?
+                .map(|vector| encode(vector, &params, &rotation))
+                .collect()
         } else {
             Vec::new()
         };
@@ -611,7 +710,7 @@ impl Coded {
             params,
             rotation,
             codes,
-            second_plane,
+            two_plane,
             metric,
         })
     }
@@ -638,80 +737,18 @@ impl Coded {
             .collect()
     }
 
-    /// Stage-1 scores of every code from both planes (L2 estimator only: the
-    /// two-plane probe runs on SIFT).
+    /// Stage-1 scores of every two-plane code.
     fn scores_two_plane(&self, q_rotated: &[f32]) -> Vec<f32> {
-        let (inner, outer) = lloyd_max_levels(self.params.dim);
-        self.codes
+        self.two_plane
             .iter()
-            .zip(&self.second_plane)
-            .map(|(code, (plane, factor))| {
-                let mut acc = 0.0f32;
-                for (coordinate, &q) in q_rotated.iter().enumerate() {
-                    let in_byte = 1u8 << (coordinate % 8);
-                    let sign = if code.bits[coordinate / 8] & in_byte != 0 {
-                        1.0
-                    } else {
-                        -1.0
-                    };
-                    let magnitude = if plane[coordinate / 8] & in_byte != 0 {
-                        outer
-                    } else {
-                        inner
-                    };
-                    acc += sign * magnitude * q;
+            .map(|code| match self.metric {
+                DistanceMetric::Cosine | DistanceMetric::DotProduct => {
+                    code.ip_rank_score(q_rotated)
                 }
-                let r = code.dist_to_centroid;
-                r * r - 2.0 * r * acc * factor
+                _ => code.l2_rank_score(q_rotated),
             })
             .collect()
     }
-}
-
-/// Lloyd–Max levels for a standard normal, scaled to a unit vector's coordinates.
-fn lloyd_max_levels(dim: usize) -> (f32, f32) {
-    let scale = 1.0 / (dim as f32).sqrt();
-    (0.4528 * scale, 1.5104 * scale)
-}
-
-/// The magnitude class of every rotated coordinate and the vector's factor
-/// `1/⟨x̄, x̂₂⟩`, computed exactly as an encoder would store them.
-fn second_plane_of(
-    vector: &[f32],
-    params: &RaBitQParams,
-    rotation: &Rotation,
-    scale: f32,
-) -> Result<(Vec<u8>, f32)> {
-    let dim = params.dim;
-    let residual: Vec<f32> = vector
-        .iter()
-        .zip(&params.centroid)
-        .map(|(&a, &b)| a - b)
-        .collect();
-    let norm = residual.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let unit: Vec<f32> = if norm > 1e-12 {
-        residual.iter().map(|x| x / norm).collect()
-    } else {
-        vec![0.0; dim]
-    };
-    let (inner, outer) = lloyd_max_levels(dim);
-    let boundary = 0.9817 * scale;
-    let rotated = rotation.apply(&unit)?;
-    let mut bits = vec![0u8; dim.div_ceil(8)];
-    let mut agreement = 0.0f32;
-    for (index, value) in rotated.iter().enumerate() {
-        let is_outer = value.abs() >= boundary;
-        if is_outer {
-            bits[index / 8] |= 1u8 << (index % 8);
-        }
-        agreement += value.abs() * if is_outer { outer } else { inner };
-    }
-    let factor = if agreement > 1e-6 {
-        1.0 / agreement
-    } else {
-        0.0
-    };
-    Ok((bits, factor))
 }
 
 /// The `pool` rows a stage-1 ranking keeps.
@@ -848,7 +885,7 @@ fn quant_probe_two_plane() -> Result<()> {
         return Ok(());
     };
     let coded = Coded::encode(&corpus.base, true, EUCLIDEAN)?;
-    ensure!(!coded.second_plane.is_empty(), "second plane was requested");
+    ensure!(!coded.two_plane.is_empty(), "second plane was requested");
     let dim = coded.params.dim;
     let one = |coded: &Coded, q: &[f32]| coded.scores(q, dim);
     let both = |coded: &Coded, q: &[f32]| coded.scores_two_plane(q);

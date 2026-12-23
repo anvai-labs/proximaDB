@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use proximadb_block_format::coalesced_rabitq::{
-    RABITQ_SEED_BASE, encode_region, region_header_len as rabitq_region_header_len,
+    RABITQ_SEED_BASE, code_stride, encode_region, region_header_len as rabitq_region_header_len,
 };
 use proximadb_block_format::coalesced_sq8::{
     codes_offset as sq8_codes_offset, encode_region as encode_sq8_region,
@@ -1350,6 +1350,68 @@ impl PaxSegmentWriter {
         self
     }
 
+    /// Serialize the coarse directory (Region A0) of a two-level segment. Each cell
+    /// carries absolute file offsets into the fixed-stride payloads of Regions A
+    /// and B, and of Region C when the exact tier is hoisted (`exact_off`): the
+    /// writer owns the layout, so the reader derives no offset at query time.
+    fn coarse_directory(
+        &self,
+        two_level: Option<TwoLevelState>,
+        dim: u32,
+        a0_len: u64,
+        rabitq_off: u64,
+        sq8_off: u64,
+        exact_off: Option<u64>,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(two_level) = two_level else {
+            return Ok(None);
+        };
+        let n_rows = self.row_count as usize;
+        let stride_a = code_stride(dim, self.quant.rabitq_planes()) as u64;
+        let codes_a = rabitq_off + rabitq_region_header_len(dim) as u64 + n_rows.div_ceil(8) as u64;
+        let codes_b = sq8_off + sq8_codes_offset(n_rows) as u64;
+        let codes_c = exact_off.map(|offset| offset + exact_region_header_len(n_rows));
+        let stride_b = dim as u64;
+        let stride_c = stride_b * 4;
+        let mut cells = Vec::with_capacity(two_level.model.k_c());
+        let mut row = 0u64;
+        let mut d_block_begin = 0;
+        for (index, &rows) in two_level.model.cell_rows.iter().enumerate() {
+            let Some(&d_block_end) = two_level.cell_end_blocks.get(index) else {
+                bail!("two-level cell {index} has no recorded end block");
+            };
+            cells.push(CoarseCellEntry {
+                row_begin: row,
+                row_end: row + rows,
+                a_off: codes_a + row * stride_a,
+                a_len: rows * stride_a,
+                b_off: codes_b + row * stride_b,
+                b_len: rows * stride_b,
+                c_off: codes_c.map_or(0, |start| start + row * stride_c),
+                c_len: codes_c.map_or(0, |_| rows * stride_c),
+                d_block_begin,
+                d_block_end,
+            });
+            d_block_begin = d_block_end;
+            row += rows;
+        }
+        if row > self.row_count {
+            bail!(
+                "two-level cell rows {row} exceed segment rows {}",
+                self.row_count
+            );
+        }
+        let model = two_level.model;
+        let bytes = CoarseDirectory { model, cells }.to_bytes()?;
+        if bytes.len() as u64 != a0_len {
+            bail!(
+                "coarse directory serialized {} bytes != planned {a0_len}",
+                bytes.len()
+            );
+        }
+        Ok(Some(bytes))
+    }
+
     /// Build a fresh (empty) block writer carrying ALL of this segment's accumulated
     /// settings. Single source of truth so every builder AND every mid-segment block
     /// rotation re-applies the same config (quant, f32 tier, rerank quant, shred spec)
@@ -1407,8 +1469,9 @@ impl PaxSegmentWriter {
             let tier1 = match self.quant {
                 VectorQuant::RawF32 => dim * 4,
                 VectorQuant::Fp16 => dim * 2,
-                VectorQuant::RaBitQ => dim.div_ceil(8) + 8 + dim, // code + SQ8 rerank
-                _ => dim,                                         // SQ8 / Auto
+                // In-block codes: one plane, and the SQ8 rerank tier.
+                VectorQuant::RaBitQ | VectorQuant::RaBitQTwoPlane => dim.div_ceil(8) + 8 + dim,
+                _ => dim, // SQ8 / Auto
             };
             let f32 = if self.f32_tier { dim * 4 } else { 0 };
             (tier1 + f32) * self.embedding_count.max(1)
@@ -1889,7 +1952,10 @@ impl PaxSegmentWriter {
             .vectors
             .take()
             .ok_or_else(|| anyhow::anyhow!("PAX spill vector spool is missing"))?;
-        let seed = RABITQ_SEED_BASE ^ (col_id::EMBED_BASE as u64);
+        let seed = self
+            .quant
+            .rabitq_planes()
+            .mark_seed(RABITQ_SEED_BASE ^ (col_id::EMBED_BASE as u64));
         let regions = vectors.finish(seed, emit_exact)?;
         if regions.row_count as u64 != self.row_count || regions.dim != dim {
             bail!(
@@ -1946,66 +2012,9 @@ impl PaxSegmentWriter {
         let opr_len = resolver_len;
         let data_offset = opr_off + opr_len;
 
-        let a0_bytes = match two_level {
-            Some(tl) => {
-                let n_rows = self.row_count as usize;
-                let stride_a = (8 + (dim as usize).div_ceil(8)) as u64;
-                let codes_base_a =
-                    rabitq_off + rabitq_region_header_len(dim) as u64 + n_rows.div_ceil(8) as u64;
-                let codes_base_b = sq8_off + sq8_codes_offset(n_rows) as u64;
-                // TD-PAXRG-1: Region C per-cell extents (mirror of the memory
-                // twin) so selective probing can address C the same way it
-                // addresses A/B.
-                let stride_c = dim as u64 * 4;
-                let codes_base_c = c_off + exact_region_header_len(n_rows);
-                let mut cells = Vec::with_capacity(tl.model.k_c());
-                let mut row = 0u64;
-                for (index, &rows) in tl.model.cell_rows.iter().enumerate() {
-                    let d_block_begin = if index == 0 {
-                        0
-                    } else {
-                        tl.cell_end_blocks[index - 1]
-                    };
-                    let (cell_c_off, cell_c_len) = if c_len > 0 {
-                        (codes_base_c + row * stride_c, rows * stride_c)
-                    } else {
-                        (0, 0)
-                    };
-                    cells.push(CoarseCellEntry {
-                        row_begin: row,
-                        row_end: row + rows,
-                        a_off: codes_base_a + row * stride_a,
-                        a_len: rows * stride_a,
-                        b_off: codes_base_b + row * dim as u64,
-                        b_len: rows * dim as u64,
-                        c_off: cell_c_off,
-                        c_len: cell_c_len,
-                        d_block_begin,
-                        d_block_end: tl.cell_end_blocks[index],
-                    });
-                    row += rows;
-                }
-                if row > self.row_count {
-                    bail!(
-                        "two-level cell rows {row} exceed segment rows {}",
-                        self.row_count
-                    );
-                }
-                let bytes = CoarseDirectory {
-                    model: tl.model,
-                    cells,
-                }
-                .to_bytes()?;
-                if bytes.len() as u64 != a0_len {
-                    bail!(
-                        "coarse directory serialized {} bytes != planned {a0_len}",
-                        bytes.len()
-                    );
-                }
-                Some(bytes)
-            }
-            None => None,
-        };
+        let exact_off = (c_len > 0).then_some(c_off);
+        let a0_bytes =
+            self.coarse_directory(two_level, dim, a0_len, rabitq_off, sq8_off, exact_off)?;
 
         let blocks = self
             .index
@@ -2364,7 +2373,10 @@ impl PaxSegmentWriter {
         //    cluster-ordered embedding-0 vectors. `self.file_buf` already holds the
         //    blocks at 0-based offsets (relative to the blocks region).
         let refs = self.rabitq_vectors.refs();
-        let seed = RABITQ_SEED_BASE ^ (col_id::EMBED_BASE as u64);
+        let seed = self
+            .quant
+            .rabitq_planes()
+            .mark_seed(RABITQ_SEED_BASE ^ (col_id::EMBED_BASE as u64));
         // TD-COMPACT-1 S2: the finish-time Region A encode (fit + rotation +
         // per-vector RaBitQ) accumulates into the `rabitq` bucket, Region B
         // (segment-level SQ8) into `rerank`.
@@ -2477,60 +2489,9 @@ impl PaxSegmentWriter {
         // the padded Region D block ranges. TD-PAXRG-1: Region C per-cell
         // extents are populated when the exact tier is hoisted, so selective
         // probing can address C the same way it addresses A/B.
-        let a0_bytes: Option<Vec<u8>> = match two_level {
-            Some(tl) => {
-                let n_rows = self.row_count as usize;
-                let stride_a = (8 + (dim as usize).div_ceil(8)) as u64;
-                let codes_base_a =
-                    rabitq_off + rabitq_region_header_len(dim) as u64 + n_rows.div_ceil(8) as u64;
-                let codes_base_b = sq8_off + sq8_codes_offset(n_rows) as u64;
-                let exact_present = exact_region_bytes.is_some();
-                let stride_c = dim as u64 * 4;
-                let codes_base_c = c_off + exact_region_header_len(n_rows);
-                let mut cells = Vec::with_capacity(tl.model.k_c());
-                let mut row = 0u64;
-                for (i, &rows) in tl.model.cell_rows.iter().enumerate() {
-                    let d_block_begin = if i == 0 { 0 } else { tl.cell_end_blocks[i - 1] };
-                    let (cell_c_off, cell_c_len) = if exact_present {
-                        (codes_base_c + row * stride_c, rows * stride_c)
-                    } else {
-                        (0, 0)
-                    };
-                    cells.push(CoarseCellEntry {
-                        row_begin: row,
-                        row_end: row + rows,
-                        a_off: codes_base_a + row * stride_a,
-                        a_len: rows * stride_a,
-                        b_off: codes_base_b + row * dim as u64,
-                        b_len: rows * dim as u64,
-                        c_off: cell_c_off,
-                        c_len: cell_c_len,
-                        d_block_begin,
-                        d_block_end: tl.cell_end_blocks[i],
-                    });
-                    row += rows;
-                }
-                if row > self.row_count {
-                    bail!(
-                        "two-level cell rows {row} exceed segment rows {}",
-                        self.row_count
-                    );
-                }
-                let bytes = CoarseDirectory {
-                    model: tl.model,
-                    cells,
-                }
-                .to_bytes()?;
-                if bytes.len() as u64 != a0_len {
-                    bail!(
-                        "coarse directory serialized {} bytes != planned {a0_len}",
-                        bytes.len()
-                    );
-                }
-                Some(bytes)
-            }
-            None => None,
-        };
+        let exact_off = (c_len > 0).then_some(c_off);
+        let a0_bytes =
+            self.coarse_directory(two_level, dim, a0_len, rabitq_off, sq8_off, exact_off)?;
 
         // 2. Footer block table: absolute offsets = data_offset + block's 0-based
         //    offset; row_count from the block's zone summary (1:1 with the index).
@@ -3517,6 +3478,13 @@ mod tests {
 
     #[test]
     fn local_spill_writer_is_byte_identical_and_reclaims_scratch() -> Result<()> {
+        for quant in [VectorQuant::RaBitQ, VectorQuant::RaBitQTwoPlane] {
+            local_spill_matches_memory(quant)?;
+        }
+        Ok(())
+    }
+
+    fn local_spill_matches_memory(quant: VectorQuant) -> Result<()> {
         use proximadb_records::EmbeddingCell;
 
         const DIM: usize = 8;
@@ -3545,7 +3513,7 @@ mod tests {
                 1,
                 Some(512),
             )
-            .with_quant(VectorQuant::RaBitQ)
+            .with_quant(quant)
             .with_rerank_quant(VectorQuant::Sq8)
             .with_coalesced_rabitq(true)
             .with_oid_resolver(true)
