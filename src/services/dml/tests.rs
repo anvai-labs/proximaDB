@@ -9585,6 +9585,22 @@ async fn dml3_plant(
 async fn dml3_spill_counter_fixture(
     temp_dir: &tempfile::TempDir,
 ) -> (DmlService, crate::query::sql_frontend::SqlFrontendParser) {
+    dml3_spill_fixture(
+        temp_dir,
+        "CREATE TABLE ctr (id BIGINT NOT NULL, email TEXT, counter BIGINT, note TEXT, \
+         PRIMARY KEY (id), UNIQUE (email), CHECK (counter >= 0));",
+        "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'a', 10, 'n1'), (2, 'b', 20, 'n2');",
+    )
+    .await
+}
+
+/// A table over a record store that flushes every row to a segment.
+#[cfg(test)]
+async fn dml3_spill_fixture(
+    temp_dir: &tempfile::TempDir,
+    create: &str,
+    seed: &str,
+) -> (DmlService, crate::query::sql_frontend::SqlFrontendParser) {
     use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, SpillRecordStorage};
     use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
@@ -9593,10 +9609,7 @@ async fn dml3_spill_counter_fixture(
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     ddl.execute(
         parser
-            .parse_ddl(
-                "CREATE TABLE ctr (id BIGINT NOT NULL, email TEXT, counter BIGINT, note TEXT, \
-                 PRIMARY KEY (id), UNIQUE (email), CHECK (counter >= 0));",
-            )
+            .parse_ddl(create)
             .expect("parse create")
             .expect("ddl"),
     )
@@ -9631,16 +9644,9 @@ async fn dml3_spill_counter_fixture(
         store,
         Arc::new(PlannedOnlyTableWriteExecutor::new()),
     );
-    dml.execute(
-        parser
-            .parse_dml(
-                "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'a', 10, 'n1'), (2, 'b', 20, 'n2');",
-            )
-            .expect("parse seed")
-            .expect("dml"),
-    )
-    .await
-    .expect("seed");
+    dml.execute(parser.parse_dml(seed).expect("parse seed").expect("dml"))
+        .await
+        .expect("seed");
     (dml, parser)
 }
 
@@ -9718,6 +9724,37 @@ async fn expired_holders_never_conflict_under_spill_store() {
     dml3_assert_expired_rows_never_conflict(&dml, &parser).await;
 }
 
+/// A table with a JSON and two vector columns flushes to segments, and a vector
+/// a row leaves out reads NULL after it.
+#[tokio::test]
+async fn a_json_and_vector_table_flushes_to_segments() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (dml, _) = dml3_spill_fixture(
+        &temp_dir,
+        "CREATE TABLE jv (id TEXT NOT NULL, doc JSONB, a VECTOR(2), b VECTOR(3), PRIMARY KEY (id));",
+        "INSERT INTO jv (id, a) VALUES ('a', '[1,2]');",
+    )
+    .await;
+    let segments = walkdir::WalkDir::new(temp_dir.path().join("spill"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+        .count();
+    assert!(segments > 0, "the row is in a segment");
+    let (schema, records) = dml.scan_table_records("jv", None).await.expect("scan");
+    let value = |name: &str| {
+        let column = schema
+            .columns
+            .iter()
+            .find(|c| c.name == name)
+            .expect("column");
+        DmlService::record_column_value_for_select(&records[0], column, Some("id"), &schema)
+            .expect("value")
+    };
+    assert_eq!(value("a"), ProximaValue::DenseVector(vec![1.0, 2.0]));
+    assert_eq!(value("b"), ProximaValue::Null);
+}
+
 /// TD-DML-3 (user addendum #2): UPDATE and DO UPDATE rebuild the row from its
 /// full envelope — the TTL (`valid_to_ns`) survives, and EVERY vector column
 /// keeps its own value (not the first embedding copied into all of them).
@@ -9785,6 +9822,102 @@ async fn update_preserves_ttl_and_every_vector_column() {
     .await
     .expect("DO UPDATE");
     check("DO UPDATE").await;
+}
+
+/// An update keeps everything a collection's record holds besides the assigned
+/// column. A SQL table carries the collection writer's markers too, and its row
+/// is still its declared columns only.
+#[tokio::test]
+async fn update_keeps_a_collections_record_and_not_an_adopted_tables() {
+    use proximadb_catalog::table_properties::{
+        ADOPTED_TABLE_PROPERTY, COLLECTION_ID_PROPERTY, COLLECTION_PROVENANCE_PROPERTY,
+        COLLECTION_PROVENANCE_VALUE,
+    };
+    let mut vector = CatalogColumn::new(
+        2,
+        "embedding",
+        ProximaType::DenseVector {
+            element: proximadb_data_model::VectorElement::Float32,
+            dim: 0,
+        },
+    );
+    vector
+        .properties
+        .insert("dimension".to_string(), "2".to_string());
+    let mut collection = CatalogTableSchema::new("c".to_string())
+        .with_column(CatalogColumn::new(0, "oid", ProximaType::String).nullable(false))
+        .with_column(CatalogColumn::new(1, "tier", ProximaType::String))
+        .with_column(vector)
+        .with_primary_key(vec!["oid".to_string()]);
+    for (key, value) in [
+        (COLLECTION_ID_PROPERTY, "7"),
+        (COLLECTION_PROVENANCE_PROPERTY, COLLECTION_PROVENANCE_VALUE),
+    ] {
+        collection
+            .properties
+            .insert(key.to_string(), value.to_string());
+    }
+    let mut table = collection.clone();
+    table
+        .properties
+        .insert(ADOPTED_TABLE_PROPERTY.to_string(), "true".to_string());
+
+    let text = |value: &str| ProximaTreeNode::Value(ProximaValue::String(value.to_string()));
+    let mut stored = ProximaRecord {
+        oid: "a".to_string(),
+        ..ProximaRecord::default()
+    };
+    stored.props.insert("note".to_string(), text("kept"));
+    stored.props.insert(
+        "tier".to_string(),
+        ProximaTreeNode::Object(std::iter::once(("deep".to_string(), text("x"))).collect()),
+    );
+    for model in ["m1", "m2"] {
+        stored
+            .embeddings
+            .push(EmbeddingCell::new_fp32(model, "text", 2, vec![1.0, 2.0]));
+    }
+    let update = |stored: &ProximaRecord, schema: &CatalogTableSchema, name: &str, value| {
+        let existing = ExistingRow::Envelope(Box::new(stored.clone()));
+        let values = DmlService::existing_row_values(&existing, schema).expect("values");
+        DmlService::updated_record_from_values(
+            &existing,
+            values,
+            vec![(name.to_string(), value)],
+            None,
+            schema,
+        )
+        .expect("update")
+    };
+
+    // A nested value, two embeddings and an undeclared prop survive.
+    let kept = update(&stored, &collection, "embedding", ProximaValue::Null);
+    assert!(kept.embeddings.is_empty(), "the vector was set to NULL");
+    assert_eq!(kept.props["tier"], stored.props["tier"]);
+    let updated = update(
+        &stored,
+        &collection,
+        "tier",
+        ProximaValue::String("gold".to_string()),
+    );
+    assert_eq!(updated.embeddings, stored.embeddings);
+    let mut want = stored.props.clone();
+    want.insert("tier".to_string(), text("gold"));
+    assert_eq!(updated.props, want);
+    assert_eq!(updated.record_version, stored.record_version + 1);
+
+    // The table's row names its columns; the undeclared prop is dropped.
+    stored.props.insert("oid".to_string(), text("a"));
+    stored.props.insert("tier".to_string(), text("basic"));
+    let updated = update(
+        &stored,
+        &table,
+        "tier",
+        ProximaValue::String("gold".to_string()),
+    );
+    let mut names: Vec<_> = updated.props.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["oid", "tier"]);
 }
 
 /// TD-DML-3 round 3: an update rebuilds the row from its declared columns

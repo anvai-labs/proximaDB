@@ -13,6 +13,8 @@
 
 use std::collections::HashMap;
 
+use crate::CatalogTableSchema;
+
 /// Stable collection identity stored on a catalog row, including adopted DDL rows.
 pub const COLLECTION_ID_PROPERTY: &str = "collection.id";
 
@@ -20,6 +22,35 @@ pub const COLLECTION_ID_PROPERTY: &str = "collection.id";
 pub const COLLECTION_PROVENANCE_PROPERTY: &str = "collection.provenance";
 /// The only value of [`COLLECTION_PROVENANCE_PROPERTY`].
 pub const COLLECTION_PROVENANCE_VALUE: &str = "collection-service";
+
+/// Set on a SQL table's entry once the collection writer has adopted it.
+pub const ADOPTED_TABLE_PROPERTY: &str = "collection.adopted_table";
+
+/// Whether `schema` is a SQL table the collection writer adopted: every table
+/// created over pgwire gets a backing collection and carries its provenance, so
+/// that marker does not tell a table from a collection. Entries adopted before
+/// [`ADOPTED_TABLE_PROPERTY`] have distinct table and collection ids and no
+/// reserved `oid` column.
+pub fn is_adopted_table(schema: &CatalogTableSchema) -> bool {
+    let Some(collection_id) = schema.properties.get(COLLECTION_ID_PROPERTY) else {
+        return false;
+    };
+    schema.properties.contains_key(ADOPTED_TABLE_PROPERTY)
+        || (schema.object_id.is_some()
+            && schema.object_id != collection_id.parse().ok()
+            && !schema
+                .columns
+                .iter()
+                .any(|column| column.id == 0 && column.name == "oid"))
+}
+
+/// Whether `schema` describes a collection, and not a SQL table backed by one.
+pub fn is_collection(schema: &CatalogTableSchema) -> bool {
+    schema
+        .properties
+        .contains_key(COLLECTION_PROVENANCE_PROPERTY)
+        && !is_adopted_table(schema)
+}
 
 /// Names the operator on whose behalf a row was created (TD-METERDIR-1 step
 /// 14). The storage listing reads it as "the operator created this row", so a

@@ -19,7 +19,7 @@
 //! Contains the main trait implementations for the SST engine,
 //! delegating to the appropriate modules for actual functionality.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use tracing::info;
@@ -561,38 +561,27 @@ impl UnifiedStorageFormat for SstEngine {
         // a genuinely empty one, and every caller of this function — scan, and the
         // TD-112 AXIS rebuild — would then report zero rows with no signal at all.
         // That silence is expensive: it is usable as a false durability oracle, which
-        // is exactly how it was hit (anvai-labs/proximaDB#1524).
+        // is exactly how it was hit (anvai-labs/proximaDB#1524). Only a directory
+        // that does not exist is empty: nothing has been flushed yet.
         let mut files = Vec::new();
-        match fs.list(storage_url).await {
-            Ok(entries) => {
-                for entry in &entries {
-                    if crate::storage::common::compaction_orchestrator::StagingDetector
-                        .is_published_entry(storage_url, entry)
-                        && (entry.url.ends_with(".sst")
-                            || entry.url.ends_with(".proximablock")
-                            || entry.url.ends_with(".pax"))
-                    {
-                        files.push(entry.url.clone());
-                    }
-                }
-                tracing::debug!(
-                    "sst.read_all_records: {} listed {} entries, {} segment files",
-                    storage_url,
-                    entries.len(),
-                    files.len()
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "sst.read_all_records: cannot list segment directory {} ({}); \
-                     reporting no stored records for collection {} — callers will see \
-                     an empty result that reflects the listing failure, not the data",
-                    storage_url,
-                    e,
-                    collection_id
-                );
+        let entries =
+            crate::storage::common::segment_read::list_segments(fs.as_ref(), storage_url).await?;
+        for entry in &entries {
+            if crate::storage::common::compaction_orchestrator::StagingDetector
+                .is_published_entry(storage_url, entry)
+                && (entry.url.ends_with(".sst")
+                    || entry.url.ends_with(".proximablock")
+                    || entry.url.ends_with(".pax"))
+            {
+                files.push(entry.url.clone());
             }
         }
+        tracing::debug!(
+            "sst.read_all_records: {} listed {} entries, {} segment files",
+            storage_url,
+            entries.len(),
+            files.len()
+        );
         if files.is_empty() {
             return Ok(Vec::new());
         }
@@ -617,7 +606,7 @@ impl UnifiedStorageFormat for SstEngine {
                 let bytes = fs
                     .read_resident(file)
                     .await
-                    .map_err(|e| anyhow::anyhow!("read_all_records: read pax {file}: {e}"))?;
+                    .with_context(|| format!("read_all_records: read pax {file}"))?;
                 all.extend(
                     crate::storage::engines::sst::segment_format::read_segment_records(
                         &bytes,

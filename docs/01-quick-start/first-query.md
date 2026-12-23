@@ -154,8 +154,8 @@ Top results:
 ## Step 6: Query with SQL
 
 SQL over the PostgreSQL wire protocol (port 5433) is the product's front door. Today it serves
-relational tables (see SQL Interface below). Collections created through REST or the SDK are not
-yet queryable from SQL, and vector search inside SQL lands in v0.6 (TD-XMODAL-4, TD-SQLCOLL-1).
+relational tables (see SQL Interface below). Collections created through REST or the SDK are
+tables too, with the columns `oid`, `embedding` and their filterable columns (Beta, TD-SQLCOLL-1).
 See the [PostgreSQL reference](../03-api-reference/postgres.adoc) for what is supported.
 
 ---
@@ -261,8 +261,7 @@ SELECT name, price FROM menu_items WHERE price < 60 ORDER BY price;
 ```
 
 `ORDER BY embedding <-> '<literal>'::vector LIMIT k` over collections created through REST or the
-SDK is Beta. `VECTOR(n)` columns created over pgwire work today only in tables that also have a JSON or JSONB column
-(TD-SQLCOLL-1).
+SDK, and over tables with a `VECTOR(n)` column, is Beta.
 
 ---
 

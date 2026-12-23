@@ -12,8 +12,9 @@ use anyhow::{Context, Result};
 
 use proximadb_catalog::{
     CatalogColumn, CatalogIndex, CatalogIndexType, CatalogPhysicalFormat, CatalogProjection,
-    CatalogProjectionKind, CatalogStorageLayout, CatalogStorageLayoutKind, CatalogTableSchema,
-    ProjectionFreshness, PropsAutoPromotionPolicy, TableIdentifier,
+    CatalogProjectionKind, CatalogStorageLayout, CatalogStorageLayoutKind,
+    CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile, ProjectionFreshness,
+    PropsAutoPromotionPolicy, TableIdentifier,
 };
 use proximadb_data_model::ProximaType;
 
@@ -738,7 +739,11 @@ pub(crate) fn catalog_schema_from_collection(
         ))
         .with_column(CatalogColumn::new(8, "props", ProximaType::Json))
         .with_column(embedding_column)
-        .with_primary_key(vec!["oid".to_string()]);
+        .with_primary_key(vec!["oid".to_string()])
+        // Its rows are in the vector engine: this is what sends a SQL statement
+        // to that store and not to the relational one (TD-SQLCOLL-1).
+        .with_workload_profile(CatalogWorkloadProfile::Vector)
+        .with_storage_specialization(CatalogStorageSpecialization::VectorAnn);
 
     for (idx, column) in config.filterable_columns.iter().enumerate() {
         if column.name.is_empty() {

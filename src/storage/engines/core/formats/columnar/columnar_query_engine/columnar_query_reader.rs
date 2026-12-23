@@ -6,7 +6,7 @@
 use crate::core::search::bounded_queue::BoundedPriorityQueue;
 use crate::core::search::search_interface::SearchPlan;
 use crate::proto::proximadb_v1::MetadataFilter;
-use crate::storage::persistence::filesystem::{FileSystem, FilesystemFactory};
+use crate::storage::persistence::filesystem::{FileSystem, FilesystemError, FilesystemFactory};
 use anyhow::Result;
 use arrow::datatypes::Schema;
 use arrow::record_batch::RecordBatch;
@@ -280,9 +280,10 @@ impl UnifiedParquetReader {
             let fs = self.get_filesystem_for_path(file_path)?;
             let path = FilesystemFactory::resolve_path(file_path)?;
 
-            // Check if file exists before attempting to read
+            // A file that is gone was compacted away: skipping it would drop its
+            // rows, so the caller lists again (`retry_missing_segment`).
             if !fs.exists(&path).await? {
-                continue; // Skip non-existent files
+                return Err(FilesystemError::NotFound(file_path.clone()).into());
             }
 
             // Create ParquetReader with filesystem integration

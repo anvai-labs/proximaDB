@@ -38,6 +38,37 @@ use that ranking.
 **Fixed (wrong results):** the federated planner no longer reuses a cached plan
 for a query that differs in a literal (vector, limit, filter, graph pattern).
 
+**Fixed (missing rows):** SQL reads the rows of a collection created through REST
+or the SDK, and writes to the same store. It returned no rows. `UPDATE` changes
+the columns it names and keeps the row's vector and other metadata. Rows of a table
+with a `VECTOR` column and no JSON column no longer disappear from SQL when they
+are flushed. A collection created before this version stays empty to SQL until
+its next metadata update (over REST, `PUT /api/v2/collections/{name}/schema`;
+over gRPC, any collection update) or until it is recreated. From then on SQL no
+longer shows rows it had inserted into it earlier: they are in the other store
+and are not carried over (TD-SQLCOLL-1).
+
+**Changed for tables in the vector store** (collections created through REST or
+the SDK, and tables with a `VECTOR` column and no JSON column): SQL reads their
+rows and never the copy that `ALTER TABLE … MATERIALIZE` publishes, which goes
+stale at the next write. Window functions need that copy and stay refused with
+`0A000` there. `GET /api/v2/collections/{name}/changes` answers
+`unsupported_capability` instead of an empty list. With `[oltp] atomic_commit`,
+a transaction that writes to a collection is refused, as it already was for
+such tables (TD-SQLCOLL-1).
+
+**Fixed:** `ALTER TABLE … MATERIALIZE` failed with an internal error on a table
+with a `VECTOR` column. Flushing a table with a `VECTOR` and a JSON column failed
+too when the table keeps its rows in Parquet segments.
+
+**Fixed (wrong results):** in a table with two `VECTOR` columns, a row that leaves
+one out reads NULL there. It read the other column's vector. It still can after
+a `VECTOR` column of the table is dropped or renamed (TD-SQLCOLL-1).
+
+**Fixed:** a full scan fails when a collection's segments cannot be listed; it
+returned only the unflushed rows. A scan that loses a segment to a compaction
+starts again.
+
 **Fixed (wrong results):** over pgwire, `SELECT id, v <-> '[..]' AS d FROM t ORDER
 BY d LIMIT k` returns the nearest rows with their distances. It returned the
 collection's name, dimension and row count (TD-PGVEC-1).

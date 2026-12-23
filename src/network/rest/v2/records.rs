@@ -2634,8 +2634,8 @@ pub struct ChangesQuery {
 /// `GET /api/v2/collections/{collection_id}/changes?since_lsn=N` — CDC change-feed.
 ///
 /// Returns row-level changes (op + lsn + after-image) for the table, ordered by lsn, from
-/// the unified canonical store — so it reflects writes made over ANY surface (REST/gRPC/
-/// pgwire). The cursor is the `lsn`: pass the highest seen `lsn` back as `since_lsn` to poll
+/// the relational store, whichever surface wrote them. A collection or table whose rows are
+/// in the vector store has no feed and answers `unsupported_capability`. The cursor is the `lsn`: pass the highest seen `lsn` back as `since_lsn` to poll
 /// incrementally.
 pub async fn get_changes(
     Path(collection_id): Path<String>,
@@ -2690,6 +2690,9 @@ fn change_feed_error(error: anyhow::Error) -> ApiError {
             truncated.retained_from,
             truncated.retained_from.saturating_sub(1)
         ));
+    }
+    if let Some(none) = error.downcast_ref::<crate::services::record_store::NoChangeFeed>() {
+        return ApiError::UnsupportedCapability(none.to_string());
     }
     ApiError::Internal(format!("change-feed read failed: {error}"))
 }

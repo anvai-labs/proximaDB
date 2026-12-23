@@ -64,6 +64,7 @@
 //! - **Smart Defaults**: Automatic selection of optimal configurations
 
 use anyhow::{Context, Result};
+use proximadb_catalog::table_properties::{ADOPTED_TABLE_PROPERTY, is_adopted_table};
 
 /// Serializes collection-config read-modify-write (`update_collection`, the
 /// owner backfill) so a stamped owner can never be overwritten by a write that
@@ -4007,17 +4008,7 @@ impl CollectionService {
             // A pgwire table owns its relational schema. Once adopted it also
             // carries collection provenance, so asset.kind alone cannot tell
             // us it is safe to rebuild from the narrower collection config.
-            // Legacy adopted rows predate the marker and still have distinct
-            // table and backing collection ids and no reserved oid column.
-            const ADOPTED: &str = "collection.adopted_table";
-            let adopted = existing.properties.contains_key("collection.id")
-                && (existing.properties.contains_key(ADOPTED)
-                    || (existing.object_id.is_some()
-                        && existing.object_id != collection.id.parse().ok()
-                        && !existing
-                            .columns
-                            .iter()
-                            .any(|col| col.id == 0 && col.name == "oid")));
+            let adopted = is_adopted_table(&existing);
             // A metadata-only update must not regenerate layouts or erase
             // projections (including the discovery snapshot), primary-pod
             // placement, and other metadata owned by the catalog.
@@ -4037,7 +4028,14 @@ impl CollectionService {
             if adopted || metadata_only {
                 existing.properties.extend(schema.properties);
                 if adopted {
-                    existing.properties.insert(ADOPTED.into(), "true".into());
+                    existing
+                        .properties
+                        .insert(ADOPTED_TABLE_PROPERTY.into(), "true".into());
+                } else {
+                    // An entry written before collections were marked as
+                    // vector data (TD-SQLCOLL-1).
+                    existing.workload_profile = schema.workload_profile;
+                    existing.storage_specialization = schema.storage_specialization;
                 }
                 existing.updated_at_ms = collection.updated_at;
                 return Self::replace_collection_schema(
@@ -4125,7 +4123,9 @@ impl CollectionService {
                     }
                 }
 
-                existing.properties.insert(ADOPTED.into(), "true".into());
+                existing
+                    .properties
+                    .insert(ADOPTED_TABLE_PROPERTY.into(), "true".into());
                 // TD-GRPCCREATE-1 validates first; TD-CATREPLACE-1 replaces in
                 // place — no drop window in which the collection has no table.
                 return Self::replace_collection_schema(
@@ -6469,6 +6469,47 @@ mod tests {
             Some(500),
             "the write reached the catalog's files"
         );
+        Ok(())
+    }
+
+    /// An entry written before collections were marked as vector data
+    /// (TD-SQLCOLL-1) is marked by the collection's next update.
+    #[tokio::test]
+    async fn an_update_marks_an_older_entry_as_vector_data() -> Result<()> {
+        use proximadb_catalog::{
+            CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile,
+        };
+
+        let (svc, mgr, _temp_dir) = service_in_tempdir().await?;
+        let config = collection_config("older_entry");
+        assert!(svc.create_collection(&config).await?.success);
+        let collection = svc.collection("older_entry").await?.expect("collection");
+        let id = CollectionService::collection_asset_identifier(&collection)?;
+        let catalog = mgr.default_catalog().await?;
+        let marks =
+            |schema: &CatalogTableSchema| (schema.workload_profile, schema.storage_specialization);
+        let vector = (
+            CatalogWorkloadProfile::Vector,
+            CatalogStorageSpecialization::VectorAnn,
+        );
+        assert_eq!(marks(&catalog.get_table(&id).await?), vector, "created");
+
+        let mut older = catalog.get_table(&id).await?;
+        older.workload_profile = CatalogWorkloadProfile::default();
+        older.storage_specialization = CatalogStorageSpecialization::default();
+        CollectionService::replace_collection_schema(catalog.as_ref(), &id, &id, older).await?;
+        assert_ne!(marks(&catalog.get_table(&id).await?), vector, "older");
+
+        let update = CollectionConfig {
+            description: Some("tweaked".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            svc.update_collection("older_entry", Some(update))
+                .await?
+                .success
+        );
+        assert_eq!(marks(&catalog.get_table(&id).await?), vector, "updated");
         Ok(())
     }
 

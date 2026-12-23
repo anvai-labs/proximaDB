@@ -1396,11 +1396,11 @@ impl UnifiedStorageFormat for NovaEngine {
         };
         let fs = self.filesystem.get_filesystem(storage_url)?;
         let mut files = Vec::new();
-        if let Ok(entries) = fs.list(storage_url).await {
-            for entry in &entries {
-                if !entry.metadata.is_directory && entry.url.ends_with(".parquet") {
-                    files.push(entry.url.clone());
-                }
+        for entry in
+            crate::storage::common::segment_read::list_segments(fs.as_ref(), storage_url).await?
+        {
+            if !entry.metadata.is_directory && entry.url.ends_with(".parquet") {
+                files.push(entry.url);
             }
         }
         if files.is_empty() {
@@ -1741,7 +1741,10 @@ impl UnifiedStorageFormat for NovaEngine {
         // PHASE 1: PROGRESSIVE COLUMNAR SEARCH (Fallback)
         // ========================================================================
         // Delegate to modularized search operations for progressive columnar search
-        self.search_ops.search_vectors_unified(ctx).await
+        crate::storage::common::segment_read::retry_missing_segment(|| {
+            self.search_ops.search_vectors_unified(ctx)
+        })
+        .await
     }
 
     // Old search implementation removed - using modularized search_operations.rs
@@ -2447,6 +2450,38 @@ mod tests {
         assert!(engine.supports_feature("predicate_pushdown"));
         assert!(engine.supports_feature("projection"));
         assert!(!engine.supports_feature("unknown_feature"));
+    }
+
+    /// A segment that was listed and then deleted is an error the caller can
+    /// recognise, never a file to skip.
+    #[tokio::test]
+    async fn a_missing_segment_is_an_error() {
+        use crate::storage::persistence::filesystem::{
+            FilesystemError, caching_filesystem::UnifiedCachingFilesystem,
+        };
+        let engine = NovaEngine::new().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let gone = format!("file://{}/gone.parquet", dir.path().display());
+        let reader = crate::storage::engines::core::formats::columnar::UnifiedParquetReader::new(
+            vec![gone.clone()],
+            2,
+            engine.filesystem.clone(),
+            Arc::new(UnifiedCachingFilesystem::new(
+                engine.filesystem.get_filesystem(&gone).unwrap(),
+                "c".to_string(),
+                "nova".to_string(),
+            )),
+            "c".to_string(),
+            "nova".to_string(),
+        )
+        .unwrap();
+        let error = reader.read_all_records(0, None).await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<FilesystemError>()
+                .is_some_and(FilesystemError::is_not_found),
+            "{error:#}"
+        );
     }
 
     struct NovaTestRow {

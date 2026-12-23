@@ -332,6 +332,17 @@ impl Drop for InflightReservation<'_> {
     }
 }
 
+/// The table's rows are in the vector store, whose writes no change feed records.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "'{table}' has no change feed: its rows are in the vector store, whose writes are not recorded \
+     in one"
+)]
+pub struct NoChangeFeed {
+    /// The table asked for.
+    pub table: String,
+}
+
 /// Physical writer route selected from xCatalog table metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableRecordStoreRoute {

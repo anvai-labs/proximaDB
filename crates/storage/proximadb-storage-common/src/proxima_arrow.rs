@@ -30,9 +30,10 @@
 //!   [`ProximaValue::Null`], or a value that cannot be coerced to the column's family yields
 //!   an Arrow null (NOT an error — sparse props are normal). Cross-family coercions are
 //!   modest and lossless-widening only (any integer → a wider int; any int/float → float).
-//! - **Vector columns** ([`ProximaType::DenseVector`]) read `record.embeddings.first()` and
+//! - **Vector columns** ([`ProximaType::DenseVector`]) read the prop named like the column,
+//!   else the record's unnamed vector ([`unnamed_vector`]), and
 //!   encode the fp32 values as little-endian bytes into a `FixedSizeBinary(dimension * 4)`
-//!   array — exactly the Arrow type `to_arrow_type` declares. A record with no embedding is
+//!   array — exactly the Arrow type `to_arrow_type` declares. No vector, or an empty one, is
 //!   null; a dimension mismatch is a hard error (it would corrupt the fixed-width layout).
 //!
 //! Complex/temporal/decimal column types that have no scalar `props` representation yet
@@ -78,7 +79,7 @@ pub fn proxima_records_to_record_batch(
 
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(arrow_schema.fields().len());
     for col in schema.columns.iter().filter(|c| !c.is_deleted) {
-        columns.push(build_column(records, col)?);
+        columns.push(build_column(records, col, &schema.columns)?);
     }
 
     RecordBatch::try_new(arrow_schema, columns).map_err(|e| {
@@ -187,7 +188,7 @@ pub fn proxima_records_to_record_batch_with_system_columns(
     let mut fields: Vec<ArrowField> = user_schema.fields().iter().map(|f| (**f).clone()).collect();
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(fields.len() + SYSTEM_COLUMNS.len());
     for col in schema.columns.iter().filter(|c| !c.is_deleted) {
-        columns.push(build_column(records, col)?);
+        columns.push(build_column(records, col, &schema.columns)?);
     }
 
     let str_col = |values: Vec<Option<String>>| -> ArrayRef {
@@ -261,7 +262,11 @@ pub fn proxima_records_to_record_batch_with_system_columns(
 }
 
 /// Build one Arrow array for `col` over every record, in row order.
-fn build_column(records: &[ProximaRecord], col: &ProximaColumn) -> Result<ArrayRef, StorageError> {
+fn build_column(
+    records: &[ProximaRecord],
+    col: &ProximaColumn,
+    columns: &[ProximaColumn],
+) -> Result<ArrayRef, StorageError> {
     let n = records.len();
     macro_rules! scalar_col {
         ($builder:ident, $extract:expr) => {{
@@ -318,7 +323,9 @@ fn build_column(records: &[ProximaRecord], col: &ProximaColumn) -> Result<ArrayR
             }
             Ok(Arc::new(b.finish()) as ArrayRef)
         }
-        ProximaType::DenseVector { dim, .. } => build_vector_column(records, col, *dim as u32),
+        ProximaType::DenseVector { dim, .. } => {
+            build_vector_column(records, col, columns, col.dense_dimension().unwrap_or(*dim))
+        }
         ProximaType::Decimal { precision, scale } => {
             build_decimal_column(records, col, *precision, *scale)
         }
@@ -362,9 +369,34 @@ pub fn column_materializable(ty: &ProximaType) -> bool {
     )
 }
 
-/// Build the dense-vector column as `FixedSizeBinary(dimension * 4)`, encoding each record's
-/// first embedding as little-endian fp32 bytes (the layout `to_arrow_type` declares for
-/// [`ProximaType::DenseVector`]). Absent embedding → null; length mismatch → hard error.
+/// The vector a record carries without naming its column, if `column` is the one it
+/// belongs to: the first dense vector column.
+///
+/// A record written through the vector API carries its vector only as an embedding. A
+/// relational row names each vector in `props` and repeats the ones it has as embeddings,
+/// in order: there the first embedding may be another column's, and a column the row does
+/// not name is NULL.
+pub fn unnamed_vector<'a>(
+    record: &'a ProximaRecord,
+    column: &ProximaColumn,
+    columns: &[ProximaColumn],
+) -> Option<&'a EmbeddingCell> {
+    let mut vectors = columns
+        .iter()
+        .filter(|c| !c.is_deleted && matches!(c.data_type, ProximaType::DenseVector { .. }))
+        .peekable();
+    if vectors.peek()?.name != column.name
+        || vectors.any(|c| tree_get(&record.props, &c.name).is_some())
+    {
+        return None;
+    }
+    record.embeddings.first()
+}
+
+/// Build the dense-vector column as `FixedSizeBinary(dimension * 4)`: each record's value of
+/// that column, else its [`unnamed_vector`], as little-endian fp32 bytes (the layout
+/// `to_arrow_type` declares for [`ProximaType::DenseVector`]). No vector, or an empty one →
+/// null; length mismatch → hard error.
 ///
 /// NOTE (ADR-024 Step 2b / TD-111 follow-up): this data-plane writer always emits fp32
 /// (`dimension * 4`), while `ProximaType::DenseVector::to_arrow_type` now declares
@@ -374,17 +406,28 @@ pub fn column_materializable(ty: &ProximaType) -> bool {
 fn build_vector_column(
     records: &[ProximaRecord],
     col: &ProximaColumn,
-    dimension: u32,
+    columns: &[ProximaColumn],
+    dimension: usize,
 ) -> Result<ArrayRef, StorageError> {
-    let byte_width = (dimension as usize) * 4;
-    let mut b = FixedSizeBinaryBuilder::with_capacity(records.len(), byte_width as i32);
+    let byte_width = dimension.saturating_mul(4);
+    let arrow_width = i32::try_from(byte_width).map_err(|_| {
+        StorageError::Serialization(format!(
+            "proxima_arrow: vector column `{}` is too wide: dimension {dimension}",
+            col.name
+        ))
+    })?;
+    let mut b = FixedSizeBinaryBuilder::with_capacity(records.len(), arrow_width);
     for r in records {
-        match r.embeddings.first() {
-            Some(cell) => {
-                let vals = cell.values.to_fp32_owned();
-                if vals.len() != dimension as usize {
+        let vals = match tree_get(&r.props, &col.name) {
+            Some(ProximaValue::DenseVector(values)) => Some(values.clone()),
+            Some(_) => None,
+            None => unnamed_vector(r, col, columns).map(|cell| cell.values.to_fp32_owned()),
+        };
+        match vals.filter(|vals| !vals.is_empty()) {
+            Some(vals) => {
+                if vals.len() != dimension {
                     return Err(StorageError::InvalidDimension {
-                        expected: dimension as usize,
+                        expected: dimension,
                         actual: vals.len(),
                     });
                 }
@@ -1435,7 +1478,7 @@ mod tests {
             ),
         ] {
             let column = col(1, "c", ty.clone(), true);
-            let built = build_column(&[], &column);
+            let built = build_column(&[], &column, std::slice::from_ref(&column));
             assert_eq!(
                 built.is_ok(),
                 expected,
@@ -1937,6 +1980,87 @@ mod tests {
         assert!(vecs.is_null(1), "record without embedding must be null");
     }
 
+    /// The catalog keeps a `VECTOR(n)` column's dimension in a property and
+    /// leaves the type's at 0: the schema and the values both use the property.
+    #[test]
+    fn a_vector_column_takes_its_dimension_from_the_property() {
+        let mut column = col(
+            1,
+            "embedding",
+            ProximaType::DenseVector {
+                element: DmVectorElement::Float32,
+                dim: 0,
+            },
+            true,
+        );
+        column
+            .properties
+            .insert("dimension".to_string(), "2".to_string());
+        let schema = ProximaSchema::from_columns("vec".to_string(), vec![column], vec![]);
+        let mut row = record_with_props("r0", vec![]);
+        row.embeddings
+            .push(EmbeddingCell::new_fp32("", "", 2, vec![1.0, 2.0]));
+        // The form a projected row has: the vector under the column's name.
+        let projected = record_with_props(
+            "r1",
+            vec![("embedding", ProximaValue::DenseVector(vec![3.0, 4.0]))],
+        );
+        let batch = proxima_records_to_record_batch(&[row, projected], &schema).unwrap();
+        assert_eq!(
+            batch.schema().field(0).data_type(),
+            &ArrowDataType::FixedSizeBinary(8)
+        );
+        let back = record_batch_to_proxima_records(&batch);
+        assert_eq!(back[0].embeddings[0].values.to_fp32_owned(), [1.0, 2.0]);
+        assert_eq!(back[1].embeddings[0].values.to_fp32_owned(), [3.0, 4.0]);
+    }
+
+    /// A row that names its vectors never lends one to another column, whichever
+    /// it leaves out; a record of the vector API fills the first column only.
+    #[test]
+    fn a_missing_vector_is_null_not_another_columns() {
+        let vector = |id, name, dim| {
+            let element = DmVectorElement::Float32;
+            col(id, name, ProximaType::DenseVector { element, dim }, true)
+        };
+        let cell = |v: &[f32]| EmbeddingCell::new_fp32("", "", v.len() as u32, v.to_vec());
+        let dense = |v: &[f32]| ProximaValue::DenseVector(v.to_vec());
+        for b_dim in [2, 3] {
+            let schema = ProximaSchema::from_columns(
+                "two".to_string(),
+                vec![vector(1, "a", 2), vector(2, "b", b_dim)],
+                vec![],
+            );
+            let b_value = vec![5.0; b_dim];
+            let mut only_a = record_with_props("a", vec![("a", dense(&[1.0, 2.0]))]);
+            only_a.embeddings.push(cell(&[1.0, 2.0]));
+            let mut null_b = only_a.clone();
+            null_b
+                .props
+                .insert("b".to_string(), leaf(ProximaValue::Null));
+            let mut empty_b = only_a.clone();
+            empty_b.props.insert("b".to_string(), leaf(dense(&[])));
+            let mut only_b = record_with_props("b", vec![("b", dense(&b_value))]);
+            only_b.embeddings.push(cell(&b_value));
+            let mut unnamed = record_with_props("u", vec![]);
+            unnamed.embeddings.push(cell(&[3.0, 4.0]));
+
+            let rows = [only_a, null_b, empty_b, only_b, unnamed];
+            let batch = proxima_records_to_record_batch(&rows, &schema).unwrap();
+            let nulls = |at: usize| -> Vec<bool> {
+                (0..rows.len())
+                    .map(|row| batch.column(at).is_null(row))
+                    .collect()
+            };
+            assert_eq!(
+                nulls(0),
+                [false, false, false, true, false],
+                "a, b is {b_dim} wide"
+            );
+            assert_eq!(nulls(1), [true, true, true, false, true], "b, {b_dim} wide");
+        }
+    }
+
     #[test]
     fn vector_dimension_mismatch_is_error() {
         let schema = ProximaSchema::from_columns(
@@ -2161,7 +2285,8 @@ mod tests {
             },
             true,
         );
-        let array = build_column(&records, &column).expect("decimal column");
+        let array =
+            build_column(&records, &column, std::slice::from_ref(&column)).expect("decimal column");
         assert_eq!(array.data_type(), &ArrowDataType::Decimal128(10, 2));
         let back: Vec<Option<ProximaValue>> = (0..records.len())
             .map(|i| arrow_cell_to_proxima_value(&array, i))
@@ -2220,7 +2345,7 @@ mod tests {
             vec![("amt", ProximaValue::Decimal("123.45".into()))],
         )];
         assert!(
-            build_column(&too_wide, &column).is_err(),
+            build_column(&too_wide, &column, std::slice::from_ref(&column)).is_err(),
             "5 digits > DECIMAL(4,2)"
         );
         let garbage = vec![record_with_props(
@@ -2228,7 +2353,7 @@ mod tests {
             vec![("amt", ProximaValue::String("abc".into()))],
         )];
         assert!(
-            build_column(&garbage, &column).is_err(),
+            build_column(&garbage, &column, std::slice::from_ref(&column)).is_err(),
             "never a silent NULL"
         );
         let bad_type = col(
@@ -2241,7 +2366,7 @@ mod tests {
             true,
         );
         assert!(
-            build_column(&[], &bad_type).is_err(),
+            build_column(&[], &bad_type, std::slice::from_ref(&bad_type)).is_err(),
             "Decimal128 caps at 38 digits"
         );
     }

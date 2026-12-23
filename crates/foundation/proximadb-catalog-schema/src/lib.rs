@@ -143,6 +143,18 @@ impl CatalogColumn {
         !self.is_deleted
     }
 
+    /// The dimension of a dense vector column. DDL and collections keep it in the
+    /// `"dimension"` property and leave the type's own `dim` at 0.
+    pub fn dense_dimension(&self) -> Option<usize> {
+        match self.data_type {
+            ProximaType::DenseVector { dim: 0, .. } => {
+                self.properties.get("dimension")?.parse().ok()
+            }
+            ProximaType::DenseVector { dim, .. } => Some(dim),
+            _ => None,
+        }
+    }
+
     /// Convert to an Arrow [`Field`]. Uses the canonical storage-plane Arrow
     /// projection ([`ProximaType::to_arrow_type`]) — matching the storage-side
     /// `ProximaColumn::to_arrow_field` this absorbed (ADR-024 Step 4), where a
@@ -152,7 +164,14 @@ impl CatalogColumn {
     /// projection remains available for catalog-only Arrow exports.) The stable
     /// column id and comment are carried in the field metadata.
     pub fn to_arrow_field(&self) -> arrow_schema::Field {
-        let arrow_type = self.data_type.to_arrow_type();
+        let arrow_type = match (&self.data_type, self.dense_dimension()) {
+            (ProximaType::DenseVector { element, .. }, Some(dim)) => ProximaType::DenseVector {
+                element: *element,
+                dim,
+            }
+            .to_arrow_type(),
+            _ => self.data_type.to_arrow_type(),
+        };
         let mut field = arrow_schema::Field::new(&self.name, arrow_type, self.nullable);
         let mut meta = HashMap::new();
         meta.insert("proxima_column_id".to_string(), self.id.to_string());
