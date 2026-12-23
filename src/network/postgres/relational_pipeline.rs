@@ -7189,6 +7189,13 @@ fn set_expr_engages(body: &SetExpr) -> bool {
             // through to the legacy single-table path. Engage the relational/OLAP route
             // so a windowed projection can reach DataFusion's window executor.
             let has_window = select.projection.iter().any(select_item_has_window);
+            // TD-USUB-2: PostgreSQL `SELECT DISTINCT ON (...)` is beyond the legacy
+            // single-table path (`legacy_select` declines it with 0A000). Engage
+            // the relational/OLAP route so materialized tables and native tables
+            // with `PROXIMADB_NATIVE_TABLE_PROVIDER=1` reach the DataFusion floor;
+            // native tables with the gate OFF decline in lowering and keep the
+            // same 0A000 decline.
+            let has_distinct_on = matches!(select.distinct, Some(sqlparser::ast::Distinct::On(_)));
             has_join
                 || has_group_by
                 || select.having.is_some()
@@ -7199,6 +7206,7 @@ fn set_expr_engages(body: &SetExpr) -> bool {
                 || has_json_extract
                 || has_table_function
                 || has_window
+                || has_distinct_on
         }
         _ => false,
     }
@@ -8821,6 +8829,22 @@ mod tests {
         assert!(query_engages_relational_engine(&parse_query(
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 9) \
              SELECT sum(n) FROM r"
+        )));
+    }
+
+    #[test]
+    fn distinct_on_engages_the_relational_engine() {
+        // TD-USUB-2: DISTINCT ON cannot be served by the legacy single-table path
+        // and must reach the DataFusion floor on both materialized and native
+        // (gate-ON) tables, while plain OLTP point-lookups stay off the gate.
+        assert!(query_engages_relational_engine(&parse_query(
+            "SELECT DISTINCT ON (grp) grp, id, val FROM t ORDER BY grp, val DESC, id ASC"
+        )));
+        assert!(!query_engages_relational_engine(&parse_query(
+            "SELECT DISTINCT grp FROM t"
+        )));
+        assert!(!query_engages_relational_engine(&parse_query(
+            "SELECT id, val FROM t WHERE id = 2"
         )));
     }
 
