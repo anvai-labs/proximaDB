@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-12-19).** Observed by two independent reviewers on servers built from develop (`e3c95eeb2` and later) and from the heads of PR #2738, against PostgreSQL 19.0, which stores the rows. Not re-run for this filing. Line numbers were read on `origin/develop` `2704b53ef` on 2026-12-19.
+| Status | **Resolved (2026-12-23).** `COPY t FROM STDIN` in text and CSV writes a SQL table through the INSERT statement, so it has INSERT's types, constraints, defaults and SQLSTATEs and stores all of its rows or none. Everything else is refused. Seen failing first on develop `a531f789e`: `COPY 0` for three valid rows. The sections below are the filing as written; its line numbers are of `2704b53ef`.
 | Priority | **HIGH.** A client is told a write succeeded. The text format answers the tag `COPY 0` and stores 0 rows; the CSV format answers `COPY 2` and stores 0 rows. A success tag with a count, for a write that did not happen, is worse than an error: nothing in the client's view says to retry.
 | Component | `src/network/postgres/protocol.rs` (`execute_copy` :7795, the completion tag :7857; `receive_copy_data` :7902; `copy_insert` :7985; `process_csv_copy_data` :8072; `process_text_copy_data` :8135; `detect_insert_store_type` :7678); `src/services/operations/vectors/legacy.rs` (`insert_records_only_with_tenant_context` :2726)
 | Relates to | link:TD-PGWIRE-COPY-1-copy-and-write-gate-tenant-parity.adoc[TD-PGWIRE-COPY-1] (the tenant-parity fix of COPY; its section "Pre-existing COPY gaps" deferred relational COPY to a follow-up TD, which is this one), link:TD-CONN-1-surface-parity-gaps.adoc[TD-CONN-1] (COPY partial), link:TD-PGWIRE-PARITY-2-constant-select-differences-from-postgresql.adoc[TD-PGWIRE-PARITY-2] (the parity reference, PostgreSQL 19.0), PR #2738 (its follow-up list records this observation and says it needs its own TD), ADR-018
@@ -84,3 +84,33 @@ beyond that.
 . An end-to-end test in a CI lane pins both, run red first on develop
   `2704b53ef`.
 . TD-PGWIRE-COPY-1's "Pre-existing COPY gaps" item 2 points here.
+
+== What was done (2026-12-23)
+
+* `src/network/postgres/protocol/copy.rs` holds the statement (parsed by the SQL parser, not by
+  substring search), the text and CSV readers, and the write. Options read: `FORMAT`, `DELIMITER`,
+  `NULL`, `HEADER`, `QUOTE`, `ESCAPE`, `ENCODING 'UTF8'`, a column list, and the older spelling
+  without parentheses.
+* Refused before the client sends its rows: `COPY TO`, a server file or program, and binary or
+  Arrow into a SQL table (0A000); an unknown or repeated column (42703, 42701); an option not in
+  that list (0A000, or 42601 when the parser does not know it, as with `ON_ERROR`).
+* COPY also works over the extended protocol, which drivers use: the Sync a driver sends before it
+  has seen the server's answer is passed over.
+* One COPY takes at most 1,000,000 rows and 256 MiB (54000). It is held in memory and written as
+  one batch, so a larger load is several COPYs. A single message over the size limit ends the
+  connection: it is not read, and before this change its bytes were then taken for the next messages, so a
+  payload could run as a statement.
+* Collections created over REST or an SDK keep the insert-only vector path in all four formats. A
+  row that cannot be read there is now an error; it used to be left out, and an Arrow batch that
+  failed to decode or a binary payload that was cut short was dropped.
+* Pinned by `pgwire_copy_into_a_sql_table_stores_the_rows_it_reports` and
+  `pgwire_copy_from_stdin_ingests_vector_rows`, and by unit tests of the readers.
+
+Left open: the size limit is on the payload, and the rows can need many times that in memory. Two
+cases stand out, both into a collection: a compressed Arrow payload is decoded before its rows are
+counted, and a row of text or CSV keeps every field until its vector is built (25 times the payload
+in a review measurement with empty fields).
+
+Also open, all shared with INSERT: a NULL in a NOT NULL column and a malformed DATE, TIMESTAMP,
+JSON, NUMERIC or VECTOR value answer XX000 and not PostgreSQL's code, and BYTEA and TIME columns do
+not take PostgreSQL's text form, so COPY cannot load them. Each of these stores nothing.

@@ -7,7 +7,7 @@
 
 [cols="1,3"]
 |===
-| Status | **Proposed (2026-12-22).** Filed from the conflict audit that link:ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096] D5.6 requires at each release cut. The owner directed "continue as recommended" on the audit's findings on 2026-12-22; each decision below is still accepted, amended or withdrawn individually by the owner. Merging this ADR changes no default, setting, supported surface or dependency.
+| Status | **D1, D2 and D3 Accepted (owner, 2026-12-23); D4 to D9 Proposed (2026-12-22).** Filed from the conflict audit that link:ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096] D5.6 requires at each release cut. The owner directed "continue as recommended" on the audit's findings on 2026-12-22; each decision below is still accepted, amended or withdrawn individually by the owner. Merging this ADR changes no default, setting, supported surface or dependency.
 | Date | 2026-12-22
 | Deciders | Vijaykumar Singh
 | Proposes amending | ADR-096 D1 (what the release proof is) and D4 (roadmap milestones are named gates, not version numbers); link:ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097] D4 (the proof is the M1 query on a context table); ADR-054 (one added admission condition, D8); the exit criteria of the PRD and the roadmap (the TPC and PG-OLTP counts become ratchets); the roadmap's order (the SQL-read slice moves ahead of the remaining OLTP items); the agent-rule seeds (the storage-format migration mandate's pre-GA carve-out, the storage-spine mandate's WAL name, the OLAP executor sentence). Mandate numbers in this ADR are those of `CLAUDE.md.seed` (8 and 18a); `GEMINI.md.seed` numbers the same two rules 22 and 31a.
@@ -146,6 +146,8 @@ Every row below cites what was read or measured. "Unverified" means this review 
 
 === D1 — One identity sentence, one proof
 
+_Accepted 2026-12-23._
+
 ProximaDB is **coherent context serving on object storage**: one SQL statement reads vectors, rows
 and JSON of the same governed records at one read token. This is ADR-096 D1 with the measurable
 part named. The positioning claim is that no vector store, Postgres extension or warehouse offers
@@ -164,6 +166,8 @@ claim to prove, not a measurement.
 
 === D2 — The next corridor increment is read-only SQL
 
+_Accepted 2026-12-23._
+
 The next surface to enter `MVP_TRUST_CORRIDOR.toml` is a **SQL-read corridor**: over pgwire and
 `POST /api/v2/sql`, a `SELECT` with `vector_search` or `<->`, a filter and one join, reading
 collections that were written through the Supported REST path, on SST, single node, single tenant.
@@ -178,6 +182,8 @@ collections that were written through the Supported REST path, on SST, single no
   OLTP rows.
 
 === D3 — Scope gates: a corridor profile, a freeze list, a work-in-progress ratchet
+
+_Accepted 2026-12-23, with the freeze list as proposed below._
 
 * **Corridor profile.** One named feature set builds exactly what D1 and D2 need. It is the
   build the release smoke and the default CI lanes exercise.

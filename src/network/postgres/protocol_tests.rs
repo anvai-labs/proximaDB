@@ -1126,69 +1126,6 @@ fn portal_page_bounds_treats_zero_budget_as_unlimited() {
     assert!(complete);
 }
 
-#[test]
-fn test_copy_format_detection() {
-    // CopyFormat is private, so we test the detect_copy_format delegation path
-    // by verifying the enum values and their properties directly.
-    assert_eq!(CopyFormat::Text, CopyFormat::Text);
-    assert_eq!(CopyFormat::Csv, CopyFormat::Csv);
-    assert_eq!(CopyFormat::Binary, CopyFormat::Binary);
-    assert_eq!(CopyFormat::Arrow, CopyFormat::Arrow);
-
-    // All four variants are distinct
-    assert_ne!(CopyFormat::Text, CopyFormat::Csv);
-    assert_ne!(CopyFormat::Text, CopyFormat::Binary);
-    assert_ne!(CopyFormat::Text, CopyFormat::Arrow);
-    assert_ne!(CopyFormat::Csv, CopyFormat::Binary);
-    assert_ne!(CopyFormat::Csv, CopyFormat::Arrow);
-    assert_ne!(CopyFormat::Binary, CopyFormat::Arrow);
-
-    // Verify the detection logic inline (mirrors detect_copy_format)
-    let detect = |query: &str| -> CopyFormat {
-        let upper = query.to_uppercase();
-        if upper.contains("FORMAT ARROW") || upper.contains("FORMAT 'ARROW'") {
-            CopyFormat::Arrow
-        } else if upper.contains("FORMAT CSV") || upper.contains("FORMAT 'CSV'") {
-            CopyFormat::Csv
-        } else if upper.contains("FORMAT BINARY") || upper.contains("FORMAT 'BINARY'") {
-            CopyFormat::Binary
-        } else {
-            CopyFormat::Text
-        }
-    };
-
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (FORMAT ARROW)"),
-        CopyFormat::Arrow
-    );
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (FORMAT 'ARROW')"),
-        CopyFormat::Arrow
-    );
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (FORMAT CSV, HEADER true)"),
-        CopyFormat::Csv
-    );
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (FORMAT 'CSV')"),
-        CopyFormat::Csv
-    );
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (FORMAT BINARY)"),
-        CopyFormat::Binary
-    );
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (FORMAT 'BINARY')"),
-        CopyFormat::Binary
-    );
-    // Default is Text when no FORMAT clause
-    assert_eq!(detect("COPY my_table FROM STDIN"), CopyFormat::Text);
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (HEADER true)"),
-        CopyFormat::Text
-    );
-}
-
 // pgwire's private `extract_explain_with_analyze` was deleted (TD-SPINE-6
 // round 3, MED-1): its substring `contains("ANALYZE")` check executed
 // `EXPLAIN (ANALYZE off) <DML>`. pgwire now calls the ONE shared
