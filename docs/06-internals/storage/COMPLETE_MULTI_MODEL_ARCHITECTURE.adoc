@@ -2,6 +2,8 @@
 :toc: left
 :toclevels: 3
 
+WARNING: *Historical picture, reviewed 2026-12-22.* This page describes five data models with five storage traits and five execution paths. The accepted direction is one canonical record with modality projections. For the current design read link:../../12-design/adr/ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096] D3 (every model is a projection of one canonical record) and link:../../12-design/adr/ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097]. Listed in the ADR-105 audit, §6.
+
 == 5 Data Models, 5 Storage Traits, 5 Execution Paths
 
 [source,text]

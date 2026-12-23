@@ -26,6 +26,21 @@ object store) with modality-optimized *flushed* formats. Reality is partial:
 | Relational (pgwire) | writes stubbed (read-only MVP) | n/a | n/a
 |===
 
+*Correction, 2026-12-22 (ADR-105 review, verified on develop `a2009421c`).* The Relational row is
+no longer true. pgwire writes are real: relational tables append through the canonical record WAL
+(`FramedTableWalAppender`, `src/services/canonical_wal.rs`; `TableWalAppender` is referenced in 26
+source files), with transaction control per ADR-018 P2.D. By file reference there are three
+write-ahead mechanisms, not one: the vector write buffer (`WriteAheadLogManager`, 19 source
+files; `WALVectorBatch`, 12); `UnifiedWALWriter` / `UnifiedWALOperation` (9 files: the
+definition in `write_ahead_log/wal_operations.rs`, the document service, observability storage,
+TST recovery — whose `TstWalWriter` wraps `UnifiedWALWriter` — and backup; the other mentions
+are comments and tests); and the canonical record WAL above. The call paths between them were
+not traced for this note. Two documents name different authorities: the agent rules (the storage-spine mandate: 18a in
+`CLAUDE.md.seed`, 31a in `GEMINI.md.seed`) name `UnifiedWALOperation`, ADR-097 S2 names `TableWalAppender`.
+link:../../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] D4
+proposes the choice. If it is accepted, the open slices below take their direction from it; until
+then this note changes nothing about their priority.
+
 Recovery replays **vector batches only**: `UnifiedWALOperation` defines `GraphOp` / `DocumentOp` /
 `TimeSeriesOp` variants, but no replay handlers exist for them.
 

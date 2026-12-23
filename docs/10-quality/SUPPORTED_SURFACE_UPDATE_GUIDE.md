@@ -49,7 +49,6 @@ This creates/updates JSON files in `snapshots/capabilities/`:
 - `sst.json`
 - `helix.json`
 - `nova.json`
-- `swift.json`
 - `raptor.json`
 
 ### 4. Update docs/SUPPORTED_SURFACE.adoc

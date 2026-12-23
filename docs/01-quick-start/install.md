@@ -329,7 +329,7 @@ port = 5678
 unified_mode = true  # Single port for REST, gRPC and Arrow Flight
 ```
 
-Pass `"engine": "sst"` when you create a collection: a vector collection created without `engine` (and without an index or quantization) is auto-routed to HELIX, which is Beta. See the
+A vector collection created without `engine` uses SST, the Supported engine (the default since v0.5.0, TD-ENGSEL-1); passing `"engine": "sst"` states it explicitly. See the
 [storage engine guide](../05-concepts/storage-engines.adoc) before choosing another engine.
 
 ---

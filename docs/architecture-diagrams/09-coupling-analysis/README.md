@@ -65,7 +65,6 @@ flowchart LR
         SST["SSTEngine"]
         VIP["ViperEngine"]
         NOV["NovaEngine"]
-        SWI["SwiftEngine"]
         HEL["HelixEngine"]
         SST -.same trait, ~30 fns.-> VIP
         VIP -.-> NOV

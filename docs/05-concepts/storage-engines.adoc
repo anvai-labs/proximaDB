@@ -18,7 +18,7 @@ link:../SUPPORTED_SURFACE.adoc[the support contract]; this page carries no perfo
 
 | **SST**
 | Supported
-| Every new collection unless you have measured a reason to choose otherwise (pass `engine="sst"`: omitting it auto-routes to HELIX until v0.5, TD-ENGSEL-1): real-time ingestion
+| Every new collection unless you have measured a reason to choose otherwise (a create that omits the engine has auto-routed to SST since v0.5.0, TD-ENGSEL-1): real-time ingestion
 and search, filtered vector search, PAX segments on object storage.
 
 | **HELIX**
@@ -35,9 +35,13 @@ demotes it.
 | Removed (ADR-093 stage 3)
 | Engine deleted (2026-11-23). The wire value is retained and rejected fail-closed; columnar vector analytics: NOVA.
 
-| **SWIFT**, **RAPTOR**
+| **SWIFT**
+| Removed (ADR-096 §3)
+| Engine deleted (2026-12-22, #2764). The wire value is retained and rejected at the engine factory.
+
+| **RAPTOR**
 | Experimental, off by default
-| Not for product use; deleted in roadmap v0.6 (ADR-006).
+| Not for product use; its deletion is a roadmap v0.6 exit criterion (ADR-006) and is still open.
 |===
 
 [NOTE]
@@ -94,26 +98,27 @@ Only after measuring SST on your own data with the
 link:../02-guides/vector-index-selection-and-benchmarking.md[index selection and benchmarking guide].
 Both are Beta: compare recall and per-query I/O against SST before switching.
 
-=== Experimental Engines (SWIFT, RAPTOR)
+=== Experimental Engine (RAPTOR) and the removed SWIFT engine
 
 [WARNING]
 ====
-**SWIFT and RAPTOR are experimental and OFF by default.** They live behind the
-`experimental-engines` cargo feature; a stock build rejects them at the engine
-factory. They are *not* part of the supported surface and are deleted in roadmap release v0.6. Enable only with `cargo build --features experimental-engines`.
+**RAPTOR is experimental and OFF by default.** It lives behind the
+`experimental-engines` cargo feature; a stock build rejects it at the engine
+factory. It is *not* part of the supported surface, and its deletion is an open roadmap v0.6 exit criterion. Enable only with `cargo build --features experimental-engines`.
+
+**SWIFT was removed on 2026-12-22 (#2764, ADR-096 §3).** No build can create a SWIFT
+collection: the factory rejects the retained wire value. Use **SST** for the small,
+exact-search collections SWIFT targeted.
 ====
 
-When enabled, they target two niches not covered by the supported engines:
+When enabled, RAPTOR targets one niche not covered by the supported engines:
 
-* **SWIFT** -- in-memory, exact nearest-neighbor for tiny collections (<10K vectors),
-  prototyping, and small isolated multi-tenant sets. Use **SST** or **NOVA** instead for
-  any supported workload.
 * **RAPTOR** -- adaptive row-group layout for evolving/unpredictable access patterns. Use
   **NOVA** (mixed read/write) for supported mixed workloads.
 
-Config knobs and bench numbers for both appear in the SWIFT/RAPTOR subsections of the
-Engine Configuration Reference and Performance Benchmarks below (clearly marked experimental).
-Do not build production collections on these engines.
+RAPTOR config knobs appear in the RAPTOR subsection of the Engine Configuration Reference
+below (clearly marked experimental); this page carries no benchmark numbers.
+Do not build production collections on this engine.
 
 == Engine Configuration Reference
 
@@ -176,9 +181,9 @@ Do not build production collections on these engines.
 | false
 |===
 
-=== SWIFT Engine Options (experimental — off by default)
+=== SWIFT Engine Options (removed engine — historical reference)
 
-NOTE: SWIFT requires `--features experimental-engines` and is not a supported engine.
+NOTE: SWIFT was removed on 2026-12-22 (#2764). These options are no longer accepted by any build; the table is kept only to explain old configurations.
 
 [cols="2,1,3,2", options="header"]
 |===
@@ -289,6 +294,6 @@ assert client.get_collection_stats("new_collection")["vector_count"] == len(vect
 
 * xref:../06-internals/deep-dives/sst-engine-deep-dive.adoc[SST Engine Deep Dive]
 * xref:../06-internals/deep-dives/helix-engine-deep-dive.adoc[HELIX Engine Deep Dive]
-* xref:../06-internals/deep-dives/swift-engine-deep-dive.adoc[SWIFT Engine Deep Dive]
+* xref:../06-internals/deep-dives/swift-engine-deep-dive.adoc[SWIFT Engine Deep Dive] (removed engine; historical)
 * xref:../06-internals/deep-dives/nova-engine-deep-dive.adoc[NOVA Engine Deep Dive]
 * xref:../06-internals/deep-dives/raptor-engine-deep-dive.adoc[RAPTOR Engine Deep Dive]

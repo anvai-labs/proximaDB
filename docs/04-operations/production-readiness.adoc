@@ -360,8 +360,10 @@ does not acquire a support tier merely by appearing in the repository.
 
 * **Distributed cluster execution** - ⚠️ Experimental; transport and
   remote execution remain partial. Multi-region operation is not Beta.
-* **SWIFT / RAPTOR** - ⚠️ Experimental, feature-gated engines; neither is
-  a supported migration target.
+* **RAPTOR** - ⚠️ Experimental, feature-gated engine; not a supported
+  migration target.
+* **SWIFT** - ❌ Removed (2026-12-22, #2764, ADR-096 §3): the engine code is
+  deleted and the factory rejects the retained wire value; use SST.
 * **VIPER** - ❌ Removed per ADR-093 stage 3 (2026-11-23, pre-GA clean break):
   the engine code is deleted and every construction boundary rejects the
   retained wire value; use SST (default) or NOVA (columnar analytics).

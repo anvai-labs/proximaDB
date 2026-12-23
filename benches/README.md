@@ -93,7 +93,9 @@ Results are automatically exported to CSV and JSON:
 - `results_<dataset>_<algorithm>.csv` - CSV format for analysis
 - `results_<dataset>_<algorithm>.json` - JSON format for programmatic use
 
-Example CSV output:
+Example CSV output. The row is illustrative, not a measurement. The harness's query-statistics
+path returns fixed values today (5,000 QPS and 0.95 recall for `hnsw`;
+`src/bench/ann_benchmarks/adapter.rs`):
 
 ```csv
 dataset,algorithm,k,build_time_secs,index_size_bytes,memory_usage_bytes,avg_qps,median_qps,p95_qps,p99_qps,recall_at_k,avg_latency_ms,median_latency_ms,p95_latency_ms,p99_latency_ms
@@ -102,11 +104,9 @@ sift,hnsw,10,142.5,1034837382,2147483648,5234,5757,4187,3140,0.948,0.191,0.174,0
 
 ### Performance Documentation
 
-See `docs/benchmarks/PERFORMANCE.md` for:
-- Detailed benchmark results
-- Comparison with competitors
-- Hardware specifications
-- Methodology and reproducibility
+`docs/10-quality/benchmarks/PERFORMANCE.md` carries no results: its tables were removed on
+2026-12-22 and the page says why. Measured, dated results are in
+`docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 
 ## Benchmark Datasets
 

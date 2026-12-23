@@ -102,7 +102,7 @@ transactions over pgwire work today at Beta._
 
 | Vector CRUD + search with metadata filters (REST v2, gRPC v2)
 | *Supported*
-| SST is the Supported engine (pass `"engine": "sst"`; omitting it auto-routes to Beta HELIX until v0.5, TD-ENGSEL-1). Filters apply on both scan and vector search.
+| SST is the Supported engine and the default for a create that omits `engine` (since v0.5.0, TD-ENGSEL-1). Filters apply on both scan and vector search.
 
 | Hybrid retrieval (dense + BM25, RRF / weighted fusion)
 | Beta
@@ -128,7 +128,7 @@ transactions over pgwire work today at Beta._
 | Beta
 | VIPER was **removed** (ADR-093 stage 3). The wire value is retained; creation is rejected.
 
-| Arrow Flight as a customer transport, distributed cluster execution, SWIFT / RAPTOR
+| Arrow Flight as a customer transport, distributed cluster execution, RAPTOR (SWIFT was removed)
 | Experimental
 | Feature-gated; no product claims.
 

@@ -35,7 +35,6 @@ graph TB
 
     subgraph "Experimental Engines"
         RAPTOR["RAPTOR (exp)\nParallel Tiered Storage\nMatrix-optimized · PXK adaptive"]
-        SWIFT["SWIFT (exp)\nHierarchical Superblocks\nFast traversal · Hot cache"]
     end
 
     subgraph "PAX Block Format (crates/storage/proximadb-block-format/)"
@@ -60,7 +59,6 @@ graph TB
     FACTORY --> HELIX_ROOT
     FACTORY --> NOVA_ROOT
     FACTORY --> RAPTOR
-    FACTORY --> SWIFT
     SST_ROOT --> PAX
     HELIX_ROOT --> PAX
     NOVA_ROOT --> PAX
@@ -88,4 +86,4 @@ graph TB
     class OBJ obj
     class WAL_WRITE,MEMTABLE,FLUSH wal
     class CACHE cache
-    class RAPTOR,SWIFT exp
+    class RAPTOR exp

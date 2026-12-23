@@ -120,10 +120,10 @@ flowchart TB
   style DF fill:#9b59b6,color:#fff
 ```
 
-SST is the Supported storage engine. Today a vector collection created without `engine` (and without an index or quantization) is auto-routed to HELIX, which is Beta; pass `engine="sst"` for the Supported tier. SST becomes the automatic default in v0.5 (TD-ENGSEL-1). HELIX and NOVA are Beta
-options. VIPER was removed (ADR-093 stage 3 — the wire value is rejected). SWIFT and RAPTOR are
-**experimental**, off by default behind the `experimental-engines` cargo feature, and are deleted
-in roadmap release v0.6. Analytical SQL is not an engine choice: it runs on DataFusion over
+SST is the Supported storage engine and the default: since v0.5.0 a vector collection created without `engine` uses SST (TD-ENGSEL-1). HELIX and NOVA are Beta
+options. VIPER and SWIFT were removed (ADR-093 stage 3; #2764) — their wire values are rejected. RAPTOR is
+**experimental**, off by default behind the `experimental-engines` cargo feature; its deletion is a
+roadmap v0.6 exit criterion that is still open. Analytical SQL is not an engine choice: it runs on DataFusion over
 Parquet once a relational table is materialized.
 
 | Engine | Tier | Best for |

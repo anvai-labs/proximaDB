@@ -214,10 +214,8 @@ flowchart TD
     FACTORY -.->|creates Arc<dyn>| TRAIT
     SST["SSTEngine (columnar, write-opt)"] --> TRAIT
     NOVA["NovaEngine (next-gen mixed)"] --> TRAIT
-    SWIFT["SwiftEngine (experimental)"] --> TRAIT
     HELIX[HelixEngine] --> TRAIT
     RAPTOR["RaptorEngine (experimental)"] --> TRAIT
-    CEDAR[CedarEngine] --> TRAIT
     TST[TstEngine] --> TRAIT
     FACTORY --> CAPREG["CapabilityRegistry factory.rs:126"]
     classDef portt fill:#fff8e1,stroke:#f57f17
@@ -234,7 +232,7 @@ flowchart LR
         CAP[engine_capabilities.rs]
     end
     subgraph ENG["Engines"]
-        ENGINES[engines/ factory + sst/nova/swift/helix/raptor]
+        ENGINES[engines/ factory + sst/nova/helix/raptor]
     end
     subgraph PERSIST["Persistence (write path)"]
         WAL[write_ahead_log/ WriteAheadLogManager]
