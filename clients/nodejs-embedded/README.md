@@ -126,7 +126,6 @@ Get storage statistics.
 |--------|----------|
 | `sst` | OLTP, real-time queries (default) |
 | `nova` | Mixed workloads, columnar analytics |
-| `swift` | Hot data, low latency |
 | `raptor` | Adaptive, multi-tenant |
 | `helix` | High-dimensional vectors |
 

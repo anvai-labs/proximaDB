@@ -197,16 +197,17 @@ print(f"Vectors: {info.get('vector_count', 0)}")
 
 ### gRPC API (integer codes)
 - `0` = Auto-select (recommended)
-- `1` = SST (write-optimized)
 - `2` = SST (write-optimized)
 - `3` = NOVA (progressive search)
-- `4` = SWIFT (low-latency)
-- `5` = RAPTOR (adaptive)
-- `6` = HELIX (locality-optimized)
+- `4` = HELIX (locality-optimized)
+- `6` = RAPTOR (adaptive; experimental builds only)
+- `1` (VIPER) and `5` (SWIFT) are removed engines: the values stay in the wire enum and a server rejects them
+
+The codes are the `StorageEngine` enum in `proto/proximadb/v1/vector_types.proto`.
 
 ### REST API (string names)
 - `"auto"` = Auto-select
-- `"sst"`, `"nova"`, `"nova"`, `"swift"`, `"raptor"`, `"helix"` = Specific engines
+- `"sst"`, `"nova"`, `"helix"`, `"raptor"` = Specific engines (`"viper"` and `"swift"` are rejected)
 
 ## Common Migration Tasks
 

@@ -106,7 +106,7 @@ pub enum ServiceMode {
 === 1. Storage Engines → EventLog
 
 **When**: After flush/compaction completes
-**Who**: All storage engines (SST, NOVA, NOVA, SWIFT, RAPTOR, HELIX)
+**Who**: All storage engines (SST, NOVA, RAPTOR, HELIX)
 **How**: Via `src/services/events/log.rs` wrapper
 
 [source,rust]

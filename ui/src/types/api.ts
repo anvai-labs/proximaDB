@@ -51,7 +51,7 @@ export enum StorageEngine {
   SST = 2,
   MMAP = 3,
   HYBRID = 4,
-  SWIFT = 5,
+  SWIFT = 5, // REMOVED (#2764, ADR-096 §3) — wire value only
   NOVA = 6,
 }
 

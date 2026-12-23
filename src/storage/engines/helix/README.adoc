@@ -341,7 +341,7 @@ let nearby = helix_engine.range_search(
 
 **Not Recommended For**:
 
-* **Random Access Patterns**: HELIX optimizes for spatial locality. Random point lookups should use SST or SWIFT.
+* **Random Access Patterns**: HELIX optimizes for spatial locality. Random point lookups should use SST.
 * **Heavy Write Workloads**: PCA computation adds overhead to flushes. SST handles writes better.
 * **Small Collections**: Overhead not justified for <10K vectors. Use SST for small datasets.
 * **Frequent Schema Changes**: PCA model becomes outdated when data distribution changes dramatically.
@@ -350,7 +350,6 @@ let nearby = helix_engine.range_search(
 **Alternative Engines**:
 
 * **SST**: Random access, write-heavy workloads
-* **SWIFT**: Hierarchical organization, multi-tenant
 * **Analytics**: a relational table materialized for DataFusion (NOVA is deprecated, ADR-093)
 * **RAPTOR**: Dynamic adaptive access patterns
 
@@ -731,55 +730,47 @@ Via API:
 
 == Comparison with Other Engines
 
-[cols="2,3,3,3,3"]
+[cols="2,3,3,3"]
 |===
-|Feature |HELIX |SST |NOVA |SWIFT
+|Feature |HELIX |SST |NOVA
 
 |Core Technology
 |Hilbert curve + PCA
 |Hybrid columnar
 |Pure columnar Parquet
-|Hierarchical 3-tier
 
 |Best For
 |Spatial clustering, similarity
 |Real-time updates
 |Analytics, batch
-|Multi-tenant, organized data
 
 |Query Pruning
 |90%+ (spatial ranges)
 |Bloom filters
 |Column statistics
-|Hierarchical filtering
 
 |Write Performance
 |Moderate (PCA overhead)
 |Fast
 |Slow (columnar)
-|Fast with hierarchy
 
 |Search Performance
 |Excellent (clustered data)
 |Good
 |Moderate
-|Good (hierarchical)
 
 |Memory Usage
 |Low (disk-only LSM)
 |Low
 |High (column cache)
-|Medium + cache
 
 |Compression
 |Proxima + quantization
 |Proxima + quantization
 |Parquet native
-|Proxima + quantization
 
 |Adaptive Learning
 |Yes (liquid clustering)
-|No
 |No
 |No
 
@@ -787,7 +778,6 @@ Via API:
 |Hundreds of millions
 |Millions
 |Hundreds of millions
-|Billions
 |===
 
 **When to Choose HELIX**:
@@ -802,7 +792,6 @@ Via API:
 
 * **SST**: Random access, write-heavy, small collections
 * **Analytics**: a relational table materialized for DataFusion (NOVA is deprecated, ADR-093)
-* **SWIFT**: Multi-tenant, hierarchical organization, billions of vectors
 * **RAPTOR**: Dynamic adaptive access, graph-like relationships
 
 == Integration Examples
@@ -987,7 +976,7 @@ for query in queries {
 1. Data may not have natural clustering
 2. Increase PCA dimensions for better projection
 3. Increase Hilbert bits for finer granularity
-4. Consider alternative engines (SST, SWIFT)
+4. Consider an alternative engine (SST)
 5. Enable liquid clustering for adaptive optimization
 
 === Debugging
