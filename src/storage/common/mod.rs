@@ -10,6 +10,7 @@ pub mod compaction_orchestrator;
 pub mod compaction_utils;
 pub mod flush_handler_trait;
 pub mod mmap_vectors;
+pub(crate) mod segment_read;
 
 // Test utilities (only available in test builds)
 #[cfg(test)]

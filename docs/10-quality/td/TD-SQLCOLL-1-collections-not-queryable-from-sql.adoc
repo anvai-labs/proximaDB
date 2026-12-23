@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open** (filed 2026-10-17). Reproduced against the 0.4.1 image.
+| Status | **Open** (filed 2026-10-17). Rows are readable from SQL since 2026-12-22; the catalog listings below are not fixed.
 | Priority | **HIGH** — ADR-096 makes SQL the front door, but records written through REST or the SDK are invisible to it.
 | Component | pgwire relational front end and the collection catalog
 | Relates to | ADR-096, ADR-094 (one canonical record), TD-XMODAL-4 (vectors in SQL); roadmap v0.6
@@ -41,3 +41,52 @@ operator form, was not checked.
 Resolve collections as relational tables in the pgwire front end (the canonical record's
 relational projection, ADR-094), with an end-to-end test that writes over REST and reads the same
 rows over pgwire. Part of "Vectors and context inside SQL" (v0.6).
+
+== What changed (2026-12-22)
+
+Two causes, each seen in a failing end-to-end test before the fix:
+
+* A collection's catalog entry was not marked as vector data, so SQL read the relational store while
+  REST had written to the vector engine. `catalog_schema_from_collection` now marks it. An entry
+  written earlier is marked when the collection is next updated or renamed, over REST with
+  `PUT /api/v2/collections/{name}/schema`; until then SQL still finds it empty.
+* The table scan of the vector engine read only the write-ahead log. After a flush the rows were
+  gone from SQL, for REST collections and for tables created over pgwire with a VECTOR column and no
+  JSON column. The scan now reads the flushed segments too.
+
+Tests: `sql_reads_a_rest_collection_before_and_after_its_flush` and
+`sql_reads_its_own_vector_table_after_a_flush`.
+
+An insert into a VECTOR table without a JSON column takes vectors of the declared dimension: the
+second test inserts them. A row SQL inserts into a REST collection is read back over REST.
+
+`UPDATE` of a row REST wrote is the stored record with the named columns laid over it, so its vector
+and the metadata the schema does not name survive. A table's row stays its declared columns.
+
+Open, by reading (review of 2026-12-23): a row's embeddings do not say which column each belongs to.
+After a `VECTOR` column of a table is dropped or renamed, another `VECTOR` column the row leaves out
+can read its vector. The embedding would have to carry the column's id.
+
+Open, by reading (same review): `UPDATE` of a row written through the vector API into a SQL table
+rebuilds it from the declared columns, so its vector is lost when the row's props hold the key or the
+table has no primary key. Without the key the update is refused.
+
+Open, observed over pgwire on a REST collection:
+
+* `SHOW TABLES` returns one empty row, and `SELECT table_name FROM information_schema.tables`, with
+  or without a filter, returns none; `SELECT *` lists the collection.
+* `SELECT *` returns NULL for `tenant_id`, `created_at_ns`, `updated_at_ns` and `props`.
+* A search or a scan reads the whole collection into memory, and so do an UPDATE or DELETE that does
+  not name the key, a UNIQUE check and `LIMIT n`. Sending the search to the vector engine is not done.
+
+Tables in the vector store have no change feed (found by review, 2026-12-22):
+
+* A copy published by MATERIALIZE cannot be merged with later writes, so SQL does not read it
+  (`catalog_table_is_parquet_backed`). Aggregates over such a table run on the row engine, and what
+  only DataFusion serves, such as window functions, is refused unless `PROXIMADB_NATIVE_TABLE_PROVIDER`
+  is on.
+* `GET /api/v2/collections/{name}/changes` answers `unsupported_capability`. It answered an empty
+  list for a REST collection, whatever had been written.
+* `[oltp] atomic_commit` (opt-in): a transaction that writes to such a table is refused.
+* With the non-default `oltp-integrity` feature, a REST write takes no key claim, so a SQL INSERT of
+  a key REST wrote replaces the row instead of failing with 23505. Read from the code, not run.

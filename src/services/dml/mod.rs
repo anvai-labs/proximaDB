@@ -77,8 +77,8 @@ use crate::services::operations::vectors::RichSearchResult;
 use crate::services::record_store::{
     CatalogRoutingTableRecordStore, DirectWalTableRecordStore, ObjectStoreIcebergRecordStore,
     ObjectStoreVectorRecordStore, TableRecordGetRequest, TableRecordMutation,
-    TableRecordMutationKind, TableRecordScanRequest, TableRecordStore, VectorOpsTableRecordStore,
-    proxima_value_to_unique_text,
+    TableRecordMutationKind, TableRecordScanRequest, TableRecordStore, TableRecordStoreRoute,
+    VectorOpsTableRecordStore, proxima_value_to_unique_text,
 };
 use crate::services::{
     WriteDurabilityRequirement, WriteIntent, WriteLane, WriteLaneDecision, WriteLaneRouter,
@@ -87,10 +87,11 @@ use crate::services::{
 use crate::storage::tenant::context::TenantContext;
 use crate::storage::trait_components::path_resolver::DrPathBuilder;
 use proximadb_catalog::TableIdentifier;
+use proximadb_catalog::table_properties::is_collection;
 use proximadb_storage_common::object_store_bridge::ObjectStoreBridge;
 use proximadb_storage_common::parquet_multipart::MultipartParquetWriter;
 use proximadb_storage_common::parquet_write_policy::{ParquetLayoutHints, ParquetWritePolicy};
-use proximadb_storage_common::proxima_arrow::proxima_records_to_record_batch;
+use proximadb_storage_common::proxima_arrow::{proxima_records_to_record_batch, unnamed_vector};
 
 /// Count of Iceberg snapshot publishes that failed during `ALTER TABLE …
 /// MATERIALIZE` (TD-USUB-9).
@@ -2143,6 +2144,7 @@ impl DmlService {
     /// The feed then keeps only WAL entries written by `tenant`, across the table's
     /// partition keys (stable object id and legacy bare name). Entries written
     /// before tenant stamping (no `tenant_id`) belong to the default tenant.
+    /// A table in the vector store has no feed: `NoChangeFeed`.
     pub async fn changes_since_for_tenant(
         &self,
         table_name: &str,
@@ -2169,6 +2171,13 @@ impl DmlService {
                 return Ok(None);
             }
         };
+        // An empty answer would say that nothing changed.
+        if TableRecordStoreRoute::for_schema(&schema) != TableRecordStoreRoute::RelationalStorage {
+            return Err(crate::services::record_store::NoChangeFeed {
+                table: table_name.to_string(),
+            }
+            .into());
+        }
         let (primary, legacy) = crate::services::record_store::memtable_partition_keys(&schema);
         let mut keys = vec![primary];
         keys.extend(legacy);
@@ -5485,13 +5494,7 @@ impl DmlService {
                 table_schema,
             );
         }
-        if matches!(
-            column.data_type,
-            ProximaType::DenseVector { .. }
-                | ProximaType::SparseVector { .. }
-                | ProximaType::BinaryVector { .. }
-        ) && let Some(embedding) = record.embeddings.first()
-        {
+        if let Some(embedding) = unnamed_vector(record, column, &table_schema.columns) {
             return Ok(ProximaValue::DenseVector(embedding.values.to_fp32_owned()));
         }
         Ok(ProximaValue::Null)
@@ -8661,9 +8664,7 @@ impl DmlService {
             created_at_ns = Some(timestamp_ns);
             updated_at_ns = timestamp_ns;
         }
-        for (column_name, value) in assigned {
-            row_values.insert(column_name, value);
-        }
+        row_values.extend(assigned.iter().cloned());
 
         let catalog_row =
             CatalogRow::validate(table_schema, row_values, &RelationalWriteProfile::oltp())?;
@@ -8707,6 +8708,38 @@ impl DmlService {
         // dropped column's stale value (carrying it would let a later ADD
         // COLUMN resurrect it).
         if let ExistingRow::Envelope(previous) = existing {
+            // A collection's record is more than its declared columns (metadata
+            // the schema does not name, labels, refs): the new version is the
+            // previous record with the assigned values laid over it.
+            if is_collection(table_schema) {
+                let assigns_vector = assigned.iter().any(|(name, _)| {
+                    table_schema.columns.iter().any(|column| {
+                        column.name == *name
+                            && matches!(column.data_type, ProximaType::DenseVector { .. })
+                    })
+                });
+                let mut props = previous.props.clone();
+                props.extend(
+                    assigned
+                        .into_iter()
+                        .map(|(name, value)| (name, ProximaTreeNode::Value(value))),
+                );
+                return Ok(ProximaRecord {
+                    props,
+                    embeddings: if assigns_vector {
+                        record.embeddings
+                    } else {
+                        previous.embeddings.clone()
+                    },
+                    record_version: record.record_version,
+                    created_at_ns: record.created_at_ns,
+                    updated_at_ns: record.updated_at_ns,
+                    method: record.method,
+                    tid: record.tid,
+                    sequence: record.sequence,
+                    ..previous.as_ref().clone()
+                });
+            }
             record.valid_from_ns = previous.valid_from_ns;
             record.valid_to_ns = previous.valid_to_ns;
             if record.tenant_id.is_empty() {
@@ -8720,13 +8753,25 @@ impl DmlService {
 
     /// TD-DML-3: the existing row's typed column values. From a full
     /// envelope they are the stored column props (every PK column and every
-    /// vector column exactly as written); from a `get_by_key` projection they
-    /// are reconstructed (lossy: one embedding, PK decoded from the key).
+    /// vector column exactly as written); a collection's record keeps its key and
+    /// vector outside its props, so there they are what SELECT reads. From a
+    /// `get_by_key` projection they are reconstructed (lossy: one embedding, PK
+    /// decoded from the key).
     fn existing_row_values(
         existing: &ExistingRow,
         table_schema: &CatalogTableSchema,
     ) -> Result<HashMap<String, ProximaValue>> {
         match existing {
+            ExistingRow::Envelope(record) if is_collection(table_schema) => {
+                let values = Self::project_one_record(record, table_schema, &table_schema.columns)?;
+                Ok(table_schema
+                    .columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .zip(values)
+                    .filter(|(_, value)| !matches!(value, ProximaValue::Null))
+                    .collect())
+            }
             ExistingRow::Envelope(record) => Ok(table_schema
                 .columns
                 .iter()

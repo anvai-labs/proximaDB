@@ -138,9 +138,10 @@ LIMIT 10;
 ```
 
 `ORDER BY` takes the distance itself, its alias or its position, and `LIMIT` is required. A clause
-the search cannot serve is refused with `0A000` (TD-PGVEC-1). Rows of a collection created through
-REST or the SDK are not visible to SQL yet (TD-SQLCOLL-1), and the `vector_search()` table function
-over pgwire does not work yet (TD-XMODAL-4).
+the search cannot serve is refused with `0A000` (TD-PGVEC-1). A collection created through REST or
+the SDK is a table with the columns `oid`, `embedding` and its filterable columns; a search reads
+all of it (TD-SQLCOLL-1). The `vector_search()` table function over pgwire does not work yet
+(TD-XMODAL-4).
 
 **Full docs**: SQL and PostgreSQL wire coverage is tracked in [Supported Surface](../SUPPORTED_SURFACE.adoc).
 

@@ -1375,10 +1375,8 @@ impl VectorOperationsService {
         }))
     }
 
-    /// Scan current visible canonical records from the VectorOps-backed WAL/memtable path.
-    ///
-    /// This is a compatibility bridge for cataloged table scans while the direct
-    /// PAX/record-storage scan path becomes the default for relational tables.
+    /// The collection's current records, unflushed and flushed, as a table scan
+    /// reads them.
     pub async fn scan_records_with_tenant_context(
         &self,
         collection_id: &str,
@@ -1387,82 +1385,20 @@ impl VectorOperationsService {
         include_props: bool,
         tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
     ) -> Result<Vec<ProximaRecord>> {
-        let collection_id = self
-            .validate_tenant_collection_access(collection_id, tenant_context)
-            .await?
-            .to_string();
-
-        // MVCC winner selection per oid BEFORE dead filtering (invariant #16d,
-        // TD-PGWIRE-VECDEL-1). The raw delta holds every physical version: a
-        // DELETE's tombstone is newer than the live copy it supersedes, so
-        // filtering the raw delta for dead records dropped the tombstone and
-        // kept the stale live copy (and an UPDATE returned old + new). This
-        // scan does no cross-source merge, so it must not read the raw delta.
         let mut records = self
-            .wal_manager
-            .get_collection_vectors(&collection_id)
+            .list_all_records_with_tenant_context(collection_id, tenant_context)
             .await?;
-        if let Some(tenant_context) = tenant_context {
-            records.retain(|record| {
-                record.tenant_id.is_empty() || record.tenant_id == tenant_context.tenant_id
-            });
-        }
-        // TD-DML-3: one CURRENT version per oid. The memtable's
-        // get_collection_vectors already applies MVCC winner selection (one
-        // record per oid), so this dedup is defense-in-depth — but if the
-        // input ever becomes the raw delta, the comparator must match the
-        // unified rule (TD-MEMTABLE-MVCC-1 residual (f)): timestamp-first
-        // (is_fresher semantics), NOT the old version-first ordering that
-        // was here before.
-        let mut latest: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::with_capacity(records.len());
-        for (index, record) in records.iter().enumerate() {
-            let newer = match latest.get(&record.oid).and_then(|&kept| records.get(kept)) {
-                Some(kept) => {
-                    // Same rule as read.rs::is_fresher (timestamp-first).
-                    // NOTE: does NOT include mvcc_is_newer's tombstone-first
-                    // exact-tie rule — this input is pre-deduped so ties
-                    // cannot occur here (verified: get_collection_vectors
-                    // returns one winner per oid via the memtable).
-                    (record.updated_at_ns, record.record_version)
-                        > (kept.updated_at_ns, kept.record_version)
-                }
-                None => true,
-            };
-            if newer {
-                latest.insert(record.oid.clone(), index);
-            }
-        }
-        let current: std::collections::HashSet<usize> = latest.into_values().collect();
-        records = records
-            .into_iter()
-            .enumerate()
-            .filter(|(index, _)| current.contains(index))
-            .map(|(_, record)| record)
-            .collect();
-        // Defense-in-depth: drop dead records (tombstone / TTL-expired) using
-        // the canonical ProximaRecord::is_dead on valid_to_ns (ns). Winner
-        // selection already drops tombstoned winners; this guarantees no scan
-        // leaks a deleted/expired row regardless of the upstream path.
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        records.retain(|record| !record.is_dead(now_ns));
-        if !include_vector {
-            for record in &mut records {
-                record.embeddings.clear();
-            }
-        }
-        if !include_props {
-            for record in &mut records {
-                record.props.clear();
-            }
-        }
         if let Some(limit) = limit {
             records.truncate(limit);
         }
-
+        for record in &mut records {
+            if !include_vector {
+                record.embeddings.clear();
+            }
+            if !include_props {
+                record.props.clear();
+            }
+        }
         Ok(records)
     }
 
@@ -1747,9 +1683,10 @@ impl VectorOperationsService {
             .collection_resolver()
             .engine_for_record(collection)
             .await?;
-        let storage_records = engine
-            .read_all_records(&collection_id, Some(&storage_url))
-            .await?;
+        let storage_records = crate::storage::common::segment_read::retry_missing_segment(|| {
+            engine.read_all_records(&collection_id, Some(&storage_url))
+        })
+        .await?;
         // Both halves are logged because a zero from either is silent by nature: an
         // empty WAL is normal after a flush, and an empty storage read is normal for a
         // new collection — but together they mean "this collection looks empty", and
@@ -6903,8 +6840,15 @@ mod index_first_search_tests {
     /// suppresses the live copy it supersedes (invariant #16d).
     #[tokio::test]
     async fn scan_hides_a_deleted_record_and_returns_one_version_per_oid() {
-        let (service, _temp_dir) = create_test_service().await.unwrap();
+        let (service, temp_dir) = create_test_service().await.unwrap();
         cache_test_collection(&service, 1001, 3);
+        // The scan reads the flushed segments too, so it asks where they are.
+        let mut collection = (*service.get_or_load_collection("1001").await.unwrap()).clone();
+        collection.storage_assignment = Some(crate::proto::proximadb_v1::StorageAssignment {
+            base_location: format!("file://{}", temp_dir.path().display()),
+            ..Default::default()
+        });
+        service.collection_cache.insert(1001, Arc::new(collection));
         insert_two_then_delete_first(&service).await;
 
         let mut ids: Vec<String> = service

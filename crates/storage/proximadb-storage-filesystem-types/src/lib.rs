@@ -205,6 +205,17 @@ pub enum FilesystemError {
     InvalidOperation(String),
 }
 
+impl FilesystemError {
+    /// Whether the file or directory does not exist, however the backend says so.
+    pub fn is_not_found(&self) -> bool {
+        match self {
+            Self::NotFound(_) => true,
+            Self::Io(error) => error.kind() == std::io::ErrorKind::NotFound,
+            _ => false,
+        }
+    }
+}
+
 /// Backwards-compat alias for [`FsFileMetadata`].
 pub type FileMetadata = FsFileMetadata;
 

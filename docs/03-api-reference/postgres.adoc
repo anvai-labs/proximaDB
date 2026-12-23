@@ -76,7 +76,8 @@ line below names the test that proves it.
 * **DDL** — `CREATE TABLE` with typed columns (BIGINT, VARCHAR, FLOAT, BOOLEAN, JSON, VECTOR, …;
   full list in `crates/control/proximadb-catalog/src/lib.rs::CatalogDataType`), including
   `WITH (canonical_embedding_precision = 'fp16')`; `DROP TABLE IF EXISTS`; `ALTER TABLE …
-  MATERIALIZE` to publish a Parquet-backed copy that analytical queries route to DataFusion.
+  MATERIALIZE` to publish a Parquet-backed copy that analytical queries route to DataFusion. SQL does not read the
+  copy of a table in the vector store (a REST collection, or a `VECTOR` column without a JSON column).
 * **Queries** — ANSI `SELECT` with joins, aggregates, `GROUP BY`, `ORDER BY` and subqueries.
   Use PostgreSQL double quotes for quoted identifiers. PgWire SELECT refuses
   `FROM ONLY`, which requires inheritance support.
@@ -95,11 +96,10 @@ line below names the test that proves it.
   `[oltp] atomic_commit`, COMMIT is all-or-nothing and crash-atomic (ADR-095,
   `tests/pgwire_atomic_commit_e2e.rs`).
 * **Vectors (Beta)** — `ORDER BY embedding <-> '<literal>'::vector LIMIT k`, over a collection
-  created through REST or the SDK, and over a pgwire table that also has a JSON or JSONB column, such as
-  `(id VARCHAR PRIMARY KEY, embedding VECTOR(n), payload JSONB)` (`tests/mem0_pgwire_filter_e2e.rs`).
-  Not yet: projecting the distance as a column (wrong result, TD-PGVEC-1), the `vector_search()`
-  table function over pgwire, and `VECTOR(n)` in a table without a JSON or JSONB column, where inserts are
-  checked against dimension 1 and fail (TD-XMODAL-4, TD-SQLCOLL-1).
+  created through REST or the SDK, and over a pgwire table with a `VECTOR(n)` column, with or without a
+  JSON column (`tests/pgwire_crossmodal_join_e2e.rs`, `tests/mem0_pgwire_filter_e2e.rs`). The distance
+  can be projected and ordered by its alias. The search reads the whole table (TD-SQLCOLL-1).
+  Not yet: the `vector_search()` table function over pgwire (TD-XMODAL-4).
 * **Protocol** — the extended query protocol with bound parameters for vector search through
   tokio-postgres and asyncpg (`tests/pgwire_extended_param_e2e.rs`; see TD-PGEXT-1 for the drivers
   that fail), query cancellation (`tests/pgwire_cancel_e2e.rs`),

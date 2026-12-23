@@ -431,7 +431,7 @@ columnar kernel:
   `FixedSizeBinary` in `ProximaType::to_arrow_type`. One mapping has to win before a kernel reads
   the column.
 
-*Open beside it:* rows written through REST are not in the store this scan reads (TD-SQLCOLL-1).
+*Beside it:* the scan reads the rows REST wrote since 2026-12-22, all of them, into memory (TD-SQLCOLL-1).
 
 == Constraints
 

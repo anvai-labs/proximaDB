@@ -65,6 +65,7 @@ pub use crate::query::cache::olap::{
 };
 use crate::query::cache::query_result_cache::{QueryKey, QueryResultCache, StructuralKey};
 use crate::services::dml::DmlService;
+use crate::services::record_store::TableRecordStoreRoute;
 use crate::storage::tenant::context::TenantContext;
 use proximadb_runtime::{OwnedPortIdentity, PortIdentity};
 use proximadb_vector_query::{VectorSearchExpr, VectorSearchParams};
@@ -1847,6 +1848,7 @@ pub(super) async fn try_run_select_typed(
     } else {
         sql_names
     };
+    let mut in_vector_store = false;
     // P1: per-table Parquet location (object-store backed), populated only under the
     // `datafusion-integration` feature so the OLAP DataFusion route is never taken
     // (nor advertised) when the build can't honor it.
@@ -1903,6 +1905,8 @@ pub(super) async fn try_run_select_typed(
         };
         match resolved {
             Ok(catalog_schema) => {
+                in_vector_store |= TableRecordStoreRoute::for_schema(&catalog_schema)
+                    != TableRecordStoreRoute::RelationalStorage;
                 if catalog_schema
                     .storage_layouts
                     .iter()
@@ -2590,7 +2594,9 @@ pub(super) async fn try_run_select_typed(
         Some(Ok(p)) => p,
         Some(Err(e)) => return Some(Err(e)),
         None if !require_engagement => return None,
-        None => return window_decline(query, relational_abac_required).map(Err),
+        None => {
+            return window_decline(query, relational_abac_required || in_vector_store).map(Err);
+        }
     };
     crate::observability::io_trace::record_setup_ms(setup_start.elapsed().as_millis() as u64);
     match execute_physical(physical, &snapshot, controls).await {
@@ -3389,15 +3395,29 @@ fn native_result(
 // compiled and `try_run_select` behaves exactly as before (Volcano only).
 // =========================================================================
 
+/// The layout MATERIALIZE publishes.
+#[cfg(feature = "datafusion-integration")]
+const PUBLISHED_COPY: &str = "parquet-snapshot";
+
 /// If `schema` is backed by an external Parquet file (object store / open format),
 /// return its location URI. Detects the `CatalogStorageLayout` the route branches on:
 /// `physical_format == Parquet` + a read-federation/external authority + a location.
+///
+/// A copy MATERIALIZE published from a table in the vector store is not one: that
+/// store has no change feed, so nothing can tell the reader which rows changed
+/// after the copy. SQL reads such a table's own rows; the copy stays available to
+/// Iceberg readers.
 #[cfg(feature = "datafusion-integration")]
 fn catalog_table_is_parquet_backed(
     schema: &proximadb_catalog::CatalogTableSchema,
 ) -> Option<String> {
     use proximadb_catalog::{CatalogAuthorityMode, CatalogPhysicalFormat};
+    let has_change_feed =
+        TableRecordStoreRoute::for_schema(schema) == TableRecordStoreRoute::RelationalStorage;
     schema.storage_layouts.iter().find_map(|layout| {
+        if layout.name == PUBLISHED_COPY && !has_change_feed {
+            return None;
+        }
         let format_ok = matches!(layout.physical_format, CatalogPhysicalFormat::Parquet);
         let authority_ok = matches!(
             layout.authority,
@@ -7099,10 +7119,10 @@ fn query_window_function_name(query: &SqlQuery) -> Option<String> {
 
 /// TD-USUB-2: the pgwire decline for a windowed query no DataFusion route
 /// serves. `MATERIALIZE` is offered only where it would help: the Parquet route
-/// is closed to ABAC-governed sessions.
-fn window_decline(query: &SqlQuery, abac_governed: bool) -> Option<String> {
+/// is closed to ABAC-governed sessions and to tables in the vector store.
+fn window_decline(query: &SqlQuery, parquet_route_closed: bool) -> Option<String> {
     let name = query_window_function_name(query)?;
-    let materialize = if abac_governed {
+    let materialize = if parquet_route_closed {
         ""
     } else {
         " or ALTER TABLE ... MATERIALIZE"
@@ -8008,6 +8028,37 @@ mod tests {
             "SELECT id FROM t ORDER BY row_number() OVER (ORDER BY val)"
         ));
         assert!(!engages("SELECT id, abs(val) FROM t"));
+    }
+
+    /// A copy published from the vector store is never read back: nothing tells
+    /// the reader which rows changed after it. Parquet files the table was declared
+    /// over are read whatever its columns are.
+    #[cfg(feature = "datafusion-integration")]
+    #[test]
+    fn a_published_copy_of_a_vector_store_table_is_not_a_read_route() {
+        use proximadb_catalog::{
+            CatalogAuthorityMode, CatalogPhysicalFormat, CatalogStorageLayout,
+            CatalogStorageSpecialization, CatalogTableSchema,
+        };
+        let read_from = |name: &str, specialization| {
+            let mut schema =
+                CatalogTableSchema::new("t").with_storage_specialization(specialization);
+            schema.storage_layouts = vec![CatalogStorageLayout {
+                name: name.to_string(),
+                authority: CatalogAuthorityMode::ProjectionPublication,
+                physical_format: CatalogPhysicalFormat::Parquet,
+                location: Some("file:///w/t/data".to_string()),
+                ..Default::default()
+            }];
+            catalog_table_is_parquet_backed(&schema).is_some()
+        };
+        let vector = CatalogStorageSpecialization::VectorAnn;
+        assert!(read_from(
+            PUBLISHED_COPY,
+            CatalogStorageSpecialization::default()
+        ));
+        assert!(!read_from(PUBLISHED_COPY, vector));
+        assert!(read_from("open_table", vector));
     }
 
     /// The recorded (version, LSN) pair the OLAP merge trusts must come from the

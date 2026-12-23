@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Fixed** (2026-12-22) for tables whose rows SQL can read; filed 2026-10-18 against the 0.4.1 image. Rows written through REST stay invisible to this search: TD-SQLCOLL-1.
+| Status | **Fixed** (2026-12-22); filed 2026-10-18 against the 0.4.1 image. Rows written through REST are read since TD-SQLCOLL-1's change of the same day.
 | Priority | **HIGH** — wrong result with no error on the SQL front door.
 | Component | pgwire relational lowering of `<->` (`src/network/postgres/relational_pipeline.rs`)
 | Relates to | TD-XMODAL-4 (one vector-SQL plan), TD-SQLCOLL-1

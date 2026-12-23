@@ -666,9 +666,10 @@ async fn same_named_collections_are_isolated_on_every_read_surface() {
                     None,
                 )
                 .await;
+            // A REST collection has no feed; the answer says so (TD-SQLCOLL-1).
             expect!(
                 failures,
-                status.is_success(),
+                body.contains("unsupported_capability"),
                 "REST changes by {how} as {tenant}: {status} {}",
                 mask(&body, "")
             );
@@ -1079,7 +1080,18 @@ async fn entities_and_bm25_documents_stay_within_the_tenant() {
                 Some(json!({ "vector": probe, "top_k": 50 })),
             )
             .await;
-        let hit = body.contains("\"e1");
+        // By result id (`<collection>/<entity>/<model>/<n>`): the response also
+        // carries a random request id.
+        let hit = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|answer| answer["results"].as_array().cloned())
+            .is_some_and(|results| {
+                results.iter().any(|row| {
+                    row["id"]
+                        .as_str()
+                        .is_some_and(|id| id.split('/').any(|part| part == "e1"))
+                })
+            });
         expect!(
             failures,
             status.is_success() && hit == expect_hit,
