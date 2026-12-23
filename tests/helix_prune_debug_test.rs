@@ -722,4 +722,244 @@ mod helix_prune_debug {
             approx_recall * 10
         );
     }
+
+    use proximadb_records::ProximaRecord;
+
+    /// The ids of the `TOP_K` records nearest to `query`, by a brute-force scan.
+    fn nearest<'a>(
+        records: &'a [ProximaRecord],
+        query: &[f32],
+        metric: DistanceMetric,
+    ) -> Vec<&'a str> {
+        let compute = proximadb_distance_kernel::engine::UnifiedDistanceCompute::default();
+        let mut ranked: Vec<(f32, &str)> = records
+            .iter()
+            .map(|record| {
+                let vector = record.embeddings[0].values.to_fp32_owned();
+                let raw = compute.distance_with_metric(query, &vector, &metric);
+                let higher_is_nearer = compute.is_similarity_metric(&metric);
+                (
+                    if higher_is_nearer { -raw } else { raw },
+                    record.oid.as_str(),
+                )
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ranked.iter().take(TOP_K).map(|(_, id)| *id).collect()
+    }
+
+    /// An engine that flushed each batch into a segment of its own.
+    async fn flushed(
+        id: &str,
+        batches: &[&[ProximaRecord]],
+        temp_dir: &TempDir,
+    ) -> (HelixEngine, Arc<Collection>) {
+        let collection = create_collection(id, temp_dir);
+        let engine = HelixEngine::new().await.unwrap();
+        for batch in batches {
+            let params = FlushParameters {
+                collection_id: Some(id.to_string()),
+                vector_records: batch.to_vec(),
+                collection_config: Some(collection.clone()),
+                force: true,
+                synchronous: true,
+                ..Default::default()
+            };
+            engine.do_flush(&params).await.unwrap();
+        }
+        (engine, Arc::new(collection))
+    }
+
+    /// HELIX ranks by the metric of the request and returns only records that
+    /// match its filter, in exact and in approximate mode with every block read:
+    /// the ids and their order equal a brute-force scan's.
+    #[tokio::test]
+    async fn results_follow_the_requests_metric_and_filter() {
+        let _ = proximadb::core::hardware_capabilities::initialize_hardware_capabilities_default();
+        let temp_dir = TempDir::new().unwrap();
+        // Norms differ between records, so the three metrics rank differently.
+        let vectors = vector_generator::clustered("metric", 1000, DIMENSION, 10);
+        let (engine, collection) = flushed("metric_test", &[&vectors], &temp_dir).await;
+
+        let mut failures = Vec::new();
+        for metric in [
+            DistanceMetric::Euclidean,
+            DistanceMetric::Cosine,
+            DistanceMetric::DotProduct,
+        ] {
+            for mode in [SearchMode::Exact, SearchMode::Approximate { nprobe: None }] {
+                for wanted_cluster in [None, Some(7usize)] {
+                    let mut wrong = 0;
+                    for query_index in (0..10).map(|cluster| cluster * 100) {
+                        let query = vectors[query_index].embeddings[0].values.to_fp32_owned();
+                        let candidates = match wanted_cluster {
+                            Some(cluster) => &vectors[cluster * 100..(cluster + 1) * 100],
+                            None => &vectors[..],
+                        };
+                        let want = nearest(candidates, &query, metric);
+                        let ctx = StorageQueryContext {
+                            search_params: Arc::new(SearchParams {
+                                query_vectors: Some(vec![query]),
+                                top_k: Some(TOP_K as u16),
+                                distance_metric: Some(metric),
+                                search_mode: mode.clone(),
+                                // Every block is read: this test is about
+                                // ranking and filtering, not about pruning.
+                                block_prune: BlockPruneConfig {
+                                    force_exact: true,
+                                    ..Default::default()
+                                },
+                                filter_expression: wanted_cluster.map(cluster_is),
+                                ..Default::default()
+                            }),
+                            collection: collection.clone(),
+                            metadata: StorageQueryMetadata::default(),
+                            user_context: None,
+                            tenant_context: None,
+                        };
+                        let results = engine.search_vectors_unified(&ctx).await.unwrap();
+                        let got: Vec<&str> = results.iter().map(|r| r.id.as_str()).collect();
+                        wrong += usize::from(got != want);
+                    }
+                    if wrong > 0 {
+                        failures.push(format!(
+                            "{metric:?} {mode:?} filter={wanted_cluster:?}: {wrong}/10 queries"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "wrong results:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    fn cluster_is(cluster: usize) -> proximadb::core::search::FilterExpression {
+        proximadb::core::search::FilterExpression::Comparison {
+            field: "cluster".to_string(),
+            operator: proximadb::core::search::ComparisonOperator::Equals,
+            value: serde_json::json!(cluster),
+        }
+    }
+
+    /// The default mode reads a small collection whole, and a large `nprobe`
+    /// reads every block, so both must return what a brute-force scan returns
+    /// even where pruning would apply.
+    #[tokio::test]
+    async fn adaptive_search_is_exact_on_a_small_collection() {
+        let _ = proximadb::core::hardware_capabilities::initialize_hardware_capabilities_default();
+        let vectors = vector_generator::random_seeded_with_prefix("v", 3000, DIMENSION, 42);
+        let temp_dir = TempDir::new().unwrap();
+        let (engine, collection) = flushed("adaptive_small", &[&vectors], &temp_dir).await;
+        let mut missed_when_pruned = 0;
+        for query in vectors.iter().step_by(311) {
+            let query = query.embeddings[0].values.to_fp32_owned();
+            let expected = nearest(&vectors, &query, DistanceMetric::Euclidean);
+            for (mode, scans_everything) in [
+                (SearchMode::default(), true),
+                (SearchMode::Adaptive { threshold: 2999 }, false),
+                (SearchMode::Approximate { nprobe: None }, false),
+                (SearchMode::Approximate { nprobe: Some(3000) }, true),
+            ] {
+                let ctx = create_search_context(
+                    query.clone(),
+                    collection.clone(),
+                    mode.clone(),
+                    BlockPruneConfig::for_testing(),
+                );
+                let rows = engine.search_vectors_unified(&ctx).await.unwrap();
+                let got: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+                if scans_everything {
+                    assert_eq!(got, expected, "{mode:?} must read every block");
+                } else {
+                    missed_when_pruned += usize::from(got != expected);
+                }
+            }
+        }
+        // Control: the other two prune the same data, so the equality above
+        // is not trivially true.
+        assert!(missed_when_pruned > 0);
+    }
+
+    /// A search that skips blocks keeps the nearest ones, whatever the metric.
+    #[tokio::test]
+    async fn a_pruned_search_reads_the_nearest_blocks_for_every_metric() {
+        let vectors = vector_generator::clustered("pruned", 3000, DIMENSION, 10);
+        let temp_dir = TempDir::new().unwrap();
+        let (engine, collection) = flushed("pruned", &[&vectors], &temp_dir).await;
+        for metric in [
+            DistanceMetric::Euclidean,
+            DistanceMetric::Cosine,
+            DistanceMetric::DotProduct,
+        ] {
+            let mut found = 0;
+            for query in vectors.iter().step_by(300) {
+                let query = query.embeddings[0].values.to_fp32_owned();
+                let expected = nearest(&vectors, &query, metric);
+                let mut ctx = create_search_context(
+                    query,
+                    collection.clone(),
+                    SearchMode::approximate(),
+                    BlockPruneConfig::for_testing(),
+                );
+                Arc::make_mut(&mut ctx.search_params).distance_metric = Some(metric);
+                let rows = engine.search_vectors_unified(&ctx).await.unwrap();
+                found += expected
+                    .iter()
+                    .filter(|id| rows.iter().any(|row| row.id == **id))
+                    .count();
+            }
+            assert!(found >= 80, "{metric:?}: {found} of 100 neighbours found");
+        }
+    }
+
+    /// An approximate search never returns the older copy of an updated record,
+    /// whether the newer copy was flushed with it or into another segment.
+    #[tokio::test]
+    async fn an_approximate_search_never_returns_a_superseded_copy() {
+        let old = vector_generator::clustered("versions", 3000, DIMENSION, 10);
+        // The first ten records move to the sixth cluster.
+        let updated: Vec<ProximaRecord> = (0..TOP_K)
+            .map(|i| {
+                let mut record = old[i].clone();
+                record.embeddings = old[1500 + i].embeddings.clone();
+                record.updated_at_ns = old[2999].updated_at_ns + 1;
+                record
+            })
+            .collect();
+        let others: Vec<ProximaRecord> = old
+            .iter()
+            .cloned()
+            .map(|mut record| {
+                record.oid = format!("other_{}", record.oid);
+                record
+            })
+            .collect();
+        let together = [old.as_slice(), updated.as_slice()].concat();
+        let second = [others.as_slice(), updated.as_slice()].concat();
+        for (name, batches) in [
+            ("one_segment", vec![together.as_slice()]),
+            ("two_segments", vec![old.as_slice(), second.as_slice()]),
+        ] {
+            let temp_dir = TempDir::new().unwrap();
+            let (engine, collection) = flushed(name, &batches, &temp_dir).await;
+            for record in &old[..TOP_K] {
+                let ctx = create_search_context(
+                    record.embeddings[0].values.to_fp32_owned(),
+                    collection.clone(),
+                    SearchMode::approximate(),
+                    BlockPruneConfig::for_testing(),
+                );
+                let rows = engine.search_vectors_unified(&ctx).await.unwrap();
+                assert_eq!(rows.len(), TOP_K, "{name}");
+                assert!(
+                    rows.iter().all(|row| row.id != record.oid),
+                    "{name}: the old position of {} still answers",
+                    record.oid
+                );
+            }
+        }
+    }
 }

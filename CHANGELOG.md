@@ -13,6 +13,28 @@ documents and graphs through `DOCUMENT_QUERY` and `GRAPH_QUERY`. Known limit:
 logs, metrics and traces written over REST are not yet visible to SQL and AQL
 (TD-OBSSTORE-1). Upgrade multi-tenant deployments.
 
+**Fixed (wrong results, HELIX):**
+
+* A search ranks by the metric of the request. HELIX ranked every search by
+  cosine, so Euclidean and dot-product results were in the wrong order, exact
+  mode included. Scores of those searches change.
+* A search with `nprobe` applies its filter to the stored records. HELIX
+  ignored the filter there, including one added by an access policy
+  (`abac-policy` builds).
+* The default mode reads a collection of at most 64 MiB of vectors and 100,000
+  records whole, and is exact on it. Such a search is slower than the partial
+  read it replaces.
+* `nprobe` sets the least number of blocks read. HELIX ignored it and read
+  every block. A collection held in one file of 100 blocks or more is now read
+  in part, so it answers faster but can miss neighbours. Raise `nprobe` for
+  recall.
+
+**Fixed (block order for a dot product):** a HELIX search that reads part of a
+file reads the blocks nearest to the query. SST's block reader ranked blocks by
+the inner product in the wrong direction, so it chose the farthest ones; both
+engines now share the corrected order. SST searches of `.pax` segments do not
+use that ranking.
+
 **Fixed (wrong results):** the federated planner no longer reuses a cached plan
 for a query that differs in a literal (vector, limit, filter, graph pattern).
 

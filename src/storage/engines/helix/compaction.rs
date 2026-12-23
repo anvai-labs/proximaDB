@@ -2006,7 +2006,6 @@ mod tests {
             replacement: PathBuf,
             listings: Arc<AtomicUsize>,
             retire_on_list: bool,
-            retire_on_full_read: bool,
             source_ranges: AtomicUsize,
             replacement_ranges: Arc<AtomicUsize>,
             replacement_heads: Arc<AtomicUsize>,
@@ -2031,9 +2030,6 @@ mod tests {
                 }
 
                 async fn read(&self, path: &str) -> FsResult<Vec<u8>> {
-                    if self.retire_on_full_read && path.ends_with("/L0_source.helix") {
-                        tokio::fs::rename(&self.source, &self.replacement).await?;
-                    }
                     self.inner.read(path).await
                 }
 
@@ -2042,9 +2038,9 @@ mod tests {
                     if path.ends_with("/L1_replacement.helix") {
                         self.replacement_ranges.fetch_add(1, Ordering::Relaxed);
                     }
-                    // Exact search reads the footer and then the header.
+                    // A search reads the footer and then the header.
                     // Retire the source before it can read the data block.
-                    if !self.retire_on_list && !self.retire_on_full_read
+                    if !self.retire_on_list
                         && path.ends_with("/L0_source.helix")
                         && self.source_ranges.fetch_add(1, Ordering::Relaxed) == 1
                     {
@@ -2082,7 +2078,7 @@ mod tests {
             let listings = Arc::new(AtomicUsize::new(0));
             let replacement_ranges = Arc::new(AtomicUsize::new(0));
             let replacement_heads = Arc::new(AtomicUsize::new(0));
-            let exact = matches!(reader, Reader::Search(SearchMode::Exact));
+            let searches = matches!(reader, Reader::Search(_));
             let mut factory = FilesystemFactory::create(FilesystemConfig::default()).await?;
             let (_, fs) = compactor_in(&data).await;
             let record = vrec("retained", 500, 1, None, true);
@@ -2103,10 +2099,6 @@ mod tests {
                     replacement,
                     listings: listings.clone(),
                     retire_on_list: !matches!(reader, Reader::Search(_)),
-                    retire_on_full_read: matches!(
-                        reader,
-                        Reader::Search(SearchMode::Approximate { .. })
-                    ),
                     source_ranges: AtomicUsize::new(0),
                     replacement_ranges: replacement_ranges.clone(),
                     replacement_heads: replacement_heads.clone(),
@@ -2166,12 +2158,12 @@ mod tests {
                 }
             }
             assert_eq!(listings.load(Ordering::Relaxed), 2);
-            if exact {
+            if searches {
                 assert_eq!(replacement_heads.load(Ordering::Relaxed), 1);
                 assert_eq!(
                     replacement_ranges.load(Ordering::Relaxed),
                     3,
-                    "exact search reads the footer, header, and block once"
+                    "a search reads the footer, header, and block once"
                 );
             }
         }

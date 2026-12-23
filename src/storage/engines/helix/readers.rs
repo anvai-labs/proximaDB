@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, info, trace};
 
-use crate::core::search::bounded_queue::BoundedPriorityQueue;
 use crate::core::search::results::OptimizedSearchRecord;
 use crate::storage::persistence::filesystem::FileSystem;
 use proximadb_distance_kernel::DistanceMetric;
@@ -60,7 +59,6 @@ pub async fn search_sstable(
     >,
     sstable: &SStableMetadata,
     query_vector: &[f32],
-    _query_hilbert_key: Option<u64>,
     k: usize,
     distance_metric: &DistanceMetric,
     distance_compute: &Arc<proximadb_distance_kernel::engine::UnifiedDistanceCompute>,
@@ -88,12 +86,10 @@ pub async fn search_sstable(
         sstable.level, sstable.num_vectors
     );
 
-    // Use proxima search with Hilbert key for block-level pruning
     let search_results = super::proxima::search_helix_sstable(
         filesystem,
         &sstable.path,
         query_vector,
-        _query_hilbert_key, // Pass Hilbert key for spatial pruning (80-90% block reduction!)
         k,
         distance_metric,
         distance_compute,
@@ -112,6 +108,7 @@ pub async fn search_sstable(
     for super::proxima::HelixSegmentHit {
         id,
         distance,
+        score,
         metadata: sql_metadata,
         valid_to_ns,
         key,
@@ -119,18 +116,11 @@ pub async fn search_sstable(
     {
         // Filter is now applied inside search_helix_sstable using type-safe SqlValue evaluation
 
-        // Use standardized distance-to-similarity conversion for consistency across all engines
-        // This ensures all engines return the same similarity score for the same distance
-        let similarity = crate::core::search::results::OptimizedSearchRecord::standardized_distance_to_similarity(
-            distance,
-            distance_metric,
-        );
-
         // Metadata is already SqlValue format from search_helix_sstable
         // IMPORTANT: score field contains normalized similarity (0-1, higher = better)
         // This is used for sorting in VOS and display to users
-        let mut record = OptimizedSearchRecord::new(id, similarity)
-            .with_similarity(similarity)
+        let mut record = OptimizedSearchRecord::new(id, score)
+            .with_similarity(score)
             .with_metadata(sql_metadata);
         // Carry the TTL so the service dead filter and the query cache's
         // earliest-expiry see it (TD-QCACHE-TTL-1), and the version facts so
@@ -141,7 +131,11 @@ pub async fn search_sstable(
         record.updated_at = Some(key.updated_at_ns / 1_000_000);
         record.version = u32::try_from(key.version).ok();
 
-        results.push((record, key));
+        results.push(HelixHit {
+            record,
+            key,
+            distance,
+        });
     }
 
     Ok(HelixSstableResults {
@@ -150,11 +144,20 @@ pub async fn search_sstable(
     })
 }
 
+/// One candidate: the wire record, its newest-copy key and the distance it is
+/// ranked by (lower is nearer). A score is squeezed into 0..=1, so two far
+/// apart distances can share one; the distance keeps the order.
+pub struct HelixHit {
+    pub record: OptimizedSearchRecord,
+    pub key: proximadb_records::VersionKey,
+    pub distance: f32,
+}
+
 /// One SSTable's candidates (each with its newest-copy key) plus the
 /// newest-copy index over every row that SSTable's scan read.
 #[derive(Default)]
 pub struct HelixSstableResults {
-    pub hits: Vec<(OptimizedSearchRecord, proximadb_records::VersionKey)>,
+    pub hits: Vec<HelixHit>,
     pub versions: proximadb_records::NewestVersionIndex,
 }
 
@@ -180,26 +183,24 @@ pub fn resolve_across_sstables(
     // Compaction publishes its replacement before retiring its inputs. Equal
     // versions are copies of the same logical result and share one top-k slot.
     let mut positions = HashMap::new();
-    let mut distinct: Vec<OptimizedSearchRecord> = Vec::new();
-    for (hit, key) in hits {
-        if !global.is_newest(&hit.id, &key) {
+    let mut distinct: Vec<HelixHit> = Vec::new();
+    for hit in hits {
+        if !global.is_newest(&hit.record.id, &hit.key) {
             continue;
         }
-        if let Some(&position) = positions.get(&hit.id) {
-            let current: &mut OptimizedSearchRecord = &mut distinct[position];
-            if hit.score > current.score {
+        if let Some(&position) = positions.get(&hit.record.id) {
+            let current: &mut HelixHit = &mut distinct[position];
+            if hit.distance < current.distance {
                 *current = hit;
             }
         } else {
-            positions.insert(hit.id.clone(), distinct.len());
+            positions.insert(hit.record.id.clone(), distinct.len());
             distinct.push(hit);
         }
     }
-    let mut queue = BoundedPriorityQueue::new(k);
-    for hit in distinct {
-        queue.try_insert(hit);
-    }
-    queue.into_sorted_vec()
+    distinct.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+    distinct.truncate(k);
+    distinct.into_iter().map(|hit| hit.record).collect()
 }
 
 /// Get-by-id resolution across SSTables: the NEWEST copy of the id wins
@@ -362,7 +363,6 @@ pub async fn parallel_search(
     >,
     sstables: Vec<SStableMetadata>,
     query_vector: Vec<f32>,
-    query_hilbert_key: Option<u64>,
     k: usize,
     distance_metric: DistanceMetric,
     distance_compute: Arc<proximadb_distance_kernel::engine::UnifiedDistanceCompute>,
@@ -384,7 +384,6 @@ pub async fn parallel_search(
     let search_tasks = sstables.into_iter().enumerate().map(|(idx, sstable)| {
         let fs = filesystem.clone();
         let query = query_vector.clone();
-        let query_hilbert = query_hilbert_key; // Copy Option<u64> for thread
         let metric = distance_metric;
         let dist_compute = distance_compute.clone();
         let filter_clone = filter_expression.clone();
@@ -398,12 +397,10 @@ pub async fn parallel_search(
             );
             let thread_start = std::time::Instant::now();
 
-            // Search the SSTable with Hilbert key for block pruning
             let result = search_sstable(
                 &fs,
                 &sstable,
                 &query,
-                query_hilbert, // Pass Hilbert key for spatial pruning
                 k,
                 &metric,
                 &dist_compute,
@@ -456,223 +453,6 @@ pub struct HelixReaderQueryStats {
     pub pruning_ratio: f64,
 }
 
-/// Search an SSTable using quantized vectors for progressive search
-///
-/// This function reads the quantized_section from blocks and uses binary or INT8
-/// vectors for fast approximate distance computation. This is 10-50x faster than
-/// FP32 search for initial candidate filtering.
-pub async fn search_sstable_quantized(
-    filesystem: &Arc<
-        crate::storage::persistence::filesystem::caching_filesystem::UnifiedCachingFilesystem,
-    >,
-    sstable: &SStableMetadata,
-    query_vector: &[f32],
-    _query_hilbert_key: Option<u64>,
-    k: usize,
-    use_binary: bool, // true for binary (Stage 2), false for INT8 (Stage 3)
-) -> Result<HelixSstableResults> {
-    debug!(
-        "Quantized search ({}) on SSTable at level {} with {} vectors",
-        if use_binary { "binary" } else { "INT8" },
-        sstable.level,
-        sstable.num_vectors
-    );
-
-    // Read file data
-    let file_data = filesystem.read(&sstable.path.to_string_lossy()).await?;
-    let mut cursor = std::io::Cursor::new(file_data);
-
-    // Skip magic and version
-    cursor.set_position(8);
-
-    // Read number of blocks
-    let mut num_blocks_bytes = [0u8; 4];
-    std::io::Read::read_exact(&mut cursor, &mut num_blocks_bytes)?;
-    let num_blocks = u32::from_le_bytes(num_blocks_bytes);
-
-    let mut results = Vec::new();
-    let mut versions = proximadb_records::NewestVersionIndex::new();
-    let now_ns = proximadb_kernel::time::now_unix_ns();
-
-    // Compute query binary sketch for Hamming distance
-    let query_binary: Vec<u8> = if use_binary {
-        let dim = query_vector.len();
-        let mut binary = vec![0u8; dim.div_ceil(8)];
-        for (i, &val) in query_vector.iter().enumerate() {
-            if val > 0.0 {
-                binary[i / 8] |= 1 << (i % 8);
-            }
-        }
-        binary
-    } else {
-        Vec::new()
-    };
-
-    // Read blocks and compute quantized distances
-    for _block_idx in 0..num_blocks {
-        // Read block size
-        let mut size_bytes = [0u8; 4];
-        std::io::Read::read_exact(&mut cursor, &mut size_bytes)?;
-        let block_size = u32::from_le_bytes(size_bytes) as usize;
-
-        // Read block data
-        let mut block_data = vec![0u8; block_size];
-        std::io::Read::read_exact(&mut cursor, &mut block_data)?;
-
-        // Deserialize block
-        use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
-        let block = ProximaDataBlock::deserialize(&block_data, None)?;
-        // Observe EVERY row first (TD-ENGINE-MVCC-1): a dead or newer copy
-        // must shadow older copies here and in other SSTables.
-        for record in &block.records {
-            versions.observe(&record.oid, record.version_key());
-        }
-
-        // Check if block has quantized section
-        if let Some(ref quant_section) = block.quantized_section {
-            if use_binary {
-                // Binary quantization: compute Hamming distance
-                if let Some(ref binary_vectors) = quant_section.binary_vectors {
-                    for (vec_idx, binary_vec) in binary_vectors.iter().enumerate() {
-                        // Compute Hamming distance
-                        let hamming_dist: u32 = query_binary
-                            .iter()
-                            .zip(binary_vec.iter())
-                            .map(|(&a, &b)| (a ^ b).count_ones())
-                            .sum();
-
-                        // Convert to approximate similarity (lower Hamming = higher similarity)
-                        let max_bits = (query_vector.len() as u32).min(binary_vec.len() as u32 * 8);
-                        let similarity = 1.0 - (hamming_dist as f32 / max_bits as f32);
-
-                        // Get record ID and vector from block
-                        if let Some(hit) = block
-                            .records
-                            .get(vec_idx)
-                            .and_then(|record| quantized_hit(record, similarity, now_ns))
-                        {
-                            results.push(hit);
-                        }
-                    }
-                }
-            } else {
-                // INT8 quantization: compute approximate L2 distance
-                if let Some(ref int8_vectors) = quant_section.int8_vectors {
-                    // Quantize query to INT8 for comparison
-                    let (min_val, max_val) = query_vector
-                        .iter()
-                        .fold((f32::MAX, f32::MIN), |(min, max), &val| {
-                            (min.min(val), max.max(val))
-                        });
-
-                    let scale = if (max_val - min_val).abs() > 1e-8 {
-                        255.0 / (max_val - min_val)
-                    } else {
-                        1.0
-                    };
-
-                    let query_int8: Vec<i8> = query_vector
-                        .iter()
-                        .map(|&val| {
-                            let normalized = ((val - min_val) * scale).clamp(0.0, 255.0) as u8;
-                            (normalized as i16 - 128) as i8
-                        })
-                        .collect();
-
-                    for (vec_idx, int8_vec) in int8_vectors.iter().enumerate() {
-                        // Compute approximate L2 distance on INT8
-                        let int8_dist: i64 = query_int8
-                            .iter()
-                            .zip(int8_vec.iter())
-                            .map(|(&a, &b)| {
-                                let diff = (a as i64) - (b as i64);
-                                diff * diff
-                            })
-                            .sum();
-
-                        // Convert to approximate similarity
-                        let max_dist = (query_int8.len() as i64) * 255 * 255;
-                        let similarity =
-                            1.0 - ((int8_dist as f64) / (max_dist as f64)).sqrt() as f32;
-
-                        // Get record ID and vector from block
-                        if let Some(hit) = block
-                            .records
-                            .get(vec_idx)
-                            .and_then(|record| quantized_hit(record, similarity, now_ns))
-                        {
-                            results.push(hit);
-                        }
-                    }
-                }
-            }
-        } else {
-            // Fallback: No quantized section, use FP32 vectors directly
-            // This ensures backwards compatibility with non-quantized data
-            for record in &block.records {
-                let vector = record
-                    .embeddings
-                    .first()
-                    .map_or(Vec::new(), |e| e.values.to_fp32_owned());
-                // Simple cosine-like similarity approximation
-                let dot: f32 = query_vector
-                    .iter()
-                    .zip(vector.iter())
-                    .map(|(&a, &b)| a * b)
-                    .sum();
-                let similarity = (dot + 1.0) / 2.0; // Normalize to [0, 1]
-
-                if let Some(hit) = quantized_hit(record, similarity, now_ns) {
-                    results.push(hit);
-                }
-            }
-        }
-    }
-
-    // Sort by similarity (descending) and return top-k
-    // Within-SSTable newest copy first (a superseded copy never takes a
-    // slot), then top-k by similarity; cross-SSTable resolution is the
-    // caller's `resolve_across_sstables`.
-    results.retain(|(hit, key)| versions.is_newest(&hit.id, key));
-    results.sort_by(|a, b| {
-        b.0.score
-            .partial_cmp(&a.0.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    results.truncate(k);
-
-    debug!(
-        "Quantized search found {} candidates from {} blocks",
-        results.len(),
-        num_blocks
-    );
-
-    Ok(HelixSstableResults {
-        hits: results,
-        versions,
-    })
-}
-
-/// A quantized-path hit: `None` for a dead copy (tombstoned or TTL-expired,
-/// 16a), else the hit with its TTL and version facts, plus its key.
-fn quantized_hit(
-    record: &proximadb_records::ProximaRecord,
-    similarity: f32,
-    now_ns: i64,
-) -> Option<(OptimizedSearchRecord, proximadb_records::VersionKey)> {
-    if record.is_dead(now_ns) {
-        return None;
-    }
-    let key = record.version_key();
-    let wire_record = crate::proto::proximadb_v1::VectorRecord::from(record);
-    let mut hit =
-        OptimizedSearchRecord::with_vector(wire_record.id, similarity, wire_record.vector);
-    hit.valid_to_ns = record.valid_to_ns;
-    hit.updated_at = Some(key.updated_at_ns / 1_000_000);
-    hit.version = u32::try_from(key.version).ok();
-    Some((hit, key))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,7 +485,6 @@ mod tests {
             filesystem,
             vec![segment],
             vec![1.0],
-            None,
             1,
             DistanceMetric::Cosine,
             Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),

@@ -645,7 +645,9 @@ struct DirectorySegmentFacts {
 /// Pure + total so it is unit-testable without a live collection. Query-time
 /// precedence (per-query `SearchMode` over policy) is enforced by the caller: this
 /// only refines the `Adaptive` (no explicit per-query intent) arm.
-fn resolve_exact_budget(policy: Option<&crate::proto::proximadb_v1::IndexPolicy>) -> (usize, bool) {
+pub(crate) fn resolve_exact_budget(
+    policy: Option<&crate::proto::proximadb_v1::IndexPolicy>,
+) -> (usize, bool) {
     match policy {
         Some(p) => {
             let pin_exact = p.mode.trim().eq_ignore_ascii_case("exact");
@@ -658,6 +660,19 @@ fn resolve_exact_budget(policy: Option<&crate::proto::proximadb_v1::IndexPolicy>
         }
         None => (EXACT_SCAN_MAX_BYTES, false),
     }
+}
+
+/// Whether an `Adaptive` search over `count` vectors scans them all: the scan
+/// fits `byte_budget` and the count is within the request's `threshold`. An
+/// unknown count (0) does not qualify.
+pub(crate) fn exact_scan_fits(
+    count: usize,
+    dimension: usize,
+    byte_budget: usize,
+    threshold: usize,
+) -> bool {
+    let scan_bytes = count.saturating_mul(dimension.max(1)).saturating_mul(4);
+    count > 0 && scan_bytes <= byte_budget && count <= threshold
 }
 
 /// Whether `collection`'s f32 tier may make its segments an Adaptive
@@ -2542,9 +2557,7 @@ impl SstEngine {
                     false
                 } else {
                     let count = self.segment_vector_count(storage_url).await;
-                    let dim = query_vector.len().max(1);
-                    let scan_bytes = count.saturating_mul(dim).saturating_mul(4);
-                    count > 0 && scan_bytes <= byte_budget && count <= *threshold
+                    exact_scan_fits(count, query_vector.len(), byte_budget, *threshold)
                 }
             }
         }

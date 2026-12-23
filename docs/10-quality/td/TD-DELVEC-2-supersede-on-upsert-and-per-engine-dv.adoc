@@ -22,6 +22,8 @@ scan skips:
   copy in a block or rank the scan never reads cannot shadow an older one. Suppose
   an upsert moves a vector far from the query, then the new copy expires or is
   deleted. The old copy can still resurface.
+  (2026-12-23: observed on the default mode above its exact-scan limits; an
+  explicit approximate HELIX search skips nothing over several files.)
 * **NOVA** TD-040 vector-bounds pruning is **unreachable on the service path**:
   `StorageQueryContext` forces `force_exact` for NOVA (found in the #2521 review).
   Where pruning does run (direct-engine callers), stage 1 pays a key-only pass 1

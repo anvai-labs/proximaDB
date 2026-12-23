@@ -367,7 +367,7 @@ impl MultiVersion {
 /// How a multi-version case runs beyond the basic two-flush shape.
 #[derive(Clone, Copy, Default)]
 struct MvOpts {
-    /// Search in Approximate mode (HELIX: the progressive / quantized path).
+    /// Search in Approximate mode (HELIX: the path that can skip blocks).
     approximate: bool,
     /// Search with the Euclidean metric (NOVA: engages TD-040 bounds pruning).
     euclidean: bool,
@@ -569,7 +569,7 @@ macro_rules! mv_case_with {
 // runs the generic segment compactor; HELIX auto-compacts in a detached task).
 // See `helix::compaction::tests::compaction_keeps_*` and
 // `nova::operations::compaction::keep_newest_tests`.
-// Review M2: HELIX Approximate mode (progressive / quantized path).
+// Review M2: HELIX Approximate mode (the path that can skip blocks).
 mv_case_with!(
     helix_overwrite_then_expire_approx,
     "helix",

@@ -158,13 +158,14 @@ pub fn normalized(collection_id: &str, count: usize, dimension: usize) -> Vec<Pr
 ///
 /// Creates `num_clusters` clusters with `count/num_clusters` vectors each.
 /// Each cluster has a random center with vectors distributed around it.
+/// The seed is fixed: the same arguments give the same vectors.
 pub fn clustered(
     collection_id: &str,
     count: usize,
     dimension: usize,
     num_clusters: usize,
 ) -> Vec<ProximaRecord> {
-    let mut rng = rand::thread_rng();
+    let mut rng = ChaCha8Rng::seed_from_u64(42);
     let per_cluster = count / num_clusters;
 
     // Generate cluster centers

@@ -106,7 +106,6 @@ src/storage/engines/impls/helix/
 ├── readers.rs                          # SSTable read operations
 ├── unified_strategy_reader.rs          # Strategy-based reading
 ├── unified_metadata_serializer.rs      # Metadata serialization
-├── progressive_search.rs               # Progressive search implementation
 ├── flush_with_quantization.rs          # Quantized flush operations (legacy)
 ├── metrics.rs                          # Performance metrics tracking
 └── benchmarks.rs                       # Performance benchmarks
@@ -684,7 +683,7 @@ max_search_threads = 4              # CPU cores / 2
 block_cache_size_mb = 1024          # 1GB cache (default)
 
 # Quantization
-storage_quantization = true         # Progressive quantization (Binary → INT8 → FP32)
+storage_quantization = true         # Computed at flush, not stored yet (TD-HELIX-3)
 ----
 
 === Collection Configuration
