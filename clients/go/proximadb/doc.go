@@ -200,7 +200,7 @@ Specify the engine when creating a collection:
 	collection, err := client.CreateCollection(ctx, &proximadb.CreateCollectionRequest{
 		Name:      "fast_vectors",
 		Dimension: 768,
-		Engine:    proximadb.EngineSwift,
+		Engine:    proximadb.EngineSst,
 	})
 
 # Examples

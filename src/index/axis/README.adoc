@@ -87,7 +87,6 @@ graph TB
     H --> E
     D --> O
     D --> P
-    D --> Q
     D --> R
     D --> S
     D --> T
@@ -112,7 +111,6 @@ graph TB
     style N fill:#8fc4f9,stroke:#6ba4d8,stroke-width:2px,color:#000
     style O fill:#a0d0fa,stroke:#7eb5de,stroke-width:2px,color:#000
     style P fill:#a0d0fa,stroke:#7eb5de,stroke-width:2px,color:#000
-    style Q fill:#a0d0fa,stroke:#7eb5de,stroke-width:2px,color:#000
     style R fill:#a0d0fa,stroke:#7eb5de,stroke-width:2px,color:#000
     style S fill:#a0d0fa,stroke:#7eb5de,stroke-width:2px,color:#000
     style T fill:#a0d0fa,stroke:#7eb5de,stroke-width:2px,color:#000
