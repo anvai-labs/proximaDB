@@ -23,7 +23,7 @@ pub(crate) enum IoFault {
 // create_dir_all); the rest are unused here.
 #[derive(Debug, Default)]
 pub(crate) struct MemFs {
-    files: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+    files: parking_lot::Mutex<HashMap<String, Vec<u8>>>,
     fail_io: parking_lot::Mutex<Option<(String, IoFault)>>,
     recursive_list_scheme: Option<&'static str>,
 }
@@ -65,12 +65,11 @@ impl FileSystem for MemFs {
     }
     async fn read(&self, path: &str) -> proximadb_storage_filesystem_types::FsResult<Vec<u8>> {
         self.check_io(path, IoFault::Read)?;
-        self.files
-            .lock()
-            .unwrap()
-            .get(path)
-            .cloned()
-            .ok_or_else(|| FilesystemError::NotFound(path.to_string()))
+        let guard = self.files.lock();
+        match guard.get(path) {
+            Some(bytes) => Ok(bytes.clone()),
+            None => Err(FilesystemError::NotFound(path.to_string())),
+        }
     }
     async fn write(
         &self,
@@ -79,20 +78,17 @@ impl FileSystem for MemFs {
         _options: Option<FileOptions>,
     ) -> proximadb_storage_filesystem_types::FsResult<()> {
         self.check_io(path, IoFault::BeforeMutation)?;
-        self.files
-            .lock()
-            .unwrap()
-            .insert(path.to_string(), data.to_vec());
+        self.files.lock().insert(path.to_string(), data.to_vec());
         // An object store can commit the write and lose its acknowledgement.
         self.check_io(path, IoFault::AfterWrite)
     }
     async fn delete(&self, path: &str) -> proximadb_storage_filesystem_types::FsResult<()> {
         self.check_io(path, IoFault::BeforeMutation)?;
-        self.files.lock().unwrap().remove(path);
+        self.files.lock().remove(path);
         Ok(())
     }
     async fn exists(&self, path: &str) -> proximadb_storage_filesystem_types::FsResult<bool> {
-        Ok(self.files.lock().unwrap().contains_key(path))
+        Ok(self.files.lock().contains_key(path))
     }
     async fn create_dir_all(
         &self,
@@ -108,7 +104,7 @@ impl FileSystem for MemFs {
     > {
         let prefix = path.trim_end_matches('/');
         let mut entries = Vec::new();
-        for key in self.files.lock().unwrap().keys() {
+        for key in self.files.lock().keys() {
             let Some(rest) = key.strip_prefix(prefix) else {
                 continue;
             };

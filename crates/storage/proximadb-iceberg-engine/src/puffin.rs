@@ -135,7 +135,11 @@ pub fn read_footer(file: &[u8]) -> Result<FileMetadata, StorageError> {
         return Err(puffin_err("compressed footers are not supported"));
     }
     let len_at = file.len() - 12;
-    let payload_len = u32::from_le_bytes(file[len_at..len_at + 4].try_into().expect("4 bytes"));
+    let payload_len = u32::from_le_bytes(
+        file[len_at..len_at + 4]
+            .try_into()
+            .map_err(|_| puffin_err("invalid footer length"))?,
+    );
     let payload_start = len_at
         .checked_sub(payload_len as usize)
         .filter(|start| *start >= 8)

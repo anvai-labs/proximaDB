@@ -494,17 +494,23 @@ impl<'a> Cursor<'a> {
     }
     fn u16_le(&mut self) -> Result<u16, StorageError> {
         Ok(u16::from_le_bytes(
-            self.take(2)?.try_into().expect("2 bytes"),
+            self.take(2)?
+                .try_into()
+                .map_err(|_| dv_err("expected 2 bytes"))?,
         ))
     }
     fn u32_le(&mut self) -> Result<u32, StorageError> {
         Ok(u32::from_le_bytes(
-            self.take(4)?.try_into().expect("4 bytes"),
+            self.take(4)?
+                .try_into()
+                .map_err(|_| dv_err("expected 4 bytes"))?,
         ))
     }
     fn u64_le(&mut self) -> Result<u64, StorageError> {
         Ok(u64::from_le_bytes(
-            self.take(8)?.try_into().expect("8 bytes"),
+            self.take(8)?
+                .try_into()
+                .map_err(|_| dv_err("expected 8 bytes"))?,
         ))
     }
 }

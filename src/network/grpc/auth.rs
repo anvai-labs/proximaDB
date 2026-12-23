@@ -663,21 +663,24 @@ fn tenant_id_from_metadata(metadata: &tonic::metadata::MetadataMap) -> Option<St
         .map(|hit| hit.value.to_owned())
 }
 
-// `http::Response::Builder::body` only fails if a header is invalid.
-// All headers above are static strings or grpc-status digits, and the
-// message has had embedded newlines stripped. The `expect` documents
-// the static-construction invariant.
-#[allow(clippy::expect_used)]
 fn status_to_http_response(status: Status) -> HttpResponse<tonic::body::Body> {
     let code = status.code();
-    let message = status.message().replace('\n', " ");
-    HttpResponse::builder()
-        .status(http::StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, "application/grpc")
-        .header("grpc-status", grpc_status_code(code))
-        .header("grpc-message", message)
-        .body(tonic::body::Body::empty())
-        .expect("gRPC status response should be valid")
+    let message = status.message().replace(['\r', '\n'], " ");
+    let mut response = HttpResponse::new(tonic::body::Body::empty());
+    *response.status_mut() = http::StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/grpc"),
+    );
+    headers.insert(
+        http::header::HeaderName::from_static("grpc-status"),
+        http::HeaderValue::from_static(grpc_status_code(code)),
+    );
+    if let Ok(value) = http::HeaderValue::from_str(&message) {
+        headers.insert(http::header::HeaderName::from_static("grpc-message"), value);
+    }
+    response
 }
 
 fn grpc_status_code(code: Code) -> &'static str {
@@ -1244,6 +1247,19 @@ mod tests {
             crate::services::record_store::tenant_tier("tier-grpc-strict-tenant"),
             None,
             "a plain data-plane credential must not self-assign a tier"
+        );
+    }
+
+    #[test]
+    fn status_to_http_response_handles_control_chars_without_panic() {
+        let status = Status::unauthenticated("bad\r\nheader\x00value");
+        let resp = status_to_http_response(status);
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("16")
         );
     }
 }

@@ -97,19 +97,31 @@ impl OidPositionResolver {
             return Err(err("oid-position resolver: too short for count + crc"));
         }
         let body = &bytes[..bytes.len() - 4];
-        let stored_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        let stored_crc = u32::from_le_bytes(
+            bytes[bytes.len() - 4..]
+                .try_into()
+                .map_err(|_| err("oid-position resolver: invalid crc slice"))?,
+        );
         if crc32fast::hash(body) != stored_crc {
             return Err(err("oid-position resolver: crc32 mismatch (corrupt body)"));
         }
         let mut off = OPR_MAGIC.len();
-        let count = u32::from_le_bytes(body[off..off + 4].try_into().unwrap()) as usize;
+        let count = u32::from_le_bytes(
+            body[off..off + 4]
+                .try_into()
+                .map_err(|_| err("oid-position resolver: invalid count slice"))?,
+        ) as usize;
         off += 4;
         let mut oids = Vec::with_capacity(count);
         for _ in 0..count {
             if off + 4 > body.len() {
                 return Err(err("oid-position resolver: truncated length"));
             }
-            let len = u32::from_le_bytes(body[off..off + 4].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(
+                body[off..off + 4]
+                    .try_into()
+                    .map_err(|_| err("oid-position resolver: invalid length slice"))?,
+            ) as usize;
             off += 4;
             if off + len > body.len() {
                 return Err(err("oid-position resolver: truncated oid"));

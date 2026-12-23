@@ -290,6 +290,7 @@ fn parse_path_segment(input: &str) -> IResult<&str, (NodePattern, EdgePattern, N
 /// there are N+1 nodes and N edges.
 fn parse_path_chain(input: &str) -> IResult<&str, (Vec<NodePattern>, Vec<EdgePattern>)> {
     let (remaining, first_node) = parse_node_pattern(input)?;
+    let mut prev_variable = first_node.variable.clone();
     let mut nodes = vec![first_node];
     let mut edges = Vec::new();
     let mut rest = remaining;
@@ -319,8 +320,6 @@ fn parse_path_chain(input: &str) -> IResult<&str, (Vec<NodePattern>, Vec<EdgePat
                 .parse(after_edge)
                 {
                     Ok((after_node, next_node)) => {
-                        let prev_node = nodes.last().expect("at least one node exists");
-
                         let direction = match (is_incoming, is_outgoing) {
                             (false, true) => EdgeDirection::Outgoing,
                             (true, false) => EdgeDirection::Incoming,
@@ -329,7 +328,7 @@ fn parse_path_chain(input: &str) -> IResult<&str, (Vec<NodePattern>, Vec<EdgePat
 
                         edges.push(EdgePattern {
                             variable: edge_var,
-                            from_variable: prev_node.variable.clone(),
+                            from_variable: prev_variable,
                             to_variable: next_node.variable.clone(),
                             edge_types,
                             properties: edge_props,
@@ -337,6 +336,7 @@ fn parse_path_chain(input: &str) -> IResult<&str, (Vec<NodePattern>, Vec<EdgePat
                             optional: false,
                             var_length,
                         });
+                        prev_variable = next_node.variable.clone();
                         nodes.push(next_node);
                         rest = after_node;
                     }

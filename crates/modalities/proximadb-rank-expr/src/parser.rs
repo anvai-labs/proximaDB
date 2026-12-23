@@ -198,7 +198,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_string(&mut self) -> Result<Ast, RankError> {
-        let quote = self.bump().expect("caller checked");
+        let Some(quote) = self.bump() else {
+            return Err(RankError::ExpressionParse(format!(
+                "expected string quote at position {}",
+                self.pos
+            )));
+        };
         let start = self.pos;
         while let Some(b) = self.peek() {
             if b == quote {
@@ -304,16 +309,12 @@ impl<'a> Parser<'a> {
         }
         // Special-case `if(cond, then, else)` — emit dedicated If node.
         if name == "if" {
-            if args.len() != 3 {
-                return Err(RankError::ExpressionParse(format!(
+            let [c, t, e]: [Ast; 3] = args.try_into().map_err(|v: Vec<Ast>| {
+                RankError::ExpressionParse(format!(
                     "if(...) takes exactly 3 arguments, got {}",
-                    args.len()
-                )));
-            }
-            let mut it = args.into_iter();
-            let c = it.next().unwrap();
-            let t = it.next().unwrap();
-            let e = it.next().unwrap();
+                    v.len()
+                ))
+            })?;
             return Ok(Ast::If(Box::new(c), Box::new(t), Box::new(e)));
         }
         Ok(Ast::Call(name, args))

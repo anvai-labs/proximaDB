@@ -51,7 +51,7 @@ const MEMTABLE_MAX_RECORDS_ENV: &str = "PROXIMADB_RELATIONAL_MEMTABLE_MAX_RECORD
 /// path, so every failure mode degrades instead of panicking: a construction error
 /// yields `None` (no gauge, writes unaffected), and a duplicate registration —
 /// several servers in one test process — leaves a working but un-exported gauge.
-/// No `.expect()` here: this is `src/` production code (mandate #4).
+/// No panicking expect here: this is `src/` production code (mandate #4).
 static MEMTABLE_RECORDS: std::sync::LazyLock<Option<prometheus::IntGauge>> =
     std::sync::LazyLock::new(|| {
         let gauge = prometheus::IntGauge::new(

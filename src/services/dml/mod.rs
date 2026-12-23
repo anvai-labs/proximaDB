@@ -104,7 +104,7 @@ use proximadb_storage_common::proxima_arrow::{proxima_records_to_record_batch, u
 /// Registered lazily and tolerantly, exactly like the relational memtable gauge:
 /// observability must never take down a write path, so a construction error
 /// yields `None` and a duplicate registration leaves a working-but-unexported
-/// counter. No `.expect()` — this is `src/` production code (mandate #4).
+/// counter. No panicking expect — this is `src/` production code (mandate #4).
 static ICEBERG_PUBLISH_FAILURES: std::sync::LazyLock<Option<prometheus::IntCounter>> =
     std::sync::LazyLock::new(|| {
         let counter = prometheus::IntCounter::new(
@@ -10385,19 +10385,19 @@ impl DmlService {
             .iter()
             .map(|condition| self.condition_to_predicate_tree(condition, table_schema))
             .collect::<Result<Vec<_>>>()?;
-        Ok(if children.len() == 1 {
-            children.pop().expect("len == 1")
-        } else {
-            match operator {
-                LogicalOperator::And => RelationalPredicateTree::And(children),
-                LogicalOperator::Or => RelationalPredicateTree::Or(children),
-            }
+        if children.len() == 1
+            && let Some(single) = children.pop()
+        {
+            return Ok(single);
+        }
+        Ok(match operator {
+            LogicalOperator::And => RelationalPredicateTree::And(children),
+            LogicalOperator::Or => RelationalPredicateTree::Or(children),
         })
     }
 
     /// Lower one `Condition` into a resolved predicate tree node. `BETWEEN`
     /// expands to `>= low AND <= high` (negated → `Not`); `Nested` recurses.
-    #[allow(clippy::expect_used)] // infallible: guarded by len/shape check above
     fn condition_to_predicate_tree(
         &self,
         condition: &Condition,
@@ -10445,12 +10445,11 @@ impl DmlService {
                     condition: cond,
                 }],
             )?;
-            Ok(RelationalPredicateTree::Leaf(
-                resolved
-                    .into_iter()
-                    .next()
-                    .expect("one input → one predicate"),
-            ))
+            let predicate = resolved
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("expected one resolved predicate for column '{column}'"))?;
+            Ok(RelationalPredicateTree::Leaf(predicate))
         };
         // A comparison with NULL is NULL, which no row satisfies. The WHERE
         // grammar here has no NOT above a comparison (NOT BETWEEN is expanded

@@ -300,7 +300,7 @@ pub fn build_structural_projection_with_options(
 
     let typed_stripes = promoted_paths
         .iter()
-        .map(|candidate| build_typed_stripe(documents, &path_dictionary, candidate))
+        .filter_map(|candidate| build_typed_stripe(documents, &path_dictionary, candidate))
         .collect::<Vec<_>>();
 
     let presence_summaries = presence_paths
@@ -452,12 +452,7 @@ fn assign_shape_ids(signatures: &[Vec<String>]) -> (Vec<JsonShapeId>, Vec<JsonSh
 
     let shape_ids_by_document = signatures
         .iter()
-        .map(|signature| {
-            signature_to_id
-                .get(signature)
-                .copied()
-                .expect("shape id must exist for every observed signature")
-        })
+        .filter_map(|signature| signature_to_id.get(signature).copied())
         .collect();
 
     (shape_ids_by_document, shape_stats)
@@ -562,7 +557,7 @@ fn build_typed_stripe(
     documents: &[ProximaTree],
     path_dictionary: &[String],
     candidate: &PromotionCandidate<'_>,
-) -> JsonTypedPathStripe {
+) -> Option<JsonTypedPathStripe> {
     let values = documents
         .iter()
         .map(|document| value_at_path(document, &candidate.stats.path).cloned())
@@ -570,17 +565,16 @@ fn build_typed_stripe(
 
     let path_id = path_dictionary
         .iter()
-        .position(|path| path == &candidate.stats.path)
-        .expect("promoted path must be in path dictionary") as u32;
+        .position(|path| path == &candidate.stats.path)? as u32;
 
-    JsonTypedPathStripe {
+    Some(JsonTypedPathStripe {
         path_id,
         path: candidate.stats.path.clone(),
         kind: candidate.kind,
         values,
         present_count: candidate.stats.present_count,
         null_count: candidate.stats.null_count,
-    }
+    })
 }
 
 fn value_at_path<'a>(tree: &'a ProximaTree, path: &str) -> Option<&'a ProximaValue> {
