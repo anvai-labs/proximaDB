@@ -518,11 +518,13 @@ impl CosineTerms {
     /// cosine. `query_dot` and `centroid_dot` are the code's sign dots with the
     /// rotated query and centroid.
     ///
-    /// The squared norm is itself an estimate, and for a vector much shorter
-    /// than the centroid it is smaller than its own error: divided by it, such a
-    /// row scores far above any cosine and takes the place of a neighbour. So it
-    /// is held to at least three standard errors. A sign code estimates
-    /// `⟨residual_unit, v⟩` with standard error
+    /// The squared norm is itself an estimate. For a vector shorter than the
+    /// centroid its error is a large share of it: divided by the estimate alone,
+    /// the rows whose error happens to be negative score above any cosine and
+    /// take the places of neighbours. So the norm used is the estimate and three
+    /// standard errors of it, added in quadrature: next to nothing for a vector
+    /// of ordinary length, and all of it for one the code cannot measure. A sign
+    /// code estimates `⟨residual_unit, v⟩` with standard error
     /// `‖v‖ · √((inv_factor² − 1) / (D − 1))` (the RaBitQ bound).
     #[inline(always)]
     fn rank_score(
@@ -537,11 +539,9 @@ impl CosineTerms {
         let estimated = self.centroid_norm_squared + residual_squared + 2.0 * scale * centroid_dot;
         let error_squared =
             self.norm_error_scale * residual_squared * (inv_factor * inv_factor - 1.0).max(0.0);
-        let norm_squared = if estimated > 0.0 && estimated * estimated >= error_squared {
-            estimated
-        } else {
-            error_squared.sqrt()
-        };
+        // In f64: the square of a squared norm leaves the range of an f32.
+        let estimated = f64::from(estimated.max(0.0));
+        let norm_squared = (estimated * estimated + f64::from(error_squared)).sqrt() as f32;
         // Only a zero vector about a zero centroid is left without a length.
         if norm_squared <= 0.0 {
             return 0.0;
@@ -1057,12 +1057,15 @@ mod tests {
         ) -> f32 {
             let mut kept = 0usize;
             for query in &self.queries {
-                let mut exact: Vec<usize> = (0..self.base.len()).collect();
-                exact.sort_by(|&a, &b| {
-                    let nearness = |row: usize| similarity(&self.base[row], query);
-                    nearness(b).total_cmp(&nearness(a))
-                });
-                let truth: std::collections::HashSet<usize> = exact.into_iter().take(10).collect();
+                let mut exact: Vec<(usize, f32)> = self
+                    .base
+                    .iter()
+                    .map(|row| similarity(row, query))
+                    .enumerate()
+                    .collect();
+                exact.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let truth: std::collections::HashSet<usize> =
+                    exact.into_iter().take(10).map(|(row, _)| row).collect();
                 let lut = tables(self, query);
                 let mut shortlist: Vec<(usize, f32)> = self
                     .codes
@@ -1162,13 +1165,28 @@ mod tests {
         }
     }
 
-    /// Rows a tenth as long as the rest have a squared norm below the error of
-    /// its estimate. They must not displace the neighbours of ordinary rows:
-    /// without the floor they fill the shortlist.
+    /// Rows much shorter than the rest have a squared norm the code estimates
+    /// badly. They must not displace the neighbours of ordinary rows. A tenth of
+    /// the length is below the error of the estimate; three tenths, in 768
+    /// dimensions, is just above it, where a floor under the estimate alone lets
+    /// them fill the shortlist.
     #[test]
-    fn a_few_short_rows_do_not_displace_the_neighbours_of_the_others() {
-        let short = |row: usize| row % 20 == 7;
-        let corpus = SharedDirection::new(128, 3_000, 27, |row| if short(row) { 0.1 } else { 1.0 });
+    fn short_rows_do_not_displace_the_neighbours_of_the_others() {
+        short_rows_leave_the_others_alone(128, 20, 0.1, 0.72);
+        short_rows_leave_the_others_alone(768, 5, 0.3, 0.72);
+    }
+
+    /// One row in `every` is `length` long; recall is over the other rows.
+    fn short_rows_leave_the_others_alone(dim: usize, every: usize, length: f32, bar: f32) {
+        let corpus =
+            SharedDirection::new(
+                dim,
+                3_000,
+                27,
+                |row| {
+                    if row % every == 2 { length } else { 1.0 }
+                },
+            );
         // The ten nearest among the ordinary rows only.
         let ordinary = |a: &[f32], b: &[f32]| {
             let length = SharedDirection::dot(a, a).sqrt();
@@ -1180,9 +1198,13 @@ mod tests {
         };
         let cosine = corpus.recall(SharedDirection::cosine_tables, ordinary);
         let centred = corpus.recall(SharedDirection::centred_tables, ordinary);
-        eprintln!("5% short rows: cosine tables {cosine:.3}, centred tables {centred:.3}");
-        assert!(cosine >= 0.72, "5% short rows: cosine tables {cosine:.3}");
-        assert!(cosine > centred, "cosine {cosine:.3}, centred {centred:.3}");
+        let case = format!("{dim} dimensions, one row in {every} at {length}");
+        eprintln!("{case}: cosine tables {cosine:.3}, centred tables {centred:.3}");
+        assert!(cosine >= bar, "{case}: cosine tables {cosine:.3}");
+        assert!(
+            cosine > centred,
+            "{case}: {cosine:.3}, centred {centred:.3}"
+        );
     }
 
     #[test]

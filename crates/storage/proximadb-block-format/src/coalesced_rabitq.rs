@@ -737,9 +737,9 @@ mod tests {
         assert_ne!(RABITQ_SEED_BASE, RABITQ_SEED_BASE_V1);
     }
 
-    /// A query shorter than the region's dimension cannot be ranked.
+    /// A query of another dimension than the region's cannot be ranked.
     #[test]
-    fn a_short_query_ranks_nothing() {
+    fn a_query_of_another_dimension_ranks_nothing() {
         const DIM: usize = 64;
         const N: usize = 16;
         let corpus: Vec<Vec<f32>> = (0..N).map(|i| synth_vec(i as u64, DIM)).collect();
@@ -760,6 +760,15 @@ mod tests {
                 .rank_allowed(&short, RankMetric::L2, 8, &allow)
                 .is_empty()
         );
+        for metric in [RankMetric::L2, RankMetric::DotProduct, RankMetric::Cosine] {
+            for dim in [DIM - 1, DIM + 1] {
+                let other = vec![0.5f32; dim];
+                assert!(
+                    parsed.rank(&other, metric, 8).is_empty(),
+                    "{metric:?}, {dim}"
+                );
+            }
+        }
         // The same query at full dimension ranks normally.
         assert_eq!(parsed.rank(&corpus[0], RankMetric::L2, 8).len(), 8);
     }
