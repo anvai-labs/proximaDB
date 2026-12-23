@@ -185,7 +185,7 @@ mod tests {
         ),
         (
             "src/services/collection/manager.rs",
-            24,
+            25,
             "collection writer/reader internals including rename between two owner-derived keys; a request-scoped read goes through \
              resolve(CollectionScope::Tenant) and reads only that tenant's key (TD-COLLNAME-1); \
              the at-rest pass reads every row to write its byte figure (no request reaches it); \
