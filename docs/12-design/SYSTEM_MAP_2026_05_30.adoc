@@ -103,7 +103,7 @@ flowchart TB
     DF["DataFusionLocal<br/>OLAP/parquet path; vector_search UDTF; distributed adapter planned"]:::svc
     VEC["Vector engines<br/>SST, HELIX, NOVA<br/>VIPER removed (ADR-093) · SWIFT removed (#2764) · RAPTOR experimental"]:::svc
     MOD["Modality runtimes<br/>document, ORION graph, observability, queue, rank"]:::svc
-    IDX["AXIS / DiskANN indexes<br/>HNSW, IVF, PQ, Annoy, LSH, geo"]:::svc
+    IDX["AXIS indexes<br/>HNSW, IVF, EDR, geo<br/>DiskANN, Annoy, LSH removed"]:::svc
     CMP["compute/<br/>distance, SIMD, quantization"]:::svc
   end
 
@@ -194,7 +194,7 @@ visual; this snapshot is kept in sync for reviews that cannot render diagrams.
         +---------------------- Physical Execution ------------------------+
         | Native Volcano | DataFusionLocal | Vector engines | Modalities    |
         | OLTP/fresh     | OLAP/Parquet +  | SST/HELIX/...  | document/     |
-        | record path    | vector_search   | AXIS/DiskANN   | ORION/obs     |
+        | record path    | vector_search   | AXIS indexes   | ORION/obs     |
         +------------+---+--------+--------+--------+-------+---------------+
                      |            |                 |
                      +------------+-----------------+
@@ -338,7 +338,7 @@ flowchart TB
     direction TB
     STO["storage/<br/>vector engines: SST·HELIX·NOVA<br/>(VIPER removed, ADR-093 · SWIFT removed, #2764 · RAPTOR experimental, deletion open)<br/>time/event foundations · WAL · persistence · filesystem · document/sdp"]:::sub
     CMP["compute/<br/>distance (L2/cos/dot) · SIMD detect · quantization/unified"]:::sub
-    IDX["index/<br/>AXIS (HNSW·IVF·PQ·Annoy·LSH) · DiskANN · geo"]:::sub
+    IDX["index/<br/>AXIS (HNSW·IVF·EDR) · geo<br/>(DiskANN · Annoy · LSH removed)"]:::sub
     GRA["graph/<br/>ORION · CSR projections · rag/ (RGL)<br/>distributed/tiered policy via relational/storage substrate"]:::sub
     DF["datafusion/<br/>ProximaScanExec · table providers · object-store parquet readers<br/>DataFusionLocal today; Ballista route contract planned"]:::sub
     QUE["query/<br/>sql · aql · nl · unified · planner (RL) · compute_scheduler<br/>RoutedReadPlan · explain_schema"]:::sub
@@ -407,7 +407,7 @@ flowchart TB
   DEC --> NV["plan_over_snapshot → execute_physical<br/>NativeVolcanoEngine"]:::n
   DEC --> DF["execute_sql_with_backend<br/>DataFusion; optional DuckDB compatibility"]:::n
   DEC -. route / EXPLAIN / telemetry .-> RRP["RoutedReadPlan vocabulary<br/>(not a universal dispatcher)"]:::n
-  N --> SR["REST/gRPC vector service<br/>+ index (AXIS/DiskANN)"]:::n
+  N --> SR["REST/gRPC vector service<br/>+ index (AXIS)"]:::n
   N --> GQ["modality services<br/>ORION/document/observability"]:::n
   P -. route knobs .-> X["xCatalog"]:::n
   SR --> E["engine reader + UnifiedStorageFormat"]:::n

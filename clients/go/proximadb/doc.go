@@ -192,7 +192,6 @@ ProximaDB supports multiple storage engines optimized for different use cases:
   - SST: Write-optimized, real-time ingestion
   - HELIX: Locality-optimized with Hilbert curves
   - NOVA: Progressive columnar for analytics
-  - SWIFT: Ultra-low latency for small collections
   - NOVA: Progressive columnar for mixed workloads
   - RAPTOR: Adaptive row-group for dynamic workloads
 
@@ -201,7 +200,7 @@ Specify the engine when creating a collection:
 	collection, err := client.CreateCollection(ctx, &proximadb.CreateCollectionRequest{
 		Name:      "fast_vectors",
 		Dimension: 768,
-		Engine:    proximadb.EngineSwift,
+		Engine:    proximadb.EngineSst,
 	})
 
 # Examples

@@ -143,7 +143,6 @@ ProximaDB supports multiple storage engines optimized for different workloads:
 |--------|----------|-----------------|
 | `sst` | OLTP, real-time | Hybrid columnar, fast queries (default) |
 | `nova` | Mixed workloads, analytics | Hybrid quantized, columnar |
-| `swift` | Hot data | Hierarchical blocks, low latency |
 | `raptor` | Adaptive | Matrix-optimized, workload learning |
 | `helix` | High-dimensional | PCA + Hilbert clustering |
 

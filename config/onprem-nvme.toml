@@ -4,7 +4,7 @@
 # Strategy: Use smaller block and page sizes to minimize data read.
 
 [storage]
-# For SST, SWIFT, and HELIX, smaller blocks allow for more granular reads,
+# For SST and HELIX, smaller blocks allow for more granular reads,
 # which is ideal for "needle-in-a-haystack" queries where I/O latency is not a bottleneck.
 [storage.sst_config]
 block_size_kb = 256  # 256KB blocks for fast random access
