@@ -116,7 +116,7 @@ client.create_collection(
 | `StorageEngineType.SST` | 2 | SST | Real-time queries, frequent updates |
 | `StorageEngineType.NOVA` | 3 | NOVA | Mixed workloads, progressive search |
 | `StorageEngineType.HELIX` | 4 | HELIX | Spatial locality, range queries |
-| `StorageEngineType.SWIFT` | 5 | SWIFT | Low-latency operations |
+| `StorageEngineType.SWIFT` | 5 | SWIFT | REMOVED (#2764) — wire value only; use SST |
 | `StorageEngineType.RAPTOR` | 6 | RAPTOR | Dynamic workloads, adaptive optimization |
 
 ---
@@ -196,7 +196,7 @@ collection_id = client.create_collection(
     name="realtime_search",
     dimension=384,
     distance_metric=DistanceMetricType.COSINE,
-    storage_engine=StorageEngineType.SWIFT  # Low-latency row-based storage
+    storage_engine=StorageEngineType.SST  # Write-optimized row-based storage (the default)
 )
 ```
 
@@ -341,8 +341,8 @@ from proximadb.models import StorageEngineType
 workload = "analytics"  # or "realtime"
 
 engine = (
-    StorageEngineType.VIPER if workload == "analytics"
-    else StorageEngineType.SWIFT
+    StorageEngineType.NOVA if workload == "analytics"
+    else StorageEngineType.SST
 )
 
 client.create_collection(

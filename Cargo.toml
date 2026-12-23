@@ -799,7 +799,7 @@ axis = []
 mlflow-ui = ["dep:include_dir", "dep:mime_guess"]
 # Optional surfaces; keep off by default to minimize binary size and public API surface
 tenant_access = []
-# Experimental storage engines (RAPTOR, SWIFT); disabled by default to prevent
+# Experimental storage engine (RAPTOR; SWIFT was removed by #2764); disabled by default to prevent
 # server panics from unimplemented code paths. Enable for development/testing only.
 # RAPTOR fundamentally uses AXIS clustering, so this implies `axis`.
 experimental-engines = ["dep:proximadb-raptor-common", "dep:proximadb-raptor-engine", "proximadb-raptor-engine/experimental-engines", "axis"]

@@ -37,7 +37,7 @@ export enum StorageEngine {
   Helix = "helix",
   /** REMOVED (ADR-093 stage 3) — wire value only; the server rejects new selections. Use Nova. */
   Viper = "viper",
-  /** Ultra-low latency for small datasets */
+  /** REMOVED (#2764, ADR-096 §3) — wire value only; the server rejects new selections. Use Sst. */
   Swift = "swift",
   /** Progressive columnar for mixed workloads */
   Nova = "nova",

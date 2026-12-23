@@ -19,7 +19,7 @@ pub enum StorageEngine {
     Helix,
     /// VIPER - REMOVED (ADR-093 stage 3); wire value only, the server rejects it
     Viper,
-    /// SWIFT - Ultra-low latency for small datasets
+    /// SWIFT - REMOVED (#2764, ADR-096 §3); wire value only, the server rejects it
     Swift,
     /// NOVA - Progressive columnar for mixed workloads
     Nova,

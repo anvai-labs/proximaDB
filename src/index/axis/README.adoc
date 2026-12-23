@@ -54,7 +54,6 @@ graph TB
     subgraph STORAGE["Storage Integration"]
         O[SST Engine]
         P[NOVA Engine]
-        Q[SWIFT Engine]
         R[HELIX Engine]
         S[NOVA Engine]
         T[RAPTOR Engine]
@@ -699,10 +698,6 @@ AXIS seamlessly integrates with all ProximaDB storage engines:
 |**NOVA**
 |Batch operations, columnar scans
 |IVF (large scale)
-
-|**SWIFT**
-|Hierarchical indexing, tenant isolation
-|IVF + BTree (filtered)
 
 |**HELIX**
 |Hilbert curve locality, spatial clustering
