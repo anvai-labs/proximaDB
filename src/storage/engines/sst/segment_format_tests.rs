@@ -1860,6 +1860,183 @@ async fn coalesced_lossy_segment_does_not_claim_exact_authority_vacuously() {
     );
 }
 
+#[tokio::test]
+#[serial]
+async fn tombstone_only_pax_segment_is_vectorless_without_weakening_lossy_check() {
+    enable_coalesced_rabitq();
+    let dir = tempfile::tempdir().unwrap();
+    let tombstones_path = dir.path().join("tombstones.pax");
+    let exact_path = dir.path().join("exact.pax");
+    let lossy_path = dir.path().join("lossy.pax");
+
+    let tomb = proximadb_records::ProximaRecord::tombstone("dead_1", 1_700_000_000_000_000_000);
+    write_pax_segment_with_f32_tier(
+        &tombstones_path,
+        &[tomb],
+        "col",
+        1,
+        VectorQuant::RaBitQ,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let live = tier_records();
+    write_pax_segment_with_f32_tier(
+        &exact_path,
+        &live,
+        "col",
+        1,
+        VectorQuant::RaBitQ,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    write_pax_segment_with_f32_tier(
+        &lossy_path,
+        &live,
+        "col",
+        1,
+        VectorQuant::RaBitQ,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let tomb_bytes = std::fs::read(&tombstones_path).unwrap();
+    let exact_bytes = std::fs::read(&exact_path).unwrap();
+    let lossy_bytes = std::fs::read(&lossy_path).unwrap();
+
+    assert!(
+        !pax_segment_has_vector_rows(&tomb_bytes),
+        "tombstone-only PAX segment carries no vector rows"
+    );
+    assert!(
+        pax_segment_has_vector_rows(&exact_bytes),
+        "exact vector segment carries vector rows"
+    );
+    assert!(
+        pax_segment_has_vector_rows(&lossy_bytes),
+        "lossy vector segment carries vector rows and must remain fail-closed"
+    );
+    assert!(
+        !pax_segment_has_exact_vector_authority(&lossy_bytes),
+        "lossy vector segment must still fail exact vector authority"
+    );
+    assert!(
+        pax_segment_has_vector_rows(b"not a valid pax segment"),
+        "non-PAX / corrupt bytes must fail closed"
+    );
+
+    assert!(
+        input_tiers(&[file_url(&exact_path), file_url(&tombstones_path)])
+            .await
+            .f32_tier,
+        "a vectorless tombstone segment must not strip f32_tier from an exact compaction input"
+    );
+    assert!(
+        !input_tiers(&[file_url(&lossy_path), file_url(&tombstones_path)])
+            .await
+            .f32_tier,
+        "a vectorless tombstone segment must not upgrade a lossy compaction input"
+    );
+    assert!(
+        !input_tiers(&[file_url(&tombstones_path)]).await.f32_tier,
+        "a tombstone-only input list must not claim an f32 tier on its own"
+    );
+
+    // Corrupting the block payload inside a legacy PAX segment while keeping
+    // its SegmentIndex + SEGMENT_MAGIC trailer intact must fail closed
+    // (try_next_block surfaces the damage instead of next_block silently
+    // skipping the block and returning "vectorless").
+    let mut corrupt_legacy = tomb_bytes.clone();
+    assert!(
+        corrupt_legacy.len() > 16,
+        "legacy tombstone segment must contain a block header"
+    );
+    // Keep the 4-byte `PBLK` magic so SegmentFormat::detect still classifies
+    // it as PAX, then corrupt the block header/body bytes right after it.
+    for b in &mut corrupt_legacy[4..16] {
+        *b ^= 0xFF;
+    }
+    assert_eq!(
+        SegmentFormat::detect(&corrupt_legacy),
+        SegmentFormat::Pax,
+        "corrupted legacy segment must still detect as PAX"
+    );
+    let mut corrupt_scanner =
+        PaxSegmentScanner::from_bytes(corrupt_legacy.clone(), ScanPredicate::default())
+            .expect("corrupted block payload must still open the segment trailer index");
+    assert!(
+        corrupt_scanner.try_next_block().is_err(),
+        "try_next_block must surface the corrupted legacy block instead of skipping it"
+    );
+    assert!(
+        pax_segment_has_vector_rows(&corrupt_legacy),
+        "corrupted legacy PAX block must fail closed as carrying vector rows"
+    );
+
+    // Corrupting header/tail consistency in a coalesced PAX segment must also
+    // fail closed via checked_complete_footer — proved on a zero-vector
+    // coalesced segment whose uncorrupted answer is `false`.
+    let mut empty_footer = parse_segment_footer(&lossy_bytes);
+    empty_footer.row_count = 0;
+    empty_footer.embed_dim = 0;
+    let empty_footer_bytes = empty_footer.to_bytes().expect("serialize empty footer");
+    let mut empty_header =
+        proximadb_storage_common::segment_layout::SegmentHeaderPrefix::parse(&lossy_bytes)
+            .expect("parse coalesced header");
+    empty_header.footer_off =
+        proximadb_storage_common::segment_layout::SEG_HEADER_PREFIX_LEN as u64;
+    empty_header.footer_len = empty_footer_bytes.len() as u64;
+    let mut zero_vec_coalesced = empty_header.to_bytes();
+    zero_vec_coalesced.extend_from_slice(&empty_footer_bytes);
+    zero_vec_coalesced.extend_from_slice(&(empty_footer_bytes.len() as u64).to_le_bytes());
+    zero_vec_coalesced.extend_from_slice(proximadb_storage_common::pax_block::SEGMENT_MAGIC);
+    assert_eq!(
+        SegmentFormat::detect(&zero_vec_coalesced),
+        SegmentFormat::Pax
+    );
+    assert!(
+        proximadb_storage_common::segment_layout::is_coalesced_segment(&zero_vec_coalesced),
+        "zero-vector coalesced fixture must classify as coalesced"
+    );
+    assert!(
+        checked_complete_footer(&zero_vec_coalesced)
+            .expect("uncorrupted coalesced fixture must pass footer check")
+            .is_some()
+    );
+    assert!(
+        !pax_segment_has_vector_rows(&zero_vec_coalesced),
+        "uncorrupted zero-vector coalesced segment must report no vector rows"
+    );
+
+    let mut corrupt_coalesced = zero_vec_coalesced.clone();
+    // Flip a byte in the header prefix's `footer_len` field (offset 48..56)
+    // while keeping the 4-byte `PXH1` magic and tail intact.
+    corrupt_coalesced[48] ^= 0xFF;
+    assert_eq!(
+        SegmentFormat::detect(&corrupt_coalesced),
+        SegmentFormat::Pax,
+        "corrupted coalesced segment must still detect as PAX"
+    );
+    assert!(
+        proximadb_storage_common::segment_layout::is_coalesced_segment(&corrupt_coalesced),
+        "corrupted coalesced segment must still classify as coalesced"
+    );
+    assert!(
+        checked_complete_footer(&corrupt_coalesced).is_err(),
+        "flipping header footer_len (offset 48) must fail checked_complete_footer"
+    );
+    assert!(
+        pax_segment_has_vector_rows(&corrupt_coalesced),
+        "coalesced segment with inconsistent header/tail footer_len must fail closed (false -> true)"
+    );
+}
+
 /// Resolve compaction input tiers through the real local filesystem port —
 /// the same port compaction hands `pax_compaction_input_tiers`.
 async fn input_tiers(inputs: &[std::path::PathBuf]) -> PaxCompactionInputTiers {

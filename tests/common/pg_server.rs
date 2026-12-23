@@ -63,8 +63,10 @@ pub struct TestPgServer {
     pub grpc_port: u16,
     pub flight_port: u16,
     db: Option<ProximaDB>,
-    // `Option` only so `restart_with` can carry the directory into the next
-    // generation; it is always `Some` while the server is alive.
+    data_dir: std::path::PathBuf,
+    // `Option` so `restart_with` can move the temp dir into the next generation
+    // and `start_in_dir` can attach to a caller-owned directory across OS
+    // process boundaries.
     _tmp: Option<TempDir>,
 }
 
@@ -87,7 +89,17 @@ impl TestPgServer {
     /// struct fields keep the pre-hook values, so a reassigned port
     /// would health-check a dead port and leave `conn_str()` stale.
     pub fn start_with<'a>(customize: impl FnOnce(&mut Config) + 'a) -> ServerStart<'a, Self> {
-        Box::pin(async move { Self::start_in(TempDir::new()?, customize).await })
+        Box::pin(async move {
+            let tmp = TempDir::new()?;
+            let dir = tmp.path().to_path_buf();
+            Self::start_in(dir, Some(tmp), customize).await
+        })
+    }
+
+    /// Start on an existing caller-owned data directory (for cross-process
+    /// restart tests where generation 2 boots in a fresh OS process).
+    pub fn start_in_dir(dir: std::path::PathBuf) -> ServerStart<'static, Self> {
+        Box::pin(async move { Self::start_in(dir, None, |_| {}).await })
     }
 
     /// Stop the server (shutdown awaited), pause for `settle`, then start a
@@ -104,13 +116,18 @@ impl TestPgServer {
             if let Some(mut db) = self.db.take() {
                 db.shutdown().await?;
             }
-            let tmp = self._tmp.take().expect("data directory");
+            let tmp = self._tmp.take();
+            let dir = self.data_dir.clone();
             sleep(settle).await;
-            Self::start_in(tmp, customize).await
+            Self::start_in(dir, tmp, customize).await
         })
     }
 
-    async fn start_in(tmp: TempDir, customize: impl FnOnce(&mut Config)) -> anyhow::Result<Self> {
+    async fn start_in(
+        data_dir: std::path::PathBuf,
+        tmp: Option<TempDir>,
+        customize: impl FnOnce(&mut Config),
+    ) -> anyhow::Result<Self> {
         // Hold the reservations together so the kernel assigns distinct ports
         // and keeps them assigned while the database is constructed.
         let (pg_port, pg_listener) = reserve_port()?;
@@ -123,22 +140,22 @@ impl TestPgServer {
         let mut config = Config::default();
         config.server.bind_address = "127.0.0.1".to_string();
         config.server.port = rest_port;
-        config.server.data_dir = tmp.path().to_path_buf();
+        config.server.data_dir = data_dir.clone();
         config.api.rest_port = rest_port;
         config.api.grpc_port = grpc_port;
         config.api.unified_mode = false;
         config.api.pg_port = Some(pg_port);
         config.api.arrow_flight_port = flight_port;
         config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp.path().display()),
+            url: format!("file://{}", data_dir.display()),
             ..Default::default()
         }];
         config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp.path().display());
+            format!("file://{}/wal", data_dir.display());
         // Anchor the system catalog to this test's temp dir: the CWD-relative
         // default shares one catalog across concurrently running nextest
         // processes, racing same-named DDL (TD-CONV-1).
-        config.storage.metadata_url = format!("file://{}/metadata", tmp.path().display());
+        config.storage.metadata_url = format!("file://{}/metadata", data_dir.display());
         customize(&mut config);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
@@ -185,7 +202,8 @@ impl TestPgServer {
             grpc_port,
             flight_port,
             db: Some(db),
-            _tmp: Some(tmp),
+            data_dir,
+            _tmp: tmp,
         })
     }
 
@@ -279,10 +297,7 @@ impl TestPgServer {
 
     /// The server's temp data dir (also the single storage location's root).
     pub fn data_dir(&self) -> &std::path::Path {
-        self._tmp
-            .as_ref()
-            .expect("data directory kept until the server is dropped")
-            .path()
+        &self.data_dir
     }
 
     /// The running server handle, for tests that inspect shared services.

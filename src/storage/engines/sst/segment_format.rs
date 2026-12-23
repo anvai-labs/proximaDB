@@ -1026,6 +1026,7 @@ pub struct PaxCompactionInputTiers {
 struct PaxInputTierProbe {
     exact: bool,
     rerank_quant: Option<VectorQuant>,
+    has_vector_rows: bool,
 }
 
 /// Resolve [`PaxCompactionInputTiers`] for a compaction task's inputs.
@@ -1065,14 +1066,15 @@ pub async fn pax_compaction_input_tiers(
                 continue;
             }
         }
-        saw_pax = true;
-        // Once the intersection is false and a rerank quant is known, the
-        // remaining inputs cannot change the answer — skip their I/O.
-        if !all_exact && rerank_quant.is_some() {
-            continue;
-        }
         let url = f.to_string_lossy();
         let probe = probe_pax_input_tiers(port, &url).await?;
+        if !probe.has_vector_rows {
+            // A vectorless PAX segment (e.g. a recovery-replayed tombstone-only
+            // segment) carries no vector values to lose precision on and must
+            // neither poison `all_exact` nor claim exactness on its own.
+            continue;
+        }
+        saw_pax = true;
         all_exact &= probe.exact;
         if rerank_quant.is_none() {
             rerank_quant = probe.rerank_quant;
@@ -1118,6 +1120,7 @@ async fn probe_pax_input_tiers(
             return Ok(PaxInputTierProbe {
                 exact: footer.has_f32_tier,
                 rerank_quant: None,
+                has_vector_rows: footer.row_count > 0 && footer.embed_dim > 0,
             });
         }
         Ok(None) => {}
@@ -1142,6 +1145,7 @@ async fn probe_pax_input_tiers(
         })?;
     Ok(PaxInputTierProbe {
         exact: pax_segment_has_exact_vector_authority(&bytes),
+        has_vector_rows: pax_segment_has_vector_rows(&bytes),
         rerank_quant: pax_segment_rerank_quant(bytes),
     })
 }
@@ -1323,6 +1327,47 @@ pub(super) fn checked_complete_footer(
     let footer = prefetched_slice(bytes, header.footer_off, tail_len)
         .ok_or_else(|| anyhow::anyhow!("PAX footer outside body"))?;
     Ok(Some(SegmentFooterIndex::parse(footer)?))
+}
+
+/// True when this PAX segment carries at least one vector row (or cannot be
+/// verified as vectorless — non-PAX and parse failures fail closed).
+///
+/// A recovery-replayed tombstone-only PAX segment (`L0_recovery_*.pax`) holds
+/// delete markers with empty embeddings and zero vector columns (so
+/// `PaxSegmentWriter` falls through to the legacy non-coalesced layout). Such
+/// a segment has no vector values to lose precision on, so exact vector search
+/// must decode its tombstones instead of rejecting it as "lossy" (TD-SST-1),
+/// while still failing closed on every segment that carries lossy vector rows
+/// without a raw-f32 tier (PR #1709).
+pub fn pax_segment_has_vector_rows(bytes: &[u8]) -> bool {
+    if SegmentFormat::detect(bytes) != SegmentFormat::Pax {
+        return true;
+    }
+    if proximadb_storage_common::segment_layout::is_coalesced_segment(bytes) {
+        let Ok(Some(footer)) = checked_complete_footer(bytes) else {
+            return true;
+        };
+        return footer.row_count > 0 && footer.embed_dim > 0;
+    }
+    let Ok(mut scanner) = PaxSegmentScanner::from_bytes(bytes.to_vec(), ScanPredicate::default())
+    else {
+        return true;
+    };
+    loop {
+        match scanner.try_next_block() {
+            Ok(Some(reader)) => {
+                let has_vec_col = reader.vector_params().entries.iter().any(|entry| {
+                    (entry.column_id >= col_id::EMBED_BASE && entry.column_id < col_id::USER_BASE)
+                        || entry.column_id >= col_id::RERANK_BASE
+                });
+                if has_vec_col && reader.row_count() > 0 {
+                    return true;
+                }
+            }
+            Ok(None) => return false,
+            Err(_) => return true,
+        }
+    }
 }
 
 /// True only when every vector row in this PAX segment has an authoritative

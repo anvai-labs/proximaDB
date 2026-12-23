@@ -5,11 +5,11 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-12-19).** Reproduced once, by a parallel session's probe, on a tree of develop `2704b53ef` plus two open PRs that do not touch the files below, so the behaviour recorded here is develop's. The filer of this entry has not reproduced it. The sibling observation, in the section "Observed once, not reproduced", was seen once and is not reproduced. Every line number was read on `origin/develop` `2704b53ef` on 2026-12-19.
-| Priority | **HIGH.** After a routine restart of a collection that has deleted rows and was flushed, every vector search on it answers HTTP 500 when its default route is the exact scan: a collection whose f32 tier was explicitly requested (a `pax_f32_tier:on` tag, the env opt-in, or a declared fp32 `canonical_embedding_precision`) or whose base quant is RawF32, and that is small enough for `Adaptive` to choose exact (or whose policy mode is `exact`). A collection at the default precision (no tag, no env opt-in, fp32 not declared, the default RaBitQ base) takes the cascade and is not affected. Nothing is lost and nothing wrong is returned. How long the outage lasts was not tested; by reading, the searches fail for as long as the recovery segment is among the collection's segments, which is an inference (compaction or recreation clearing it was not tried). The unreproduced sibling, if it reproduces, would be a wrong answer in a success (a deleted record returned by search, mandate 16a).
-| Component | `src/storage/engines/sst/search/mod.rs` (`f32_tier_exact_route_eligible` :559–566 and `want_exact_search` :2307–2340, which decide whether `Adaptive` takes the exact scan; `search_pax_file_exact` :3771; the raw-f32 authority check :3787–3797, its message :3793; `handle_per_file_scan_failure` :2565–2579, the exact-scan bail :2571); `src/storage/engines/sst/segment_format.rs` (`pax_segment_has_exact_vector_authority` :1325–1353: a segment with no block answers false, and a coalesced segment answers its footer's `has_f32_tier`); `src/storage/engines/sst/flush/mod.rs` (:171–180, the `L0_recovery_<id>.pax` name of a recovery-materialization flush; `explicitly_requested` :1742–1744 and the `DeclaredFp32` decision :1755–1758, the eligibility the route reads); `src/core/search/merge.rs` (`is_wal_tombstone` :53; `reconcile_against_wal_state` :202–233, the `wal_state` match :221)
+| Status | **Resolved (2026-12-23).** Both the HTTP 500 on exact search AND the "Observed once, not reproduced" sibling (deleted records resurrected by search while GET answers 404) were reproduced red-first on `origin/develop` `5ddceae8c` under a real cross-process server restart, diagnosed to a shared root cause, fixed, and verified green by cross-process E2E tests and unit tests.
+| Priority | **HIGH.** After a routine restart of a collection that has deleted rows and was flushed, every vector search on an exact-route collection answered HTTP 500, and every vector search on a default-precision (RaBitQ cascade) collection resurrected deleted rows (while GET returned 404 — violating mandate 16a) once the process restarted with a cold in-memory WAL memtable.
+| Component | `src/storage/engines/sst/segment_format.rs` (`pax_segment_has_vector_rows`, `pax_segment_has_exact_vector_authority`, `probe_pax_input_tiers`); `src/storage/engines/sst/search/mod.rs` (`search_pax_file_exact`, `try_pax_cascade`, `direct_search_with`, `fallback_to_direct_search`, `pax_footer_facts`); `src/storage/engines/sst/search/deferred.rs` (`resolve_with_versions`)
 | Relates to | link:TD-USUB-1-durable-relational-record-store-and-wal-rotation.adoc[TD-USUB-1] (flush keeps tombstone-only batches), link:TD-ENGINE-MVCC-1-flushed-search-no-newest-version-resolution.adoc[TD-ENGINE-MVCC-1], link:TD-SEARCH-DEAD-OVERFETCH-1-many-deletes-empty-result.adoc[TD-SEARCH-DEAD-OVERFETCH-1], link:TD-DELVEC-1-cold-tier-deletion-vectors.adoc[TD-DELVEC-1], link:archive/TD-PGWIRE-VECDEL-1-vector-table-delete-still-visible.adoc[TD-PGWIRE-VECDEL-1] (the same symptom shape on the pgwire scan path, resolved 2026-10-17), PR #1709 (`5d772a895`, which introduced both the authority check and the exact-scan bail), CLAUDE.md directive 16a
-| Found | 2026-12-19, reported by a parallel session's probe. The probe's attribution of the fail-closed check to PR #1709 was confirmed with `git log -S` on the message text: `5d772a895` introduced it and the `SST exact scan failed for segment` bail.
+| Found | 2026-12-19, reported by a parallel session's probe. Reproduced red-first and resolved 2026-12-23.
 |===
 
 == Severity, stated plainly
@@ -151,3 +151,31 @@ filters dead records (CLAUDE.md directive 16a).
   owning a collection named `x`, with the tenant header on every request; a
   4-dimensional shape) and record here which, if either, reproduces it. Only
   then is a fix designed.
+
+== Verified root cause and resolution (2026-12-23)
+
+=== What reproduced red-first on `origin/develop` (`5ddceae8c`)
+
+Running the acceptance suite with a **real cross-process server restart** (generation 2 in a fresh OS process with empty process-global WAL/memtable singletons) settled both observations:
+
+. **HTTP 500 on fp32 exact scan (`td_sst_1_fp32_exact_search_survives_tombstone_replay_restart`):** reproduced 3/3 with the exact PR #1709 error (`exact vector search requires authoritative raw-f32 values, but PAX segment '<…>/L0_recovery_<id>.pax' is lossy`). Because recovery materializes retained tombstone-only WAL batches (`embeddings.is_empty()`, `coalesced_dim == 0`), `PaxSegmentWriter::finish_internal` falls through to the legacy non-coalesced PAX layout with 1 block and zero embedding columns; `pax_segment_has_exact_vector_authority` then saw empty `base_entries` and empty `exact_entries` and answered `false`.
+. **Unreproduced sibling settled — reproduced 100% under real cross-process restart (`td_sst_1_default_precision_control_survives_tombstone_replay_restart` AND `td_sst_1_three_tenants_4dim_same_name_tombstone_replay_restart`):** neither tenant scoping nor 4-dim vectors were the hidden variable — the hidden variable was **in-process vs. cross-process restart**. In-process `TestPgServer::restart_with` left the process-global `GLOBAL_WRITE_BUFFER_BEHAVIOR` memtable populated with the retained tombstones, masking the bug. Under a real OS-process restart, `recovery_manager` wrote the tombstones into `L0_recovery_<id>.pax` and retired the WAL files; the fresh process booted with an empty WAL memtable. Point GET read all segments (including `L0_recovery_<id>.pax`), resolved MVCC, and answered 404, while vector search skipped the vectorless tombstones in `search_pax_file_exact` and performed no cross-segment MVCC resolution in `direct_search_with` — resurrecting deleted rows on **both** the 32-dim default-precision control (`["r0025", "r0150", "r0165", "r0215", "r0230"]`) and the 3-tenant / 4-dim same-name `x` fixture (`["t0_r0", "t0_r5"]` while GET returned 404).
+
+=== Fix
+
+* `src/storage/engines/sst/segment_format.rs`: added `pax_segment_has_vector_rows` (fail-closed on non-PAX or parse failure; `false` only for verified vectorless segments such as tombstone-only `L0_recovery_*.pax` or zero-row/zero-dim coalesced segments) and updated `probe_pax_input_tiers` so vectorless tombstone segments neither fail exact authority nor strip `f32_tier` during compaction. `pax_segment_has_exact_vector_authority` remains strictly unchanged for every segment carrying vector rows.
+* `src/storage/engines/sst/search/mod.rs` + `src/storage/engines/sst/search/deferred.rs`:
+  ** `search_pax_file_exact` gates the PR #1709 exact-authority bail on `pax_segment_has_vector_rows(&bytes)`, observes every decoded row (including tombstones, TTL-expired rows, and metadata-filter-rejected rows) into a per-segment `proximadb_records::NewestVersionIndex` before filtering or skipping empty embeddings, and returns `(candidates, versions, dead_oid_count)`.
+  ** `try_pax_cascade` and `DeferredRehydrate::resolve_with_versions` carry each hit's exact nanosecond `ProximaRecord::version_key()` through merge and deferred rehydration.
+  ** `direct_search_with` merges all per-segment `NewestVersionIndex` tables, resolves each OID to its newest copy across segments, applies `is_dead(now_ns)` (mandate 16a), and deduplicates by OID.
+  ** `fallback_to_direct_search` performs at most one bounded overfetch retry when cross-segment suppression shrinks results below `k` (zero extra work when no suppression occurs).
+
+=== Verification tests (all green in CI lanes)
+
+* `tests/v2_post_flush_search_e2e.rs` (storage lane, nextest):
+  ** `td_sst_1_fp32_exact_search_survives_tombstone_replay_restart`
+  ** `td_sst_1_default_precision_control_survives_tombstone_replay_restart`
+  ** `td_sst_1_three_tenants_4dim_same_name_tombstone_replay_restart`
+  ** `td_sst_1_lossy_vector_segment_still_fails_exact_search` (negative control — still fails with PR #1709 message)
+* `src/storage/engines/sst/segment_format_tests.rs` (unit lane):
+  ** `tombstone_only_pax_segment_is_vectorless_without_weakening_lossy_check`

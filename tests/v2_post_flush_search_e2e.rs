@@ -1299,3 +1299,436 @@ async fn filtered_search_after_flush_is_answered_from_region_e() {
         "the filtered search must be answered from Region E"
     );
 }
+
+fn deterministic_vec(index: usize, dim: usize) -> Vec<f32> {
+    let mut state: u64 = (index as u64)
+        .wrapping_add(1)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (0..dim)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f32 / (1u64 << 53) as f32) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+async fn flight_flush_collection(
+    flight_port: u16,
+    collection_name: &str,
+    tenant: Option<&str>,
+) -> anyhow::Result<()> {
+    use arrow_flight::flight_service_client::FlightServiceClient;
+    use futures::TryStreamExt;
+    let endpoint = format!("http://127.0.0.1:{flight_port}");
+    let channel = tonic::transport::Endpoint::from_shared(endpoint)?
+        .connect()
+        .await?;
+    let mut client = FlightServiceClient::new(channel);
+    let action = arrow_flight::Action {
+        r#type: "flush_collection".to_string(),
+        body: serde_json::to_vec(&json!({ "collection_id": collection_name }))?.into(),
+    };
+    let mut req = tonic::Request::new(action);
+    if let Some(t) = tenant {
+        req.metadata_mut().insert("x-tenant-id", t.parse()?);
+    }
+    let stream = client.do_action(req).await?;
+    let _: Vec<_> = stream.into_inner().try_collect().await?;
+    Ok(())
+}
+
+fn spawn_phase2_process(test_name: &str, dir: &std::path::Path, collection_name: &str) {
+    let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", test_name, "--nocapture"])
+        .env("TD_SST_1_PHASE2_DIR", dir)
+        .env("TD_SST_1_PHASE2_COLL", collection_name)
+        .output()
+        .expect("spawn phase2 process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "phase2 process for {test_name} failed ({}):\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+        output.status
+    );
+}
+
+async fn create_collection_ok(
+    http: &reqwest::Client,
+    base: &str,
+    tenant: Option<&str>,
+    payload: serde_json::Value,
+    label: &str,
+) {
+    let mut req = http
+        .post(format!("{base}/api/v2/collections"))
+        .json(&payload);
+    if let Some(t) = tenant {
+        req = req.header("x-tenant-id", t);
+    }
+    let resp = req.send().await.expect("create collection");
+    let st = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    assert!(st.is_success(), "{label}: {st} {body}");
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_assert_clean(
+    http: &reqwest::Client,
+    base: &str,
+    name: &str,
+    tenant: Option<&str>,
+    query: Vec<f32>,
+    top_k: usize,
+    deleted_ids: &BTreeSet<String>,
+    must_contain: Option<&str>,
+    label: &str,
+) {
+    let mut req = http
+        .post(format!("{base}/api/v2/collections/{name}/search"))
+        .json(&json!({ "vector": query, "top_k": top_k }));
+    if let Some(t) = tenant {
+        req = req.header("x-tenant-id", t);
+    }
+    let resp = req.send().await.expect("search request");
+    let st = resp.status();
+    let text = resp.text().await.expect("search body");
+    assert!(st.is_success(), "{label} failed with {st}: {text}");
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("search json");
+    let got = ids(parsed["results"].as_array().expect("results"));
+    let leaked: Vec<_> = got.intersection(deleted_ids).cloned().collect();
+    assert!(
+        leaked.is_empty(),
+        "{label} leaked deleted ids: {leaked:?} (all got={got:?})"
+    );
+    if let Some(expected_id) = must_contain {
+        assert!(
+            got.contains(expected_id),
+            "{label} missing live control row {expected_id}; got={got:?}"
+        );
+    }
+}
+
+async fn start_phase1_dir_server() -> (tempfile::TempDir, TestPgServer, String) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server = TestPgServer::start_in_dir(tmp.path().to_path_buf())
+        .await
+        .expect("server start");
+    let base = server.rest_url();
+    (tmp, server, base)
+}
+
+async fn run_td_sst_1_tombstone_replay_scenario(
+    test_name: &str,
+    canonical_embedding_precision: Option<&str>,
+) {
+    let http = http_client();
+    let dim: usize = 32;
+    let total: usize = 300;
+    let deleted_ids: BTreeSet<String> = (0..total).step_by(5).map(|i| format!("r{i:04}")).collect();
+    assert_eq!(deleted_ids.len(), 60);
+
+    if let Ok(phase2_dir) = std::env::var("TD_SST_1_PHASE2_DIR") {
+        let name = std::env::var("TD_SST_1_PHASE2_COLL").expect("phase2 collection name");
+        let server = TestPgServer::start_in_dir(std::path::PathBuf::from(&phase2_dir))
+            .await
+            .expect("phase2 server start");
+        let base = server.rest_url();
+
+        for probe_idx in (0..total).filter(|i| i % 5 != 0).step_by(2) {
+            let expected = format!("r{probe_idx:04}");
+            search_assert_clean(
+                &http,
+                &base,
+                &name,
+                None,
+                deterministic_vec(probe_idx, dim),
+                20,
+                &deleted_ids,
+                Some(&expected),
+                &format!("{test_name} post-restart live probe={probe_idx}"),
+            )
+            .await;
+        }
+        for deleted_idx in (0..total).step_by(5) {
+            search_assert_clean(
+                &http,
+                &base,
+                &name,
+                None,
+                deterministic_vec(deleted_idx, dim),
+                10,
+                &deleted_ids,
+                None,
+                &format!("{test_name} post-restart deleted probe={deleted_idx}"),
+            )
+            .await;
+        }
+        server.shutdown().await;
+        return;
+    }
+
+    let (tmp, server, base) = start_phase1_dir_server().await;
+    let name = unique_name(test_name);
+
+    let mut create_body = json!({
+        "name": name,
+        "dimension": dim,
+        "engine": "sst",
+        "distance_metric": "euclidean",
+        "enable_proxima_record": true,
+    });
+    if let Some(prec) = canonical_embedding_precision {
+        create_body["canonical_embedding_precision"] = json!(prec);
+    }
+    create_collection_ok(&http, &base, None, create_body, test_name).await;
+
+    let records: Vec<serde_json::Value> = (0..total)
+        .map(|i| {
+            json!({
+                "id": format!("r{i:04}"),
+                "vector": deterministic_vec(i, dim),
+                "props": { "idx": i as i64 },
+            })
+        })
+        .collect();
+    upsert(&http, &base, &name, json!(records)).await;
+    force_flush(&server, &name).await.expect("flush inserts");
+
+    for id in &deleted_ids {
+        delete_record(&http, &base, &name, id).await;
+    }
+    force_flush(&server, &name).await.expect("flush deletes");
+
+    for probe_idx in [1usize, 7, 42, 101, 253] {
+        let expected = format!("r{probe_idx:04}");
+        search_assert_clean(
+            &http,
+            &base,
+            &name,
+            None,
+            deterministic_vec(probe_idx, dim),
+            50,
+            &deleted_ids,
+            Some(&expected),
+            &format!("{test_name} pre-restart probe={probe_idx}"),
+        )
+        .await;
+    }
+
+    server.shutdown().await;
+    spawn_phase2_process(test_name, tmp.path(), &name);
+}
+
+/// TD-SST-1: small fp32 collection (`canonical_embedding_precision = "fp32"`),
+/// 300 rows of 32 dims, flush after inserts, delete every 5th row (60 deletes),
+/// flush after deletes, real cross-process server restart, search with default
+/// Adaptive mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn td_sst_1_fp32_exact_search_survives_tombstone_replay_restart() {
+    run_td_sst_1_tombstone_replay_scenario(
+        "td_sst_1_fp32_exact_search_survives_tombstone_replay_restart",
+        Some("fp32"),
+    )
+    .await;
+}
+
+/// TD-SST-1 control: same lifecycle on a default-precision collection (no fp32
+/// declaration, no tier tag, default RaBitQ base) across a REAL process restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn td_sst_1_default_precision_control_survives_tombstone_replay_restart() {
+    run_td_sst_1_tombstone_replay_scenario(
+        "td_sst_1_default_precision_control_survives_tombstone_replay_restart",
+        None,
+    )
+    .await;
+}
+
+/// TD-SST-1 sibling experiment: three tenants each owning a collection named
+/// `x` with 4-dim vectors and `X-Tenant-ID` on every request; insert, flush,
+/// delete, flush, REAL cross-process restart; verify GET returns 404 AND search
+/// returns 0 deleted records for every tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn td_sst_1_three_tenants_4dim_same_name_tombstone_replay_restart() {
+    let http = http_client();
+    let tenants = ["tenant_alpha", "tenant_beta", "tenant_gamma"];
+    let name = "x";
+    let dim: usize = 4;
+
+    if let Ok(phase2_dir) = std::env::var("TD_SST_1_PHASE2_DIR") {
+        let server = TestPgServer::start_in_dir(std::path::PathBuf::from(&phase2_dir))
+            .await
+            .expect("phase2 server start");
+        let base = server.rest_url();
+
+        for (t_idx, tenant) in tenants.iter().enumerate() {
+            let deleted: BTreeSet<String> = [format!("t{t_idx}_r0"), format!("t{t_idx}_r5")]
+                .into_iter()
+                .collect();
+            for del_id in &deleted {
+                let get = http
+                    .get(format!("{base}/api/v2/collections/{name}/records/{del_id}"))
+                    .header("x-tenant-id", *tenant)
+                    .send()
+                    .await
+                    .expect("get deleted");
+                assert_eq!(
+                    get.status().as_u16(),
+                    404,
+                    "tenant={tenant} GET deleted {del_id} must be 404, got {}",
+                    get.status()
+                );
+            }
+            for probe_i in [0usize, 5, 1, 7] {
+                let must_contain =
+                    (probe_i != 0 && probe_i != 5).then(|| format!("t{t_idx}_r{probe_i}"));
+                search_assert_clean(
+                    &http,
+                    &base,
+                    name,
+                    Some(tenant),
+                    deterministic_vec(t_idx * 100 + probe_i, dim),
+                    10,
+                    &deleted,
+                    must_contain.as_deref(),
+                    &format!("3-tenant restart tenant={tenant} probe={probe_i}"),
+                )
+                .await;
+            }
+        }
+        server.shutdown().await;
+        return;
+    }
+
+    let (tmp, server, base) = start_phase1_dir_server().await;
+
+    for (t_idx, tenant) in tenants.iter().enumerate() {
+        create_collection_ok(
+            &http,
+            &base,
+            Some(tenant),
+            json!({
+                "name": name,
+                "dimension": dim,
+                "engine": "sst",
+                "distance_metric": "euclidean",
+                "enable_proxima_record": true,
+            }),
+            &format!("create for {tenant}"),
+        )
+        .await;
+
+        let records: Vec<serde_json::Value> = (0..10)
+            .map(|i| {
+                json!({
+                    "id": format!("t{t_idx}_r{i}"),
+                    "vector": deterministic_vec(t_idx * 100 + i, dim),
+                    "props": { "owner": tenant, "idx": i as i64 },
+                })
+            })
+            .collect();
+        let ins = http
+            .post(format!("{base}/api/v2/collections/{name}/records/batch"))
+            .header("x-tenant-id", *tenant)
+            .json(&json!({ "records": records, "upsert": true }))
+            .send()
+            .await
+            .expect("insert");
+        assert!(
+            ins.status().is_success(),
+            "insert for {tenant}: {}",
+            ins.status()
+        );
+
+        flight_flush_collection(server.flight_port, name, Some(tenant))
+            .await
+            .expect("flight flush inserts");
+
+        for del_i in [0usize, 5] {
+            let id = format!("t{t_idx}_r{del_i}");
+            let del = http
+                .delete(format!("{base}/api/v2/collections/{name}/records/{id}"))
+                .header("x-tenant-id", *tenant)
+                .send()
+                .await
+                .expect("delete");
+            assert!(
+                del.status().is_success(),
+                "delete {id} for {tenant}: {}",
+                del.status()
+            );
+        }
+        flight_flush_collection(server.flight_port, name, Some(tenant))
+            .await
+            .expect("flight flush deletes");
+    }
+
+    server.shutdown().await;
+    spawn_phase2_process(
+        "td_sst_1_three_tenants_4dim_same_name_tombstone_replay_restart",
+        tmp.path(),
+        name,
+    );
+}
+
+/// TD-SST-1 negative control: an exact search over a genuinely lossy segment
+/// (carrying vector rows and no raw-f32 tier) MUST still fail with the PR #1709
+/// error message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn td_sst_1_lossy_vector_segment_still_fails_exact_search() {
+    let server = TestPgServer::start().await.expect("server start");
+    let http = http_client();
+    let base = server.rest_url();
+    let name = unique_name("td_sst_1_lossy_neg");
+    let dim: usize = 32;
+
+    create_collection_ok(
+        &http,
+        &base,
+        None,
+        json!({
+            "name": name,
+            "dimension": dim,
+            "engine": "sst",
+            "distance_metric": "euclidean",
+            "enable_proxima_record": true,
+            "tags": ["pax_f32_tier:off"],
+            "index_policy": { "mode": "exact" },
+        }),
+        "create lossy exact collection",
+    )
+    .await;
+
+    let records: Vec<serde_json::Value> = (0..16)
+        .map(|i| {
+            json!({
+                "id": format!("v{i}"),
+                "vector": deterministic_vec(i, dim),
+            })
+        })
+        .collect();
+    upsert(&http, &base, &name, json!(records)).await;
+    force_flush(&server, &name).await.expect("flush inserts");
+
+    let resp = http
+        .post(format!("{base}/api/v2/collections/{name}/search"))
+        .json(&json!({
+            "vector": deterministic_vec(0, dim),
+            "top_k": 5,
+        }))
+        .send()
+        .await
+        .expect("exact search over lossy segment");
+    let st = resp.status();
+    let text = resp.text().await.expect("body");
+    assert!(
+        st.is_server_error(),
+        "exact search over genuinely lossy vector segment must fail closed, got {st}: {text}"
+    );
+    assert!(
+        text.contains("exact vector search requires authoritative raw-f32 values"),
+        "expected PR #1709 authority message, got: {text}"
+    );
+}
