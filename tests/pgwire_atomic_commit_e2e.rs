@@ -19,8 +19,11 @@
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
+#[path = "common/pg_wire.rs"]
+mod pg_wire;
 
 use pg_server::TestPgServer;
+use pg_wire::run_test as run;
 
 const GATE: &str = "PROXIMADB_OLTP_ATOMIC_COMMIT";
 /// The tenant every session of this file acts as: `TestPgServer` connects
@@ -119,16 +122,6 @@ async fn batch_sqlstate(client: &tokio_postgres::Client, sql: &str) -> Option<St
                 .unwrap_or_else(|| format!("non-db error: {e}")),
         ),
     }
-}
-
-fn run(test: impl std::future::Future<Output = ()>) {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_stack_size(8 * 1024 * 1024)
-        .enable_all()
-        .build()
-        .expect("runtime")
-        .block_on(test);
 }
 
 #[test]

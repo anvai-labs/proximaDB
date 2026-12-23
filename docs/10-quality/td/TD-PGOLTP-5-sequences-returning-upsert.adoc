@@ -37,3 +37,15 @@
 * SQLAlchemy, Prisma and sqlx migrations for a schema with `SERIAL` and `IDENTITY` keys apply, and
   `INSERT … RETURNING id` round-trips.
 * After a crash, sequences never hand out a value that was already returned.
+
+== Progress (2026-12-21)
+
+* **`RETURNING` columns delivered** (pgwire transaction PR, ADR-018 amendment 2026-12-21):
+  `INSERT|UPDATE|DELETE|UPSERT … RETURNING col [AS alias], t.col, *` returns the stored rows
+  (INSERT/UPSERT), the new images (UPDATE) or the pre-image (DELETE) over the simple protocol,
+  extended text and extended binary; the `RowDescription` is resolved at Parse, so Describe
+  reports the columns and Execute encodes binary by them. Rows come from the statement's own
+  write (`DmlResult::returned_records`, captured only when a clause asks).
+* **Still open here:** RETURNING *expressions* (refused 0A000 at Parse — the native engine needs
+  a projection over in-memory rows), sequences (`SERIAL`/`IDENTITY`/`nextval`), and the
+  `ON CONFLICT` parity check above. SQLAlchemy's `INSERT … RETURNING id` needs sequences first.

@@ -225,17 +225,29 @@ fn transaction_control_classification_matches_adr018_p2d() {
     assert_eq!(
         control("SET TRANSACTION READ ONLY"),
         Some(TransactionControl::SetTransaction {
-            read_only: Some(true)
+            read_only: Some(true),
+            session: false,
         })
     );
     assert_eq!(
         control("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"),
-        Some(TransactionControl::SetTransaction { read_only: None })
+        Some(TransactionControl::SetTransaction {
+            read_only: None,
+            session: false,
+        })
     );
     assert_eq!(
         control("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"),
         Some(TransactionControl::SetTransaction {
-            read_only: Some(true)
+            read_only: Some(true),
+            session: true,
+        })
+    );
+    assert_eq!(
+        control("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE"),
+        Some(TransactionControl::SetTransaction {
+            read_only: Some(false),
+            session: true,
         })
     );
 

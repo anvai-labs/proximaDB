@@ -2505,6 +2505,16 @@ pub(super) async fn try_run_select_typed(
                 &crate::query::compute_scheduler::backend_label(&floor_backend),
             );
         }
+        // ADR-095 D3: the OLAP engine reads Parquet plus the WAL change feed,
+        // neither of which holds a transaction's staged writes. Answering from
+        // here while the calling transaction has some would silently miss its
+        // own earlier statements, so refuse (typed, before any result).
+        if dml.staged_write_count() > 0 {
+            return Some(Err(coded_error(
+                "0A000",
+                "this query routes to the parquet-backed OLAP engine, which cannot read the                  uncommitted rows of the current transaction; commit or roll back first",
+            )));
+        }
         let engine_result = execute_sql_with_backend(floor_backend.clone(), sql, context).await;
         crate::observability::io_trace::record_compute_ms(
             &crate::query::compute_scheduler::backend_label(&floor_backend),

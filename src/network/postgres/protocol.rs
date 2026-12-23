@@ -204,6 +204,23 @@ pub struct PostgresProtocol {
     /// per the ADR). Lives on the protocol (not `Session`) because it is
     /// per-connection protocol state, like `prepared_statements`/`portals`.
     transaction_buffer: TransactionBuffer,
+    /// ADR-018 amendment 2026-12-15 / ADR-095 D3: the open transaction's
+    /// staged write set, from its first DML statement until it ends. Each DML
+    /// statement runs against this overlay when it arrives (so the same
+    /// connection reads it, and no other does); COMMIT makes it durable as
+    /// one unit; ROLLBACK, a statement error in an implicit unit, or a dropped
+    /// connection discards it. Lives on the protocol for the same reason as
+    /// `transaction_buffer`.
+    staged: Option<crate::services::atomic_txn::StagedDmlTransaction>,
+    /// An implicit unit is open: the statements of the current simple Query
+    /// message (several of them) or of the current extended-protocol Sync
+    /// group, with no `BEGIN`. It commits at the end of its message or Sync
+    /// (`BEGIN` promotes it); it is never reported in ReadyForQuery.
+    implicit_open: bool,
+    /// Statement count and admitted-SQL bytes of the open unit — the bounds
+    /// the P2.D buffer kept (54000 past them), carried over to staging.
+    staged_statements: usize,
+    staged_sql_bytes: usize,
 }
 
 /// The pgwire authentication posture (TD-PGWIRE-AUTH-1). Resolved ONCE at
@@ -277,11 +294,17 @@ pub(crate) enum TransactionControl {
     Commit,
     /// `ROLLBACK` / `ABORT`.
     Rollback,
-    /// `SET TRANSACTION [characteristics]` / `SET SESSION CHARACTERISTICS` —
-    /// carries the READ ONLY/WRITE flag (`None` = unchanged). ISOLATION LEVEL
-    /// READ COMMITTED is accepted-and-ignored (it IS the semantics P2.D
-    /// provides); other levels decline.
-    SetTransaction { read_only: Option<bool> },
+    /// `SET TRANSACTION [characteristics]` (`session` false: the current
+    /// transaction's; outside one, a WARNING and nothing else) /
+    /// `SET SESSION CHARACTERISTICS AS TRANSACTION [characteristics]`
+    /// (`session` true: the default of every later transaction of the
+    /// session). Carries the READ ONLY/WRITE flag (`None` = unchanged).
+    /// ISOLATION LEVEL READ COMMITTED is accepted-and-ignored (it IS the
+    /// semantics P2.D provides); other levels decline.
+    SetTransaction {
+        read_only: Option<bool>,
+        session: bool,
+    },
 }
 
 /// What one statement means for transaction state: real control to execute,
@@ -369,42 +392,24 @@ fn unsupported_mode_reason(mode: &str) -> String {
     format!("unsupported transaction mode `{mode}` (ADR-018 P2.D)")
 }
 
-/// Bounds for the P2.D in-memory write buffer (mirrors "in-memory until
-/// COMMIT" honesty: an unbounded transaction could OOM the process).
+/// Bounds of a staged transaction (mirrors the P2.D buffer: an unbounded
+/// transaction could OOM the process). Exceeding either is 54000 and aborts.
 const TRANSACTION_MAX_ENTRIES: usize = 10_000;
 const TRANSACTION_MAX_BYTES: usize = 8 * 1024 * 1024;
 
-/// One buffered transactional DML (ADR-018 P2.D). Gates (primary-pod,
-/// tenant visibility) already ran at BUFFER time, so replay is
-/// authorization-preserved.
-#[derive(Clone)]
-struct TransactionBufferEntry {
-    statement: crate::services::dml::DmlStatement,
-    tenant_ctx: Option<crate::storage::tenant::context::TenantContext>,
-    approx_bytes: usize,
-    /// Written table + resolved write tenant, captured at push time so COMMIT
-    /// replay can run the SAME mandate-#16b OLAP-result-cache invalidation the
-    /// direct write path runs after every `execute_scoped` — without it a
-    /// committed transaction leaves stale cached results for the table.
-    table: String,
-    write_tenant: String,
-}
-
-/// Bounded in-memory write buffer for one explicit transaction.
+/// Characteristics of one connection's transaction (ADR-018 P2.D). The
+/// write set itself lives in `staged` (a `StagedDmlTransaction`).
 #[derive(Default)]
 struct TransactionBuffer {
     read_only: bool,
-    /// SET TRANSACTION characteristics observed OUTSIDE a transaction apply
-    /// to the NEXT BEGIN (PostgreSQL session-default semantics).
-    pending_read_only: Option<bool>,
-    entries: Vec<TransactionBufferEntry>,
-    total_bytes: usize,
+    /// The session's default transaction characteristics (`SET SESSION
+    /// CHARACTERISTICS AS TRANSACTION READ ONLY|WRITE`): every later `BEGIN`
+    /// without its own mode starts this way, until changed again.
+    session_default_read_only: Option<bool>,
 }
 
 impl TransactionBuffer {
     fn clear(&mut self) {
-        self.entries.clear();
-        self.total_bytes = 0;
         self.read_only = false;
     }
 }
@@ -678,43 +683,6 @@ impl DmlVerb {
     }
 }
 
-/// Buffer-time CommandComplete summary for a DML statement: (kind, row hint,
-/// approximate serialized size for the buffer bound).
-fn dml_summary(
-    statement: &crate::services::dml::DmlStatement,
-) -> (&'static str, Option<u64>, usize) {
-    use crate::services::dml::DmlStatement as D;
-    match statement {
-        D::Insert {
-            columns, values, ..
-        } => {
-            let n = values.len() as u64;
-            let width = columns.len().max(1);
-            (
-                "INSERT",
-                Some(n),
-                64usize.saturating_mul(values.len().saturating_mul(width)),
-            )
-        }
-        D::Upsert { values, .. } => {
-            let n = values.len() as u64;
-            (
-                "INSERT",
-                Some(n),
-                64usize.saturating_mul(n.saturating_add(1) as usize),
-            )
-        }
-        D::Update { assignments, .. } => (
-            "UPDATE",
-            None,
-            64usize.saturating_mul(assignments.len().saturating_add(1)),
-        ),
-        D::InsertSelect { .. } => ("INSERT", None, 4096),
-        D::InsertOverwrite { .. } => ("INSERT", None, 4096),
-        D::Delete { .. } => ("DELETE", None, 256),
-    }
-}
-
 /// Classify one statement against the transaction-control grammar.
 /// `None` = not a control statement (execute normally). P2.D scope: real
 /// BEGIN/COMMIT/ROLLBACK (+ SET TRANSACTION READ ONLY|WRITE, ISOLATION LEVEL
@@ -809,7 +777,10 @@ fn classify_transaction_statement(query: &str) -> Option<TransactionStatement> {
                 }
             };
             Some(TransactionStatement::Control(
-                TransactionControl::SetTransaction { read_only },
+                TransactionControl::SetTransaction {
+                    read_only,
+                    session: session_characteristics,
+                },
             ))
         }
         _ => None,
@@ -869,7 +840,8 @@ fn strip_leading_sql_comments(sql: &str) -> &str {
 /// Whether a classified transaction statement is allowed to end a failed
 /// (`25P02`) transaction block: PostgreSQL allows only `COMMIT` (which rolls
 /// back) and `ROLLBACK`. `BEGIN` and `SET TRANSACTION` must be rejected with
-/// `25P02` so they cannot mutate `pending_read_only` or mask the aborted state.
+/// `25P02` so they cannot mutate the transaction's characteristics or mask the
+/// aborted state.
 fn ends_failed_transaction(statement: &Option<TransactionStatement>) -> bool {
     matches!(
         statement,
@@ -2011,6 +1983,10 @@ impl PostgresProtocol {
             security_coordinator: None,
             pgwire_auth: PgwireAuthMode::Trust,
             transaction_buffer: TransactionBuffer::default(),
+            staged: None,
+            implicit_open: false,
+            staged_statements: 0,
+            staged_sql_bytes: 0,
             tenant_deployment_mode: proximadb_tenant::TenantDeploymentMode::single_tenant_default(),
         }
     }
@@ -2101,6 +2077,10 @@ impl PostgresProtocol {
             security_coordinator: None,
             pgwire_auth: PgwireAuthMode::Trust,
             transaction_buffer: TransactionBuffer::default(),
+            staged: None,
+            implicit_open: false,
+            staged_statements: 0,
+            staged_sql_bytes: 0,
             tenant_deployment_mode: proximadb_tenant::TenantDeploymentMode::single_tenant_default(),
         }
     }
@@ -2165,6 +2145,10 @@ impl PostgresProtocol {
             security_coordinator: None,
             pgwire_auth: PgwireAuthMode::Trust,
             transaction_buffer: TransactionBuffer::default(),
+            staged: None,
+            implicit_open: false,
+            staged_statements: 0,
+            staged_sql_bytes: 0,
             tenant_deployment_mode: proximadb_tenant::TenantDeploymentMode::single_tenant_default(),
         }
     }
@@ -3204,6 +3188,23 @@ impl PostgresProtocol {
                 .await?;
             return Ok(());
         }
+        // ADR-018 amendment 2026-12-15: outside an explicit transaction, a
+        // Query message holding more than one statement is ONE implicit
+        // transaction — its writes stage as they run and commit together at
+        // the end of the message, and an error discards all of them
+        // (PostgreSQL's implicit transaction block for a multi-statement
+        // simple Query). A lone statement keeps the direct path, atomic by
+        // itself. `BEGIN` promotes an open unit; `finish_implicit_unit` ends it.
+        if statements
+            .iter()
+            .filter(|s| !is_empty_sql_statement(s))
+            .count()
+            > 1
+            && !self.transaction_in_progress().await
+            && !self.transaction_state_is_failed().await
+        {
+            self.implicit_open = true;
+        }
         let query = strip_leading_sql_comments(&raw_query).to_string();
 
         // ADR-018 P2.D (TD-076): classify once; real control executes,
@@ -3449,6 +3450,12 @@ impl PostgresProtocol {
             }
         }
 
+        // The message's implicit unit ends with the message (ADR-018 amendment
+        // 2026-12-15): what its statements staged becomes durable now — or
+        // not at all, since an error above already discarded it. An explicit
+        // transaction continues, as does a failed one.
+        self.finish_implicit_unit().await?;
+
         // Send ready for query — status byte reflects the transaction state.
         self.send_ready_for_query(self.transaction_status_byte().await)
             .await?;
@@ -3507,66 +3514,190 @@ impl PostgresProtocol {
         }
     }
 
-    /// Push one gated DML statement into the transaction buffer. Fails with
-    /// the `54000` reason when the P2.D memory bounds are exceeded (and
-    /// aborts the transaction — an over-budget buffer is not silently
-    /// truncated).
-    async fn transaction_push(
+    /// The DML service a read goes through: the open unit's staged view when
+    /// one is open — the connection reads its own uncommitted writes, and no
+    /// other connection does — else the shared service.
+    fn read_dml(&self) -> Option<Arc<DmlService>> {
+        match &self.staged {
+            Some(unit) => Some(unit.read_service()),
+            None => self.dml_service.clone(),
+        }
+    }
+
+    /// A session timeout parameter in milliseconds (`statement_timeout`,
+    /// `lock_timeout`), when set above zero.
+    async fn session_timeout(&self, name: &str) -> Option<std::time::Duration> {
+        self.session
+            .read()
+            .await
+            .parameters
+            .get(name)
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(std::time::Duration::from_millis)
+    }
+
+    /// The session's `statement_timeout`, when set.
+    async fn statement_timeout(&self) -> Option<std::time::Duration> {
+        self.session_timeout("statement_timeout").await
+    }
+
+    /// The bounded wait for a later statement's table lock: the session's
+    /// `lock_timeout` when set, else the default
+    /// ([`crate::services::atomic_txn::CONNECTION_LOCK_WAIT`]).
+    async fn lock_wait(&self) -> std::time::Duration {
+        self.session_timeout("lock_timeout")
+            .await
+            .unwrap_or(crate::services::atomic_txn::CONNECTION_LOCK_WAIT)
+    }
+
+    /// Open the connection's staged unit unless it is open: an explicit
+    /// transaction's, at its first write, or an implicit unit's.
+    fn open_staged_unit(&mut self) -> Result<(), (&'static str, String)> {
+        if self.staged.is_some() {
+            return Ok(());
+        }
+        let Some(dml) = self.dml_service.clone() else {
+            return Err((
+                "XX000",
+                "no DML service is wired for this connection".to_string(),
+            ));
+        };
+        let unit = crate::services::atomic_txn::StagedDmlTransaction::begin_lazy(&dml)
+            .map_err(|error| (error.sqlstate("XX000"), error.message()))?;
+        self.staged = Some(unit);
+        Ok(())
+    }
+
+    /// Discard the open unit: nothing was durable, and dropping it releases
+    /// its table locks and DML lease guards.
+    fn abort_staged(&mut self) {
+        if let Some(unit) = self.staged.take() {
+            unit.abort();
+        }
+        self.staged_statements = 0;
+        self.staged_sql_bytes = 0;
+    }
+
+    /// Stage one DML statement into the open unit (opening it if none is) and
+    /// return the statement's real result: the rows it touched were written
+    /// to the unit's overlay, so its count is the command tag and its
+    /// `RETURNING` rows, if any, are in the result. The P2.D bounds (54000)
+    /// abort the unit, as they aborted the buffer.
+    async fn stage_statement(
         &mut self,
         statement: crate::services::dml::DmlStatement,
         tenant_ctx: Option<crate::storage::tenant::context::TenantContext>,
-        approx_bytes: usize,
-        table: String,
-        write_tenant: String,
-    ) -> Result<(), (&'static str, String)> {
+        table: &str,
+        sql_bytes: usize,
+        returning: Vec<crate::services::dml::ReturningItem>,
+    ) -> Result<crate::services::dml::DmlResult, crate::services::atomic_txn::AtomicTxnError> {
+        use crate::services::atomic_txn::{AtomicStatement, AtomicTxnError};
+        if self.staged_statements >= TRANSACTION_MAX_ENTRIES
+            || self.staged_sql_bytes.saturating_add(sql_bytes) > TRANSACTION_MAX_BYTES
+        {
+            self.abort_staged();
+            return Err(AtomicTxnError::Unsupported(format!(
+                "transaction exceeds the in-memory write buffer limit ({TRANSACTION_MAX_ENTRIES} statements / {TRANSACTION_MAX_BYTES} bytes); the transaction has been aborted (ADR-018 P2.D)"
+            )));
+        }
         // ADR-095 review B1: INSERT…SELECT / INSERT OVERWRITE write through the
         // table-write executor, which would bypass transaction staging and make
-        // them durable before COMMIT. Refuse them in an atomic transaction.
-        if crate::services::oltp_gate::atomic_commit_enabled()
-            && matches!(
-                statement,
-                crate::services::dml::DmlStatement::InsertSelect { .. }
-                    | crate::services::dml::DmlStatement::InsertOverwrite { .. }
-            )
-        {
-            self.session.write().await.fail_transaction();
-            self.transaction_buffer.clear();
-            return Err((
-                "0A000",
-                "INSERT … SELECT / INSERT OVERWRITE inside an atomic transaction is not supported yet; \
+        // them durable before COMMIT.
+        if matches!(
+            statement,
+            crate::services::dml::DmlStatement::InsertSelect { .. }
+                | crate::services::dml::DmlStatement::InsertOverwrite { .. }
+        ) {
+            self.abort_staged();
+            return Err(AtomicTxnError::Unsupported(
+                "INSERT … SELECT / INSERT OVERWRITE inside a transaction is not supported yet; \
                  the transaction has been aborted (ADR-095)"
                     .to_string(),
             ));
         }
-        if self.transaction_buffer.entries.len() >= TRANSACTION_MAX_ENTRIES
-            || self
-                .transaction_buffer
-                .total_bytes
-                .saturating_add(approx_bytes)
-                > TRANSACTION_MAX_BYTES
-        {
-            self.session.write().await.fail_transaction();
-            self.transaction_buffer.clear();
-            return Err((
-                "54000",
-                format!(
-                    "transaction exceeds the in-memory write buffer limit ({TRANSACTION_MAX_ENTRIES} statements / {TRANSACTION_MAX_BYTES} bytes); the transaction has been aborted (ADR-018 P2.D)"
-                ),
-            ));
+        let lock_wait = self.lock_wait().await;
+        let timeout = self.statement_timeout().await;
+        if let Err(error) = self.open_staged_unit() {
+            return Err(AtomicTxnError::Unsupported(error.1));
         }
-        self.transaction_buffer.total_bytes = self
-            .transaction_buffer
-            .total_bytes
-            .saturating_add(approx_bytes);
-        self.transaction_buffer
-            .entries
-            .push(TransactionBufferEntry {
-                statement,
-                tenant_ctx,
-                approx_bytes,
-                table,
-                write_tenant,
-            });
+        let Some(mut unit) = self.staged.take() else {
+            return Err(AtomicTxnError::Unsupported(
+                "no transaction is open for this write".to_string(),
+            ));
+        };
+        unit.set_lock_wait(lock_wait);
+        let atomic = AtomicStatement::new(statement, tenant_ctx, table).with_returning(returning);
+        // Boxed for the same stack reason as `execute_autocommit_dml` (TD-STACK-1).
+        let outcome = Box::pin(unit.execute(&atomic, timeout)).await;
+        match outcome {
+            Ok((unit, result)) => {
+                self.staged = Some(unit);
+                self.staged_statements += 1;
+                self.staged_sql_bytes = self.staged_sql_bytes.saturating_add(sql_bytes);
+                Ok(result)
+            }
+            // The statement failed and consumed the unit: an implicit unit is
+            // over (its earlier writes are discarded with it); an explicit
+            // transaction FAILED (the error hook does that) and has nothing
+            // left to commit.
+            Err(error) => {
+                self.staged_statements = 0;
+                self.staged_sql_bytes = 0;
+                self.implicit_open = false;
+                Err(error)
+            }
+        }
+    }
+
+    /// Make the open unit's writes durable as one unit and discard it. On
+    /// failure the error is sent here: an indeterminate outcome as FATAL 08007
+    /// (ending the connection, so no ROLLBACK tag can follow a committed
+    /// transaction), anything else as ERROR with `fallback` for a failure the
+    /// error does not type itself. `Ok(())` with no unit open.
+    async fn commit_staged_unit(&mut self, fallback: &'static str) -> Result<()> {
+        let Some(unit) = self.staged.take() else {
+            return Ok(());
+        };
+        self.staged_statements = 0;
+        self.staged_sql_bytes = 0;
+        let written = match Box::pin(unit.commit()).await {
+            Ok(written) => written,
+            Err(error) => {
+                let message = format!("at COMMIT: {}", error.message());
+                if error.maybe_durable() {
+                    self.send_error("FATAL", "08007", &message).await?;
+                    return Err(AtomicCommitFatal(message).into());
+                }
+                self.send_error("ERROR", error.sqlstate(fallback), &message)
+                    .await?;
+                return Err(anyhow!("atomic transaction commit failed: {message}"));
+            }
+        };
+        debug!(tables = ?written, "transaction committed as one unit");
+        Ok(())
+    }
+
+    /// End the implicit unit at its message or Sync boundary (ADR-018
+    /// amendment 2026-12-15): what its statements staged becomes durable now,
+    /// or not at all — an error already discarded it. An explicit transaction
+    /// continues across the boundary.
+    async fn finish_implicit_unit(&mut self) -> Result<()> {
+        if !self.implicit_open {
+            return Ok(());
+        }
+        self.implicit_open = false;
+        if self.staged.is_none() {
+            return Ok(());
+        }
+        // A recoverable failure at the boundary: ErrorResponse, then the
+        // caller's ReadyForQuery reports idle (the unit is over either way).
+        if let Err(error) = self.commit_staged_unit("XX000").await {
+            if error.downcast_ref::<AtomicCommitFatal>().is_some() {
+                return Err(error);
+            }
+            error!("implicit transaction commit failed: {error:#}");
+        }
         Ok(())
     }
 
@@ -3580,79 +3711,105 @@ impl PostgresProtocol {
         send_rfq: bool,
     ) -> Result<()> {
         use super::session::TransactionState;
+        // A WARNING PostgreSQL answers a harmless misuse with (NoticeResponse),
+        // and a ParameterStatus it reports after a session default changed.
+        let mut notice: Option<(&'static str, String)> = None;
+        let mut parameter_status: Option<(&'static str, &'static str)> = None;
         let completion: &'static str = match control {
             TransactionControl::Begin { read_only } => {
-                {
-                    let mut session = self.session.write().await;
-                    match session.transaction_state {
-                        // Nested BEGIN: PostgreSQL warns and keeps the outer
-                        // transaction (no NoticeResponse helper yet — no-op,
-                        // documented in the ADR amendment).
-                        TransactionState::InTransaction => {}
-                        // BEGIN in an ABORTED transaction is also a no-op in
-                        // PostgreSQL: only ROLLBACK escapes the failed state.
-                        // Treating Failed as fresh here silently discarded the
-                        // aborted transaction's pending writes while letting
-                        // subsequent writes commit in a new transaction — a
-                        // silent data-loss shape, not a PG-compatible
-                        // "warning and stay aborted".
-                        TransactionState::Failed => {}
-                        TransactionState::Idle => {
-                            session.begin_transaction();
-                            let buffer = &mut self.transaction_buffer;
-                            buffer.clear();
-                            // Explicit BEGIN characteristics override the
-                            // session default (PG): `BEGIN READ WRITE` after
-                            // `SET SESSION CHARACTERISTICS ... READ ONLY` is a
-                            // read-write transaction.
-                            buffer.read_only =
-                                read_only.or(buffer.pending_read_only).unwrap_or(false);
-                            buffer.pending_read_only = None;
-                        }
+                let state = self.session.read().await.transaction_state;
+                match state {
+                    // Nested BEGIN: PostgreSQL warns and keeps the outer transaction.
+                    TransactionState::InTransaction => {
+                        notice = Some((
+                            "25001",
+                            "there is already a transaction in progress".to_string(),
+                        ));
+                    }
+                    // BEGIN in an ABORTED transaction is also a no-op in
+                    // PostgreSQL: only ROLLBACK escapes the failed state.
+                    // Treating Failed as fresh here silently discarded the
+                    // aborted transaction's pending writes while letting
+                    // subsequent writes commit in a new transaction — a
+                    // silent data-loss shape, not a PG-compatible
+                    // "warning and stay aborted".
+                    TransactionState::Failed => {}
+                    TransactionState::Idle => {
+                        self.session.write().await.begin_transaction();
+                        let session_default = self.transaction_buffer.session_default_read_only;
+                        self.transaction_buffer.clear();
+                        self.transaction_buffer.session_default_read_only = session_default;
+                        // Explicit BEGIN characteristics override the
+                        // session default (PG): `BEGIN READ WRITE` after
+                        // `SET SESSION CHARACTERISTICS ... READ ONLY` is a
+                        // read-write transaction.
+                        self.transaction_buffer.read_only =
+                            read_only.or(session_default).unwrap_or(false);
+                        // ADR-018 amendment 2026-12-15: an implicit unit's
+                        // staged writes are this explicit transaction's now.
+                        self.implicit_open = false;
                     }
                 }
                 "BEGIN"
             }
-            TransactionControl::SetTransaction { read_only } => {
-                {
-                    let session = self.session.write().await;
-                    if matches!(session.transaction_state, TransactionState::InTransaction) {
-                        if let Some(read_only) = read_only {
-                            self.transaction_buffer.read_only = read_only;
-                        }
-                    } else if read_only.is_some() {
-                        self.transaction_buffer.pending_read_only = read_only;
+            TransactionControl::SetTransaction { read_only, session } => {
+                if session {
+                    // The session default: every later transaction's, reported
+                    // to the client as PostgreSQL reports it.
+                    self.transaction_buffer.session_default_read_only = read_only;
+                    if let Some(read_only) = read_only {
+                        parameter_status = Some((
+                            "default_transaction_read_only",
+                            if read_only { "on" } else { "off" },
+                        ));
                     }
+                } else if self.transaction_in_progress().await {
+                    if let Some(read_only) = read_only {
+                        self.transaction_buffer.read_only = read_only;
+                    }
+                } else {
+                    // PostgreSQL: a WARNING, and nothing is kept for the next
+                    // transaction — `SET SESSION CHARACTERISTICS` sets that.
+                    notice = Some((
+                        "25P01",
+                        "SET TRANSACTION can only be used in transaction blocks".to_string(),
+                    ));
                 }
                 "SET"
             }
             TransactionControl::Commit => {
                 let state = self.session.read().await.transaction_state;
                 match state {
-                    // COMMIT outside a transaction: no-op (PG tag COMMIT).
-                    TransactionState::Idle => "COMMIT",
+                    // COMMIT outside a transaction: a WARNING and the tag.
+                    // Inside an implicit unit it is a no-op too — the unit
+                    // still ends with its message (PostgreSQL).
+                    TransactionState::Idle => {
+                        notice = Some(("25P01", "there is no transaction in progress".to_string()));
+                        "COMMIT"
+                    }
                     // COMMIT in a FAILED transaction behaves as ROLLBACK and
                     // reports the ROLLBACK tag (PostgreSQL semantics).
                     TransactionState::Failed => {
+                        self.abort_staged();
                         self.transaction_buffer.clear();
                         self.session.write().await.rollback_transaction();
                         "ROLLBACK"
                     }
                     TransactionState::InTransaction => {
-                        if let Err(error) = self.replay_transaction_buffer().await {
-                            // Replay failure: already-replayed entries are
-                            // durable (documented P2.D divergence), the
-                            // transaction is FAILED, and the buffer is kept
-                            // for ROLLBACK. The error response is already on
-                            // the wire.
-                            error!("transaction COMMIT replay failed: {error:#}");
+                        if let Err(error) = self.commit_staged_unit("25P02").await {
+                            // The error response is already on the wire.
+                            error!("transaction COMMIT failed: {error:#}");
                             if error.downcast_ref::<AtomicCommitFatal>().is_some() {
                                 // FATAL already sent: end the connection.
                                 return Err(error);
                             }
-                            // Only the single-statement path owns its RFQ here —
-                            // batch/extended paths send exactly one RFQ at
-                            // Sync/batch end; an extra one desyncs the wire.
+                            // Nothing was committed and the transaction is
+                            // over: back to idle, as after a failed COMMIT in
+                            // PostgreSQL. Only the single-statement path owns
+                            // its RFQ here — batch/extended paths send exactly
+                            // one RFQ at Sync/batch end.
+                            self.transaction_buffer.clear();
+                            self.session.write().await.rollback_transaction();
                             if send_rfq {
                                 self.send_ready_for_query(self.transaction_status_byte().await)
                                     .await?;
@@ -3661,82 +3818,46 @@ impl PostgresProtocol {
                         }
                         self.transaction_buffer.clear();
                         self.session.write().await.commit_transaction();
+                        // What follows in this batch (or Sync group) is a new
+                        // implicit unit (PostgreSQL: `BEGIN; …; COMMIT; INSERT;
+                        // SELECT 1/0` keeps the committed block and discards
+                        // the INSERT). The single-statement path (`send_rfq`)
+                        // has nothing following.
+                        if !send_rfq {
+                            self.implicit_open = true;
+                        }
                         "COMMIT"
                     }
                 }
             }
             TransactionControl::Rollback => {
-                self.transaction_buffer.clear();
-                self.session.write().await.rollback_transaction();
+                if self.session.read().await.transaction_state == TransactionState::Idle {
+                    notice = Some(("25P01", "there is no transaction in progress".to_string()));
+                    // Inside an implicit unit ROLLBACK discards what the unit
+                    // staged so far, and the unit continues with its message.
+                } else {
+                    self.transaction_buffer.clear();
+                    self.session.write().await.rollback_transaction();
+                    if !send_rfq {
+                        self.implicit_open = true;
+                    }
+                }
+                self.abort_staged();
                 "ROLLBACK"
             }
         };
+        if let Some((code, message)) = &notice {
+            self.send_notice(code, message).await?;
+        }
+        if let Some((name, value)) = parameter_status {
+            self.send_parameter_status(name, value).await?;
+        }
         self.send_command_complete(completion).await?;
         if send_rfq {
             self.send_ready_for_query(self.transaction_status_byte().await)
                 .await?;
         }
         Ok(())
-    }
-
-    /// ADR-095 D3 / TD-PGOLTP-1: COMMIT as ONE durable unit.
-    ///
-    /// 1. Hold the op-locks of every buffered table (+ cascade closure) for the
-    ///    whole commit.
-    /// 2. Re-execute the buffered statements against a staging store: same DML
-    ///    service, constraint checks and resolution, but nothing is written.
-    /// 3. Make every captured write durable with one WAL group frame, then apply.
-    ///
-    /// Any failure before step 3 leaves NOTHING durable. Step 3 runs in its own
-    /// task, outside the statement timeout, so a client disconnect or timeout
-    /// cannot cancel it between the durable append and the in-memory apply.
-    /// Crash atomicity + all-or-nothing, not isolation: concurrent readers can
-    /// observe a commit mid-apply until TD-PGOLTP-4.
-    async fn commit_buffer_atomically(
-        &mut self,
-        dml_service: Arc<crate::services::dml::DmlService>,
-        timeout_ms: Option<u64>,
-    ) -> Result<()> {
-        use crate::services::atomic_txn::{AtomicStatement, execute_atomically};
-
-        let entries = std::mem::take(&mut self.transaction_buffer.entries);
-        self.transaction_buffer.total_bytes = 0;
-        let statements: Vec<AtomicStatement> = entries
-            .iter()
-            .map(|entry| AtomicStatement {
-                statement: entry.statement.clone(),
-                tenant: entry.tenant_ctx.clone(),
-                table: entry.table.clone(),
-            })
-            .collect();
-        // Boxed for the same stack reason as `execute_autocommit_dml`.
-        let outcome = Box::pin(execute_atomically(
-            &dml_service,
-            &statements,
-            timeout_ms.map(std::time::Duration::from_millis),
-        ))
-        .await;
-
-        match outcome {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                let message = format!("at COMMIT: {}", error.message());
-                if error.maybe_durable() {
-                    // The commit may be durable. Like PostgreSQL, never let the
-                    // client believe either outcome: FATAL and drop the
-                    // connection, so no ROLLBACK tag can follow a committed
-                    // transaction.
-                    self.send_error("FATAL", "08007", &message).await?;
-                    return Err(AtomicCommitFatal(message).into());
-                }
-                // Nothing was committed and the transaction is over: the session
-                // returns to idle, as after a failed COMMIT in PostgreSQL.
-                self.send_error("ERROR", error.sqlstate("25P02"), &message)
-                    .await?;
-                self.session.write().await.rollback_transaction();
-                Err(anyhow!("atomic transaction commit failed: {message}"))
-            }
-        }
     }
 
     /// ADR-095 / TD-PGOLTP-1 S4a: run one autocommit DML statement.
@@ -3760,6 +3881,7 @@ impl PostgresProtocol {
         tenant_ctx: Option<&crate::storage::tenant::context::TenantContext>,
         table: &str,
         write_tenant: &str,
+        returning: &[crate::services::dml::ReturningItem],
     ) -> std::result::Result<crate::services::dml::DmlResult, AutocommitFailure> {
         use crate::services::atomic_txn::{
             AtomicStatement, AtomicTxnError, execute_atomically_with_lock_set, lock_set_for,
@@ -3768,11 +3890,10 @@ impl PostgresProtocol {
 
         let gate_on = crate::services::oltp_gate::atomic_commit_enabled();
         if gate_on && matches!(statement, DmlStatement::Delete { .. }) {
-            let unit = [AtomicStatement {
-                statement: statement.clone(),
-                tenant: tenant_ctx.cloned(),
-                table: table.to_string(),
-            }];
+            let unit = [
+                AtomicStatement::new(statement.clone(), tenant_ctx.cloned(), table)
+                    .with_returning(returning.to_vec()),
+            ];
             // A resolution failure here is the statement's own failure (unknown
             // table, …): let the direct path report it with its usual SQLSTATE.
             let lock_set = lock_set_for(dml_service, &unit).await.unwrap_or_default();
@@ -3820,7 +3941,14 @@ impl PostgresProtocol {
                 }
             }
         }
-        let outcome = match dml_service.execute_scoped(statement, tenant_ctx).await {
+        let run = if returning.is_empty() {
+            dml_service.execute_scoped(statement, tenant_ctx).boxed()
+        } else {
+            dml_service
+                .execute_scoped_returning(statement, tenant_ctx)
+                .boxed()
+        };
+        let outcome = match run.await {
             Ok(result) => Ok(result),
             // With the gate on, an indeterminate WAL write on the direct path is
             // reported like the atomic path's: outcome unknown, FATAL 08007.
@@ -3891,73 +4019,121 @@ impl PostgresProtocol {
             .await
     }
 
-    /// Drain the P2.D write buffer: sequential `execute_scoped` per entry.
-    /// First failure → the error is sent, the transaction FAILS, and the
-    /// already-replayed statements stay durable (documented divergence —
-    /// full atomicity is ADR-018 P3.B).
-    async fn replay_transaction_buffer(&mut self) -> Result<()> {
-        let Some(dml_service) = self.dml_service.clone() else {
-            self.send_error(
-                "ERROR",
-                "XX000",
-                "transaction buffer holds writes but no DML service is wired",
-            )
-            .await?;
-            self.session.write().await.fail_transaction();
-            return Err(anyhow!("transaction replay without DML service"));
-        };
-        let timeout_ms: Option<u64> = self
-            .session
-            .read()
-            .await
-            .parameters
-            .get("statement_timeout")
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|ms| *ms > 0);
-        if crate::services::oltp_gate::atomic_commit_enabled() {
-            return self.commit_buffer_atomically(dml_service, timeout_ms).await;
+    /// A DML statement's own failure, on the wire as the direct path has
+    /// always reported it: a DML lock conflict 55P03, a typed integrity
+    /// violation its own class (TD-DML-1), a missing table or column its own,
+    /// anything else internal (XX000; UPDATE keeps its historical 0A000).
+    /// Both the autocommit and the staged path answer through here.
+    async fn send_dml_statement_error(&mut self, verb: DmlVerb, e: anyhow::Error) -> Result<()> {
+        if let Some((resource, holder)) = crate::errors::extract_dml_lock_conflict(&e) {
+            let msg = match holder {
+                Some(h) => format!("lock not available on {resource} (held by {h})"),
+                None => format!("lock not available on {resource}"),
+            };
+            warn!("DmlService {} blocked by DML lock: {msg}", verb.as_str());
+            return self.send_error("ERROR", "55P03", &msg).await;
         }
-        let entries = std::mem::take(&mut self.transaction_buffer.entries);
-        let mut replayed_bytes = 0usize;
-        for (index, entry) in entries.iter().enumerate() {
-            replayed_bytes = replayed_bytes.saturating_add(entry.approx_bytes);
-            let replay = Box::pin(dml_service.replay_legacy_statement(
-                entry.statement.clone(),
-                entry.tenant_ctx.clone(),
-                entry.write_tenant.clone(),
-                timeout_ms.map(std::time::Duration::from_millis),
-            ))
-            .await;
-            match replay {
-                Ok(_) => {}
-                Err(e) if crate::services::atomic_txn::is_commit_outcome_unknown(&e) => {
-                    self.transaction_buffer.clear();
-                    self.session.write().await.fail_transaction();
-                    let message = format!("{e:#}");
-                    self.send_error("FATAL", "08007", &message).await?;
-                    return Err(AtomicCommitFatal(message).into());
-                }
-                Err(e) => {
-                    // Keep the UNREPLAYED remainder so ROLLBACK is a clean
-                    // discard; the transaction is FAILED either way.
-                    self.transaction_buffer.entries = entries[index + 1..].to_vec();
-                    self.transaction_buffer.total_bytes = self
-                        .transaction_buffer
-                        .total_bytes
-                        .saturating_sub(replayed_bytes);
-                    self.send_error(
-                        "ERROR",
-                        "25P02",
-                        &format!("transaction replay failed: {e}; the transaction has aborted"),
-                    )
-                    .await?;
-                    self.session.write().await.fail_transaction();
-                    return Err(anyhow!("transaction replay failed: {e}"));
-                }
+        match verb {
+            DmlVerb::Update => {
+                warn!("DmlService UPDATE: {}", e);
+                let code = dml_error_sqlstate(&e, "0A000");
+                self.send_error("ERROR", code, &format!("{}", e)).await
+            }
+            other => {
+                warn!("DmlService {} failed: {}", other.as_str(), e);
+                let code = dml_error_sqlstate(&e, "XX000");
+                self.send_error(
+                    "ERROR",
+                    code,
+                    &format!("{} failed: {}", other.failure_label(), e),
+                )
+                .await
             }
         }
-        self.transaction_buffer.total_bytes = 0;
-        Ok(())
+    }
+
+    /// A staged statement's failure ([`AtomicTxnError`]): the statement's own
+    /// error through [`Self::send_dml_statement_error`], a timeout 57014, a
+    /// lock that did not come 55P03, an unsupported shape 0A000, and anything
+    /// else with the class the error types itself as.
+    async fn send_dml_unit_error(
+        &mut self,
+        verb: DmlVerb,
+        error: crate::services::atomic_txn::AtomicTxnError,
+    ) -> Result<()> {
+        use crate::services::atomic_txn::AtomicTxnError;
+        match error {
+            AtomicTxnError::Statement { error, .. } => {
+                self.send_dml_statement_error(verb, error).await
+            }
+            AtomicTxnError::Timeout { .. } => {
+                self.send_error("ERROR", "57014", &error.message()).await
+            }
+            other => {
+                self.send_error("ERROR", other.sqlstate("XX000"), &other.message())
+                    .await
+            }
+        }
+    }
+
+    /// The result of a DML statement with a `RETURNING` list: the
+    /// RowDescription (unless Describe already sent it — the extended
+    /// protocol), one DataRow per returned record in the active result
+    /// formats, then the verb's tag.
+    async fn send_returning(
+        &mut self,
+        dml_service: &Arc<DmlService>,
+        verb: DmlVerb,
+        returning: &[crate::services::dml::ReturningItem],
+        result: &crate::services::dml::DmlResult,
+        table: &str,
+        tenant_ctx: Option<&crate::storage::tenant::context::TenantContext>,
+    ) -> Result<()> {
+        let shape = match dml_service
+            .returning_shape(table, returning, tenant_ctx)
+            .await
+        {
+            Ok(shape) => shape,
+            Err(error) => return self.send_dml_statement_error(verb, error).await,
+        };
+        let rows = match DmlService::project_returning(&result.returned_records, &shape) {
+            Ok(rows) => rows,
+            Err(error) => return self.send_dml_statement_error(verb, error).await,
+        };
+        let fields: Vec<FieldDescription> = shape
+            .columns
+            .iter()
+            .map(|(name, column)| {
+                FieldDescription::new(
+                    name,
+                    super::relational_pipeline::pg_type_for(&column.data_type),
+                )
+            })
+            .collect();
+        self.send_row_description(&fields).await?;
+        self.send_pipeline_rows(&rows).await?;
+        self.send_command_complete(&verb.command_tag(result.rows_affected))
+            .await
+    }
+
+    /// A NoticeResponse: the WARNING PostgreSQL answers a harmless misuse
+    /// with (a COMMIT outside a transaction, a nested BEGIN). Never touches
+    /// the transaction state.
+    async fn send_notice(&mut self, code: &str, message: &str) -> Result<()> {
+        let len = 4 + 1 + "WARNING".len() + 1 + 1 + code.len() + 1 + 1 + message.len() + 1 + 1;
+        self.write_buffer.put_u8(b'N');
+        self.write_buffer.put_i32(len as i32);
+        self.write_buffer.put_u8(b'S');
+        self.write_buffer.put_slice(b"WARNING");
+        self.write_buffer.put_u8(0);
+        self.write_buffer.put_u8(b'C');
+        self.write_buffer.put_slice(code.as_bytes());
+        self.write_buffer.put_u8(0);
+        self.write_buffer.put_u8(b'M');
+        self.write_buffer.put_slice(message.as_bytes());
+        self.write_buffer.put_u8(0);
+        self.write_buffer.put_u8(0);
+        self.flush_write_buffer().await
     }
 
     /// How many non-empty statements a Parse message holds, counted as
@@ -4059,6 +4235,27 @@ impl PostgresProtocol {
             self.send_error("ERROR", "28000", &message).await?;
             return Ok(());
         }
+        // The wire speaks UTF-8 (the startup ParameterStatus says so). A
+        // `SET NAMES` / `client_encoding` for any other encoding would be a
+        // silent lie, so it is refused as PostgreSQL refuses an unknown one.
+        if normalized_name == "client_encoding"
+            && !matches!(
+                value
+                    .trim()
+                    .trim_matches('\'')
+                    .to_ascii_uppercase()
+                    .as_str(),
+                "UTF8" | "UTF-8" | "UNICODE"
+            )
+        {
+            self.send_error(
+                "ERROR",
+                "22023",
+                &format!("invalid value for parameter \"client_encoding\": \"{value}\"; this server speaks UTF-8 only"),
+            )
+            .await?;
+            return Ok(());
+        }
         {
             let mut session = self.session.write().await;
             session.set_parameter(&name, &value);
@@ -4099,6 +4296,18 @@ impl PostgresProtocol {
                 return Err(anyhow!("missing SET TIME ZONE value"));
             }
             return Ok(("timezone".to_string(), Self::strip_set_value_literal(value)));
+        }
+
+        // `SET NAMES value` is PostgreSQL's spelling of `SET client_encoding = value`.
+        if rest.len() > "NAMES ".len() && rest[.."NAMES ".len()].eq_ignore_ascii_case("NAMES ") {
+            let value = rest["NAMES ".len()..].trim();
+            if value.is_empty() {
+                return Err(anyhow!("missing SET NAMES value"));
+            }
+            return Ok((
+                "client_encoding".to_string(),
+                Self::strip_set_value_literal(value),
+            ));
         }
 
         // Both separators found OUTSIDE quotes (a quoted name may contain
@@ -4989,12 +5198,21 @@ impl PostgresProtocol {
         // (`PROXIMADB_QUERY_RESULT_CACHE`); `None` ⇒ this path is byte-identical
         // to the pre-cache behavior.
         let namespace = self.session.read().await.current_schema();
-        let olap_cache = super::relational_pipeline::olap_result_cache();
+        // ADR-018 amendment 2026-12-15: inside a transaction the read goes
+        // through the unit's staged view (the connection reads its own
+        // writes), and no shared cache may serve or learn the answer: a
+        // cached result predates the staged writes, and a staged result is
+        // this connection's alone.
+        let in_unit = self.staged.is_some();
+        let olap_cache = (!in_unit)
+            .then(super::relational_pipeline::olap_result_cache)
+            .flatten();
+        let dml = self.read_dml();
         let identity = self.select_identity().await;
         let mut projection = WireProjection::default();
         super::relational_pipeline::try_run_select_typed(
             query,
-            self.dml_service.as_ref(),
+            dml.as_ref(),
             // F4: hand the OLAP route the live vector service so a cross-modal
             // `... JOIN vector_search('coll','[..]',k)` resolves over pgwire.
             Some(self.vector_ops.clone() as Arc<dyn proximadb_runtime::VectorOpsPort>),
@@ -6118,9 +6336,9 @@ impl PostgresProtocol {
         let legacy = LegacySelect::parse(query)?;
         let projection_column_names = legacy.columns.as_slice();
 
+        // ADR-018 amendment 2026-12-15: the unit's staged view when one is open.
         let dml_service = self
-            .dml_service
-            .clone()
+            .read_dml()
             .ok_or_else(|| anyhow!("no DML service for the legacy single-table reader"))?;
 
         let limit = legacy.limit()?;
@@ -7521,16 +7739,15 @@ impl PostgresProtocol {
     }
 
     /// Shared body of the three canonical pgwire DML paths (INSERT/DELETE/
-    /// UPDATE): parse → primary-pod gate (TD-PGWIRE-COPY-1) → tenant
-    /// visibility gate (TD-064 write-half) → buffer inside an explicit
-    /// transaction (ADR-018 P2.D) or autocommit-execute → mandate-#16b OLAP
-    /// result-cache invalidation → CommandComplete tag.
+    /// UPDATE): parse (with the `RETURNING` list) → primary-pod gate
+    /// (TD-PGWIRE-COPY-1) → tenant visibility gate (TD-064 write-half) →
+    /// stage inside a transaction (explicit, or the message's implicit unit:
+    /// ADR-018 P2.D + amendment 2026-12-15) or autocommit-execute →
+    /// RETURNING rows, if any → CommandComplete tag.
     ///
     /// Per-verb wire differences live in `DmlVerb`: the tag shape
     /// (`INSERT 0 <n>` vs `<VERB> <n>`) and the statement-failure arm
-    /// (UPDATE is not yet implemented in DmlService → 0A000 with the bare
-    /// message; INSERT/DELETE map catalog/integrity errors via
-    /// `dml_error_sqlstate` with a 42P01 fallback, TD-DML-1).
+    /// (`send_dml_statement_error`).
     async fn execute_dml_via_dml_service(
         &mut self,
         query: &str,
@@ -7539,8 +7756,8 @@ impl PostgresProtocol {
     ) -> Result<()> {
         let parser = SqlFrontendParser::new();
 
-        match parser.parse_dml(query) {
-            Ok(Some(mut statement)) => {
+        match parser.parse_dml_with_returning(query) {
+            Ok(Some((mut statement, returning))) => {
                 // TD-DML-3: an ON CONFLICT DO UPDATE must evaluate the caller's
                 // read policy on the conflicting row (abac-policy), so the
                 // statement carries the session identity — through buffering
@@ -7569,42 +7786,91 @@ impl PostgresProtocol {
                     crate::storage::tenant::context::TenantContext::for_tenant_id(&write_tenant)
                 });
 
-                // ADR-018 P2.D: inside an explicit transaction the write
-                // BUFFERS (the primary-pod + tenant-visibility gates above
-                // already ran at statement time) and replays sequentially at
-                // COMMIT. Read-only transactions reject writes here (25006).
-                if self.transaction_in_progress().await {
-                    if self.transaction_is_read_only().await {
+                // ADR-018 P2.D / amendment 2026-12-15: inside an explicit
+                // transaction, or an implicit unit, the write STAGES — it runs
+                // now against the unit's overlay (the gates above ran at
+                // statement time), the same connection reads it, and COMMIT
+                // makes it durable; its tag counts the rows it touched.
+                // Read-only transactions reject writes here (25006). A table
+                // whose record store cannot commit atomically (a vector
+                // profile) cannot join an explicit transaction: refused here,
+                // at the statement, with nothing written. In an implicit unit
+                // it keeps the direct path — the unit's other writes are still
+                // undone on a later error; this one is not (documented).
+                let explicit = self.transaction_in_progress().await;
+                if explicit || self.implicit_open {
+                    if explicit && self.transaction_is_read_only().await {
                         return self
                             .send_error(
                                 "ERROR",
                                 "25006",
                                 &format!(
-                                    "cannot execute {} in a read-only transaction (ADR-018 P2.D)",
-                                    dml_summary(&statement).0
+                                    "cannot execute {} in a read-only transaction",
+                                    verb.as_str()
                                 ),
                             )
                             .await;
                     }
-                    let (kind, tag_rows, approx_bytes) = dml_summary(&statement);
-                    if let Err((sqlstate, reason)) = self
-                        .transaction_push(
-                            statement,
-                            tenant_ctx,
-                            approx_bytes.max(query.len()),
-                            table.clone(),
-                            write_tenant.clone(),
-                        )
+                    let commits_atomically = dml_service
+                        .supports_atomic_commit(&table, tenant_ctx.as_ref())
                         .await
-                    {
-                        return self.send_error("ERROR", sqlstate, &reason).await;
-                    }
-                    let tag = if kind == "INSERT" {
-                        format!("INSERT 0 {}", tag_rows.unwrap_or(0))
+                        .unwrap_or(true);
+                    if !commits_atomically {
+                        if explicit {
+                            self.session.write().await.fail_transaction();
+                            self.abort_staged();
+                            return self
+                                .send_error(
+                                    "ERROR",
+                                    "0A000",
+                                    &format!(
+                                        "writes to table '{table}' cannot join a transaction: its \
+                                         record store does not commit atomically yet (TD-PGOLTP-1); \
+                                         the transaction has been aborted"
+                                    ),
+                                )
+                                .await;
+                        }
                     } else {
-                        format!("{kind} 0")
-                    };
-                    return self.send_command_complete(&tag).await;
+                        let sql_bytes = query.len();
+                        let statement_table = table.clone();
+                        match self
+                            .stage_statement(
+                                statement,
+                                tenant_ctx.clone(),
+                                &statement_table,
+                                sql_bytes,
+                                returning.clone(),
+                            )
+                            .await
+                        {
+                            Ok(result) => {
+                                info!(
+                                    rows_affected = result.rows_affected,
+                                    "{} staged in the open transaction",
+                                    verb.as_str()
+                                );
+                                if returning.is_empty() {
+                                    return self
+                                        .send_command_complete(
+                                            &verb.command_tag(result.rows_affected),
+                                        )
+                                        .await;
+                                }
+                                return self
+                                    .send_returning(
+                                        dml_service,
+                                        verb,
+                                        &returning,
+                                        &result,
+                                        &table,
+                                        tenant_ctx.as_ref(),
+                                    )
+                                    .await;
+                            }
+                            Err(error) => return self.send_dml_unit_error(verb, error).await,
+                        }
+                    }
                 }
                 match self
                     .execute_autocommit_dml(
@@ -7613,6 +7879,7 @@ impl PostgresProtocol {
                         tenant_ctx.as_ref(),
                         &table,
                         &write_tenant,
+                        &returning,
                     )
                     .await
                 {
@@ -7622,52 +7889,27 @@ impl PostgresProtocol {
                             "{} executed via DmlService",
                             verb.as_str()
                         );
-                        self.send_command_complete(&verb.command_tag(result.rows_affected))
-                            .await
+                        if returning.is_empty() {
+                            return self
+                                .send_command_complete(&verb.command_tag(result.rows_affected))
+                                .await;
+                        }
+                        return self
+                            .send_returning(
+                                dml_service,
+                                verb,
+                                &returning,
+                                &result,
+                                &table,
+                                tenant_ctx.as_ref(),
+                            )
+                            .await;
                     }
                     Err(AutocommitFailure::Atomic(error)) => {
                         return self.send_autocommit_atomic_failure(error).await;
                     }
                     Err(AutocommitFailure::Statement(e)) => {
-                        if let Some((resource, holder)) =
-                            crate::errors::extract_dml_lock_conflict(&e)
-                        {
-                            let msg = match holder {
-                                Some(h) => {
-                                    format!("lock not available on {resource} (held by {h})")
-                                }
-                                None => format!("lock not available on {resource}"),
-                            };
-                            warn!("DmlService {} blocked by DML lock: {msg}", verb.as_str());
-                            return self.send_error("ERROR", "55P03", &msg).await;
-                        }
-                        match verb {
-                            DmlVerb::Update => {
-                                // DmlService UPDATE returns error for
-                                // not-implemented. This is expected — UPDATE
-                                // requires a delete + insert pattern.
-                                warn!("DmlService UPDATE: {}", e);
-                                let code = dml_error_sqlstate(&e, "0A000");
-                                self.send_error("ERROR", code, &format!("{}", e)).await
-                            }
-                            other => {
-                                warn!("DmlService {} failed: {}", other.as_str(), e);
-                                // TD-DML-1: an integrity violation (INSERT or any
-                                // UPSERT spelling) carries its own SQLSTATE
-                                // (23505/23503/23514/21000) so drivers can key
-                                // on it. A missing table or column has its own
-                                // class; anything else is an internal error (the
-                                // old 42P01 catch-all called a bad value a
-                                // missing table).
-                                let code = dml_error_sqlstate(&e, "XX000");
-                                self.send_error(
-                                    "ERROR",
-                                    code,
-                                    &format!("{} failed: {}", other.failure_label(), e),
-                                )
-                                .await
-                            }
-                        }
+                        return self.send_dml_statement_error(verb, e).await;
                     }
                 }
             }
@@ -7684,8 +7926,18 @@ impl PostgresProtocol {
                 warn!("Failed to parse {}: {}", verb.as_str(), e);
                 // A WHERE whose constant arithmetic overflows or divides by
                 // zero is a typed violation (22003 / 22012), as PostgreSQL
-                // answers it; anything else here is a syntax error.
-                let code = dml_error_sqlstate(&e, "42601");
+                // answers it; a RETURNING list this server does not evaluate
+                // is a feature it lacks (0A000, the class Parse refuses it
+                // with over the extended protocol); anything else here is a
+                // syntax error.
+                let code = if e
+                    .downcast_ref::<crate::services::dml::ReturningUnsupported>()
+                    .is_some()
+                {
+                    "0A000"
+                } else {
+                    dml_error_sqlstate(&e, "42601")
+                };
                 let message = if code == "42601" {
                     format!("Parse error: {e}")
                 } else {
@@ -8478,6 +8730,57 @@ impl PostgresProtocol {
         self.flush_write_buffer().await
     }
 
+    /// The result shape of a DML statement with a `RETURNING` list, or `None`
+    /// for any other statement. A list this server cannot evaluate, or a
+    /// column the table does not have, refuses the Parse with its own class
+    /// (0A000 / 42703), as PostgreSQL refuses it there. Read from the parse
+    /// tree: at Parse the VALUES still hold `$n` placeholders.
+    async fn describe_returning(&self, query: &str) -> Option<DescribedShape> {
+        use crate::services::dml::ReturningUnsupported;
+        let parsed = SqlFrontendParser::new().parse_dml_returning_target(query);
+        let (table, items) = match parsed {
+            Ok(Some(target)) => target,
+            Err(error) if error.downcast_ref::<ReturningUnsupported>().is_some() => {
+                return Some(DescribedShape::AdmissionRefused(
+                    "0A000",
+                    format!("{error:#}"),
+                ));
+            }
+            _ => return None,
+        };
+        if items.is_empty() {
+            return None;
+        }
+        let Some(dml) = self.dml_service.clone() else {
+            return Some(DescribedShape::Unknown);
+        };
+        let tenant = self.pgwire_resolve_read_tenant().await;
+        let tenant_ctx = (!tenant.is_empty())
+            .then(|| crate::storage::tenant::context::TenantContext::for_tenant_id(&tenant));
+        let fields: Vec<(FieldDescription, PgType)> = match dml
+            .returning_shape(&table, &items, tenant_ctx.as_ref())
+            .await
+        {
+            Ok(shape) => shape
+                .columns
+                .iter()
+                .map(|(name, column)| {
+                    let ty = super::relational_pipeline::pg_type_for(&column.data_type);
+                    (FieldDescription::new(name, ty.clone()), ty)
+                })
+                .collect(),
+            Err(error) => {
+                let code = if error.downcast_ref::<ReturningUnsupported>().is_some() {
+                    "0A000"
+                } else {
+                    "42703"
+                };
+                return Some(DescribedShape::AdmissionRefused(code, format!("{error:#}")));
+            }
+        };
+        Some(DescribedShape::Fields(fields))
+    }
+
     /// TD-PGEXT-1: the result shape `Execute` will produce for `query`,
     /// resolved without running it. Follows the dispatch `execute_query` uses
     /// for SELECTs, reusing its predicates so the two cannot drift:
@@ -8540,6 +8843,12 @@ impl PostgresProtocol {
             return DescribedShape::Unknown;
         };
         let upper = screened.trim().to_uppercase();
+        // DML with RETURNING describes its columns from the target table's
+        // catalog row, resolved here once for Describe(statement/portal) and
+        // for Execute's binary encoding.
+        if let Some(shape) = self.describe_returning(query).await {
+            return shape;
+        }
         if (starts_as_select_or_with(&upper) || upper.starts_with("EXPLAIN"))
             && LegacySelect::has_only_source(query, &upper)
         {
@@ -9878,6 +10187,13 @@ impl PostgresProtocol {
                 )
                 .await;
         }
+        // ADR-018 amendment 2026-12-15: outside an explicit transaction, the
+        // Executes between two Sync messages are one implicit unit — a write
+        // stages (the connection reads it; a later failure undoes it) and the
+        // unit commits at Sync. Open lazily: a unit with no write costs nothing.
+        if !self.transaction_in_progress().await {
+            self.implicit_open = true;
+        }
 
         if let Some(message) = execute_refusal {
             self.active_result_formats.clear();
@@ -10363,6 +10679,10 @@ impl PostgresProtocol {
     /// Handle Sync message
     async fn handle_sync(&mut self) -> Result<()> {
         self.ignore_until_sync = false;
+        // ADR-018 amendment 2026-12-15: the extended protocol's implicit unit
+        // ends at Sync — its staged writes commit now, before ReadyForQuery
+        // reports idle. An explicit transaction continues across Sync.
+        self.finish_implicit_unit().await?;
         self.send_ready_for_query(self.transaction_status_byte().await)
             .await
     }
@@ -10465,6 +10785,13 @@ impl PostgresProtocol {
             ) {
                 session.fail_transaction();
             }
+        }
+        // An implicit unit has no session state to fail: an error discards
+        // what it staged (nothing was durable), and nothing else in its
+        // message or Sync group runs (ADR-018 amendment 2026-12-15).
+        if self.implicit_open {
+            self.implicit_open = false;
+            self.abort_staged();
         }
         self.errors_sent = self.errors_sent.wrapping_add(1);
         let optional = |field: Option<&str>| field.map_or(0, |text| 1 + text.len() + 1);
