@@ -35,8 +35,8 @@ files; `WALVectorBatch`, 12); `UnifiedWALWriter` / `UnifiedWALOperation` (9 file
 definition in `write_ahead_log/wal_operations.rs`, the document service, observability storage,
 TST recovery — whose `TstWalWriter` wraps `UnifiedWALWriter` — and backup; the other mentions
 are comments and tests); and the canonical record WAL above. The call paths between them were
-not traced for this note. Two documents name different authorities: the agent rules (mandate
-18a) name `UnifiedWALOperation`, ADR-097 S2 names `TableWalAppender`.
+not traced for this note. Two documents name different authorities: the agent rules (the storage-spine mandate: 18a in
+`CLAUDE.md.seed`, 31a in `GEMINI.md.seed`) name `UnifiedWALOperation`, ADR-097 S2 names `TableWalAppender`.
 link:../../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] D4
 proposes the choice. If it is accepted, the open slices below take their direction from it; until
 then this note changes nothing about their priority.
