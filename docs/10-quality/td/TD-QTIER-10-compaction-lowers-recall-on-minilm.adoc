@@ -3,7 +3,7 @@
 = TD-QTIER-10: On local disk, compaction lowers default recall on 384-d text embeddings from 0.981 to 0.899
 :status: Open
 :filed: 2026-12-24
-:priority: Proposed P1, owner to confirm
+:priority: P1
 :dim: D3 (compute-per-modality), D5 (object storage)
 :pillar: REL
 
@@ -11,10 +11,17 @@
 |===
 | Field | Value
 | Status | **Open.** Measured; nothing changed yet.
-| Priority | **Proposed P1, owner to confirm.** The SST engine is Supported and the loss appears at its defaults, with no error and nothing in the answer to show it.
+| Priority | **P1** (link:../../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] §3.2, ruling R1). The SST engine is Supported and the loss appears at its defaults, with no error and nothing in the answer to show it.
 | Component | `src/storage/engines/sst/block_cluster.rs` (`ivf_fine_cell_count`, `ivf_projection_dims`); the probe policy in `crates/storage/proximadb-storage-common/src/probe_policy.rs`
 | Relates to | link:TD-RDSTRAT-15-calibrated-probe-and-shortlist-per-segment.adoc[TD-RDSTRAT-15] (the proposed fix); link:TD-QTIER-9-stage-one-ranks-cosine-and-inner-product-by-the-metric.adoc[TD-QTIER-9] (where it was found); link:TD-IVF-3-coarse-pca-projection-width-miscalibrated.adoc[TD-IVF-3]
 |===
+
+== Who it is for, and the rule it rests on
+
+The builder who loads their own text embeddings and lets the engine run: recall falls after a
+compaction they did not ask for. The rule is "Measure, don't assert": a recall figure names the
+data and the layout it holds for, and the layout a collection reaches by default is the one that
+counts.
 
 == Problem
 

@@ -3,7 +3,7 @@
 = TD-RDSTRAT-15: Choose the cells read and the shortlist from each segment's own calibration
 :status: Proposed
 :filed: 2026-12-24
-:priority: P2 (proposed)
+:priority: P2 (proposed); P1 for the part that fixes TD-QTIER-10
 :dim: D5 (object storage), D3 (compute-per-modality)
 :pillar: PERF
 
@@ -11,11 +11,18 @@
 |===
 | Field | Value
 | Status | **Proposed.** The sweep below is measured. No code.
+| Order | The part that brings compacted text embeddings back to the recall floor comes first, because TD-QTIER-10 is a P1. Reading fewer rows where a corpus needs fewer is new scope and waits for that TD to close.
 | Component | `crates/storage/proximadb-storage-common/src/probe_policy.rs`; `src/storage/engines/sst/{shortlist_policy.rs, block_cluster.rs, compaction.rs, segment_format.rs}`
 | Builds on | link:TD-RDSTRAT-14-probe-policy-controller.adoc[TD-RDSTRAT-14]: the calibrated choice is one more algorithm of its probe policy, resolved through its chain. link:TD-QTIER-3-shortlist-policy.adoc[TD-QTIER-3]: the shortlist and the probe are already per-query values. Neither is superseded.
 | Leaves alone | link:TD-RDSTRAT-9-collection-read-cost-envelope.adoc[TD-RDSTRAT-9] (whether to compact; it can read this calibration later). link:TD-IOBUDGET-2-followup-verdicts-chooser-evidence-repair.adoc[TD-IOBUDGET-2] and the archived TD-IVF-4 (how large a cell is written). link:TD-IVF-3-coarse-pca-projection-width-miscalibrated.adoc[TD-IVF-3] (the projection width; see the limits below).
 | Fixes | link:TD-QTIER-10-compaction-lowers-recall-on-minilm.adoc[TD-QTIER-10]
 |===
+
+== Who it is for, and the rule it rests on
+
+The builder who should state a recall target and nothing else (ADR-105 D1 and ruling R2). `nprobe`
+and `shortlist_multiplier` stay as expert overrides. The rule is that a default is taken from a
+measurement of the data it serves, not from its row count.
 
 == Problem
 
