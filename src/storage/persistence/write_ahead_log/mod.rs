@@ -2460,7 +2460,12 @@ impl WriteAheadLogManager {
                 .await
             {
                 Ok(file_info) => {
-                    durable_lsn = Some(file_info.global_lsn);
+                    // `global_lsn == 0` is the sentinel for "manifest service
+                    // unavailable / append failed" (disk_manager.rs); only adopt
+                    // it when the manifest actually allocated a positive LSN so
+                    // unmanifested writes fall back to `sequences` instead of
+                    // stamping DV bits with generation 0.
+                    durable_lsn = (file_info.global_lsn > 0).then_some(file_info.global_lsn);
                     trace!("WAL: write_batch_with_sync SUCCESS: {:?}", file_info);
                 }
                 Err(e) => {

@@ -371,6 +371,10 @@ struct MvOpts {
     approximate: bool,
     /// Search with the Euclidean metric (NOVA: engages TD-040 bounds pruning).
     euclidean: bool,
+    /// TD-DELVEC-2: move v2's vector far from the query (opposite axis) before
+    /// v2 expires or is deleted, so only structural supersede marking (or full
+    /// scan) can keep older near-query v1 from resurfacing.
+    move_v2_far: bool,
 }
 
 impl MvOpts {
@@ -381,6 +385,9 @@ impl MvOpts {
         }
         if self.euclidean {
             l.push_str("_l2");
+        }
+        if self.move_v2_far {
+            l.push_str("_moved");
         }
         l
     }
@@ -434,11 +441,23 @@ fn run_multi_version_with(engine: &str, case: MultiVersion, opts: MvOpts) {
         case.label()
     );
 
+    let moved_vector = || {
+        let mut v = vec![0.0_f32; DIM];
+        v[0] = -1.0;
+        v[DIM - 1] = 0.5;
+        v
+    };
+
     let mut expiry_ns = None;
     match case {
         MultiVersion::OverwriteThenExpire => {
             let valid_to = now_ns() + Duration::from_secs(3).as_nanos() as i64;
-            let mut v2 = record(VICTIM, victim_vector(), Some(valid_to));
+            let vec2 = if opts.move_v2_far {
+                moved_vector()
+            } else {
+                victim_vector()
+            };
+            let mut v2 = record(VICTIM, vec2, Some(valid_to));
             v2.record_version = 2;
             v2.created_at_ns = now_ns();
             v2.updated_at_ns = v2.created_at_ns;
@@ -447,6 +466,16 @@ fn run_multi_version_with(engine: &str, case: MultiVersion, opts: MvOpts) {
             expiry_ns = Some(valid_to);
         }
         MultiVersion::DeleteAfterFlush => {
+            if opts.move_v2_far {
+                let mut v2 = record(VICTIM, moved_vector(), None);
+                v2.record_version = 2;
+                v2.created_at_ns = now_ns();
+                v2.updated_at_ns = v2.created_at_ns;
+                db.insert_proxima_records(&collection, vec![v2])
+                    .unwrap_or_else(|e| panic!("[{engine}] upsert moved v2 failed: {e}"));
+                db.flush()
+                    .unwrap_or_else(|e| panic!("[{engine}] flush moved v2 failed: {e}"));
+            }
             db.delete_vector(&collection, VICTIM)
                 .unwrap_or_else(|e| panic!("[{engine}] delete failed: {e}"));
         }
@@ -563,6 +592,28 @@ macro_rules! mv_case_with {
     };
 }
 
+// TD-DELVEC-2 Step 1: SST moved-vector supersede cases (v1 near query, v2
+// moved far from query, then v2 expires or is deleted). Passes under both
+// default features and `--features cold-deletion-vectors`.
+mv_case_with!(
+    sst_overwrite_moved_vector_then_expire,
+    "sst",
+    MultiVersion::OverwriteThenExpire,
+    MvOpts {
+        move_v2_far: true,
+        ..MvOpts::default()
+    }
+);
+mv_case_with!(
+    sst_overwrite_moved_vector_then_delete,
+    "sst",
+    MultiVersion::DeleteAfterFlush,
+    MvOpts {
+        move_v2_far: true,
+        ..MvOpts::default()
+    }
+);
+
 // Review H1 (compaction must keep a dead newest copy and drop the older live
 // one) is pinned at the compaction seam, not here: no public API drives
 // HELIX/NOVA engine compaction deterministically (`compact_collection_named`
@@ -600,6 +651,7 @@ mv_case_with!(
     MvOpts {
         euclidean: true,
         approximate: true,
+        ..MvOpts::default()
     }
 );
 mv_case_with!(
@@ -609,6 +661,7 @@ mv_case_with!(
     MvOpts {
         euclidean: true,
         approximate: true,
+        ..MvOpts::default()
     }
 );
 
