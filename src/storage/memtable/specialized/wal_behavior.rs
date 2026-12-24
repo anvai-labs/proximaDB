@@ -70,12 +70,7 @@ impl WALVectorBatch {
         let materializable_records = self
             .vector_records
             .iter()
-            .filter(|record| {
-                record
-                    .embeddings
-                    .first()
-                    .is_some_and(|embedding| !embedding.values.is_empty())
-            })
+            .filter(|record| record.has_vector())
             .count();
         match (materializable_records, self.vector_records.len()) {
             (0, _) => WALFlushBatchShape::DeferredOnly,

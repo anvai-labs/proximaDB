@@ -94,13 +94,7 @@ impl VectorReadCoordinator {
             .await?;
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         let unflushed = match unflushed {
-            Some(record)
-                if !record.is_dead(now_ns)
-                    && record
-                        .embeddings
-                        .first()
-                        .is_some_and(|embedding| !embedding.values.is_empty()) =>
-            {
+            Some(record) if !record.is_dead(now_ns) && record.has_vector() => {
                 return Ok(Some(Self::project(
                     record,
                     include_vector,

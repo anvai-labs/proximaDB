@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "MVCC version resolution for vector freshness (effective_version, append-only OID, delta-merge resolver) — extracted from root core/search (TD-DECOMP-45)"
+description = "Which copies of a record a merge keeps: the newest copy of each id, unless it is dead — extracted from root core/search (TD-DECOMP-45)"
 
 [lib]
 name = "proximadb_mvcc_resolution"
@@ -14,7 +14,6 @@ path = "src/lib.rs"
 
 [dependencies]
 proximadb-records = { workspace = true }
-tracing = { workspace = true }
 
 [lints]
 workspace = true

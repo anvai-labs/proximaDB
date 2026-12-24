@@ -2724,15 +2724,23 @@ impl WriteAheadLogManager {
         index
     }
 
-    /// The last-write time (ms) of an OID's freshest unflushed version in a snapshot. A
-    /// persisted copy is served only if it is strictly newer.
-    pub fn unflushed_updated_at_ms(
+    /// What an OID's freshest unflushed version says about its persisted copies.
+    pub fn unflushed_oid_state(
         snapshot: &[crate::storage::memtable::specialized::wal_behavior::WALVectorBatch],
         index: &std::collections::HashMap<&str, (usize, usize)>,
         oid: &str,
-    ) -> Option<i64> {
+        now_ns: i64,
+    ) -> Option<crate::core::search::merge::WalOidState> {
+        use crate::core::search::merge::WalOidState;
         let &(bi, ri) = index.get(oid)?;
-        Some(snapshot[bi].vector_records[ri].updated_at_ns / 1_000_000)
+        let record = &snapshot[bi].vector_records[ri];
+        Some(if record.has_vector() && !record.is_dead(now_ns) {
+            WalOidState::Newest
+        } else {
+            WalOidState::MayBeOlder {
+                updated_at_ms: record.updated_at_ns / 1_000_000,
+            }
+        })
     }
 
     /// TD-WLP-8 (ADR-061 D4): current resident **working-set bytes** for a
@@ -2800,7 +2808,7 @@ impl WriteAheadLogManager {
     /// * A dead freshest version (tombstone or TTL-expired) yields a zero-score
     ///   suppression marker, EXEMPT from the top_k cut (TD-188).
     /// * A live freshest version that fails the predicate yields nothing — the
-    ///   caller reconciles against [`Self::unflushed_updated_at_ms`], so a stale
+    ///   caller reconciles against [`Self::unflushed_oid_state`], so a stale
     ///   persisted copy of that OID is still suppressed.
     /// * The top_k cut is over DISTINCT live, matching OIDs. That is what makes
     ///   "a cut OID cannot be in the global top-k" true: k better current
@@ -4593,6 +4601,33 @@ mod freshest_unflushed_tests {
             1,
             "one hit per OID"
         );
+    }
+
+    /// Only a live version with a vector outranks the persisted copies whatever its time:
+    /// a client can send an old one.
+    #[test]
+    fn a_live_version_with_a_vector_is_the_newest_copy() {
+        use crate::core::search::merge::WalOidState;
+        let mut without_vector = rec("bare", 7_000_000, 1, 3, 1.0);
+        without_vector.embeddings.clear();
+        let mut expired = rec("expired", 8_000_000, 1, 3, 1.0);
+        expired.valid_to_ns = Some(1);
+        let batches = vec![batch(
+            vec![
+                rec("live", 0, 1, 3, 1.0),
+                without_vector,
+                expired,
+                tombstone("dead", 9_000_000),
+            ],
+            1,
+        )];
+        let index = WriteAheadLogManager::freshest_unflushed_index(&batches);
+        let state = |oid| WriteAheadLogManager::unflushed_oid_state(&batches, &index, oid, 1_000);
+        assert_eq!(state("live"), Some(WalOidState::Newest));
+        for (oid, updated_at_ms) in [("bare", 7), ("expired", 8), ("dead", 9)] {
+            assert_eq!(state(oid), Some(WalOidState::MayBeOlder { updated_at_ms }));
+        }
+        assert_eq!(state("absent"), None);
     }
 
     /// Mandate 16d with production shapes: a version-0 tombstone at the same

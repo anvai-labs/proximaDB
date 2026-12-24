@@ -1194,6 +1194,14 @@ mod version_key_tests {
 }
 
 impl ProximaRecord {
+    /// Whether the record has a vector, so a flush can publish it to a segment. Tombstones
+    /// and rows without a vector stay in the write-ahead log.
+    pub fn has_vector(&self) -> bool {
+        self.embeddings
+            .first()
+            .is_some_and(|embedding| !embedding.values.is_empty())
+    }
+
     /// This copy's position in the shared newest-copy order. Uses
     /// `updated_at_ns` (as the WAL hit and SST do); `created_at_ns` only when no
     /// last-write time was recorded (0).

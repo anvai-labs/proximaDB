@@ -6,7 +6,7 @@
 |===
 | Field | Value
 | Status | **Open** (filed 2026-12-24)
-| Priority | **MEDIUM** — an expired row could become visible again. By reading, not reproduced.
+| Priority | **P1** — an expired row could become visible again. By reading, not reproduced.
 | Component | `crates/horizontal/proximadb-mvcc-resolution`, `src/storage/engines/sst/compaction.rs`
 | Relates to | TD-MVCCRES-1, TD-DELVEC-2
 |===
@@ -16,9 +16,14 @@
 If the newest copy of a row in the merged segments is expired or deleted, compaction writes nothing
 for it. An older live copy can remain in a segment that was not part of the merge: one that the task
 did not select, or an `L0_recovery_*` segment, which compaction never selects. That copy is then the
-newest one left. HELIX and NOVA keep the dead copy instead.
+newest one left. The write buffer is another such place: a row without a vector stays there, so if a
+later copy with a vector expires and compaction drops it, the older row is back.
+
+HELIX and NOVA keep the dead copy in compaction. Their read by key returns nothing for it, though, so
+an older unflushed row without a vector is served there without a compaction.
 
 == Fix
 
-Keep the newest dead copy until a merge covers every segment that can hold an older one. First
+Keep the newest dead copy until no older one can remain in a segment, the write buffer or the
+write-ahead log, and let every engine return it to the read by key. First
 reproduce it: an expired update in one segment, the old copy in a segment outside the merge.

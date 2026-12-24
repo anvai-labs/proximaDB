@@ -3553,7 +3553,6 @@ jobs:
             fp16_pgwire_e2e \
             mem0_pgwire_filter_e2e \
             pgwire_crossmodal_join_e2e \
-            pgwire_newest_version_wins_e2e \
             pgwire_extended_param_e2e \
             pgwire_parameter_inference_e2e \
             pgwire_insert_props_e2e \
@@ -3596,7 +3595,7 @@ jobs:
                   cargo nextest run --test "$test_name" --profile integration --retries 0
                   continue
                   ;;
-                pgwire_crossmodal_join_e2e|pgwire_newest_version_wins_e2e)
+                pgwire_crossmodal_join_e2e)
                   # Same reason: its servers give their collections the same ids.
                   RUST_MIN_STACK=2097152 cargo nextest run --test "$test_name" --profile integration --retries 0
                   continue
@@ -4008,6 +4007,7 @@ jobs:
               --test helix_prune_debug_test \
               --test ident_case_fold_e2e \
               --test multimodal_integration_test \
+              --test pgwire_newest_version_wins_e2e \
               --test pgwire_upsert_constraints_e2e \
               --test release_smoke_v2 \
               --test search_top_k_cap_e2e \

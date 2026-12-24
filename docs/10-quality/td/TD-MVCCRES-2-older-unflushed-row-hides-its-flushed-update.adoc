@@ -6,9 +6,9 @@
 |===
 | Field | Value
 | Status | **Resolved** (filed and fixed 2026-12-24)
-| Priority | **HIGH** — a committed vector was lost.
+| Priority | **P0** — a committed vector was lost.
 | Component | `src/services/operations/vectors/read.rs`, `src/core/search/merge.rs`
-| Relates to | TD-MVCCRES-1, TD-USUB-1
+| Relates to | TD-MVCCRES-1, TD-MVCCRES-5, TD-USUB-1
 |===
 
 == Problem
@@ -21,8 +21,8 @@ UPDATE was built on that copy, so the vector was gone from every read.
 == Fix
 
 A read by key takes the unflushed copy at once only if it has a vector. Otherwise it also reads the
-stored copy, and the newer one wins. This costs a storage lookup for each read by key of an
-unflushed row without a vector. Vector search drops a stored candidate only if the unflushed copy of
-its row is not older.
+stored copy, and the newer one wins. For such a row the read now costs what it costs for a
+flushed one, on SST a read of every segment, and it fails if storage cannot be read, because the
+newest copy is then unknown. Vector search applies the same rule to stored candidates.
 
 Test: `tests/pgwire_newest_version_wins_e2e.rs`.

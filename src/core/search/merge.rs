@@ -31,7 +31,8 @@
 //!
 //! [`reconcile_against_wal_state`] is the two-stage search's merge: it drops a
 //! persisted/indexed candidate whose OID has an unflushed version, even one the
-//! query skipped as non-matching, unless the candidate is strictly newer.
+//! query skipped as non-matching, unless that version may be older
+//! ([`WalOidState::MayBeOlder`]) and the candidate is strictly newer.
 //!
 //! The function is a pure data transform: no I/O, no concurrency, no
 //! filesystem. Fully unit-testable.
@@ -168,6 +169,18 @@ pub fn resolve_freshest(
     best
 }
 
+/// What an OID's freshest unflushed version, from the WAL snapshot the WAL leg scored, says
+/// about persisted and indexed copies of the OID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalOidState {
+    /// A live version with a vector: no flush has passed it, so it is the newest copy (the
+    /// get-by-id rule). If it is not a WAL hit, the OID is not a result.
+    Newest,
+    /// A tombstone, an expired version or a row without a vector. A flush leaves these in
+    /// the WAL, so a persisted copy can be newer; one of the same millisecond is not.
+    MayBeOlder { updated_at_ms: i64 },
+}
+
 /// Merge WAL hits with the other sources' candidates, reconciling each
 /// non-WAL candidate against its OID's unflushed state.
 ///
@@ -176,19 +189,13 @@ pub fn resolve_freshest(
 /// lookup carries their suppression. Every other
 /// candidate is first resolved to its freshest copy across AXIS/storage, then:
 /// * no unflushed version of its OID → kept;
-/// * an unflushed version, live or dead → kept only if strictly newer (ms) than
-///   it. The unflushed copy can be the older one: a flush leaves tombstones and
-///   rows without a vector in the WAL. If it is the newer one it is already a
-///   WAL hit, failed the predicate, or missed the WAL leg's top-k, so the
-///   candidate is not a result. A candidate without version facts can never
-///   prove that it is newer and is dropped.
-///
-/// `wal_updated_at_ms` gives the last-write time of an OID's freshest unflushed
-/// version, from the same WAL snapshot the WAL leg scored.
+/// * [`WalOidState::Newest`] → dropped;
+/// * [`WalOidState::MayBeOlder`] → kept only if strictly newer. A candidate without
+///   version facts can never prove that and is dropped.
 pub fn reconcile_against_wal_state(
     wal_hits: Vec<OptimizedSearchRecord>,
     others: impl IntoIterator<Item = (CandidateSource, OptimizedSearchRecord)>,
-    wal_updated_at_ms: &dyn Fn(&str) -> Option<i64>,
+    wal_state: &dyn Fn(&str) -> Option<WalOidState>,
     now_ns: i64,
 ) -> HashMap<String, OptimizedSearchRecord> {
     let mut merged: HashMap<String, OptimizedSearchRecord> = HashMap::new();
@@ -204,8 +211,13 @@ pub fn reconcile_against_wal_state(
         if merged.contains_key(&oid) {
             continue;
         }
-        let keep = wal_updated_at_ms(&oid)
-            .is_none_or(|unflushed| candidate.updated_at.is_some_and(|u| u > unflushed));
+        let keep = match wal_state(&oid) {
+            None => true,
+            Some(WalOidState::Newest) => false,
+            Some(WalOidState::MayBeOlder { updated_at_ms }) => {
+                candidate.updated_at.is_some_and(|u| u > updated_at_ms)
+            }
+        };
         if keep {
             merged.insert(oid, candidate);
         }
@@ -468,7 +480,7 @@ mod tests {
             ),
             (CandidateSource::Storage, versioned("stay", 0.8, 100, false)),
         ];
-        let state = |oid: &str| (oid == "moved").then_some(200);
+        let state = |oid: &str| (oid == "moved").then_some(WalOidState::Newest);
         let merged = reconcile_against_wal_state(vec![], others, &state, 0);
         let mut kept: Vec<&str> = merged.keys().map(String::as_str).collect();
         kept.sort();
@@ -487,7 +499,7 @@ mod tests {
             (CandidateSource::Storage, versioned("tied", 0.8, 250, false)),
             (CandidateSource::Storage, versioned("gone", 0.7, 100, false)),
         ];
-        let state = |_: &str| Some(250);
+        let state = |_: &str| Some(WalOidState::MayBeOlder { updated_at_ms: 250 });
         let merged = reconcile_against_wal_state(vec![], others, &state, 0);
         let kept: Vec<&str> = merged.keys().map(String::as_str).collect();
         assert_eq!(kept, vec!["reborn"]);
@@ -505,7 +517,7 @@ mod tests {
         ];
         let state = |oid: &str| match oid {
             "has_live_wal" => Some(200),
-            "has_dead_wal" => Some(1),
+            "has_dead_wal" => Some(WalOidState::MayBeOlder { updated_at_ms: 1 }),
             _ => None,
         };
         let merged = reconcile_against_wal_state(vec![], others, &state, 0);
@@ -524,7 +536,7 @@ mod tests {
         let others = vec![(CandidateSource::Storage, versioned("w", 0.95, 100, false))];
         let state = |oid: &str| match oid {
             "w" => Some(200),
-            "t" => Some(400),
+            "t" => Some(WalOidState::MayBeOlder { updated_at_ms: 400 }),
             _ => None,
         };
         let merged = reconcile_against_wal_state(wal_hits, others, &state, 0);

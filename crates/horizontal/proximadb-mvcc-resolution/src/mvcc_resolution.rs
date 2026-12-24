@@ -38,8 +38,8 @@ impl MvccResolver {
     /// Keep the newest copy of each id if it is not dead, and every live append-only
     /// record. The output is sorted by id.
     ///
-    /// The batch is sorted and compacted in place: one million-row segment must not cost a
-    /// map entry and a `Vec` per id, and no embedding or property tree is cloned.
+    /// The batch is sorted and compacted in place: a large merge must not cost a map entry
+    /// and a `Vec` per id, and no embedding or property tree is cloned.
     pub fn resolve_sorted_batch(&self, mut records: Vec<ProximaRecord>) -> Vec<ProximaRecord> {
         records.sort_unstable_by(|left, right| {
             left.oid
@@ -90,7 +90,7 @@ impl Default for MvccResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proximadb_records::{EmbeddingCell, LabelSet, ProximaTree};
+    use proximadb_records::EmbeddingCell;
 
     fn create_record(
         id: Option<&str>,
@@ -98,35 +98,19 @@ mod tests {
         created_at_s: i64,
         valid_to_s: Option<i64>,
     ) -> ProximaRecord {
+        let written_ns = created_at_s * 1_000_000_000;
         ProximaRecord {
-            oid: id.unwrap_or("").to_string(),
-            local_id: None,
-            tid: None,
-            variation_id: None,
+            oid: id.unwrap_or_default().to_string(),
             record_version: version,
-            spec_version: 1,
-            tenant_id: String::new(),
-            permitted_principals: Vec::new(),
-            rls_policy_id: None,
-            created_at_ns: created_at_s * 1_000_000_000,
-            updated_at_ns: created_at_s * 1_000_000_000,
-            valid_from_ns: None,
+            created_at_ns: written_ns,
+            updated_at_ns: written_ns,
             valid_to_ns: valid_to_s.map(|s| s * 1_000_000_000),
-            origin: None,
-            actor: None,
-            method: None,
-            memory_type: None,
-            props: ProximaTree::new(),
-            refs: Vec::new(),
-            edge: None,
             embeddings: vec![EmbeddingCell::new_fp32(
                 "default",
                 "dense_vector",
-                3,
-                vec![1.0, 2.0, 3.0],
+                1,
+                vec![1.0],
             )],
-            sequence: None,
-            labels: LabelSet::new(),
             ..Default::default()
         }
     }

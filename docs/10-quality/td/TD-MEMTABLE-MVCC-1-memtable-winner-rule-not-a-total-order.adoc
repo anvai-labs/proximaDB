@@ -86,4 +86,4 @@ Two related gaps found in review, still open:
   search merge keeps a persisted copy over a dead unflushed version only if it
   is strictly newer in MILLISECONDS. Delete → re-insert within one millisecond
   → flush: search drops the record (fail-closed) while get-by-id returns it.
-  Fix: carry `updated_at_ns` on `OptimizedSearchRecord` and `WalOidState::Dead`.
+  Fix: carry `updated_at_ns` on `OptimizedSearchRecord` and `WalOidState::MayBeOlder`.

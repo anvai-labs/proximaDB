@@ -1,0 +1,25 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-MVCCRES-5: two search cases where a row without a vector is resolved wrongly
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-24)
+| Priority | **P2** — by reading, not reproduced.
+| Component | `src/core/search/merge.rs`, `src/storage/persistence/write_ahead_log/mod.rs`
+| Relates to | TD-MVCCRES-2, TD-MVCCNS-1
+|===
+
+== Problem
+
+* Search hits carry the last-write time in milliseconds. If a vector is added in the same millisecond
+  in which the row was inserted without one, and then flushed, search does not find the row.
+* The merge of unflushed and stored results gets no entry for an unflushed row without a vector. On a
+  plan that uses that merge alone, a row whose vector was set to NULL can still be returned from
+  storage.
+
+== Fix
+
+Carry nanoseconds on search hits (TD-MVCCNS-1), and pass rows without a vector to the merge as
+markers, as tombstones are.

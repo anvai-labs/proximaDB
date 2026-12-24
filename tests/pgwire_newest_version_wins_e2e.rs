@@ -115,7 +115,9 @@ async fn compaction_keeps_the_last_update() {
         .run("UPDATE {t} SET embedding = '[9,0]', tag = '4' WHERE id = 'a'")
         .await;
     table.flush().await;
-    table.compact().await;
+    let report = table.compact().await;
+    assert_eq!(report["segments_before"], 2, "{report}");
+    assert_eq!(report["segments_after"], 1, "{report}");
     table
         .expect(
             &["a|4|[9,0]", "b|1|[3,0]"],
