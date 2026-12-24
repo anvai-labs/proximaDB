@@ -86,8 +86,12 @@ rows, and `DELETE FROM <collection> WHERE props IS NULL` removed every row, meta
 UPDATE and DELETE now read them through `src/services/dml/collection_columns.rs`: the tenant is the
 collection's owner, the rest comes from the record.
 SQL can write `props`; the server sets the other three, and an attempt to assign them is refused.
-Test: `sql_reads_and_writes_the_metadata_of_a_rest_collection`. What is still refused is
-TD-SQLCOLL-2.
+The key and the vector are read from the record too: a metadata field named `oid` or `embedding`
+hid them, and `embedding IS NULL` was true of a row that has a vector. Test:
+`sql_reads_and_writes_the_metadata_of_a_rest_collection`. What is still refused is TD-SQLCOLL-2.
+
+A scan renders `props` as JSON for every row it reads, also when the statement does not name it. The
+cost is not measured.
 
 Tables in the vector store have no change feed (found by review, 2026-12-22):
 

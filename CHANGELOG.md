@@ -8,9 +8,22 @@ All notable changes to ProximaDB will be documented in this file.
 `tenant_id`, `created_at_ns` and `updated_at_ns` of a collection written through
 REST read as NULL in SQL. `WHERE props->>'lang' = 'en'` found nothing, and
 `DELETE ... WHERE props IS NULL` removed every row. They now have their values
-in SELECT, UPDATE and DELETE. SQL can write `props` as a JSON object, which
-replaces the whole metadata; the server sets the other three. Comparing a
-timestamp or the whole `props` object can be refused (TD-SQLCOLL-2).
+in SELECT, UPDATE and DELETE; `tenant_id` is the collection's owner. `WHERE
+embedding IS NULL` matched rows that have a vector, and a metadata field named
+`oid` or `embedding` hid the real one; both are fixed. SQL can write `props` as
+a JSON object, which replaces the whole metadata; the server sets the other
+three. Comparing a timestamp or the whole `props` object can be refused
+(TD-SQLCOLL-2).
+
+**Breaking (SQL on REST collections):** a metadata field that has the name of
+one of the collection's own columns (`oid`, `embedding`, `tenant_id`,
+`created_at_ns`, `updated_at_ns`, `props`) is no longer read under that name.
+Check UPDATE and DELETE first: `WHERE tenant_id <> 'x'` now compares the
+collection's owner and can match every row. Read the field in a SELECT with
+`props->>'tenant_id'`.
+
+**Changed:** the `metadata` column of the SQL function `vector_search()` is plain
+JSON, `{"lang":"en"}`, and not `{"lang":{"String":"en"}}`.
 
 **Fixed (lost rows, SQL):** `COPY table FROM STDIN` stores the rows of a SQL
 table. It reported success and stored nothing. Text and CSV are read, with a

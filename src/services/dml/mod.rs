@@ -482,9 +482,15 @@ fn numeric_filter_literal(data_type: &ProximaType, literal: &str) -> Option<serd
 /// (`!=`, `NOT IN`, `LIKE`, `IS NULL`) return `None`.
 fn predicate_tree_to_filter_expression(
     tree: &RelationalPredicateTree,
+    table_schema: &CatalogTableSchema,
 ) -> Option<proximadb_filter_expression::FilterExpression> {
     use proximadb_filter_expression::{ComparisonOperator as FxOp, FilterExpression as Fx};
     match tree {
+        RelationalPredicateTree::Leaf(pred)
+            if !collection_columns::can_push_down(&pred.column, table_schema) =>
+        {
+            None
+        }
         RelationalPredicateTree::Leaf(pred) => {
             let field = pred.column.name.clone();
             match &pred.condition {
@@ -524,7 +530,7 @@ fn predicate_tree_to_filter_expression(
         RelationalPredicateTree::And(children) => {
             let parts: Vec<_> = children
                 .iter()
-                .filter_map(predicate_tree_to_filter_expression)
+                .filter_map(|child| predicate_tree_to_filter_expression(child, table_schema))
                 .collect();
             if parts.is_empty() {
                 None
@@ -537,7 +543,7 @@ fn predicate_tree_to_filter_expression(
             // branch could be wrongly skipped.
             let parts: Option<Vec<_>> = children
                 .iter()
-                .map(predicate_tree_to_filter_expression)
+                .map(|child| predicate_tree_to_filter_expression(child, table_schema))
                 .collect();
             parts.map(Fx::Or)
         }
@@ -2835,6 +2841,9 @@ impl DmlService {
             }
         }
 
+        if let Some(filter) = filter {
+            collection_columns::check_filter(filter, &schema)?;
+        }
         let filter_columns = schema.columns.clone();
         let filter_predicate = |row: &[ProximaValue]| -> Result<bool, ExprError> {
             let Some(filter) = filter else {
@@ -4455,7 +4464,7 @@ impl DmlService {
                 TableRecordScanRequest {
                     // Block/row-group pushdown for object-store vector tables; the
                     // `predicate` closure remains the row-exact authority.
-                    filter: predicate_tree_to_filter_expression(tree),
+                    filter: predicate_tree_to_filter_expression(tree, table_schema),
                     table_id: table_id_name.to_string(),
                     limit,
                     include_vector: true,
@@ -7175,6 +7184,11 @@ impl DmlService {
                 }
                 assigned.push((column_name.clone(), value));
             }
+            collection_columns::name_declared_fields(
+                &mut assigned,
+                &table_schema,
+                |name, value| self.coerce_assigned_value(name, value, &table_schema),
+            )?;
             let record = Self::updated_record_from_values(
                 &existing,
                 existing_values,
@@ -8314,6 +8328,11 @@ impl DmlService {
         }
 
         let typed_values = row_values.clone();
+        let mut row_values: Vec<_> = row_values.into_iter().collect();
+        collection_columns::name_declared_fields(&mut row_values, table_schema, |name, value| {
+            self.coerce_assigned_value(name, value, table_schema)
+        })?;
+        let row_values = row_values.into_iter().collect();
         let catalog_row =
             CatalogRow::validate(table_schema, row_values, &RelationalWriteProfile::oltp())?;
         let mut record = catalog_row.to_mutation_record(
@@ -8571,6 +8590,9 @@ impl DmlService {
             }
             assigned.push((column_name.clone(), proxima_value));
         }
+        collection_columns::name_declared_fields(&mut assigned, table_schema, |name, value| {
+            self.coerce_assigned_value(name, value, table_schema)
+        })?;
         Self::updated_record_from_values(
             &existing,
             row_values,
@@ -10142,7 +10164,7 @@ impl DmlService {
             .scan_records_filtered(
                 table_schema,
                 TableRecordScanRequest {
-                    filter: predicate_tree_to_filter_expression(&tree),
+                    filter: predicate_tree_to_filter_expression(&tree, table_schema),
                     table_id: table_id_name.to_string(),
                     limit: None,
                     include_vector: true,

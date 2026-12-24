@@ -16,10 +16,11 @@
 SQL reads and filters a REST collection's `props`, `tenant_id`, `created_at_ns` and
 `updated_at_ns` (TD-SQLCOLL-1). Observed over pgwire on 2026-12-24, these are still refused:
 
-* **Comparing a timestamp or the whole `props` object** in a condition the row filter evaluates, as
-  in `WHERE created_at_ns > '2026-01-01'`: `0A000`. That filter compares text, and neither type
-  orders as its text does, so `collection_columns::check_condition` refuses it. `IS NULL` and
-  `IS NOT NULL` work.
+* **Comparing a timestamp, the vector or the whole `props` object** in a condition the row filter
+  or a vector search evaluates, as in `WHERE created_at_ns > '2026-01-01'`: refused. The row filter
+  compares text and a vector search compares JSON values, and none of these orders that way, so
+  `src/services/dml/collection_columns.rs` refuses it. `IS NULL` and `IS NOT NULL` work in the row
+  filter.
 * **A field inside `props` in an UPDATE or DELETE**, as in
   `DELETE FROM docs WHERE props->>'lang' = 'fr'`: `42601`, "Expected column name". The same condition
   works in a SELECT.
@@ -27,6 +28,16 @@ SQL reads and filters a REST collection's `props`, `tenant_id`, `created_at_ns` 
 Also observed: REST returns a row SQL inserted with its key and its vector among `props`, as
 well as in `id` and `vector`. SQL hides those copies. The primary-key check reads the key from
 `props`, so the copy cannot simply be left out.
+
+Found by review, by reading, not run:
+
+* UPDATE of a row whose REST metadata has a field named `oid` with another value is refused, because
+  the update derives the key from `props`.
+* Reading `props` and writing the same text back changes values JSON has no type for: a date or a
+  timestamp becomes a number, a decimal a string. A declared column is typed again on the way in; for
+  a timestamp the unit may differ.
+* The `metadata` output column of a search ordered by `<->` still tags each value with its type,
+  `{"lang":{"String":"en"}}`; `vector_search()` does not.
 
 == Fix
 

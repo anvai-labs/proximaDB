@@ -4,13 +4,15 @@
 //!
 //! A collection's schema lists the record itself: who owns it, when it was written, and
 //! `props`, the whole metadata object. The record holds these outside its props, so a
-//! lookup by column name finds nothing there. This module maps them in both directions.
+//! lookup by column name finds nothing there, or a metadata field that has the same name.
+//! This module maps them in both directions.
 
 use anyhow::Result;
 use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
 use proximadb_catalog::table_properties::is_collection;
 use proximadb_catalog::{CatalogColumn, CatalogTableSchema};
-use proximadb_data_model::{ProximaValue, TimeUnit};
+use proximadb_data_model::{ProximaType, ProximaValue, TimeUnit};
+use proximadb_filter_expression::FilterExpression;
 use proximadb_records::conversions::json_to_proxima;
 use proximadb_records::{ProximaRecord, ProximaTree, ProximaTreeNode};
 use proximadb_search_types::sql_value_filter::proxima_tree_to_canonical_json;
@@ -31,8 +33,20 @@ pub(super) fn read(
     column: &CatalogColumn,
     schema: &CatalogTableSchema,
 ) -> Option<ProximaValue> {
+    if !is_collection(schema) {
+        return None;
+    }
     let name = column.name.as_str();
-    if (name != PROPS && !SERVER_SET.contains(&name)) || !is_collection(schema) {
+    if schema.primary_key.first() == Some(&column.name) {
+        return Some(ProximaValue::String(record.oid.clone()));
+    }
+    if is_vector(column) {
+        let vector = record.embeddings.first();
+        return Some(vector.map_or(ProximaValue::Null, |vector| {
+            ProximaValue::DenseVector(vector.values.to_fp32_owned())
+        }));
+    }
+    if name != PROPS && !SERVER_SET.contains(&name) {
         return None;
     }
     let timestamp = |ns: i64| match ns {
@@ -80,25 +94,107 @@ fn is_copied_column(
     }
 }
 
-/// Refuses a condition the row filter would answer wrongly: it compares text, and neither
-/// a timestamp nor a JSON object orders as its text does. Whether they are NULL it can say.
+fn is_vector(column: &CatalogColumn) -> bool {
+    matches!(column.data_type, ProximaType::DenseVector { .. })
+}
+
+fn refusal(message: String) -> anyhow::Error {
+    RelationalConstraintViolation::new(RelationalConstraintKind::FeatureNotSupported, message)
+        .into()
+}
+
+/// Refuses a condition the row filter would answer wrongly: it compares text, and none of a
+/// timestamp, a JSON object and a vector orders as its text does. Whether they are NULL it
+/// can say.
 pub(super) fn check_condition(
     column: &CatalogColumn,
     condition: &RelationalSelectPredicateCondition,
     schema: &CatalogTableSchema,
 ) -> Result<()> {
-    let name = column.name.as_str();
-    if matches!(condition, RelationalSelectPredicateCondition::IsNull { .. })
-        || !matches!(name, PROPS | "created_at_ns" | "updated_at_ns")
-        || !is_collection(schema)
-    {
+    if matches!(condition, RelationalSelectPredicateCondition::IsNull { .. }) {
         return Ok(());
     }
-    Err(RelationalConstraintViolation::new(
-        RelationalConstraintKind::FeatureNotSupported,
-        format!("column \"{name}\" of a collection cannot be compared here"),
-    )
-    .into())
+    check_comparable(&column.name, schema)
+}
+
+/// [`check_condition`] for the filter of a vector search, which compares JSON values.
+pub(super) fn check_filter(filter: &FilterExpression, schema: &CatalogTableSchema) -> Result<()> {
+    match filter {
+        FilterExpression::Comparison { field, .. } => check_comparable(field, schema),
+        FilterExpression::And(children) | FilterExpression::Or(children) => children
+            .iter()
+            .try_for_each(|child| check_filter(child, schema)),
+        FilterExpression::Not(child) => check_filter(child, schema),
+    }
+}
+
+fn check_comparable(name: &str, schema: &CatalogTableSchema) -> Result<()> {
+    let compares_wrongly = |column: &CatalogColumn| {
+        is_vector(column)
+            || matches!(
+                column.name.as_str(),
+                PROPS | "created_at_ns" | "updated_at_ns"
+            )
+    };
+    if is_collection(schema)
+        && schema
+            .columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(name) && compares_wrongly(column))
+    {
+        return Err(refusal(format!(
+            "column \"{name}\" of a collection cannot be compared here"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether the store may skip data by a condition on this column. It holds no tenant for the
+/// rows REST wrote, so a filter on `tenant_id` would skip rows that match.
+pub(super) fn can_push_down(column: &CatalogColumn, schema: &CatalogTableSchema) -> bool {
+    column.name != "tenant_id" || !is_collection(schema)
+}
+
+/// Moves each field of an assigned `props` object that is a declared column into `row`,
+/// typed by `coerce` as if the statement had named the column. A column it does name wins.
+/// The key and the vector are not metadata: they are refused here.
+pub(super) fn name_declared_fields(
+    row: &mut Vec<(String, ProximaValue)>,
+    schema: &CatalogTableSchema,
+    coerce: impl Fn(&str, ProximaValue) -> Result<ProximaValue>,
+) -> Result<()> {
+    if !is_collection(schema) {
+        return Ok(());
+    }
+    let mut declared = Vec::new();
+    for (name, value) in row.iter_mut() {
+        let (
+            PROPS,
+            ProximaValue::Json(serde_json::Value::Object(fields))
+            | ProximaValue::Jsonb(serde_json::Value::Object(fields)),
+        ) = (name.as_str(), value)
+        else {
+            continue;
+        };
+        for column in &schema.columns {
+            let name = column.name.as_str();
+            if name == PROPS || SERVER_SET.contains(&name) {
+                continue;
+            }
+            let Some(field) = fields.remove(name) else {
+                continue;
+            };
+            if is_vector(column) || schema.primary_key.contains(&column.name) {
+                return Err(refusal(format!(
+                    "\"{name}\" is a column of the collection and cannot be a field of \"props\""
+                )));
+            }
+            declared.push((name.to_string(), coerce(name, json_to_proxima(&field))?));
+        }
+    }
+    declared.retain(|(name, _)| row.iter().all(|(named, _)| named != name));
+    row.extend(declared);
+    Ok(())
 }
 
 /// Lays `assigned` over the metadata of a collection's record. `props` replaces the whole
@@ -114,11 +210,9 @@ pub(super) fn assign(
         } else if !SERVER_SET.contains(&name.as_str()) {
             named.push((name, ProximaTreeNode::Value(value)));
         } else if !matches!(value, ProximaValue::Null) {
-            return Err(RelationalConstraintViolation::new(
-                RelationalConstraintKind::FeatureNotSupported,
-                format!("column \"{name}\" of a collection is set by the server"),
-            )
-            .into());
+            return Err(refusal(format!(
+                "column \"{name}\" of a collection is set by the server"
+            )));
         }
     }
     props.extend(named);
@@ -127,7 +221,10 @@ pub(super) fn assign(
 
 fn object(value: ProximaValue) -> Result<ProximaTree> {
     match value {
-        ProximaValue::Null => Ok(ProximaTree::new()),
+        // A NULL written to a JSON column arrives as JSON null.
+        ProximaValue::Null
+        | ProximaValue::Json(serde_json::Value::Null)
+        | ProximaValue::Jsonb(serde_json::Value::Null) => Ok(ProximaTree::new()),
         ProximaValue::Json(serde_json::Value::Object(fields))
         | ProximaValue::Jsonb(serde_json::Value::Object(fields)) => Ok(fields
             .into_iter()
