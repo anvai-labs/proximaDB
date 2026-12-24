@@ -197,6 +197,11 @@ mod tests {
             "namespace DDL scoped via tenant_scoped_namespace, and unit tests",
         ),
         (
+            "src/services/dml/tests.rs",
+            1,
+            "unit test: drops a table of its own catalog between the listing and the read",
+        ),
+        (
             "src/services/graph_collection.rs",
             1,
             "graph collection metadata service partitions descriptors under [tenant, \

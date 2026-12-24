@@ -747,7 +747,7 @@ async fn sql_reads_and_writes_the_metadata_of_a_rest_collection() {
     let (http, base) = server.rest_client().expect("rest client");
     let tenant = "proximadb";
     let (docs, owners) = (server.unique_name("docs"), server.unique_name("owners"));
-    for (path, body) in [
+    let requests = [
         (
             "/api/v2/collections".to_string(),
             serde_json::json!({ "name": docs, "dimension": 2, "distance_metric": "euclidean",
@@ -767,15 +767,8 @@ async fn sql_reads_and_writes_the_metadata_of_a_rest_collection() {
                 { "id": "d", "vector": [0.0, 3.0] },
             ]}),
         ),
-    ] {
-        http.post(format!("{base}{path}"))
-            .header("X-Tenant-ID", tenant)
-            .json(&body)
-            .send()
-            .await
-            .and_then(|answer| answer.error_for_status())
-            .unwrap_or_else(|e| panic!("{path}: {e}"));
-    }
+    ];
+    post_all(&http, &base, tenant, requests).await;
     let client = connect_db(&server, tenant).await;
     let run = async |sql: String| {
         client
@@ -947,7 +940,10 @@ async fn sql_reads_and_writes_the_metadata_of_a_rest_collection() {
     run(format!("DELETE FROM {docs} WHERE oid = 'n'")).await;
 
     // The time a row was written is the same by key and by scan, and it is today.
-    let days = [today, chrono::Utc::now().format("%Y-%m-%d").to_string()];
+    let days = [
+        today.clone(),
+        chrono::Utc::now().format("%Y-%m-%d").to_string(),
+    ];
     let by_key = format!("SELECT created_at_ns FROM {docs} WHERE oid = 'b'");
     let by_scan = format!("SELECT created_at_ns FROM {docs} WHERE owner = 'u2' AND oid <> 'a'");
     let by_key = pg_server::pipe_rows(&client, &by_key).await;
@@ -962,15 +958,13 @@ async fn sql_reads_and_writes_the_metadata_of_a_rest_collection() {
         ));
     }
 
-    // A vector search refuses the comparison its filter would answer wrongly.
-    for condition in ["created_at_ns < '2020-01-01'", "props <> '{}'"] {
-        let sql = format!(
-            "SELECT id FROM {docs} WHERE {condition} ORDER BY embedding <-> '[1,0]' LIMIT 5"
-        );
-        match client.simple_query(&sql).await {
-            Err(error) if pg_server::db_err(&error).contains("cannot be compared") => {}
-            other => failures.push(format!("{sql}: {other:?}")),
-        }
+    // A JSON object has no `<>`, in a vector search either.
+    let sql = format!(
+        "SELECT id FROM {docs} WHERE props <> '{{}}' ORDER BY embedding <-> '[1,0]' LIMIT 5"
+    );
+    match client.simple_query(&sql).await {
+        Err(error) if error.code().map(|code| code.code()) == Some("42883") => {}
+        other => failures.push(format!("{sql}: {other:?}")),
     }
 
     // Every condition reads what SELECT shows, on a row found by its key too.
@@ -998,6 +992,27 @@ async fn sql_reads_and_writes_the_metadata_of_a_rest_collection() {
                 format!("SELECT count(*) FROM {docs} WHERE props IS NULL"),
                 vec!["0"],
             ),
+            // The time a row was written compares by value, on every path.
+            (
+                format!("SELECT oid FROM {docs} WHERE oid = 'b' AND created_at_ns > '2020-01-01'"),
+                vec!["b"],
+            ),
+            (
+                format!("SELECT oid FROM {docs} WHERE owner = 'u2' AND oid <> 'a' AND updated_at_ns > '{today}'"),
+                vec!["b"],
+            ),
+            (
+                format!("SELECT oid FROM {docs} WHERE created_at_ns < '2020-01-01'"),
+                vec![],
+            ),
+            (
+                format!("SELECT id FROM {docs} WHERE created_at_ns > '2020-01-01' ORDER BY embedding <-> '[0,3]' LIMIT 1"),
+                vec!["d"],
+            ),
+            (
+                format!("SELECT id FROM {docs} WHERE created_at_ns < '2020-01-01' ORDER BY embedding <-> '[0,3]' LIMIT 1"),
+                vec![],
+            ),
         ],
         &mut failures,
     )
@@ -1008,11 +1023,16 @@ async fn sql_reads_and_writes_the_metadata_of_a_rest_collection() {
         ("embedding IS NULL".to_string(), None, "a b c d s"),
         ("tenant_id <> 'proximadb'".to_string(), None, "a b c d s"),
         (
-            "created_at_ns < '2026-01-01'".to_string(),
-            Some("0A000"),
+            "created_at_ns < '2020-01-01'".to_string(),
+            None,
             "a b c d s",
         ),
-        ("props <> '{}'".to_string(), Some("0A000"), "a b c d s"),
+        (
+            "created_at_ns = 'now-ish'".to_string(),
+            Some("22007"),
+            "a b c d s",
+        ),
+        ("props <> '{}'".to_string(), Some("42883"), "a b c d s"),
         (
             format!("tenant_id = '{tenant}' AND oid = 'b'"),
             None,
@@ -1039,6 +1059,249 @@ async fn sql_reads_and_writes_the_metadata_of_a_rest_collection() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// Posts each body to its path over REST, as `tenant`.
+async fn post_all<const N: usize>(
+    http: &reqwest::Client,
+    base: &str,
+    tenant: &str,
+    requests: [(String, serde_json::Value); N],
+) {
+    for (path, body) in requests {
+        http.post(format!("{base}{path}"))
+            .header("X-Tenant-ID", tenant)
+            .json(&body)
+            .send()
+            .await
+            .and_then(|answer| answer.error_for_status())
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+}
+
+/// REST does not check the type of a declared column, so a text field may hold a
+/// number. What SELECT shows for it is what a condition compares.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_condition_compares_the_text_a_collection_shows_for_a_value_of_another_kind() {
+    let server = TestPgServer::start().await.expect("server start");
+    let (http, base) = server.rest_client().expect("rest client");
+    let tenant = "proximadb";
+    let mixed = server.unique_name("mixed");
+    let id = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let requests = [
+        (
+            "/api/v2/collections".to_string(),
+            serde_json::json!({ "name": mixed, "dimension": 2, "distance_metric": "euclidean",
+                "storage_engine": "sst", "schema": { "columns": [
+                    { "name": "tier", "data_type": "text", "filterable": true },
+                    { "name": "flag", "data_type": "boolean", "filterable": true },
+                    { "name": "uu", "data_type": "uuid", "filterable": true } ] } }),
+        ),
+        (
+            format!("/api/v2/collections/{mixed}/records/batch"),
+            serde_json::json!({ "records": [
+                { "id": "a", "vector": [1.0, 0.0], "props": { "tier": "gold", "flag": true, "uu": id } },
+                { "id": "b", "vector": [1.0, 0.1], "props": { "tier": "5", "flag": false, "uu": "" } },
+                { "id": "c", "vector": [1.0, 0.2], "props": { "tier": 5, "flag": "true", "uu": "x" } },
+                { "id": "d", "vector": [1.0, 0.3], "props": { "tier": true, "flag": 1 } },
+                { "id": "e", "vector": [1.0, 0.4], "props": {} },
+                { "id": "f", "vector": [1.0, 0.5], "props": { "tier": 1.5, "flag": 0 } },
+                { "id": "g", "vector": [1.0, 0.6], "props": { "tier": "" } },
+                { "id": "h", "vector": [1.0, 0.7], "props": { "tier": [1, "x"] } },
+                { "id": "i", "vector": [1.0, 0.8], "props": { "tier": 1e20 } },
+                { "id": "j", "vector": [1.0, 0.9], "props": { "tier": 0.00001 } },
+            ]}),
+        ),
+    ];
+    post_all(&http, &base, tenant, requests).await;
+    let client = connect_db(&server, tenant).await;
+    let mut failures = Vec::new();
+    for state in ["unflushed", "flushed"] {
+        if state == "flushed" {
+            server
+                .db()
+                .force_flush_tenant_collection(tenant, &mixed)
+                .await
+                .expect("flush");
+        }
+        // Every value shown is found by comparing with it, but a list
+        // (TD-SQLCOLL-2).
+        for shown in pg_server::pipe_rows(
+            &client,
+            &format!("SELECT oid, tier FROM {mixed} ORDER BY oid"),
+        )
+        .await
+        {
+            let (oid, tier) = shown.split_once('|').expect("two columns");
+            if oid == "e" || oid == "h" {
+                continue;
+            }
+            let sql = format!("SELECT oid FROM {mixed} WHERE tier = '{tier}'");
+            let found = pg_server::pipe_rows(&client, &sql).await;
+            if !found.iter().any(|row| row == oid) {
+                failures.push(format!("{state}: {sql}: {found:?} is without {oid}"));
+            }
+        }
+        for (condition, want) in [
+            ("tier = '5'", "b c"),
+            ("tier IN ('5', 'gold')", "a b c"),
+            ("tier LIKE '5%'", "b c"),
+            ("tier = '1.5'", "f"),
+            ("tier = '1e+20'", "i"),
+            ("tier <> 'gold'", "b c d f g h i j"),
+            ("tier NOT IN ('gold')", "b c d f g h i j"),
+            ("tier NOT LIKE 'g%'", "b c d f g h i j"),
+            ("flag = true", "a c d"),
+            ("flag = false", "b f"),
+        ] {
+            let read = format!("SELECT oid FROM {mixed} WHERE {condition} ORDER BY oid");
+            let search = format!(
+                "SELECT id FROM {mixed} WHERE {condition} ORDER BY embedding <-> '[1,0]' LIMIT 20"
+            );
+            for sql in [read, search] {
+                let mut rows = pg_server::pipe_rows(&client, &sql).await;
+                rows.sort();
+                if rows.join(" ") != want {
+                    failures.push(format!("{state}: {sql}: want {want}, got {rows:?}"));
+                }
+            }
+        }
+    }
+    // Text that is no UUID matches nothing, and the statement answers for the
+    // other rows.
+    let upper = id.to_uppercase();
+    for (sql, want) in [
+        (format!("SELECT oid FROM {mixed} WHERE uu = '{upper}'"), "a"),
+        (format!("SELECT oid FROM {mixed} WHERE uu <> '{upper}'"), ""),
+        (
+            format!("SELECT count(*) FROM {mixed} WHERE uu = '{upper}'"),
+            "1",
+        ),
+        (
+            format!("SELECT count(*) FROM {mixed} WHERE uu <> '{upper}'"),
+            "0",
+        ),
+        (
+            format!("SELECT count(*) FROM {mixed} WHERE uu IN ('{upper}')"),
+            "1",
+        ),
+        (
+            format!("SELECT count(*) FROM {mixed} WHERE uu BETWEEN '{upper}' AND '{upper}'"),
+            "1",
+        ),
+        (
+            format!(
+                "SELECT count(*) FROM {mixed} WHERE NULLIF(uu, '{upper}') IS NULL AND uu IS NOT NULL"
+            ),
+            "1",
+        ),
+        (
+            format!("SELECT count(*) FROM {mixed} WHERE GREATEST(uu, '{upper}') = '{upper}'"),
+            "10",
+        ),
+        (
+            format!(
+                "SELECT a.oid FROM {mixed} a JOIN {mixed} b ON a.oid = b.oid WHERE a.uu = '{upper}'"
+            ),
+            "a",
+        ),
+    ] {
+        match client.simple_query(&sql).await {
+            Err(error) => failures.push(format!("{sql}: {}", pg_server::db_err(&error))),
+            Ok(_) => {
+                let rows = pg_server::pipe_rows(&client, &sql).await;
+                if rows.join(" ") != want {
+                    failures.push(format!("{sql}: want {want}, got {rows:?}"));
+                }
+            }
+        }
+    }
+    let sql = format!(
+        "DELETE FROM {mixed} WHERE tier <> '1e-05' AND tier <> '1e+20' AND tier LIKE '1e%'"
+    );
+    client.simple_query(&sql).await.expect("delete");
+    let sql = format!("DELETE FROM {mixed} WHERE tier = '5'");
+    client.simple_query(&sql).await.expect("delete");
+    let left =
+        pg_server::pipe_rows(&client, &format!("SELECT oid FROM {mixed} ORDER BY oid")).await;
+    if left.join(" ") != "a d e f g h i j" {
+        failures.push(format!("{sql}: left {left:?}"));
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// A UUID column of a collection may hold a text that is no UUID. The engine
+/// that joins, sorts and aggregates reads it as NULL: one kind of value in a
+/// column, so a sort has an order and the plan does not decide the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_uuid_column_with_a_text_that_is_none_is_joined_sorted_and_aggregated() {
+    let server = TestPgServer::start().await.expect("server start");
+    let (http, base) = server.rest_client().expect("rest client");
+    let tenant = "proximadb";
+    let ids = server.unique_name("ids");
+    // Every sixth row holds no UUID; the others are not in the order of their ids.
+    let text = |n: usize| match n % 6 {
+        0 => if n % 4 == 0 { "" } else { "zz" }.to_string(),
+        _ => format!("{:08x}-9c0b-4ef8-bb6d-6bb9bd380a11", n * 7919 % 61),
+    };
+    let records: Vec<_> = (0..60)
+        .map(|n| serde_json::json!({ "id": format!("r{n:02}"), "vector": [1.0, n], "props": { "uu": text(n) } }))
+        .collect();
+    let requests = [
+        (
+            "/api/v2/collections".to_string(),
+            serde_json::json!({ "name": ids, "dimension": 2, "distance_metric": "euclidean",
+                "storage_engine": "sst", "schema": { "columns": [
+                    { "name": "uu", "data_type": "uuid", "filterable": true } ] } }),
+        ),
+        (
+            format!("/api/v2/collections/{ids}/records/batch"),
+            serde_json::json!({ "records": records }),
+        ),
+    ];
+    post_all(&http, &base, tenant, requests).await;
+    let client = connect_db(&server, tenant).await;
+    let mut held: Vec<String> = (0..60).filter(|n| n % 6 != 0).map(text).collect();
+    held.sort();
+    let (low, high) = (held[0].clone(), held[49].clone());
+    let sorted: Vec<&str> = held.iter().map(String::as_str).collect();
+    let join = format!("FROM {ids} a JOIN {ids} b");
+    for (sql, want) in [
+        (
+            format!(
+                "SELECT a.uu AS uu {join} ON a.oid = b.oid WHERE a.uu IS NOT NULL ORDER BY a.uu"
+            ),
+            sorted,
+        ),
+        (format!("SELECT max(uu) FROM {ids}"), vec![high.as_str()]),
+        (format!("SELECT min(uu) FROM {ids}"), vec![low.as_str()]),
+        (format!("SELECT count(*) {join} ON a.uu = b.uu"), vec!["50"]),
+        (
+            format!("SELECT count(*) {join} ON a.uu >= b.uu AND a.uu <= b.uu"),
+            vec!["50"],
+        ),
+        (
+            format!("SELECT count(*) FROM {ids} WHERE uu = uu"),
+            vec!["50"],
+        ),
+        (
+            format!("SELECT count(*) FROM {ids} WHERE uu IN (SELECT uu FROM {ids})"),
+            vec!["50"],
+        ),
+        (
+            format!(
+                "SELECT count(*) FROM (SELECT uu, count(*) AS c FROM {ids} GROUP BY uu ORDER BY uu) g"
+            ),
+            vec!["51"],
+        ),
+        (format!("SELECT count(uu) FROM {ids}"), vec!["50"]),
+    ] {
+        client
+            .simple_query(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", pg_server::db_err(&e)));
+        assert_eq!(pg_server::pipe_rows(&client, &sql).await, want, "{sql}");
+    }
 }
 
 /// The columns a collection has of its own are ordinary columns of a SQL table.

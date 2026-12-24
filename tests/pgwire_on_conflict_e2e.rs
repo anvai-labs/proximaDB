@@ -497,7 +497,7 @@ async fn pgwire_on_conflict_expression_errors_carry_postgres_sqlstates() {
         ("ON CONFLICT (nosuch) DO NOTHING".to_string(), "42703"),
         (
             "ON CONFLICT (id) DO UPDATE SET counter = 1, counter = 2".to_string(),
-            "42701",
+            "42601",
         ),
         (
             "ON CONFLICT (email) DO UPDATE SET id = 7".to_string(),

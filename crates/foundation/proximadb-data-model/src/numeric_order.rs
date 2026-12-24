@@ -4,7 +4,7 @@
 /// digits are positions in the text, so a decimal against another decimal
 /// is compared without an allocation.
 #[derive(Clone, Copy)]
-pub(crate) enum DecimalRef<'a> {
+pub enum DecimalRef<'a> {
     NegInf,
     Zero,
     PosInf,
@@ -25,7 +25,7 @@ pub(crate) enum DecimalRef<'a> {
 
 /// Two floats as PostgreSQL orders them: a NaN is greater than every other
 /// value and equal to another NaN; a positive and a negative zero are equal.
-pub(crate) fn float_order(x: f64, y: f64) -> std::cmp::Ordering {
+pub fn float_order(x: f64, y: f64) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (x.is_nan(), y.is_nan()) {
         (true, true) => Ordering::Equal,
@@ -37,12 +37,8 @@ pub(crate) fn float_order(x: f64, y: f64) -> std::cmp::Ordering {
 }
 
 impl<'a> DecimalRef<'a> {
-    pub(crate) fn is_finite(self) -> bool {
-        matches!(self, Self::Zero | Self::Finite { .. })
-    }
-
     /// The decimal a text writes, or `None` when it writes none.
-    pub(crate) fn parse(text: &'a str) -> Option<Self> {
+    pub fn parse(text: &'a str) -> Option<Self> {
         let s = text.trim();
         if s.is_empty() {
             return None;
@@ -137,7 +133,7 @@ impl<'a> DecimalRef<'a> {
     }
 
     /// The `k`-th significant digit, counted from zero.
-    pub(crate) fn digit(self, k: usize) -> u8 {
+    pub fn digit(self, k: usize) -> u8 {
         let Self::Finite {
             whole,
             fraction,
@@ -158,7 +154,7 @@ impl<'a> DecimalRef<'a> {
 
 /// Two decimals written as text, by their value. Nothing is allocated: the
 /// exponents decide, then the digits, the shorter padded with zeros.
-pub(crate) fn cmp_decimal_ref(a: DecimalRef, b: DecimalRef) -> std::cmp::Ordering {
+pub fn cmp_decimal_ref(a: DecimalRef, b: DecimalRef) -> std::cmp::Ordering {
     use DecimalRef as D;
     use std::cmp::Ordering;
     let tier = |d: D| -> u8 {

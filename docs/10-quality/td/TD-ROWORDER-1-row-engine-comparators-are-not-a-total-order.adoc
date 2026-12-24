@@ -5,9 +5,9 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-12-10).** Found by reading. Whether `MIN`/`MAX` of a `NUMERIC` column answers wrongly through these paths has not been run.
+| Status | **Open (filed 2026-12-10).** The relational executor answers `MAX` of a `NUMERIC` column wrongly (run 2026-12-24); the native pipeline is found by reading.
 | Priority | **HIGH.** A wrong `MIN`/`MAX` or a wrong group order is a wrong answer with a success code; a comparator that is not an order can also make `slice::sort_by` panic (Rust 1.81+).
-| Component | `compare_values` in `src/query/execution/native_ops.rs`; its twin `compare_values` in `crates/query/proximadb-relational-executor/src/lib.rs`; the model `order_of` in `src/network/postgres/relational_pipeline.rs`
+| Component | `compare_values` in `src/query/execution/native_ops.rs`; its twin in `crates/query/proximadb-relational-executor/src/lib.rs`; the model `order_of` in `crates/foundation/proximadb-data-model/src/value_order.rs`
 | Relates to | link:TD-PGWIRE-ORDER-1-legacy-reader-orders-by-text.adoc[TD-PGWIRE-ORDER-1] (resolved for the pgwire single-table reader; its follow-up list asked for this TD), CLAUDE.md #19 (consolidate twins), link:TD-MVCC-ORDER-1-newest-copy-order-twins.adoc[TD-MVCC-ORDER-1] (a different comparator family: newest-copy ordering)
 |===
 
@@ -35,11 +35,21 @@ Consumers: the grouped-output sort (`:449-457`), and the `MIN`/`MAX` accumulator
 
 === Relational row executor: its own `compare_values`
 
-`crates/query/proximadb-relational-executor/src/lib.rs:1462-1494`: floats compare with
-`partial_cmp(..).unwrap_or(Equal)` (NaN equal to everything of its kind), `Decimal` compares its
-`String` with `x.cmp(y)` (text again), and every mixed-kind or unlisted pair returns
-`Ordering::Equal` (`:1490-1493`). Consumers: the ORDER BY comparator (`:1452`) and `MIN`/`MAX`
-(`:2435`, `:2450`).
+`compare_values` in `crates/query/proximadb-relational-executor/src/lib.rs` serves `ORDER BY`, `MIN` and
+`MAX`. Integers and floats of any type compare with `order_of` since 2026-12-24 (two types were equal
+before, so `max(CASE … THEN i ELSE 0 END)` followed the order of the rows). Two faults are left, both run
+on 2026-12-24:
+
+* A `NUMERIC` is ordered by its text: `max(n)` of 9.50 and 10.00 answers 9.50.
+* Two kinds are equal, so the answer follows the order of the rows: `min(COALESCE(d, '9999-12-31'))`,
+  `max(COALESCE(b, '0'))`. The quoted constant stays a text beside the DATE or the BIGINT.
+  Over twelve shuffles of six rows `max(CASE WHEN id % 2 = 1 THEN n ELSE f END)` was right six times, before
+  PR #2761 and after it.
+
+`order_of` alone does not repair them. It was tried in PR #2761 and taken back: the frontend drops a cast
+to text where it guesses the operand is one (link:TD-RELCAST-1-the-relational-engine-casts-by-a-guessed-type.adoc[TD-RELCAST-1]),
+so `max((CASE … THEN NULL ELSE n END)::text)` is a decimal here and must be ordered as a text; and it puts
+every text above every number and below every date.
 
 === The model already exists
 
@@ -47,17 +57,20 @@ Consumers: the grouped-output sort (`:449-457`), and the `MIN`/`MAX` accumulator
 total order across all variants with PostgreSQL semantics (NaN above every number and equal to
 NaN, decimals by exact value, a fixed order of kinds), pinned by
 `order_of_is_a_strict_weak_ordering_across_all_variants` (`:4998`) and golden values in
-`src/network/postgres/relational_pipeline_order_golden.rs`. It lives in the pgwire module, so
-the executor crate (`crates/query/…`, which cannot depend on the root crate) cannot call it.
+`crates/foundation/proximadb-data-model/src/value_order_golden.rs`. It is in the crate
+`proximadb-data-model` since 2026-12-24.
+
+=== Group keys (2026-12-24)
+
+`GROUP BY`, `DISTINCT` and `UNION` of the relational executor keep 0.0 and -0.0 as two groups
+(`value_to_key` uses the bits of a float); PostgreSQL has one. A join matches them.
 
 == Fix (consolidate, do not add a third comparator)
 
-. Move `order_of` and its `OrderKey` beside `ProximaValue` in
-  `crates/foundation/proximadb-data-model` (as `ProximaValue::total_cmp` or a free
-  `order_of`), with its property test and golden file. The pgwire module re-exports it.
-. Delete both `compare_values` functions and call the moved function from every consumer
-  listed above. Keep NULL placement where each caller decides it today (the relational
-  executor's `nulls_first`, the native path's NULL-first rule).
+. In the relational frontend, keep every written cast to text (TD-RELCAST-1) and give a quoted constant
+  in a `COALESCE` or a `CASE` the type of the other values.
+. Then delete both `compare_values` functions and call `order_of` from their consumers. Keep the NULL
+  placement of each caller.
 . Keep `numeric_to_f64` for `SUM`/`AVG` only; it is not an ordering.
 . Other comparators named `compare_values` exist over different value types and are out of
   scope here unless they order `ProximaValue`: `src/storage/document/storage/document_block.rs:313`
@@ -75,4 +88,3 @@ the executor crate (`crates/query/…`, which cannot depend on the root crate) c
 * A grouped query whose group key is a decimal returns its groups in numeric order.
 * A float column containing `NaN`: `MAX` is `NaN` and `MIN` is the least finite value
   (PostgreSQL semantics), and sorting the column does not panic.
-* The moved property test runs in the foundation crate's unit lane.
