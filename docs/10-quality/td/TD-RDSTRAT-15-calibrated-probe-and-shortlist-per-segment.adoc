@@ -49,7 +49,8 @@ link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence r
 | 50% | 0.968 to 0.977 | 0.984 | 0.983
 |===
 +
-The local-disk default reads about 12%, where the number of cells still matters.
+By the formulas, the local-disk default reads about 13% of the cells on MiniLM, 9% on arXiv and
+22% on SIFT, and at the smaller shares the number of cells still matters.
 
 A written segment has one number of cells. For that number, the share read and the shortlist can
 be calibrated apart, each as a curve in one variable. A curve measured at one number of cells

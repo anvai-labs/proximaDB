@@ -770,7 +770,7 @@ What the number of cells, the number read and the shortlist each decide, one pla
 compacted segment, 299,900 rows (MiniLM, arXiv) or 300,000 (SIFT), top-10, 100 queries, warm,
 survivor range cache disarmed, the default projection width. Each setting is one clustering
 draw. A cell is the best recall@10 over every shortlist tried, then the smallest shortlist
-within 0.002 of it. Shortlists tried: 20, 50, 100, 200, 500, 1,000 and 5,000 rows, so 5,000 is a lower bound where it appears. Ledger entry
+within 0.002 of it. Shortlists tried: 20, 50, 100, 200, 500, 1,000 and 5,000 rows, so 5,000 means more than 1,000, and possibly more than 5,000. Ledger entry
 `quant_probe_share_and_shortlist_sweep`; what follows from it is in TD-RDSTRAT-15.
 
 [cols="^1,^1,^1,^2,^2,^2",options="header"]
@@ -799,5 +799,6 @@ within 0.002 of it. Shortlists tried: 20, 50, 100, 200, 500, 1,000 and 5,000 row
 |===
 
 Run from the binary of the held branch `feat/quant-bitplane-tier1` at `124fe837f`, one-plane
-arm; for one plane that branch computes what develop does. The MiniLM and arXiv leg is on
+arm. On compacted MiniLM with 200 rows that binary and the one merged with TD-QTIER-9 read the
+same: recall 0.899, 36.41 GETs, 9,152,021.85 bytes. The MiniLM and arXiv leg is on
 develop; the compacted SIFT leg is on that branch only.
