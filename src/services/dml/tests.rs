@@ -9850,6 +9850,7 @@ async fn update_keeps_a_collections_record_and_not_an_adopted_tables() {
         .with_column(CatalogColumn::new(0, "oid", ProximaType::String).nullable(false))
         .with_column(CatalogColumn::new(1, "tier", ProximaType::String))
         .with_column(vector)
+        .with_column(CatalogColumn::new(3, "props", ProximaType::Json))
         .with_primary_key(vec!["oid".to_string()]);
     for (key, value) in [
         (COLLECTION_ID_PROPERTY, "7"),
@@ -9917,18 +9918,40 @@ async fn update_keeps_a_collections_record_and_not_an_adopted_tables() {
 
     // The record's vector is the first vector column's, and not a second one's.
     let mut image = collection.columns[2].clone();
-    (image.id, image.name) = (3, "image".to_string());
+    (image.id, image.name) = (4, "image".to_string());
     image
         .properties
         .insert("dimension".to_string(), "3".to_string());
     let two_vectors = collection.clone().with_column(image);
-    let row = DmlService::project_one_record(&stored, &two_vectors, &two_vectors.columns)
-        .expect("project");
-    assert_eq!(row[2], ProximaValue::DenseVector(vec![1.0, 2.0]));
-    assert_eq!(row[3], ProximaValue::Null);
+    let vectors = |record: &ProximaRecord| {
+        let row = DmlService::project_one_record(record, &two_vectors, &two_vectors.columns)
+            .expect("project");
+        [row[2].clone(), row[4].clone()]
+    };
+    let own = ProximaValue::DenseVector(vec![1.0, 2.0]);
+    let second = ProximaValue::DenseVector(vec![1.0, 2.0, 3.0]);
+    assert_eq!(vectors(&stored), [own.clone(), ProximaValue::Null]);
     let gold = ProximaValue::String("gold".to_string());
     let updated = update(&stored, &two_vectors, "tier", gold);
     assert_eq!(updated.embeddings, stored.embeddings);
+    let both = update(&stored, &two_vectors, "image", second.clone());
+    assert_eq!(vectors(&both), [own, second.clone()]);
+    let only_second = update(&both, &two_vectors, "embedding", ProximaValue::Null);
+    assert_eq!(vectors(&only_second), [ProximaValue::Null, second.clone()]);
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (dml, _) = dml3_counter_fixture(&temp_dir).await;
+    let inserted = dml
+        .build_mutation_record(
+            &["oid".to_string(), "image".to_string()],
+            &[
+                SqlValueLiteral::String("b".to_string()),
+                SqlValueLiteral::String("[1,2,3]".to_string()),
+            ],
+            &two_vectors,
+            RelationalMutationKind::Insert,
+        )
+        .expect("insert");
+    assert_eq!(vectors(&inserted), [ProximaValue::Null, second]);
 
     // The table's row names its columns; the undeclared prop is dropped.
     stored.props.insert("oid".to_string(), text("a"));

@@ -7,6 +7,8 @@
 //! lookup by column name finds nothing there, or a metadata field that has the same name.
 //! This module maps them in both directions.
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
 use proximadb_catalog::table_properties::is_collection;
@@ -41,8 +43,7 @@ pub(super) fn read(
         return Some(ProximaValue::String(record.oid.clone()));
     }
     // The record's vector is the first vector column. Another one is a metadata field.
-    let first_vector = schema.columns.iter().find(|column| is_vector(column));
-    if first_vector.is_some_and(|first| first.name == column.name) {
+    if first_vector(schema).is_some_and(|first| first.name == column.name) {
         let vector = record.embeddings.first();
         return Some(vector.map_or(ProximaValue::Null, |vector| {
             ProximaValue::DenseVector(vector.values.to_fp32_owned())
@@ -98,6 +99,18 @@ fn is_copied_column(
 
 fn is_vector(column: &CatalogColumn) -> bool {
     matches!(column.data_type, ProximaType::DenseVector { .. })
+}
+
+fn first_vector(schema: &CatalogTableSchema) -> Option<&CatalogColumn> {
+    schema.columns.iter().find(|column| is_vector(column))
+}
+
+/// Whether `row` gives the record a vector of its own. Without one, a record built from the
+/// row must hold no embedding: another vector column's would be read as this one.
+pub(super) fn has_vector(row: &HashMap<String, ProximaValue>, schema: &CatalogTableSchema) -> bool {
+    first_vector(schema).is_some_and(|column| {
+        matches!(row.get(&column.name), Some(ProximaValue::DenseVector(vector)) if !vector.is_empty())
+    })
 }
 
 fn refusal(message: String) -> anyhow::Error {

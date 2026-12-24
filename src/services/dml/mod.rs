@@ -8341,6 +8341,9 @@ impl DmlService {
                 ProximaTreeNode::Object(_) => None,
             });
             collection_columns::assign(&mut record.props, values, table_schema)?;
+            if !collection_columns::has_vector(&typed_values, table_schema) {
+                record.embeddings.clear();
+            }
         }
         Ok((record, typed_values))
     }
@@ -8625,6 +8628,7 @@ impl DmlService {
             updated_at_ns = timestamp_ns;
         }
         row_values.extend(assigned.iter().cloned());
+        let has_vector = collection_columns::has_vector(&row_values, table_schema);
 
         let catalog_row =
             CatalogRow::validate(table_schema, row_values, &RelationalWriteProfile::oltp())?;
@@ -8682,10 +8686,10 @@ impl DmlService {
                 collection_columns::assign(&mut props, assigned, table_schema)?;
                 return Ok(ProximaRecord {
                     props,
-                    embeddings: if assigns_vector {
-                        record.embeddings
-                    } else {
-                        previous.embeddings.clone()
+                    embeddings: match (assigns_vector, has_vector) {
+                        (true, true) => record.embeddings,
+                        (true, false) => Vec::new(),
+                        (false, _) => previous.embeddings.clone(),
                     },
                     record_version: record.record_version,
                     created_at_ns: record.created_at_ns,
