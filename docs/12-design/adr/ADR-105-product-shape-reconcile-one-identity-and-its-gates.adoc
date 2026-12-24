@@ -345,9 +345,12 @@ Dispositions under item 2 (2026-12-23):
   through ADR-102 and ADR-103; what it changes in ADR-095, ADR-102 and ADR-103 is not yet
   written into them (TD-SHAPE-1 S11).
 * **The remaining SWIFT code is removed now, not at v1.0** (ledger row TD-152): one change that
-  removes the internal enum variant and the code written for SWIFT, and marks the wire value
-  reserved. This follows the owner's 2026-11-20 rule that a pre-GA break is documented, not
-  gated. RAPTOR's removal is already decided (D3) and is a separate change.
+  removes the internal enum variants and the code written for SWIFT. This follows the owner's
+  2026-11-20 rule that a pre-GA break is documented, not gated. RAPTOR's removal is already
+  decided (D3) and is a separate change. _As carried out:_ the wire value `SWIFT = 5` stays in
+  the proto and is rejected by name, as VIPER's is. It is not marked reserved, because that
+  would make it an unknown value and several mapping sites answer SST for an unknown value;
+  reserving the VIPER and SWIFT values together is a wire change of its own.
 * **Small items.** The two cover images under `assets/cover/` that advertised seven storage
   engines as production ready are deleted with this change (no file referred to either). The corridor's binary targets stay the two
   it lists; macOS on Apple Silicon is shipped and outside the corridor until the release smoke

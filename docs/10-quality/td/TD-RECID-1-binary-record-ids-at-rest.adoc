@@ -39,7 +39,7 @@ What a UUID costs today, per format:
 | Canonical WAL | MessagePack `to_vec_named` (`src/services/canonical_wal.rs:2200`); field name written per frame; no compression | ~38 + field name
 | PAX block, `col_id::OID` | Raw = u32 length + UTF-8 (`record.rs:661-679`); per-block Dictionary when chosen (`writer.rs:2143-2181`), which does not help unique ids; LZ4 only behind `PROXIMADB_PAX_LOSSLESS_SCALAR`, off by default (`segment_format.rs:821-829`); the header's `Zstd` label is not applied to stripes | 40 (Raw)
 | Warehouse Parquet `__proxima_oid` | `Utf8` (`proxima_arrow.rs:214-218`); writer policy sets no codec (`parquet_write_policy.rs:244-279`), so UNCOMPRESSED with arrow-rs default dictionary; Bloom filter on the column | ~36-40 + Bloom
-| In-memory id maps | `String` keys: `OidPositionResolver` (`oid_position_resolver.rs:26-31`, unwired), SWIFT `IdIndex` (`swift_id_index.rs:16`), AXIS HNSW `DashMap<String, usize>` (`src/index/axis/utils.rs:138`, persisted at `storage/serialization.rs:1142`), RAPTOR `id_to_node` (`raptor-engine/src/writer.rs:283`) | 36 heap + 24 `String` header + map overhead
+| In-memory id maps | `String` keys: `OidPositionResolver` (`oid_position_resolver.rs:26-31`, unwired), AXIS HNSW `DashMap<String, usize>` (`src/index/axis/utils.rs:138`, persisted at `storage/serialization.rs:1142`), RAPTOR `id_to_node` (`raptor-engine/src/writer.rs:283`) | 36 heap + 24 `String` header + map overhead
 |===
 
 A random UUIDv4 carries 122 bits of entropy (~15.3 bytes), so a 16-byte encoding is
