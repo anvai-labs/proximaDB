@@ -57,6 +57,18 @@ be calibrated apart, each as a curve in one variable. A curve measured at one nu
 does not carry over to another, so each segment needs its own, and choosing how many cells to
 write stays a separate question.
 
+== What the code needs that this record first left out (2026-12-24)
+
+* *The collection centroid directory plans by default.* An unfiltered search takes one count over
+  the cells of every segment (`centroid_directory_nprobe_for`), not a count per segment. The curves
+  must travel in that directory too, or they change nothing.
+* *Compaction does not know the collection's distance metric.* The exact neighbours depend on it,
+  so it has to arrive with the collection's settings, as the exact-tier choice does.
+* *Sampling, simulated outside the engine* on the three corpora, three clustering runs and three
+  samples each, 256 cells: 256 rows compared with every row put the recall of 1,000 held-out
+  queries between 0.933 and 0.966 for a target of 0.95, and between 0.953 and 0.981 for 0.97.
+  Comparing with a quarter of the rows always read more cells than needed.
+
 == Proposal
 
 At compaction, while a segment is written (the local-spill executor does not hold all its rows in

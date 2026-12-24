@@ -638,3 +638,32 @@ want different geometries — see link:TD-COST-1-cold-tier-posture-unsafe-for-qu
   bigger than this entire TD. It forfeits the two-stage filter, so it is **free on
   Hot and costs per-GB retrieval on Cool/Cold**: tier-conditional, and worth a
   design pass before implementation.
+
+[[seed-replication-2026-12-24]]
+== Five clustering draws at the engine's defaults (2026-12-24)
+
+About 300,000 rows, one compacted segment on local disk, k = 10, the same 100 queries, warm. The
+seeds are the compiled-in one, 11, 22, 33 and 987654321. Width "rule" is today's formula. Recall is
+the range over the draws, GETs and MB per query are means.
+
+[cols="2,1,2,1,1",options="header"]
+|===
+| Corpus | Width | Recall@10 | GETs | MB
+| MiniLM 384-d, cosine | rule | 0.896 to 0.916 | 40.3 | 14.38
+| | 32 | 0.926 to 0.936 | 40.1 | 13.76
+| | 64 | 0.933 to 0.942 | 39.6 | 13.28
+| arXiv 768-d, cosine | rule | 0.961 to 0.972 | 55.9 | 19.45
+| | 32 | 0.968 to 0.977 | 54.9 | 18.55
+| | 64 | 0.973 to 0.980 | 54.5 | 18.39
+| SIFT 128-d, L2 | rule | 0.973 to 0.975 | 19.9 | 9.51
+| | 32 | 0.975 to 0.976 | 20.4 | 9.24
+| | 64 | 0.974 to 0.975 | 20.5 | 9.13
+|===
+
+* On MiniLM the worst draw at 64 (0.933) is above the best draw of the rule (0.916). On arXiv 64 is
+  at or above the rule in every draw. On SIFT recall is level and GETs rise by 3%.
+* This asks a different question from <<seed-replication>>, which compared GETs at a fixed recall.
+  Here the number of cells read is the default and recall is what moves. That section's finding
+  about GETs at 768-d stands.
+* 64 does not bring MiniLM to 0.975. The rest is TD-RDSTRAT-15's part.
+* Not measured: other row counts, cloud cell sizes, the write cost on a quiet machine, several segments.
