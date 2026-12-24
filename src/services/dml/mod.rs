@@ -1008,6 +1008,7 @@ enum RowWriteConstraintMode<'a> {
     },
 }
 
+mod collection_columns;
 pub(crate) mod legacy_replay;
 
 /// DML Service for executing DML statements
@@ -5482,6 +5483,9 @@ impl DmlService {
         primary_key: Option<&str>,
         table_schema: &CatalogTableSchema,
     ) -> Result<ProximaValue> {
+        if let Some(value) = collection_columns::read(record, column, table_schema) {
+            return Ok(value);
+        }
         if let Some(proximadb_records::ProximaTreeNode::Value(value)) =
             record.props.get(&column.name)
         {
@@ -8373,7 +8377,7 @@ impl DmlService {
         let typed_values = row_values.clone();
         let catalog_row =
             CatalogRow::validate(table_schema, row_values, &RelationalWriteProfile::oltp())?;
-        let record = catalog_row.to_mutation_record(
+        let mut record = catalog_row.to_mutation_record(
             table_schema,
             mutation_kind,
             RelationalRecordOptions {
@@ -8382,6 +8386,14 @@ impl DmlService {
                 ..RelationalRecordOptions::default()
             },
         )?;
+        if is_collection(table_schema) {
+            let row = std::mem::take(&mut record.props);
+            let values = row.into_iter().filter_map(|(name, node)| match node {
+                ProximaTreeNode::Value(value) => Some((name, value)),
+                ProximaTreeNode::Object(_) => None,
+            });
+            collection_columns::assign(&mut record.props, values)?;
+        }
         Ok((record, typed_values))
     }
 
@@ -8719,11 +8731,7 @@ impl DmlService {
                     })
                 });
                 let mut props = previous.props.clone();
-                props.extend(
-                    assigned
-                        .into_iter()
-                        .map(|(name, value)| (name, ProximaTreeNode::Value(value))),
-                );
+                collection_columns::assign(&mut props, assigned)?;
                 return Ok(ProximaRecord {
                     props,
                     embeddings: if assigns_vector {

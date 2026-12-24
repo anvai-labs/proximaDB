@@ -734,6 +734,195 @@ async fn check_rest_collection(server: &TestPgServer, engine: &str, failures: &m
     }
 }
 
+/// The metadata REST wrote is the `props` column: read, filtered on, and joined
+/// with a SQL table. The other columns of the record have their values too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sql_reads_and_writes_the_metadata_of_a_rest_collection() {
+    let server = TestPgServer::start().await.expect("server start");
+    let (http, base) = server.rest_client().expect("rest client");
+    let tenant = "proximadb";
+    let (docs, owners) = (server.unique_name("docs"), server.unique_name("owners"));
+    for (path, body) in [
+        (
+            "/api/v2/collections".to_string(),
+            serde_json::json!({ "name": docs, "dimension": 2, "distance_metric": "euclidean",
+                "storage_engine": "sst", "schema": { "columns": [
+                    { "name": "owner", "data_type": "text", "filterable": true } ] } }),
+        ),
+        (
+            format!("/api/v2/collections/{docs}/records/batch"),
+            serde_json::json!({ "records": [
+                { "id": "a", "vector": [1.0, 0.0],
+                  "props": { "owner": "u1", "lang": "en", "meta": { "year": 2024, "by": "x" } } },
+                { "id": "b", "vector": [1.0, 0.5],
+                  "props": { "owner": "u2", "lang": "en", "meta": { "year": 2020 } } },
+                { "id": "c", "vector": [1.0, 1.0],
+                  "props": { "owner": "u1", "lang": "de", "tenant_id": "mine" } },
+                { "id": "d", "vector": [0.0, 3.0] },
+            ]}),
+        ),
+    ] {
+        http.post(format!("{base}{path}"))
+            .header("X-Tenant-ID", tenant)
+            .json(&body)
+            .send()
+            .await
+            .and_then(|answer| answer.error_for_status())
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+    let client = connect_db(&server, tenant).await;
+    let run = async |sql: String| {
+        client
+            .simple_query(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", pg_server::db_err(&e)));
+    };
+    run(format!(
+        "CREATE TABLE {owners} (uid TEXT PRIMARY KEY, plan TEXT)"
+    ))
+    .await;
+    run(format!(
+        "INSERT INTO {owners} VALUES ('u1','paid'),('u2','free')"
+    ))
+    .await;
+
+    let reads = [
+        (
+            format!("SELECT oid, props FROM {docs} ORDER BY oid"),
+            vec![
+                r#"a|{"lang":"en","meta":{"by":"x","year":2024},"owner":"u1"}"#,
+                r#"b|{"lang":"en","meta":{"year":2020},"owner":"u2"}"#,
+                r#"c|{"lang":"de","owner":"u1","tenant_id":"mine"}"#,
+                "d|{}",
+            ],
+        ),
+        (
+            format!("SELECT oid FROM {docs} WHERE props->>'lang' = 'en' ORDER BY oid"),
+            vec!["a", "b"],
+        ),
+        (
+            format!("SELECT oid FROM {docs} WHERE (props->'meta'->>'year')::int >= 2023"),
+            vec!["a"],
+        ),
+        (
+            format!(
+                "SELECT d.oid, o.plan FROM {docs} d JOIN {owners} o ON d.owner = o.uid \
+                 WHERE d.props->>'lang' = 'en' ORDER BY d.oid"
+            ),
+            vec!["a|paid", "b|free"],
+        ),
+        (
+            format!("SELECT count(*) FROM {docs} WHERE tenant_id = '{tenant}'"),
+            vec!["4"],
+        ),
+        (
+            format!(
+                "SELECT count(*) FROM {docs} WHERE created_at_ns > '2026-01-01' AND updated_at_ns >= created_at_ns"
+            ),
+            vec!["4"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    compare_reads(&client, "unflushed", &reads, &mut failures).await;
+    server
+        .db()
+        .force_flush_tenant_collection(tenant, &docs)
+        .await
+        .expect("flush");
+    compare_reads(&client, "flushed", &reads, &mut failures).await;
+
+    // What SQL writes to `props` are the record's own fields, over REST too.
+    run(format!(
+        "INSERT INTO {docs} (oid, embedding, props) VALUES ('s', '[2,0]'::vector, '{{\"lang\":\"fr\",\"n\":1}}')"
+    ))
+    .await;
+    run(format!(
+        "UPDATE {docs} SET props = '{{\"lang\":\"it\"}}', owner = 'u2' WHERE oid = 'a'"
+    ))
+    .await;
+    let written = [
+        (
+            format!("SELECT oid, owner, props FROM {docs} WHERE oid IN ('a', 's') ORDER BY oid"),
+            vec![
+                r#"a|u2|{"lang":"it","owner":"u2"}"#,
+                r#"s||{"lang":"fr","n":1}"#,
+            ],
+        ),
+        (
+            format!("SELECT id FROM {docs} ORDER BY embedding <-> '[1,0]' LIMIT 1"),
+            vec!["a"],
+        ),
+    ];
+    compare_reads(&client, "written by SQL", &written, &mut failures).await;
+    let over_rest = http
+        .get(format!("{base}/api/v2/collections/{docs}/records/s"))
+        .header("X-Tenant-ID", tenant)
+        .send()
+        .await
+        .expect("get")
+        .text()
+        .await
+        .expect("body");
+    if !over_rest.contains(r#""lang":"fr""#) || over_rest.contains(r#""props":{"props""#) {
+        failures.push(format!("REST reads SQL's metadata: {over_rest}"));
+    }
+    for (sql, state) in [
+        (
+            format!("UPDATE {docs} SET props = '[1]' WHERE oid = 'a'"),
+            "42804",
+        ),
+        (
+            format!("UPDATE {docs} SET tenant_id = 'other' WHERE oid = 'a'"),
+            "0A000",
+        ),
+        (
+            format!(
+                "INSERT INTO {docs} (oid, embedding, tenant_id) VALUES ('t', '[2,0]'::vector, 'other')"
+            ),
+            "0A000",
+        ),
+    ] {
+        let answer = client.simple_query(&sql).await;
+        let got = answer
+            .as_ref()
+            .err()
+            .and_then(|e| e.code())
+            .map(|c| c.code());
+        if got != Some(state) {
+            failures.push(format!("{sql}: want {state}, got {got:?}"));
+        }
+    }
+
+    // The condition of an UPDATE or DELETE reads what SELECT reads.
+    for (sql, left) in [
+        (
+            format!("DELETE FROM {docs} WHERE tenant_id = 'nobody'"),
+            "a b c d s",
+        ),
+        (
+            format!("DELETE FROM {docs} WHERE tenant_id = '{tenant}' AND oid = 'b'"),
+            "a c d s",
+        ),
+        (
+            format!("DELETE FROM {docs} WHERE created_at_ns > '2026-01-01' AND oid = 'c'"),
+            "a d s",
+        ),
+        (
+            format!("DELETE FROM {docs} WHERE props->>'lang' = 'fr'"),
+            "a d",
+        ),
+    ] {
+        let answer = client.simple_query(&sql).await;
+        let error = answer.err().map(|e| pg_server::db_err(&e));
+        let rows =
+            pg_server::pipe_rows(&client, &format!("SELECT oid FROM {docs} ORDER BY oid")).await;
+        if rows.join(" ") != left {
+            failures.push(format!("{sql}: want {left}, got {rows:?}, error {error:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
 /// A vector table without a JSON column writes to the vector engine. Its rows
 /// stay readable from SQL after the engine flushes them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

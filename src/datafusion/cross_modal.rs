@@ -50,7 +50,9 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::scalar::ScalarValue;
+use proximadb_data_model::ProximaValue;
 use proximadb_graph_query::service::GraphQueryReadService;
+use proximadb_search_types::sql_value_filter::proxima_value_to_filter_literal;
 use proximadb_vector_query::{VectorSearchExpr, VectorSearchParams};
 
 use super::filtered_ann_exec::{FilteredAnnExec, classify_filter_pushdown};
@@ -94,7 +96,9 @@ pub fn vector_matches_to_batch(
     let scores: Vec<f64> = results.iter().map(|r| r.score as f64).collect();
     let metadata: Vec<String> = results
         .iter()
-        .map(|r| serde_json::to_string(&r.metadata).unwrap_or_else(|_| "{}".to_string()))
+        .map(|r| {
+            proxima_value_to_filter_literal(&ProximaValue::Struct(r.metadata.clone())).to_string()
+        })
         .collect();
     RecordBatch::try_new(
         vector_matches_schema(),
