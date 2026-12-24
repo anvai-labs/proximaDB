@@ -74,8 +74,8 @@ when they are next edited, and no wire name changes with this section.
   the name. Today they are the catalog relations a SQL client reads through `pg_catalog` and
   `information_schema`: the PostgreSQL reference covers the `pg_catalog` views psql needs, and
   `SHOW TABLES` and `information_schema.tables` do not yet list every table correctly
-  (TD-SQLCOLL-1, the TD of roadmap gate G2's row "Collections are SQL tables"). ADR-018 names
-  tenant tier, DR policy, RBAC, audit and billing records as tables of this kind to come.
+  (TD-SQLCOLL-1, the TD of roadmap gate G2's row "Collections are SQL tables"). ADR-018 expects
+  tenant tier, DR policy, RBAC, audit and billing records to be hosted as tables of this kind.
 |===
 
 The wire names of the vector API are not renamed. Whether they ever are is decided at roadmap gate

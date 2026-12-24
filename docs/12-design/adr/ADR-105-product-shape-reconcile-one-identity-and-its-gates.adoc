@@ -434,7 +434,9 @@ change when it is accepted.
 Terms, decided by the owner on 2026-12-24: the object a user creates is a _table_; a
 _collection_ is a table created through the vector API; _system tables_ are the tables the
 database owns that describe or govern it, the catalog relations a SQL client reads among them,
-and the phrase replaces "metadata tables". The support contract
+and the phrase replaces "metadata tables" (the owner accepted the catalog relations; the
+definition was widened on review to cover ADR-018's use of the phrase, and is the owner's to
+narrow). The support contract
 carries the definitions. The change comes in three steps: the words in documents now; the SQL
 surface and its catalog listings through TD-SQLCOLL-1, the TD of gate G2's row; and the wire names of the vector
 API (`/api/v2/collections`, the `Collection` messages) are not renamed, a question decided at

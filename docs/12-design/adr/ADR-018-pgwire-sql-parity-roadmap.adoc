@@ -34,10 +34,10 @@ that the storage layer could not provide.
 
 The pgwire surface (`src/network/postgres/`) is currently sufficient
 for ProximaDB's vector-search-via-SQL story but is **not** sufficient
-to host metadata/system tables (called _system tables_ since 2026-12-24, see the support
-contract's Terms; tenant tier, DR policies, RBAC,
+to host metadata/system tables (tenant tier, DR policies, RBAC,
 audit log, billing) or to be addressed by standard ORMs (SQLx,
 Diesel, Prisma, Django, SQLAlchemy, Hibernate).
+(Since 2026-12-24 the name for such tables is _system tables_; see the support contract's Terms.)
 
 A live probe against the running server in 2026-05-25 confirmed the
 gap. The probe found:
