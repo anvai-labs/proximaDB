@@ -164,7 +164,7 @@ Promotion requires the **TD-OLAP-4 ledger** showing:
 
 * **No distributed execution.** Single-node scheduler only; a morsel/hash-partition exchange
   for MPP is a separate future ADR (ADR-054 §7.2). Ballista stays the DataFusion-only
-  distributed path (ADR-054 §7.3).
+  distributed path (ADR-054 §7.3). _Owner, 2026-12-24 (ADR-105 §3.2): Ballista is not the plan. ADR-103 (Proposed) builds stage planning and object-store exchange in ProximaDB and takes worker launch, liveness and membership from Kubernetes; Ballista is evaluated only under ADR-103 D10's two conditions._
 * **No codegen** (ADR-052 non-goal, inherited).
 * **No promotion without the ledger** (default-off, demoted on regression).
 
