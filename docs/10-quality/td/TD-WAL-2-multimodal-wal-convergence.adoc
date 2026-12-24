@@ -38,8 +38,11 @@ are comments and tests); and the canonical record WAL above. The call paths betw
 not traced for this note. Two documents name different authorities: the agent rules (the storage-spine mandate: 18a in
 `CLAUDE.md.seed`, 31a in `GEMINI.md.seed`) name `UnifiedWALOperation`, ADR-097 S2 names `TableWalAppender`.
 link:../../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] D4
-proposes the choice. If it is accepted, the open slices below take their direction from it; until
-then this note changes nothing about their priority.
+was accepted on 2026-12-23 as the target: the canonical record WAL (`TableWalAppender`) is the one
+authority. No convergence code is written before two things exist here: a trace of the call paths
+above, and a measurement of vector batch ingest through the canonical framing against today's
+write buffer. The throughput that framing must hold is to be written into this entry before the
+run; it is not written yet. If the framing cannot hold it, ADR-097 S2 is amended instead.
 
 Recovery replays **vector batches only**: `UnifiedWALOperation` defines `GraphOp` / `DocumentOp` /
 `TimeSeriesOp` variants, but no replay handlers exist for them.

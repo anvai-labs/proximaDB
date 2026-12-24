@@ -266,7 +266,7 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 
 | link:ADR-051-strong-freshness-default-cheap-under-concurrency.adoc[ADR-051]
 | Strong freshness stays the read default; make it cheap under concurrency
-| D1–D2 Accepted (2026-12-23); D3 Proposed
+| D1–D2 Accepted (2026-12-23); D3 withdrawn (#655)
 | Answers "should typed `/search` stop defaulting to Strong?" — **no.** D1: Strong stays the default (a deliberate, test-asserted read-after-write contract, `default()==Strong`, added because an INSERT→SEARCH visibility gap was a prod bug; matches turbopuffer); weakening globally is rejected — per-collection opt-out is TD-074. D2 (**implemented**): make Strong *cheap* by LSN-pinning cache eligibility — Strong reads (formerly 100% cache-bypassed) may serve a cached entry iff `computed_at_lsn == current_lsn`; any write advances the LSN (miss→recompute) AND evicts the collection, so read-after-write is preserved (belt-and-suspenders). Fixes repeated-query Strong concurrency. D3 (designed → TD-STRONG-1): per-`(collection,lsn)` shared WAL-tail scan for the distinct-query case (the #634 benchmark). **Disclaims** the SST directory-side scan cost (TD-096, the other #634 term). Tracked: TD-STRONG-1
 | link:ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052]
 | Analytics execution competitiveness — vectorized-over-Arrow reuse, PAX-native scan as the co-designed wedge, scan-avoidance as the dominant cost term
@@ -352,7 +352,7 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 | Refines mandate #15 without repealing it: the first-party spec stays the contract, while the target shipped surface is a hand facade over narrow generated types and the blocking gate becomes behavioral. The two known Python facade defects are fixed; the live round-trip gate and oracle/gate migration remain open, so the doctrine is not yet accepted.
 | link:ADR-069-wal-local-disk-tiered-flush.adoc[ADR-069]
 | WAL on a local reattachable disk; object store as the coalesced durable tier — bound write-op cost without losing durability on Spot
-| Accepted for S1–S4 (2026-12-23); S1–S4 core shipped/live-verified (#1117/#1118/#1132)
+| Accepted (2026-12-23); status of the work in TD-WAL-1
 | Tiers the per-write WAL onto a reattachable local filesystem while object storage remains the coalesced durable tier. Time/size/capacity policy, live auto-flush, reclamation, trigger metrics, two latent live-path fixes, and default-OFF critical-watermark writer rejection shipped. Acceptance remains open on primary REST batch 429 propagation, fsync/SIGKILL proof, residual canaries, the `file://` guardrail, and sustained soak.
 | link:ADR-070-axis-not-needed-for-codesign-collections.adoc[ADR-070]
 | AXIS is not the default for co-design collections — the PAX scan + memtable cover everything
@@ -501,7 +501,7 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 | link:ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105]
 | Product-shape reconcile: one identity, a SQL-read corridor, and the gates that keep scope behind it
 | Accepted (2026-12-23), D1–D9 as annotated
-| The ADR-096 D5.6 conflict audit, run against develop `cc34d2bd6`: the direction documents agree with each other and all documentation gates pass, but the product promises three category identities, keeps its stated difference (SQL) outside the supported corridor, and carries more surface than one team can gate. Proposes: one identity with the M1 query on a context table as the proof; a read-only SQL slice as the next corridor surface; a corridor build profile, a freeze list and a work-in-progress ratchet; the canonical record WAL as the single authority; one read token with coverage-stamped projections; declared durability classes; access predicates inside candidate generation; one executor rule; named roadmap gates. Tracked by TD-SHAPE-1 and the existing TDs its §5 names.
+| The ADR-096 D5.6 conflict audit, run against develop `cc34d2bd6`: the direction documents agree with each other and all documentation gates pass, but the product promises three category identities, keeps its stated difference (SQL) outside the supported corridor, and carries more surface than one team can gate. Decides: one identity with the M1 query on a context table as the proof; a read-only SQL slice as the next corridor surface; a corridor build profile, a freeze list and a work-in-progress ratchet; the canonical record WAL as the single authority; one read token with coverage-stamped projections; declared durability classes; access predicates inside candidate generation; one executor rule; named roadmap gates. Tracked by TD-SHAPE-1 and the existing TDs its §5 names.
 
 | link:ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083]
 | Consolidated catalog identity model — the composite is the SOLE canonical identity; retire the global u64

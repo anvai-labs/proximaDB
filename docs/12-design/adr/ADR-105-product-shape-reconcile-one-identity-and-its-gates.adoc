@@ -10,7 +10,7 @@
 | Status | **Accepted (owner, 2026-12-23): D1 to D9, each as annotated below.** D1, D2 and D3 were accepted first; D4 to D9 and the three items of §3.1 were accepted the same day as one set, when the owner directed "continue as recommended" on a written recommendation for each. D4 is accepted as a target with a measurement before any code, and D8 carries one added ruling. Filed from the conflict audit that link:ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096] D5.6 requires at each release cut. Accepting this ADR changes no default, setting, supported surface or dependency; the work items of §5 do that, each in its own change.
 | Date | 2026-12-22
 | Deciders | Vijaykumar Singh
-| Amends | ADR-096 D1 (what the release proof is) and D4 (roadmap milestones are named gates, not version numbers); link:ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097] D4 (the proof is the M1 query on a context table); ADR-054 (one added admission condition, D8); the exit criteria of the PRD and the roadmap (the TPC and PG-OLTP counts become ratchets); the roadmap's order (the SQL-read slice moves ahead of the remaining OLTP items); the agent-rule seeds (the storage-format migration mandate's pre-GA carve-out, the storage-spine mandate's WAL name, the OLAP executor sentence). Mandate numbers in this ADR are those of `CLAUDE.md.seed` (8 and 18a); `GEMINI.md.seed` numbers the same two rules 22 and 31a.
+| Amends (decided 2026-12-23; not yet written into the documents named here: TD-SHAPE-1 S6, S7 and S12) | ADR-096 D1 (what the release proof is) and D4 (roadmap milestones are named gates, not version numbers); link:ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097] D4 (the proof is the M1 query on a context table); ADR-054 (one added admission condition, D8); the exit criteria of the PRD and the roadmap (the TPC and PG-OLTP counts become ratchets); the roadmap's order (the SQL-read slice moves ahead of the remaining OLTP items); the agent-rule seeds (the storage-format migration mandate's pre-GA carve-out, the storage-spine mandate's WAL name, the OLAP executor sentence). Mandate numbers in this ADR are those of `CLAUDE.md.seed` (8 and 18a); `GEMINI.md.seed` numbers the same two rules 22 and 31a.
 | Keeps | ADR-096 D2, D3 and D5, and the front-door decision of D1; ADR-094; ADR-097 D0–D3; ADR-099; ADR-084 D2; the support contract's authority; every ratchet.
 | Relates to | ADR-052, ADR-054, ADR-059 (executor); ADR-046, ADR-051 (freshness); ADR-069, ADR-095, ADR-098 (durability); ADR-102, ADR-103 (distribution, pgdatalake contracts); `docs/00-product/MVP_TRUST_CORRIDOR.toml`; `docs/00-product/MVP_EXECUTION_SCORECARD.adoc`
 | Tracked under | link:../../10-quality/td/TD-SHAPE-1-product-shape-reconcile-tracker.adoc[TD-SHAPE-1] (new) for the items with no owner; existing TDs for the rest (§5)
@@ -92,7 +92,7 @@ Every row below cites what was read or measured. "Unverified" means this review 
 
 | D-a
 | **The executor decision is reconciled on paper; three residues still contradict it.**
-| ADR-097's Consequences already reconcile the earlier ADRs: ADR-054's native operators become "physical substitutions inside any DataFusion plan", ADR-052's executor decision is "reinforced, not changed", and ADR-059 calls itself evidence-only. What remains: (1) the instruction not to build native HashAgg/HashJoin/Sort is still committed in two places — the diagram `docs/architecture-diagrams/07-datafusion-integration/01-datafusion-olap-adr052.mermaid` ("Do NOT build native HashAgg/HashJoin/Sort") and a paragraph of `docs/architecture-diagrams/atlas.md` — and stands in the git-ignored working copy of the agent rules this review ran under, while ADR-054 (Accepted) and the committed seeds admit native operators behind a gate; (2) `src/datafusion/native_tiles` (9,060 lines, with `join.rs`, `reduce.rs`, `average.rs` and its own `schedule.rs`; last changed 2026-12-16) — whether it is wired as an optimizer-rule substitution was not checked; (3) `ComputeBackend` (`src/query/table_write_plan.rs:147`) lists `PolarsLocal`, and no manifest has a Polars dependency.
+| ADR-097's Consequences already reconcile the earlier ADRs: ADR-054's native operators become "physical substitutions inside any DataFusion plan", ADR-052's executor decision is "reinforced, not changed", and ADR-059 calls itself evidence-only. What remains: (1) the instruction not to build native HashAgg/HashJoin/Sort is still committed in two places — the diagram `docs/architecture-diagrams/07-datafusion-integration/01-datafusion-olap-adr052.mermaid` ("Do NOT build native HashAgg/HashJoin/Sort") and a paragraph of `docs/architecture-diagrams/atlas.md` — and stands in the git-ignored working copy of the agent rules this review ran under, while ADR-054 (Accepted) and the committed seeds admit native operators behind a gate; (2) `src/datafusion/native_tiles` (9,060 lines, with `join.rs`, `reduce.rs`, `average.rs` and its own `schedule.rs`; last changed 2026-12-16) — whether it is wired as an optimizer-rule substitution was not checked at audit time (since ruled, D8); (3) `ComputeBackend` (`src/query/table_write_plan.rs:147`) lists `PolarsLocal`, and no manifest has a Polars dependency.
 
 | D-b
 | **Two documents each name a different "one WAL", and the code has at least three.**
@@ -104,7 +104,7 @@ Every row below cites what was read or measured. "Unverified" means this review 
 
 | D-d
 | **No single read token across modalities.**
-| The roadmap's M1 requires "a coherent read token while publication/compaction race the query". ADR-046 (LSN-coherent merge read) and ADR-051 (Strong freshness default) are both still Proposed.
+| The roadmap's M1 requires "a coherent read token while publication/compaction race the query". ADR-046 (LSN-coherent merge read) and ADR-051 (Strong freshness default) were both Proposed at audit time (see D9 for their dispositions).
 
 | D-e
 | **The PRD requires routing from measured cost; the cost model observes but does not decide, and a learned planner sits beside it.**
@@ -284,10 +284,12 @@ _Accepted 2026-12-23, with the ruling on the native published path at the end of
 * Routing is decided by the trace-driven cost model already in the tree (D-e; TD-115) before any
   learned planner is considered. The RL planner is frozen (D3).
 * **Ruling on the native published path (2026-12-23).** `src/datafusion/native_tiles` is not an
-  optimizer-rule substitution: it is a separate planning and execution path, reached from
-  `src/query/execution/native_published.rs` and compiled only with the `native-sql-tiles`
-  feature, which is not a default feature. ADR-102 (Proposed) calls its state "opt-in
-  qualification only". It keeps that state: it stays behind its feature, earns no supported
+  optimizer-rule substitution inside the serving plan: it is a separate execution path with its
+  own DataFusion session. DataFusion parses, binds and optimizes; `native_tiles` runs the
+  physical plan with its own operators and scheduler. It is reached through
+  `src/query/execution/native_published.rs` (pgwire and Flight) and two calls in
+  `datafusion_engine.rs`, all compiled only with the `native-sql-tiles` feature, which is not a
+  default feature. ADR-102 (Proposed) gives its state as "Opt-in qualification only". It keeps that state: it stays behind its feature, earns no supported
   claim, and new operators for it meet the same condition as any native operator (a ledger entry
   showing a corridor or M1 query whose dominant cost term it moves). Whether it becomes a
   substitution inside a DataFusion plan or stays a separate path is decided with ADR-102, not
@@ -315,8 +317,8 @@ Dispositions under item 2 (2026-12-23):
 |===
 | ADR | Disposition
 | ADR-046 | Accepted (D5).
-| ADR-051 | D1 and D2 Accepted: Strong is the shipped, test-asserted default for vector search, and LSN-pinned cache eligibility is implemented. D3 (a shared WAL-tail candidate pool) stays Proposed; ADR-051 names a tracking entry for it that was never filed.
-| ADR-069 | Accepted for S1 to S4, which shipped and were live-verified. The acceptance items its status line lists as open stay open as work, not as a reason to call the decision undecided.
+| ADR-051 | D1 and D2 Accepted: Strong is the shipped, test-asserted default for vector search, and LSN-pinned cache eligibility is implemented. D3 (a shared WAL-tail candidate pool) is withdrawn: it was re-measured and dropped in #655, and its tracking entry TD-STRONG-1 is Done (2026-07-04).
+| ADR-069 | Accepted as a whole (D1 to D8). TD-WAL-1 is the status authority for what shipped (S1 to S7) and what is open; the list of open acceptance conditions in the ADR's own status line predates it.
 | ADR-095 | Stays Proposed, with a dated note: D2 of this ADR accepts it at level PG-OLTP-1 when the gates of that level pass.
 |===
 
@@ -339,11 +341,11 @@ Dispositions under item 2 (2026-12-23):
   removes the internal enum variant and the code written for SWIFT, and marks the wire value
   reserved. This follows the owner's 2026-11-20 rule that a pre-GA break is documented, not
   gated. RAPTOR's removal is already decided (D3) and is a separate change.
-* **Small items.** The cover image that advertised seven storage engines as production ready is
-  deleted with this change (no file referred to it). The corridor's binary targets stay the two
+* **Small items.** The two cover images under `assets/cover/` that advertised seven storage
+  engines as production ready are deleted with this change (no file referred to either). The corridor's binary targets stay the two
   it lists; macOS on Apple Silicon is shipped and outside the corridor until the release smoke
-  runs on it. Two more are decided and not yet done (TD-SHAPE-1 S9): the benchmark page's
-  unmeasured figures are replaced by its measured baseline, and the ANN-benchmarks harness
+  runs on it. Two more are decided and not yet done (TD-SHAPE-1 S9): the benchmark page keeps
+  only figures that have a ledger entry, and the ANN-benchmarks harness
   returns an error where it returns fixed statistics today.
 
 == 4. Related work
