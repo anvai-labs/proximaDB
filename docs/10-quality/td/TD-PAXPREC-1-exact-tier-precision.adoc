@@ -125,3 +125,13 @@ Native fp16 persistence and E10 remain open.
 
 link:TD-QTIER-4-rerank-precision-exact-polish-and-region-e.adoc[TD-QTIER-4]
 records the cost of reading exact rows on the ANN path.
+
+=== When the `pax_f32_tier` tag is retired
+
+The exact tier is the default for a RaBitQ base, so on such a collection the tag's
+only effect is `off`, which selects mode 1 (lossy only). On an SQ8 or FP16 base `on`
+adds the tier. The tag is therefore the only per-collection way to choose mode 1 today
+(`PROXIMADB_PAX_F32_TIER=0` does it for a whole server), and it is not a trial. Retire it when a typed collection setting selects among the three modes
+above and the default flip under Acceptance above is decided either way; a collection
+that carries the tag at that point is read as the matching mode.
+The owner ruled that the condition is recorded (ADR-105 §3.2 R3); the condition itself is the author's proposal of 2026-12-24 and is not ruled.

@@ -20,14 +20,36 @@ different vector columns (e.g. high-precision query vector + aggressively-quanti
   own `quant_kind`, so this is mixed-read-safe by construction.
 . Generalize the **writer** (`writer.rs:139,652-674` — currently applies one `self.quant` to all
   columns) to resolve a per-column `VectorQuant` from the canonical schema's `proxima.vector.quant`
-  property. Precedence: per-column > `pax_vector_quant` tag 29 > env > default-off (mirrors
-  `resolve_pax_vector_quant` at `flush/mod.rs:875`).
+  property. Precedence: per-column > `pax_vector_quant` (field 29) > env > the default, which is
+  RaBitQ (as `resolve_pax_vector_quant` in `src/storage/engines/sst/flush/mod.rs` resolves it
+  today; this line said "default-off" until 2026-12-24).
 . Name vector columns on disk (today they are positional).
 
 == Key files
 
 `crates/storage/proximadb-block-format/src/writer.rs`; `src/storage/engines/sst/flush/mod.rs`;
 `crates/control/proximadb-catalog/src/lib.rs` (vector-column `proxima.vector.quant` property).
+
+== The two collection-level selectors: what happens to each
+
+`pax_vector_quant` (a typed collection field; values `rabitq`, `sq8`, `rawf32`) is not a
+trial. RaBitQ is the default, and the field stays as the collection-level fallback under the
+per-column property this TD adds. It is retired only if per-column quantization makes a
+collection-level value meaningless, which this TD does not plan.
+
+`pax_vector_format:on|off` is a leftover of the retired `.sst` write path. `on` changes
+nothing, and `off` selects `RawF32`, the same as `pax_vector_quant = rawf32`; it also outranks
+that field. Flush and compaction both honour it. Retire the tag in the PR that generalizes
+the writer here (Next action, step 2). Nothing in `clients/`, `scripts/`, `benches/` or `examples/`
+names the tag (searched 2026-12-24); in the tree it is set only by tests, which use it to get an
+exact `RawF32` collection or as a "format tag, no index config" fixture
+(`tests/distance_metric_consistency_test.rs`, `tests/td112_postflush_recall_e2e.rs`, and unit tests
+in `src/storage/flush_materializer.rs`, `src/services/operations/vectors/legacy.rs` and
+`crates/storage/proximadb-storage-traits/src/query.rs`). In the same PR those tests
+move to `pax_vector_quant = rawf32`, or drop the tag where it is only a fixture. Before GA the removal is a documented break; a
+collection that still carries `pax_vector_format:off` is then written with its `pax_vector_quant`,
+or with the default when it has none.
+The owner ruled that the condition is recorded (ADR-105 §3.2 R3); the condition itself is the author's proposal of 2026-12-24 and is not ruled.
 
 == Dependencies / verification
 

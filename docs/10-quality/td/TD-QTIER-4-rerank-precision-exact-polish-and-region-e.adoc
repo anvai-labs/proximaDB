@@ -243,6 +243,17 @@ tier adds f32 Region C for exact reads while the default ANN cascade re-ranks
 from SQ8. Exact final polish also stores Region C and opts the deferred ANN
 cascade into reading exact rows for the merged candidates.
 
+=== When the `pax_rerank_quant:` tag is promoted or retired
+
+`pax_rerank_quant:sq8|fp16|f32` (and `PROXIMADB_PAX_RERANK_QUANT`) sets the encoding of
+the in-block `RERANK_BASE` stripe. On the default coalesced layout it does not change
+what search reranks with: Region B is always SQ8 (verified 2026-12-18; see the env-gate
+registry row). Retire the tag and the gate when the in-block stripe has no reader left
+on a search path. If instead Region B gains a selectable encoding, the value becomes
+the default only after the TD-QTIER-1 matrix shows recall@10 no lower than the SQ8
+column on every corpus it carries, with the bytes read per query stated beside it.
+The owner ruled that the condition is recorded (ADR-105 §3.2 R3); the condition itself is the author's proposal of 2026-12-24 and is not ruled.
+
 == Part 3 — Region E: the codes go to scratch, and the bake
 
 === The open item, closed
