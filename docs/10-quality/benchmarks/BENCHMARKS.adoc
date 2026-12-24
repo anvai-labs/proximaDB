@@ -12,21 +12,21 @@ hardware, data, layout and build its entry records.
 == Baseline at small scale
 
 Measured on 2026-09-15 on one shared development machine (AMD Ryzen 9 7950X, 125 GB RAM), 10,000
-vectors of 128 dimensions, top-10; the run is recorded in
-link:../../_internal/status/BENCH_RUN_2026_09_15.adoc[the run record]. The recall row is from
-2026-06-28 on Apple Silicon.
+random unit-normalized vectors of 128 dimensions, top-10, two runs; the run is recorded in
+link:../../_internal/status/BENCH_RUN_2026_09_15.adoc[the run record]. Random vectors are not a
+recall benchmark: for recall on real data, see the quantization table below.
 
 [cols="2,3,2", options="header"]
 |===
 |Metric|Measured|Evidence
 
-|Search latency, SST|4.4 to 5.3 ms average, 7.3 ms p99, at 97% recall@10 (10 queries)|`vector_search_latency`
+|Search latency, SST|4.4 to 5.3 ms average over the two runs; 7.3 ms p99 in one run, which with 10 queries is its slowest query; 97% recall@10|`vector_search_latency`
 |Search latency, NOVA|18.7 to 23.3 ms average at 100% recall@10 (10 queries)|`vector_search_latency`
 |Insert throughput, one 10,000-vector batch|SST 187K to 213K vectors per second; NOVA 286K to 334K|`ingest_throughput`
-|Recall@10, SST and HELIX, 10K and 100K vectors, 20 queries|100%|`recall_at_10`
 |===
 
-These are indicative local figures at a small scale. They say nothing about a ten-million-vector
+HELIX is not listed: the same run read its recall at 2.0%, a defect fixed on 2026-12-22
+(TD-HELIX-3) and not measured again here. These are indicative local figures at a small scale. They say nothing about a ten-million-vector
 collection, a streaming small-batch write path or an object store.
 
 == Quantization and recall
@@ -71,14 +71,18 @@ Removed on 2026-12-24 (ADR-105 D9, TD-SHAPE-1 S9), because none had a dated arti
 
 * the headline figures for 10 million vectors at 768 dimensions (8.2 ms search, 125K vectors
   per second, 97.3% recall with HNSW, 1.2 GB), and the per-engine tables at 10K, 1M and 10M
-  vectors. ProximaDB does not build an HNSW graph index;
-* the ingest table, the hybrid-search table (ledger entry `hybrid_search_latency`, unverified:
+  vectors. No storage engine builds an HNSW graph by default; the opt-in in-memory AXIS index
+  does (TD-HNSW-1);
+* the ingest table, the hybrid-search table (about 8 ms; ledger entry `hybrid_search_latency`, unverified:
   its benchmark measures the fusion kernel, not an end-to-end query) and the "100K+ QPS" sentence
   (ledger entry `qps_throughput`, unverified);
 * the horizontal-scaling and dataset-size tables, the three "real-world workload" examples, the
   SIMD speedup table and the graph-traversal table;
 * the hardware table, which described a dataset (SIFT at 768 dimensions) that does not exist, and
-  the changelog of benchmark publications.
+  the changelog of benchmark publications;
+* the sections on running benchmarks, submitting results to a public leaderboard, transparency
+  (default configuration, cold start, a `tools/benchmarks/` directory) and the closing notes, with
+  two reference links.
 
 The competitor comparison and the cost table were removed on 2026-12-18. A head-to-head against
 another system is published only from a dated ledger entry, under the evidence gates in

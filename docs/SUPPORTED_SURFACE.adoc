@@ -204,7 +204,7 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
 
 [NOTE]
 ====
-* SQL is the one query language that gains features (ADR-105 D8). UQL and the federated SQL
+* SQL is the query language that gains features now (ADR-105 D8). UQL and the federated SQL
   extensions take no new features, AQL is not started, and the openCypher subset and PromQL keep
   their current subsets; whether either grows is decided with its modality's corridor gate.
 * pgwire is *SQL-only* and cannot serve UQL/AQL/Cypher; those non-SQL languages require the

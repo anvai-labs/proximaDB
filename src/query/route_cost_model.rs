@@ -2724,6 +2724,23 @@ mod tests {
         );
     }
 
+    /// A label is the cost table's key: every backend must read back from
+    /// the label it is written under.
+    #[test]
+    fn every_backend_label_parses_back_to_its_backend() {
+        for backend in [
+            ComputeBackend::Native,
+            ComputeBackend::DataFusionLocal,
+            ComputeBackend::DataFusionDistributed,
+            ComputeBackend::DuckDbCompat,
+            ComputeBackend::ExternalDelegated("trino".to_string()),
+        ] {
+            let label = backend_label(&backend);
+            assert_eq!(parse_backend_label(&label), Some(backend), "{label}");
+        }
+        assert_eq!(parse_backend_label("PolarsLocal"), None);
+    }
+
     #[test]
     fn recompute_skips_unknown_backend_labels() {
         let m = RouteCostModel::new().with_min_samples(1);

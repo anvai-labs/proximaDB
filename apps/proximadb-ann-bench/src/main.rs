@@ -25,75 +25,19 @@ fn main() -> Result<()> {
     }
     let args = parse_args();
 
-    println!("ProximaDB ANN-Benchmarks Runner");
-    println!("================================");
-    println!("Dataset: {}", args.dataset);
-    println!("Algorithm: {}", args.algorithm);
-    println!("K: {}", args.k);
-    println!("Runs: {}", args.runs);
-    println!();
-
-    let config = ANNBenchConfig {
-        dataset: args.dataset.clone(),
-        algorithm: args.algorithm.clone(),
+    let runner = ANNBenchmarksRunner::new(ANNBenchConfig {
+        dataset: args.dataset,
+        algorithm: args.algorithm,
         dataset_path: args.dataset_path,
         k: args.k,
         runs: args.runs,
         build_params: args.build_params,
         search_params: args.search_params,
-    };
+    });
 
-    let runner = ANNBenchmarksRunner::new(config);
-
-    println!("Building index...");
-    let results = runner.run().map_err(|e| anyhow::anyhow!("{}", e))?;
-
-    println!("\n=== Benchmark Results ===");
-    println!("Index build time: {:.2}s", results.build_time_secs);
-    println!(
-        "Index size: {:.2} MB",
-        results.index_size_bytes as f64 / 1024.0 / 1024.0
-    );
-    println!(
-        "Memory usage: {:.2} MB",
-        results.memory_usage_bytes as f64 / 1024.0 / 1024.0
-    );
-    println!();
-
-    println!("Query Performance:");
-    println!("  Average QPS: {:.2}", results.query_stats.avg_qps);
-    println!("  Median QPS: {:.2}", results.query_stats.median_qps);
-    println!("  P95 QPS: {:.2}", results.query_stats.p95_qps);
-    println!("  P99 QPS: {:.2}", results.query_stats.p99_qps);
-    println!();
-
-    println!("Accuracy:");
-    println!(
-        "  Recall@{}: {:.2}%",
-        results.query_stats.num_queries,
-        results.query_stats.recall_at_k * 100.0
-    );
-    println!();
-
-    println!("Latency:");
-    println!("  Average: {:.2} ms", results.query_stats.avg_latency_ms);
-    println!("  Median: {:.2} ms", results.query_stats.median_latency_ms);
-    println!("  P95: {:.2} ms", results.query_stats.p95_latency_ms);
-    println!("  P99: {:.2} ms", results.query_stats.p99_latency_ms);
-
-    // Export results
-    let csv = runner.export_csv(&results);
-    let csv_path = format!("results_{}_{}.csv", args.dataset, args.algorithm);
-    std::fs::write(&csv_path, csv)?;
-    println!("\nResults exported to: {}", csv_path);
-
-    let json = runner
-        .export_json(&results)
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
-    let json_path = format!("results_{}_{}.json", args.dataset, args.algorithm);
-    std::fs::write(&json_path, json)?;
-    println!("Results exported to: {}", json_path);
-
+    // The runner has no index build and no query run: `run` returns the error
+    // that says so, and nothing is printed or exported as a result.
+    runner.run().map_err(|e| anyhow::anyhow!("{}", e))?;
     Ok(())
 }
 
@@ -218,6 +162,8 @@ fn parse_args() -> Args {
 fn print_help() {
     println!("ProximaDB ANN-Benchmarks Runner");
     println!();
+    println!("The runner mode does not measure: it returns an error. Use `io-cost` (below).");
+    println!();
     println!("USAGE:");
     println!("  ann-benchmarks [OPTIONS]");
     println!();
@@ -245,8 +191,4 @@ fn print_help() {
     println!("  proximadb-ann-bench io-cost --parquet <FILE> [--top-k K]");
     println!("  (proximadb-ann-bench io-cost --help lists every option)");
     println!();
-    println!("EXAMPLES:");
-    println!("  ann-benchmarks --dataset sift --algorithm hnsw");
-    println!("  ann-benchmarks --dataset gist --algorithm ivf --nlist 100 --nprobe 10");
-    println!("  ann-benchmarks --dataset mnist --algorithm flat --runs 1000");
 }

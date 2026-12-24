@@ -6,10 +6,9 @@ Comprehensive benchmark suite for ProximaDB performance validation and competito
 
 This benchmark suite provides:
 
-1. **ANN-Benchmarks Integration** - Standardized benchmarks following the ANN-benchmarks methodology
+1. **Recall and I/O cost** - the `io-cost` command of `proximadb-ann-bench`, the harness behind the measured quantization figures. The ANN-benchmarks runner in the same binary does not measure and returns an error (see Results)
 2. **Competitor Comparisons** - via the vendored VectorDBBench (see below; the old fabricated harness is removed)
-3. **Storage Engine Benchmarks** - Performance tests for all 6 ProximaDB storage engines
-4. **Index Type Comparisons** - HNSW, IVF, Annoy, Flat, LSH, PQ, DiskANN
+3. **Storage Engine Benchmarks** - Performance tests for the storage engines
 
 ## Quick Start
 
@@ -34,35 +33,6 @@ wget http://ann-benchmarks.com/gist-960-euclidean.hdf5
 
 # MNIST (60K vectors, 784D, L2)
 wget http://ann-benchmarks.com/mnist-784-euclidean.hdf5
-```
-
-### Running ANN-Benchmarks
-
-```bash
-# HNSW on SIFT dataset
-cargo run -p proximadb-ann-bench -- \
-  --dataset sift \
-  --algorithm hnsw \
-  --m 16 \
-  --ef-construction 200 \
-  --ef-search 100 \
-  --runs 1000
-
-# IVF on GIST dataset
-cargo run -p proximadb-ann-bench -- \
-  --dataset gist \
-  --algorithm ivf \
-  --nlist 100 \
-  --nprobe 10 \
-  --runs 100
-
-# DiskANN on DEEP1B dataset
-cargo run -p proximadb-ann-bench -- \
-  --dataset deep1b \
-  --algorithm diskann \
-  --r 32 \
-  --l 50 \
-  --runs 100
 ```
 
 ### Competitor comparisons
@@ -118,48 +88,6 @@ For quick testing, synthetic datasets can be generated:
 python scripts/generate_vectors.py --count 100000 --dimensions 128 --output /data/test_100k.hdf5
 ```
 
-## Algorithms
-
-### Supported Algorithms
-
-| Algorithm | Description | Parameters |
-|-----------|-------------|------------|
-| HNSW | Hierarchical Navigable Small World | M, ef_construction, ef_search |
-| IVF | Inverted File Index | nlist, nprobe |
-| Annoy | Approximate Nearest Neighbors Oh Yeah | n_trees, search_k |
-| Flat | Exact search (brute force) | None |
-| LSH | Locality Sensitive Hashing | n_bits, n_probes |
-| PQ | Product Quantization | n_subvectors |
-| DiskANN | Graph-based SSD-optimized index | R, L |
-
-### Parameter Tuning
-
-#### HNSW Parameters
-
-```bash
-# High recall (95%+)
---m 32 --ef-construction 400 --ef-search 200
-
-# Balanced speed/recall (90%)
---m 16 --ef-construction 200 --ef-search 100
-
-# High speed (80% recall)
---m 12 --ef-construction 100 --ef-search 50
-```
-
-#### IVF Parameters
-
-```bash
-# High recall
---nlist 1000 --nprobe 100
-
-# Balanced
---nlist 100 --nprobe 10
-
-# High speed
---nlist 50 --nprobe 5
-```
-
 ## Storage Engine Benchmarks
 
 To benchmark individual storage engines:
@@ -173,52 +101,6 @@ cargo test --bench sst_engine -- --nocapture
 cargo test --benches -- --nocapture
 ```
 
-## Reproducibility
-
-To reproduce published benchmark results:
-
-```bash
-# Use exact same parameters
-cargo run -p proximadb-ann-bench -- \
-  --dataset sift \
-  --algorithm hnsw \
-  --m 16 \
-  --ef-construction 200 \
-  --ef-search 100 \
-  --runs 1000 \
-  --seed 42  # Fixed random seed
-```
-
-Results should match within ±5% variance due to:
-- System load
-- CPU frequency scaling
-- Cache effects
-- Background processes
-
-## Continuous Benchmarking
-
-For CI/CD integration:
-
-```yaml
-# .github/workflows/benchmarks.yml
-name: Benchmarks
-on: [push, pull_request]
-
-jobs:
-  benchmark:
-    runs-on: [self-hosted, benchmark]
-    steps:
-      - uses: actions/checkout@v3
-      - name: Run benchmarks
-        run: |
-          cargo run -p proximadb-ann-bench -- --dataset sift --algorithm hnsw
-      - name: Upload results
-        uses: actions/upload-artifact@v3
-        with:
-          name: benchmark-results
-          path: results_*.json
-```
-
 ## Contributing
 
 When adding new benchmarks:
@@ -227,7 +109,7 @@ When adding new benchmarks:
 2. Document hardware specifications
 3. Provide reproducibility instructions
 4. Include comparison with baseline
-5. Submit to ANN-benchmarks leaderboard
+5. Register every resulting figure in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml` with its command, hardware, date and build
 
 ## References
 

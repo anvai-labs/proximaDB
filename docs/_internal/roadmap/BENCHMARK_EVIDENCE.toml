@@ -445,7 +445,7 @@ id = "recall_at_10"
 claim = "~97% Recall@10 (HNSW, M=32)"
 metric = "recall_at_10_pct"
 status = "measured"
-asserted_in = ["README.adoc:264", "docs/10-quality/benchmarks/BENCHMARKS.adoc:26"]
+asserted_in = ["README.adoc:264"]
 bench_source = "crates/binding/proximadb-embedded/benches/bench_24_recall_at_k_engine.rs"
 bench_command = "PROXIMADB_BENCH_ENGINE=sst PROXIMADB_BENCH_VECTOR_COUNT=100000 cargo bench -p proximadb-embedded --bench bench_24_recall_at_k_engine"
 artifact = "docs/_internal/status/TD_096_S1_RECALL_RECONCILIATION_2026_06_28.adoc"
@@ -477,7 +477,7 @@ id = "hybrid_search_latency"
 claim = "~8 ms hybrid search (vector + BM25, RRF fusion)"
 metric = "hybrid_search_latency_ms"
 status = "unverified"
-asserted_in = ["docs/10-quality/benchmarks/BENCHMARKS.adoc:75"]
+asserted_in = ["docs/10-quality/benchmarks/BENCHMARKS.adoc:76"]
 bench_source = "benches/bench_21_hybrid_search_fusion.rs"
 bench_command = "cargo bench --bench bench_21_hybrid_search_fusion"
 artifact = ""
@@ -491,7 +491,7 @@ id = "qps_throughput"
 claim = "100K+ QPS throughput on commodity hardware"
 metric = "qps"
 status = "unverified"
-asserted_in = ["docs/10-quality/benchmarks/BENCHMARKS.adoc:77"]
+asserted_in = ["docs/10-quality/benchmarks/BENCHMARKS.adoc:78"]
 bench_source = "benches/bench_04_storage_unified.rs"
 bench_command = "cargo bench --bench bench_04_storage_unified"
 artifact = ""
