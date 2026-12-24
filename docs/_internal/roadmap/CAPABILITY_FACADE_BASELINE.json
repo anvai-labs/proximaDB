@@ -1,5 +1,5 @@
 {
-  "total": 907,
+  "total": 904,
   "by_file": {
     "apps/proximadb-migrate/src/main.rs": 2,
     "crates/binding/proximadb-embedded/src/lib.rs": 9,
@@ -145,7 +145,6 @@
     "src/ai/natural_language/translator.rs": 1,
     "src/ai/natural_language_api.rs": 1,
     "src/audit/logger.rs": 6,
-    "src/bench/ann_benchmarks/adapter.rs": 3,
     "src/cluster/distributed_ops.rs": 3,
     "src/cluster/partition_lease.rs": 1,
     "src/cluster/replication.rs": 1,
