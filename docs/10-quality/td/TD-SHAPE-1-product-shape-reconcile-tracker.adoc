@@ -35,8 +35,8 @@ the filing convention, verify each premise against current source before startin
 
 | S3
 | D3
-| A **work-in-progress ratchet**: the count of Partial TDs only goes down. A **stop rule**: an open P0/P1 defect on a Supported surface blocks merges that do not touch the corridor. Every TD on a Supported surface carries a P-level, and a new ADR names the corridor gate it advances or says it is frozen work; the filing convention gains both fields.
-| A guard counts Partial TDs against a committed ceiling and fails on a rise; a negative control shows it red. The stop rule is checked by the merge script.
+| A **work-in-progress ratchet**: the count of Partial TDs only goes down. A **stop rule**: an open P0/P1 defect on a Supported surface blocks merges that do not touch the corridor. Ruled 2026-12-24 (ADR-105 §3.2): a fix does not move a TD from Open to Partial — the fixed part is resolved and the remainder is filed as its own Open TD (R5); a fix for wrong results or lost rows is never blocked by the stop rule (R6); a per-collection tag that selects an on-disk format carries a promote-or-retire line in its owning TD (R3, checked with this slice's filing fields). Every TD on a Supported surface carries a P-level, and a new ADR names the corridor gate it advances or says it is frozen work; the filing convention gains both fields.
+| A guard counts Partial TDs against a committed ceiling and fails on a rise; a negative control shows it red. The stop rule is checked by the merge script, which lets a correctness fix through by a stated marker, not by default.
 
 | S4
 | D5
