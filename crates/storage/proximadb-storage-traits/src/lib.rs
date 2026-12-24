@@ -28,7 +28,6 @@
 //! 3. **NOVA (NovaEngine)**: Next-gen columnar with integrated quantization
 //!    - Best for: Mixed workloads, progressive search optimization
 //!
-//! 4. **SWIFT (SwiftEngine)**: Hierarchical superblock architecture
 //!    - Best for: Fast traversal, hot data caching
 //!
 //! 5. **RAPTOR (RaptorEngine)**: Experimental parallel tiered storage
@@ -506,7 +505,6 @@ pub trait UnifiedStorageFormat: Send + Sync {
             StorageEngineStrategy::Viper => StorageEngineType::SST,
             StorageEngineStrategy::Helix => StorageEngineType::HELIX,
             StorageEngineStrategy::Nova => StorageEngineType::NOVA,
-            StorageEngineStrategy::Swift => StorageEngineType::SWIFT,
             StorageEngineStrategy::Raptor => StorageEngineType::RAPTOR,
             StorageEngineStrategy::Cedar => StorageEngineType::SST, // CEDAR uses SST-like indexing
             StorageEngineStrategy::Chrono => StorageEngineType::SST, // CHRONO uses SST-like indexing
@@ -1054,7 +1052,7 @@ pub trait UnifiedStorageFormat: Send + Sync {
         // NOTE: AXIS/EventLog flush notification is intentionally NOT done here.
         // The traits layer is a pure consumer (no root-service dependency) — each
         // engine that needs to trigger async AXIS index building on flush notifies
-        // the EventLog from its own `do_flush` (see HELIX, SWIFT, NOVA), and
+        // the EventLog from its own `do_flush` (see HELIX, NOVA), and
         // SST performs direct AXIS indexing via TD-112 `index_flushed_into_axis`.
         // Centralizing it here created a reach-in into the root event-log service
         // that blocks moving this module to a crate (root-crate decomposition gap 4).
@@ -1120,11 +1118,6 @@ pub trait UnifiedStorageFormat: Send + Sync {
                 let stats = self.get_engine_stats().await?;
                 Ok(stats.memory_usage_bytes > 100 * 1024 * 1024)
             }
-            StorageEngineStrategy::Swift => {
-                // SWIFT: use SST-like heuristics
-                let stats = self.get_engine_stats().await?;
-                Ok(stats.memory_usage_bytes > 64 * 1024 * 1024) // 64MB default
-            }
             StorageEngineStrategy::Nova => {
                 // NOVA: use columnar heuristics
                 let stats = self.get_engine_stats().await?;
@@ -1185,16 +1178,6 @@ pub trait UnifiedStorageFormat: Send + Sync {
             StorageEngineStrategy::Hybrid => {
                 // Hybrid: check both strategies
                 self.should_flush(collection_id).await
-            }
-            StorageEngineStrategy::Swift => {
-                // SWIFT: compact based on file count
-                let stats = self.get_engine_stats().await?;
-                Ok(stats
-                    .engine_specific
-                    .get("file_count")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0)
-                    > 5)
             }
             StorageEngineStrategy::Nova => {
                 // NOVA: compact when row groups exceed threshold

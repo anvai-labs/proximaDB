@@ -25,7 +25,7 @@
 //! - **EventLog**: `crate::storage::engines::eventlog` (Phase 2: Moved from impls/eventlog/)
 //! - **TST**: `crate::storage::engines::tst` (Phase 2: Moved from impls/tst/)
 //!
-//! CHRONO, TITAN, SEQUOIA, VIPER, SWIFT, and CEDAR were retired/removed — see TD-ENGINE-1, ADR-093, and ADR-096.
+//! CHRONO, TITAN, SEQUOIA, VIPER, and CEDAR were retired/removed — see TD-ENGINE-1, ADR-093, and ADR-096.
 
 // All engines moved to engines/ level in Phase 1 & Phase 2 consolidation
 // Test infrastructure has been inlined into individual engine modules

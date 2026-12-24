@@ -1,7 +1,7 @@
 //! # Proxima Block Structures - High-Performance Columnar Storage Format
 //!
 //! This module implements the Proxima block format, a SIMD-optimized columnar storage
-//! format shared between SST and SWIFT storage engines. Proxima provides efficient
+//! format shared between the SST storage engine. Proxima provides efficient
 //! encoding, compression, and access patterns for vector data.
 //!
 //! ## Proxima Encoding Philosophy
@@ -191,7 +191,7 @@ pub struct BlockMetadataStats {
 
 /// Shared data block structure using Proxima columnar encoding
 ///
-/// This is the core data structure for storing vectors in both SST and SWIFT engines.
+/// This is the core data structure for storing vectors in both the SST engine.
 /// It provides SIMD-optimized columnar storage with multiple encoding schemes,
 /// quantization levels, and compression algorithms.
 ///
@@ -273,7 +273,7 @@ pub struct ProximaDataBlock {
     /// Vector encoding layout used for this block
     pub vector_layout: VectorEncodingLayout,
 
-    /// Quantized section for hierarchical storage (SST/Swift specific)
+    /// Quantized section for hierarchical storage (SST specific)
     pub quantized_section: Option<QuantizedSection>,
 
     /// Block metadata
@@ -310,7 +310,7 @@ pub struct ProximaDataBlock {
 }
 
 /// Block metadata for Proxima encoded blocks
-/// Shared between SST and SWIFT engines
+/// Shared between the SST engine
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProximaBlockMetadata {
     /// Basic information
@@ -970,8 +970,8 @@ pub struct BlockStatistics {
 /// SuperBlock structure for hierarchical organization
 #[derive(Debug)]
 pub struct SuperBlock {
-    /// SUPERBLOCK ENCODING MARKER (for SWIFT hierarchical encoding)
-    /// 0x80-0x8F: SWIFT SuperBlock encodings
+    /// SUPERBLOCK ENCODING MARKER (hierarchical encoding; written by the removed SWIFT engine, no live engine writes it)
+    /// 0x80-0x8F: SuperBlock encodings
     /// 0xFF: Inherit from child blocks (mixed encoding)
     pub superblock_encoding_marker: u8,
 
@@ -1159,7 +1159,7 @@ impl ProximaDataBlock {
     /// **If your engine currently does manual metadata calculation, statistics tracking, or bloom filter
     /// generation, you can replace ALL of that code by using the auto-generated data from this method!**
     ///
-    /// **See SST and SWIFT engine refactoring examples in the codebase.**
+    /// **See SST engine refactoring examples in the codebase.**
     ///
     /// # Arguments
     /// * `records` - Vector records to store in this block
@@ -1443,7 +1443,7 @@ impl ProximaDataBlock {
     /// - **Memory Efficient**: Bloom filter uses <1% of block size
     /// - **Cache Friendly**: Bloom filters stay in memory for repeated queries
     ///
-    /// **This replaces manual bloom filter implementation in SST/SWIFT writers!**
+    /// **This replaces manual bloom filter implementation in SST writers!**
     pub fn contains_id(&self, id: &str) -> bool {
         if let Some(ref bloom) = self.bloom_filter {
             bloom.might_contain_key(id).unwrap_or(true)

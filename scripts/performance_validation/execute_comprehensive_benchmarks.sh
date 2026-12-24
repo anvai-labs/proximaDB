@@ -29,7 +29,7 @@ fi
 echo "✅ ProximaDB built successfully"
 
 # Test each storage engine
-STORAGE_ENGINES=("SST" "VIPER" "NOVA" "SWIFT" "RAPTOR" "PRISM" "HELIX")
+STORAGE_ENGINES=("SST" "VIPER" "NOVA" "RAPTOR" "PRISM" "HELIX")
 
 for engine in "${STORAGE_ENGINES[@]}"; do
     echo ""

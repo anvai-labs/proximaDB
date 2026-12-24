@@ -1,4 +1,4 @@
-// Shared Index Structures for SST and SWIFT engines
+// Shared Index Structures for the SST engine
 // ID indexing, bloom filters, and hierarchical index management
 
 use anyhow::Result;

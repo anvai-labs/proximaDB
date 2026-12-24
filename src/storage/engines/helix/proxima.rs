@@ -1,7 +1,7 @@
 //! Proxima integration for HELIX engine
 //!
 //! This module bridges HELIX-specific clustering with the shared Proxima
-//! block structures used across SST, SWIFT, and other engines.
+//! block structures used across SST and other engines.
 
 use anyhow::{Context, Result};
 use bytes::{BufMut, BytesMut};

@@ -1,5 +1,5 @@
 // Engine Migration Utilities
-// Tools for migrating data between different storage engines (SST ↔ SWIFT ↔ NOVA)
+// Tools for migrating data between different storage engines (SST ↔ NOVA)
 
 pub mod migrator;
 // Deferred: Implement missing modules for full migration support
@@ -267,21 +267,12 @@ pub mod utils {
         target: ProtoStorageEngine,
         data_size_gb: f64,
     ) -> MigrationStrategy {
-        match (source, target) {
-            // Row-based to row-based (SST ↔ SWIFT) - medium complexity
-            (ProtoStorageEngine::Sst, ProtoStorageEngine::Swift)
-            | (ProtoStorageEngine::Swift, ProtoStorageEngine::Sst) => {
-                MigrationStrategy::GradualWithDualWrite
-            }
-
-            // Cross-paradigm migrations (columnar ↔ row-based) - careful approach
-            _ => {
-                if data_size_gb < 50.0 {
-                    MigrationStrategy::CopyThenSwitch
-                } else {
-                    MigrationStrategy::BlueGreen
-                }
-            }
+        // No engine pair has a cheaper same-paradigm path; the data size decides.
+        let _ = (source, target);
+        if data_size_gb < 50.0 {
+            MigrationStrategy::CopyThenSwitch
+        } else {
+            MigrationStrategy::BlueGreen
         }
     }
 
@@ -293,14 +284,8 @@ pub mod utils {
         config: &MigrationPerformanceConfig,
     ) -> chrono::Duration {
         // Base throughput estimates (GB/hour)
-        let throughput = match (source, target) {
-            // Same paradigm migrations
-            (ProtoStorageEngine::Sst, ProtoStorageEngine::Swift)
-            | (ProtoStorageEngine::Swift, ProtoStorageEngine::Sst) => 40.0,
-
-            // Cross-paradigm migrations
-            _ => 20.0,
-        };
+        let _ = (source, target);
+        let throughput = 20.0;
 
         // Adjust for parallelization
         let adjusted_throughput = throughput * (config.parallel_workers as f64).sqrt();
@@ -325,7 +310,7 @@ pub mod utils {
     pub fn engine_display_name(engine: ProtoStorageEngine) -> &'static str {
         match engine {
             ProtoStorageEngine::Sst => "SST (Hybrid Columnar OLTP)",
-            ProtoStorageEngine::Swift => "SWIFT (Instant Fast Traversal)",
+            ProtoStorageEngine::Swift => "SWIFT (removed, ADR-096 §3)",
             ProtoStorageEngine::Nova => "NOVA (Optimized Vector Analytics)",
             ProtoStorageEngine::Mmap => "MMAP (Memory-mapped)",
             ProtoStorageEngine::Hybrid => "Hybrid (Multi-engine)",
@@ -436,7 +421,7 @@ mod tests {
 
         let duration = estimate_migration_time(
             ProtoStorageEngine::Sst,
-            ProtoStorageEngine::Swift,
+            ProtoStorageEngine::Nova,
             100.0, // 100GB
             &config,
         );
@@ -467,7 +452,7 @@ mod tests {
     fn test_engine_display_names() {
         assert_eq!(
             engine_display_name(ProtoStorageEngine::Swift),
-            "SWIFT (Instant Fast Traversal)"
+            "SWIFT (removed, ADR-096 §3)"
         );
         assert_eq!(
             engine_display_name(ProtoStorageEngine::Nova),

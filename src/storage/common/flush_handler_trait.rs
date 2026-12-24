@@ -157,7 +157,6 @@ mod tests {
         // that compacted nothing.
         for engine in [
             StorageEngineType::NOVA,
-            StorageEngineType::SWIFT,
             StorageEngineType::HELIX,
             StorageEngineType::RAPTOR,
         ] {

@@ -300,7 +300,6 @@ pub trait ScalarPruner: Send + Sync {
 /// Different engines use different spatial indexing schemes:
 /// - HELIX: Hilbert curves (best locality preservation)
 /// - RAPTOR: Z-order/Morton codes (simple, fast)
-/// - SWIFT: Adaptive learned curves
 /// - NOVA: Zone maps (per-dimension bounds)
 pub trait SpatialPruner: Send + Sync {
     /// Prune rowgroups by spatial range overlap.
@@ -326,7 +325,7 @@ pub enum SpatialRangeType {
     Hilbert,
     /// Z-order/Morton code (RAPTOR)
     ZOrder,
-    /// Adaptive learned curve (SWIFT)
+    /// Adaptive learned curve (no live engine selects it)
     AdaCurve,
     /// Per-dimension zone map (NOVA)
     ZoneMap,

@@ -71,7 +71,7 @@ impl RlsRecordPredicate {
 /// - `core::search::SearchPlan` - Used for search planning/optimization
 /// - `core::service_types::SearchRequest` - Used for API request representation
 ///
-/// Used by: Storage engines (SST, NOVA, NOVA, SWIFT, RAPTOR)
+/// Used by: Storage engines (SST, NOVA, NOVA, RAPTOR)
 /// Created by: VectorOperationsService.execute_search_internal()
 ///
 /// Design principles:
@@ -283,7 +283,6 @@ impl StorageQueryContext {
                 proximadb_proto::proximadb_v1::StorageEngine::Sst => StorageFormatStrategy::Sst,
                 proximadb_proto::proximadb_v1::StorageEngine::Nova => StorageFormatStrategy::Nova,
                 proximadb_proto::proximadb_v1::StorageEngine::Helix => StorageFormatStrategy::Helix,
-                proximadb_proto::proximadb_v1::StorageEngine::Swift => StorageFormatStrategy::Swift,
                 proximadb_proto::proximadb_v1::StorageEngine::Raptor => {
                     StorageFormatStrategy::Raptor
                 }

@@ -10,7 +10,6 @@ pub enum StorageEngineType {
     SST,
     NOVA,
     RAPTOR,
-    SWIFT,
     HELIX,
     TST,
 }
@@ -21,7 +20,6 @@ impl StorageEngineType {
             StorageEngineType::SST => "SST",
             StorageEngineType::NOVA => "NOVA",
             StorageEngineType::RAPTOR => "RAPTOR",
-            StorageEngineType::SWIFT => "SWIFT",
             StorageEngineType::HELIX => "HELIX",
             StorageEngineType::TST => "TST",
         }
@@ -32,7 +30,6 @@ impl StorageEngineType {
             "SST" => Some(StorageEngineType::SST),
             "NOVA" => Some(StorageEngineType::NOVA),
             "RAPTOR" => Some(StorageEngineType::RAPTOR),
-            "SWIFT" => Some(StorageEngineType::SWIFT),
             "HELIX" => Some(StorageEngineType::HELIX),
             "TST" => Some(StorageEngineType::TST),
             _ => None,
@@ -65,7 +62,6 @@ mod tests {
             (StorageEngineType::SST, "SST"),
             (StorageEngineType::NOVA, "NOVA"),
             (StorageEngineType::RAPTOR, "RAPTOR"),
-            (StorageEngineType::SWIFT, "SWIFT"),
             (StorageEngineType::HELIX, "HELIX"),
             (StorageEngineType::TST, "TST"),
         ];

@@ -94,7 +94,6 @@ impl FormatRegistry {
             FormatType::Sst
             | FormatType::Helix
             | FormatType::Nova
-            | FormatType::Swift
             | FormatType::Raptor
             | FormatType::Orion => {}
             _ => {
@@ -285,7 +284,6 @@ impl FormatRegistry {
             FormatType::Sst
                 | FormatType::Helix
                 | FormatType::Nova
-                | FormatType::Swift
                 | FormatType::Raptor
                 | FormatType::Orion
         )

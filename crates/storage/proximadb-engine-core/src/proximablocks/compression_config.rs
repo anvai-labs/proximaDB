@@ -1,4 +1,4 @@
-// Shared Compression Configuration for SST and SWIFT engines
+// Shared Compression Configuration for the SST engine
 // Unified compression strategies and configuration management
 
 use std::collections::HashMap;
@@ -394,7 +394,7 @@ impl RowBasedCompressionConfig {
     }
 
     /// Centralized conversion from proto config to BlockCompressionConfig
-    /// Used by all engines (SST, SWIFT, HELIX) to avoid duplication
+    /// Used by all engines (SST, HELIX) to avoid duplication
     pub fn to_block_compression_config(
         &self,
     ) -> crate::proximablocks::block_structures::BlockCompressionConfig {

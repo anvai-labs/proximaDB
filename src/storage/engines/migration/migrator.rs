@@ -1,5 +1,5 @@
 // Engine Migration Implementation
-// Handles migration between different storage engines (SST ↔ SWIFT ↔ NOVA)
+// Handles migration between different storage engines (SST ↔ NOVA)
 
 use anyhow::Result;
 use std::collections::HashMap;

@@ -187,22 +187,21 @@ def test_rl_policy_persistence():
 
 
 def test_rl_with_different_engines():
-    """Test RL planner works with all 6 storage engines.
+    """Test RL planner works with the storage engines.
 
-    ProximaDB supports 6 storage engines, each optimized for different use cases:
+    ProximaDB has several storage engines, each optimized for different use cases:
     - SST: Write-optimized, real-time (LSM-tree based)
     - HELIX: Locality-optimized with Hilbert curve clustering
-    - SWIFT: Ultra-low latency for small datasets (<5K vectors)
     - NOVA: Columnar Parquet for analytics workloads
     - NOVA: Progressive columnar with zone maps
     - RAPTOR: Adaptive row-group for dynamic workloads
 
     The RL planner learns optimal execution paths for each engine.
     """
-    print("\n=== Test: RL with All 6 Storage Engines ===")
+    print("\n=== Test: RL with the Storage Engines ===")
 
     # All 6 ProximaDB storage engines
-    engines = ["sst", "helix", "swift", "nova", "raptor"]
+    engines = ["sst", "helix", "nova", "raptor"]
 
     with tempfile.TemporaryDirectory() as temp_dir:
         db_multi_engine = EmbeddedProximaDB(temp_dir)

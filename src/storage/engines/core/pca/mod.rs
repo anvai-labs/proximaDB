@@ -1,7 +1,7 @@
 //! Shared PCA infrastructure for spatial clustering
 //!
 //! This module provides per-collection PCA model management for all storage
-//! engines (SST, HELIX, SWIFT). PCA is used to reduce high-dimensional vectors
+//! engines (SST, HELIX). PCA is used to reduce high-dimensional vectors
 //! to lower dimensions before applying spatial curve encoding (Z-order, Hilbert,
 //! or AdaCurve).
 //!
@@ -22,7 +22,7 @@
 //!          ┌───────────────────┼───────────────────┐
 //!          ▼                   ▼                   ▼
 //!    ┌─────────┐         ┌─────────┐         ┌─────────┐
-//!    │   SST   │         │  HELIX  │         │  SWIFT  │
+//!    │   SST   │         │  HELIX  │         │(unused) │
 //!    │ Z-Order │         │ Hilbert │         │AdaCurve │
 //!    └─────────┘         └─────────┘         └─────────┘
 //! ```

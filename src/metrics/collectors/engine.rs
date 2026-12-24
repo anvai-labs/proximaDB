@@ -1,7 +1,7 @@
 //! # Engine Metrics Collector Module
 //!
 //! This module provides comprehensive metrics collection for ProximaDB's storage
-//! engines (SST, NOVA, SWIFT, RAPTOR, PRISM). It tracks performance,
+//! engines (SST, NOVA, RAPTOR, PRISM). It tracks performance,
 //! resource usage, and operational health for each engine.
 //!
 //! ## Architecture
@@ -27,7 +27,6 @@
 //! ### Engine-Specific Metrics
 //! - **SST**: Compaction stats, bloom filter efficiency
 //! - **NOVA**: Columnar scan efficiency, predicate pushdown
-//! - **SWIFT**: Block cache hit rate, superblock utilization
 //! - **RAPTOR**: Matrix operations, HNSW graph metrics
 //! - **PRISM**: Progressive search phases, quantization accuracy
 //!
@@ -433,10 +432,10 @@ mod tests {
 
         // Record some test operations
         collector
-            .record_operation("SWIFT", "search", 25.0, false, 1024)
+            .record_operation("HELIX", "search", 25.0, false, 1024)
             .await;
         collector
-            .record_operation("SWIFT", "search", 30.0, false, 2048)
+            .record_operation("HELIX", "search", 30.0, false, 2048)
             .await;
         collector
             .record_operation("NOVA", "search", 15.0, false, 4096)
@@ -446,10 +445,10 @@ mod tests {
             .await;
 
         // Get statistics
-        let swift_stats = collector.engine_statistics("SWIFT").await;
-        assert_eq!(swift_stats.total_operations, 2);
-        assert_eq!(swift_stats.total_errors, 0);
-        assert_eq!(swift_stats.total_bytes_processed, 3072);
+        let helix_stats = collector.engine_statistics("HELIX").await;
+        assert_eq!(helix_stats.total_operations, 2);
+        assert_eq!(helix_stats.total_errors, 0);
+        assert_eq!(helix_stats.total_bytes_processed, 3072);
 
         let nova_stats = collector.engine_statistics("NOVA").await;
         assert_eq!(nova_stats.total_operations, 2);

@@ -295,7 +295,7 @@ fn test_file_split_hilbert_creation() {
 fn test_file_split_superblock_creation() {
     let block_ids = vec![0, 1, 2, 3];
     let split = FileSplit::new_superblock(
-        "/data/collection/segment_001.swift".to_string(),
+        "/data/collection/segment_001.helix".to_string(),
         0,
         block_ids.clone(),
         0,

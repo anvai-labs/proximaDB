@@ -901,7 +901,7 @@ fn bench_large_scale_search(c: &mut Criterion) {
     eprintln!("\n🔍 LARGE-SCALE SEARCH BENCHMARK");
     eprintln!("   Testing search performance at different scales with compression");
     eprintln!("   Collection ID Format: {{engine}}-{{compression}}-{{batchsize}}");
-    eprintln!("   Engines: sst, nova, swift, raptor, helix");
+    eprintln!("   Engines: sst, nova, raptor, helix");
     eprintln!("   Compressions: none, zstd, lz4, snappy, gzip");
     eprintln!("   Batch Sizes: 128, 512, 1024");
     eprintln!("   Total Combinations: 105 (7 engines × 5 compressions × 3 batch sizes)");

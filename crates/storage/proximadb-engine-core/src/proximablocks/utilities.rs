@@ -1,4 +1,4 @@
-// Shared Utilities for SST and SWIFT engines
+// Shared Utilities for the SST engine
 // Common utility functions and helpers
 
 use std::collections::HashMap;
@@ -11,13 +11,13 @@ use crate::proximablocks::row_config::RowBasedConfig;
 use proximadb_hardware_caps::HardwareCapabilities;
 use proximadb_records::ProximaRecord;
 
-/// Stable id hash for range comparisons (nova/swift/parquet id-hash ranges).
+/// Stable id hash for range comparisons (nova/parquet id-hash ranges).
 ///
-/// The per-format `hash_*` helpers this replaces (nova/swift `hash_id`,
+/// The per-format `hash_*` helpers this replaces (nova `hash_id`,
 /// parquet `hash_string`, sst `hash_bytes`, and the footer-cache schema
 /// fingerprint) were byte-identical `DefaultHasher` wrappers. IMPORTANT: the str-Hash and bytes-Hash digests
 /// DIFFER (std length-prefix handling), and each format's persisted
-/// min/max id-hash ranges were written with one specific form — nova, swift
+/// min/max id-hash ranges were written with one specific form — nova, the removed swift engine
 /// and parquet hash the `&str`, SST hashes the raw bytes. Both forms are
 /// preserved exactly by the two helpers below; do not unify them.
 pub fn stable_id_hash(s: &str) -> u64 {
@@ -34,7 +34,7 @@ pub fn stable_bytes_hash(bytes: &[u8]) -> u64 {
 }
 
 /// IdLookup skip predicate shared by the formats whose metadata keeps
-/// per-group id-hash ranges (nova: `column_groups`, swift: `segments`).
+/// per-group id-hash ranges (nova: `column_groups`).
 ///
 /// Returns true when no queried id's hash falls inside any `[min, max]`
 /// range, i.e. the file provably cannot match and can be skipped.
@@ -651,7 +651,7 @@ pub struct BlockUtilsPerformanceProfile {
 ///
 /// Uses the sum of the first 8 dimensions to create a simple but effective
 /// ordering that groups similar vectors together in physical storage.
-/// This is used by SST, SWIFT, and HELIX for block clustering.
+/// This is used by SST and HELIX for block clustering.
 ///
 /// # Arguments
 /// * `centroid` - Vector centroid (typically mean of block vectors)
@@ -672,7 +672,7 @@ pub fn centroid_score(centroid: &[f32]) -> f32 {
 /// Cluster blocks by centroid distance to improve pruning and cache locality.
 ///
 /// This function reorders blocks based on their centroid scores while preserving
-/// the logical ID-to-block mapping through index updates. Used by SST, SWIFT, and
+/// the logical ID-to-block mapping through index updates. Used by SST and
 /// HELIX engines for spatial locality optimization.
 ///
 /// # Type Parameters

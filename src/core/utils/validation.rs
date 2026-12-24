@@ -407,7 +407,7 @@ pub fn validate_distance_metric(metric: &str) -> Result<()> {
 /// * Ok(()) if valid, Err with description if invalid
 pub fn validate_storage_engine(engine: &str) -> Result<()> {
     static VALID_ENGINES: Lazy<HashSet<&'static str>> = Lazy::new(|| {
-        ["sst", "raptor", "nova", "swift", "prism", "helix", "tst"]
+        ["sst", "raptor", "nova", "prism", "helix", "tst"]
             .iter()
             .cloned()
             .collect()

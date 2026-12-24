@@ -532,7 +532,7 @@ pub struct UnifiedSearchParams {
     /// Defaults to Exact (100% recall). Use Approximate for faster queries with ~95-98% recall.
     pub search_mode: SearchMode,
 
-    /// Block-level pruning configuration (applies to SST/HELIX/SWIFT engines)
+    /// Block-level pruning configuration (applies to SST/HELIX engines)
     pub block_prune: BlockPruneConfig,
 
     // Hybrid search parameters (BM25 + vector)

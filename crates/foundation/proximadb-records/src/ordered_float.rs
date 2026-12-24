@@ -5,7 +5,7 @@
 //! * [`TotalOrderedF32`]/[`TotalOrderedF64`] — *numeric* equality
 //!   (`NaN != NaN`, `0.0 == -0.0`) with a NaN-greatest total order. For
 //!   `BinaryHeap` / sort keys. (Consolidates the former `hnsw_index` and
-//!   `swift` local `OrderedFloat` wrappers.)
+//!   removed `swift` engine's local `OrderedFloat` wrappers.)
 //! * [`BitKeyF32`]/[`BitKeyF64`] — *bitwise* identity (`to_bits` equality and
 //!   hash, so `0.0 != -0.0` and a NaN equals only the same NaN payload) with
 //!   a NaN-greatest total order. For `HashMap`/`HashSet` keys,

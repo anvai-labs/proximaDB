@@ -92,7 +92,6 @@ async fn demonstrate_all_engines() -> Result<(), Box<dyn std::error::Error>> {
         ),
         ("NOVA", "Analytics, batch operations", "Analytics"),
         ("NOVA", "Mixed workloads", "Mixed"),
-        ("SWIFT", "High-throughput", "Experimental"),
         ("RAPTOR", "Matrix operations", "Analytics"),
         ("HELIX", "Spatial queries, range scans", "Spatial"),
         ("CEDAR", "JSON document CRUD", "Documents"),

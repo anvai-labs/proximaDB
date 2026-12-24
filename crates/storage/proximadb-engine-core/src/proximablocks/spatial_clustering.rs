@@ -1,7 +1,7 @@
 //! Advanced spatial clustering for vector blocks.
 //!
 //! Provides PCA-based clustering and Z-Order (Morton Code) spatial ordering
-//! for improved pruning and cache locality in SST/SWIFT engines.
+//! for improved pruning and cache locality in SST engines.
 
 use std::cmp::Ordering;
 

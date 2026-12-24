@@ -41,9 +41,6 @@ pub enum StorageEngineStrategy {
     /// NOVA engine - next-gen columnar with integrated quantization
     Nova,
 
-    /// SWIFT engine - hierarchical superblock architecture (`experimental-engines` gate; incomplete)
-    Swift,
-
     /// RAPTOR engine - experimental parallel tiered storage (`experimental-engines` gate)
     Raptor,
 
@@ -294,43 +291,6 @@ impl EngineCapabilities for HelixCapabilities {
     }
 }
 
-/// SWIFT engine capabilities
-pub struct SwiftCapabilities;
-
-impl EngineCapabilities for SwiftCapabilities {
-    fn engine_name(&self) -> &'static str {
-        "SWIFT"
-    }
-
-    fn scan_capabilities(&self) -> ScanCapabilities {
-        ScanCapabilities {
-            supports_bloom_filters: true,
-            supports_block_cache: true,
-            supports_range_scans: true,
-            supports_index_scans: true,
-            supports_tier_aware_scanning: true,
-            ..Default::default()
-        }
-    }
-
-    fn supports_collection_level_operations(&self) -> bool {
-        true // SWIFT supports collection-level ops
-    }
-
-    fn supports_atomic_operations(&self) -> bool {
-        true // SWIFT provides atomic guarantees
-    }
-
-    fn flush_thresholds(&self) -> FlushThresholds {
-        FlushThresholds {
-            memory_threshold_bytes: 8 * 1024 * 1024, // 8 MB (smaller for low-latency)
-            entry_count_threshold: 5_000,
-            time_threshold_secs: 30,
-            use_global_buffer: false, // SWIFT manages its own buffers
-        }
-    }
-}
-
 /// NOVA engine capabilities
 pub struct NovaCapabilities;
 
@@ -495,7 +455,6 @@ impl CapabilityFactory {
         match strategy {
             StorageFormatStrategy::Sst => Box::new(SstCapabilities),
             StorageFormatStrategy::Helix => Box::new(HelixCapabilities),
-            StorageFormatStrategy::Swift => Box::new(SwiftCapabilities),
             StorageFormatStrategy::Nova => Box::new(NovaCapabilities),
             StorageFormatStrategy::TimeSeries => Box::new(TstCapabilities),
             StorageFormatStrategy::Raptor => Box::new(RaptorCapabilities),
@@ -513,7 +472,6 @@ impl CapabilityFactory {
             StorageEngine::Sst => Box::new(SstCapabilities),
             StorageEngine::Helix => Box::new(HelixCapabilities),
             // VIPER removed (ADR-093): fall through to the SST baseline below
-            StorageEngine::Swift => Box::new(SwiftCapabilities),
             StorageEngine::Nova => Box::new(NovaCapabilities),
             StorageEngine::Tst => Box::new(TstCapabilities),
             StorageEngine::Raptor => Box::new(RaptorCapabilities),
@@ -574,16 +532,6 @@ mod tests {
 
         let heuristics = caps.compaction_heuristics();
         assert_eq!(heuristics.min_files_to_compact, 2);
-    }
-
-    #[test]
-    fn test_swift_capabilities() {
-        let caps = SwiftCapabilities;
-        assert_eq!(caps.engine_name(), "SWIFT");
-
-        let thresholds = caps.flush_thresholds();
-        assert_eq!(thresholds.memory_threshold_bytes, 8 * 1024 * 1024);
-        assert!(!thresholds.use_global_buffer);
     }
 
     #[test]

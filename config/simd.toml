@@ -28,12 +28,6 @@ aggressive_threshold = 0.7
 multi_pass = false
 preferred_layout = "TransposeFieldEncodedAndCompressedVector"
 
-[engine_settings.swift]
-hierarchical_optimization = true
-dimension_group_size = 32
-low_latency_mode = true
-preferred_layout = "GroupedFieldEncodedAndCompressedVector"
-
 # Encoding algorithm preferences
 [encoding_preferences]
 pfor_delta = true

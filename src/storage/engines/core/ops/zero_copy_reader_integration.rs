@@ -77,31 +77,6 @@ impl ZeroCopyReaderIntegration {
         Ok(EnhancedParquetReader::new(zero_copy_fs))
     }
 
-    /// Example: Create a zero-copy enhanced SWIFT reader
-    pub async fn create_enhanced_swift_reader(
-        collection_id: &str,
-        base_path: &str,
-        filesystem_factory: Arc<FilesystemFactory>,
-    ) -> Result<EnhancedSwiftReader, ProximaDBError> {
-        // 1. Create zero-copy I/O system optimized for real-time workloads
-        let _io_system = ZeroCopyIOSystemBuilder::new()
-            .for_workload(crate::storage::engines::core::io::zero_copy::WorkloadType::RealTime)
-            .with_filesystem(filesystem_factory.clone())
-            .build()
-            .await?;
-
-        // 2. Create unified caching filesystem for hierarchical storage
-        let zero_copy_fs = filesystem_factory
-            .get_unified_caching_filesystem(
-                base_path,
-                collection_id.to_string(),
-                "SWIFT".to_string(),
-            )
-            .map_err(|e| ProximaDBError::Internal(e.to_string()))?;
-
-        Ok(EnhancedSwiftReader::new(zero_copy_fs))
-    }
-
     /// Example: Batch creation of zero-copy readers for multiple engines
     pub async fn create_enhanced_readers_batch(
         collection_id: &str,
@@ -115,9 +90,7 @@ impl ZeroCopyReaderIntegration {
             let workload_type = match engine_type {
                 "SST" => crate::storage::engines::core::io::zero_copy::WorkloadType::HighThroughput,
                 "NOVA" => crate::storage::engines::core::io::zero_copy::WorkloadType::Analytics,
-                "SWIFT" | "RAPTOR" => {
-                    crate::storage::engines::core::io::zero_copy::WorkloadType::RealTime
-                }
+                "RAPTOR" => crate::storage::engines::core::io::zero_copy::WorkloadType::RealTime,
                 _ => crate::storage::engines::core::io::zero_copy::WorkloadType::HighThroughput,
             };
 
@@ -141,7 +114,6 @@ impl ZeroCopyReaderIntegration {
             let reader: Box<dyn EnhancedReader> = match engine_type {
                 "SST" => Box::new(EnhancedSstReader::new(zero_copy_fs.clone())),
                 "NOVA" => Box::new(EnhancedParquetReader::new(zero_copy_fs.clone())),
-                "SWIFT" => Box::new(EnhancedSwiftReader::new(zero_copy_fs.clone())),
                 _ => {
                     return Err(ProximaDBError::Config(format!(
                         "Unsupported engine type: {}",
@@ -264,51 +236,6 @@ impl EnhancedReader for EnhancedParquetReader {
     }
 }
 
-/// Enhanced SWIFT reader with zero-copy optimization
-pub struct EnhancedSwiftReader {
-    filesystem: Arc<dyn FileSystem>,
-    metrics: std::sync::atomic::AtomicU64,
-}
-
-impl EnhancedSwiftReader {
-    pub fn new(filesystem: Arc<dyn FileSystem>) -> Self {
-        Self {
-            filesystem,
-            metrics: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-}
-
-impl EnhancedReader for EnhancedSwiftReader {
-    fn engine_type(&self) -> &str {
-        "SWIFT"
-    }
-
-    fn read_optimized<'a>(
-        &'a self,
-        file_path: &'a str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Vec<u8>, ProximaDBError>> + Send + 'a>,
-    > {
-        Box::pin(async move {
-            // SWIFT files benefit from segment-level optimization
-            // The zero-copy system uses SWIFT metadata serializer for segment pruning
-            self.filesystem
-                .read(file_path)
-                .await
-                .map_err(|e| ProximaDBError::Internal(e.to_string()))
-        })
-    }
-
-    fn get_metrics(&self) -> ReaderMetrics {
-        ReaderMetrics {
-            reads: self.metrics.load(std::sync::atomic::Ordering::Relaxed),
-            cache_hits: 0,
-            bytes_saved: 0,
-        }
-    }
-}
-
 /// Reader performance metrics
 #[derive(Debug, Clone)]
 pub struct ReaderMetrics {
@@ -400,15 +327,14 @@ mod tests {
             "test_collection",
             temp_dir.path().to_str().unwrap(),
             filesystem_factory,
-            vec!["SST", "NOVA", "SWIFT"],
+            vec!["SST", "NOVA"],
         )
         .await;
 
         assert!(readers.is_ok());
         let readers = readers.unwrap();
-        assert_eq!(readers.len(), 3);
+        assert_eq!(readers.len(), 2);
         assert_eq!(readers[0].engine_type(), "SST");
         assert_eq!(readers[1].engine_type(), "NOVA");
-        assert_eq!(readers[2].engine_type(), "SWIFT");
     }
 }

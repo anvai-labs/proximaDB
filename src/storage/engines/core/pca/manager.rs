@@ -2,7 +2,7 @@
 //!
 //! This module provides sophisticated PCA model lifecycle management including
 //! versioning, drift detection, and automatic retraining triggers for all
-//! storage engines (SST, HELIX, SWIFT).
+//! storage engines (SST, HELIX).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -53,7 +53,7 @@ pub struct DriftMetrics {
 
 /// PCA Model Manager with versioning and lifecycle management
 ///
-/// This manager is shared across all storage engines (SST, HELIX, SWIFT)
+/// This manager is shared across all storage engines (SST, HELIX)
 /// and provides per-collection PCA model management.
 pub struct PCAModelManager {
     /// Configuration

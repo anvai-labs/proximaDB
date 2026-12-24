@@ -2,7 +2,7 @@
 """
 50K Vector Benchmark Test Suite
 
-Comprehensive pytest-integrated benchmark testing all 6 storage engines
+Comprehensive pytest-integrated benchmark testing the storage engines
 at production scale (50,000 vectors).
 
 Run with:
@@ -30,7 +30,7 @@ proximadb.init_logging("warn")
 from proximadb import ProximaDB as EmbeddedProximaDB
 
 # Test configuration
-ENGINES = ["sst", "helix", "swift", "nova", "raptor"]
+ENGINES = ["sst", "helix", "nova", "raptor"]
 FULL_VECTOR_COUNT = 50000
 QUICK_VECTOR_COUNT = 1000
 DIMENSION = 128

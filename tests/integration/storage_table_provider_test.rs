@@ -445,10 +445,10 @@ async fn test_datafusion_table_scan() {
 #[tokio::test]
 async fn test_datafusion_table_get_splits() {
     let schema = test_schema();
-    let info = CollectionInfo::new("test".to_string(), 256, EngineType::Swift);
-    let reader = Arc::new(NullSplitReader::new(schema.clone(), EngineType::Swift));
+    let info = CollectionInfo::new("test".to_string(), 256, EngineType::Helix);
+    let reader = Arc::new(NullSplitReader::new(schema.clone(), EngineType::Helix));
 
-    let splits = vec![create_test_split("/data/file.swift", 0, 500)];
+    let splits = vec![create_test_split("/data/file.helix", 0, 500)];
 
     let table =
         ProximaDataFusionTable::new("test".to_string(), info, schema, reader).with_splits(splits);
@@ -499,7 +499,6 @@ fn test_collection_info_estimated_size() {
 fn test_engine_type_display() {
     assert_eq!(format!("{}", EngineType::Sst), "SST");
     assert_eq!(format!("{}", EngineType::Helix), "HELIX");
-    assert_eq!(format!("{}", EngineType::Swift), "SWIFT");
     assert_eq!(format!("{}", EngineType::Nova), "NOVA");
     assert_eq!(format!("{}", EngineType::Nova), "NOVA");
     assert_eq!(format!("{}", EngineType::Raptor), "RAPTOR");

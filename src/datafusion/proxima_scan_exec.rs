@@ -25,7 +25,6 @@
 //! │  │  - HelixSplitReader                                                   │  │
 //! │  │  - NovaSplitReader (Parquet)                                         │  │
 //! │  │  - NovaSplitReader                                                    │  │
-//! │  │  - SwiftSplitReader                                                   │  │
 //! │  │  - RaptorSplitReader                                                  │  │
 //! │  └───────────────────────────────────────────────────────────────────────┘  │
 //! └─────────────────────────────────────────────────────────────────────────────┘
@@ -1000,7 +999,7 @@ mod tests {
     #[test]
     fn test_proxima_scan_exec_limit() {
         let schema = test_schema();
-        let reader = Arc::new(NullSplitReader::new(schema.clone(), EngineType::Swift));
+        let reader = Arc::new(NullSplitReader::new(schema.clone(), EngineType::Helix));
 
         let exec = ProximaScanExec::builder()
             .schema(schema)
