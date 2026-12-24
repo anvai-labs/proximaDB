@@ -420,7 +420,8 @@ here.
 | D3 carries the sentence; TD-SHAPE-1 S3 puts the test criterion in the merge script. #2755 is admitted by R4; its fixes also qualify here where a failing test shows the defect.
 |===
 
-Distribution, confirmed by the owner on 2026-12-24: Ballista is not the plan. ProximaDB builds its
+Distribution, confirmed by the owner on 2026-12-24 (and this reading of it confirmed the same
+day): Ballista is not the plan. ProximaDB builds its
 own stage planning and object-store exchange, as
 link:ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103] D2 to D5
 propose, and takes worker launch, liveness and membership from Kubernetes instead of building
@@ -434,9 +435,8 @@ change when it is accepted.
 Terms, decided by the owner on 2026-12-24: the object a user creates is a _table_; a
 _collection_ is a table created through the vector API; _system tables_ are the tables the
 database owns that describe or govern it, the catalog relations a SQL client reads among them,
-and the phrase replaces "metadata tables" (the owner accepted the catalog relations; the
-definition was widened on review to cover ADR-018's use of the phrase, and is the owner's to
-narrow). The support contract
+and the phrase replaces "metadata tables" (the definition was widened on review to cover ADR-018's use of the phrase, and the owner
+confirmed the wider one on 2026-12-24). The support contract
 carries the definitions. The change comes in three steps: the words in documents now; the SQL
 surface and its catalog listings through TD-SQLCOLL-1, the TD of gate G2's row; and the wire names of the vector
 API (`/api/v2/collections`, the `Collection` messages) are not renamed, a question decided at

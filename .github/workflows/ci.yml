@@ -439,9 +439,12 @@ jobs:
               - 'scripts/check_doc_references.py'
               - 'scripts/check_td_adr_unique.py'
               - 'scripts/check_design_status_index.py'
+              - 'scripts/check_partial_td_ceiling.py'
               - 'scripts/__init__.py'
               - 'tests/scripts/test_check_doc_references.py'
               - 'tests/scripts/test_check_td_adr_unique.py'
+              - 'tests/scripts/test_check_partial_td_ceiling.py'
+              - 'docs/10-quality/PARTIAL_TD_CEILING.json'
               - 'docs/_internal/roadmap/DOC_REFERENCES_BASELINE.json'
             proto:
               - 'proto/**'
@@ -2473,6 +2476,8 @@ jobs:
         run: python3 scripts/check_design_status_index.py
       - name: Check resolved TD status/body consistency
         run: python3 scripts/check_td_status_consistency.py
+      - name: Check the Partial-TD ceiling (ADR-105 R5)
+        run: python3 scripts/check_partial_td_ceiling.py
       # A TD that names a test which no longer exists sends the next engineer
       # looking for evidence that is not there. On #1957 one TD cited a renamed
       # test three times across six review rounds, each caught only by someone
@@ -2497,6 +2502,8 @@ jobs:
         run: python3 -m unittest discover -s tests/scripts -p 'test_check_doc_references.py'
       - name: TD/ADR uniqueness guard unit tests
         run: python3 -m unittest discover -s tests/scripts -p 'test_check_td_adr_unique.py'
+      - name: Partial-TD ceiling guard unit tests
+        run: python3 -m unittest discover -s tests/scripts -p 'test_check_partial_td_ceiling.py'
       # Advisory: status-of-record docs whose status-as-of tag is older than the
       # window. Time-driven, so it must never redden develop by itself; it
       # surfaces drift on every PR instead of only on a local make run.
