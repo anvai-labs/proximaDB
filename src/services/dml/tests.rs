@@ -775,7 +775,6 @@ fn test_update_reconstructs_catalog_validated_row_shape() {
         version: Some(7),
         timestamp: None,
         source: None,
-        tenant_id: String::new(),
         created_at_ns: 0,
         updated_at_ns: 0,
     };

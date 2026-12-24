@@ -398,7 +398,6 @@ fn v1_search_result_to_rich(
                 version: record.version,
                 timestamp: record.timestamp,
                 source: record.source,
-                tenant_id: String::new(),
                 created_at_ns: 0,
                 updated_at_ns: 0,
             })
@@ -488,7 +487,6 @@ fn vector_record_to_rich_result(record: ProximaRecord) -> RichSearchResult {
             Some(record.created_at_ns / 1_000_000)
         },
         source: record.origin,
-        tenant_id: record.tenant_id,
         created_at_ns: record.created_at_ns,
         updated_at_ns: record.updated_at_ns,
     }

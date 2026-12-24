@@ -5437,7 +5437,6 @@ impl DmlService {
                 .collect(),
             embeddings,
             record_version: result.version.map(u64::from).unwrap_or_default(),
-            tenant_id: result.tenant_id,
             created_at_ns: result.created_at_ns,
             updated_at_ns: result.updated_at_ns,
             origin: result.source,

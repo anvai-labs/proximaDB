@@ -14,6 +14,7 @@ use proximadb_data_model::{ProximaValue, TimeUnit};
 use proximadb_records::conversions::json_to_proxima;
 use proximadb_records::{ProximaRecord, ProximaTree, ProximaTreeNode};
 use proximadb_search_types::sql_value_filter::proxima_tree_to_canonical_json;
+use proximadb_tenant::{CollectionOwner, DEFAULT_TENANT, collection_entry_owner};
 
 use super::RelationalSelectPredicateCondition;
 
@@ -39,8 +40,7 @@ pub(super) fn read(
         ns => ProximaValue::TimestampTz(ns, TimeUnit::Nanosecond),
     };
     Some(match name {
-        "tenant_id" if record.tenant_id.is_empty() => ProximaValue::Null,
-        "tenant_id" => ProximaValue::String(record.tenant_id.clone()),
+        "tenant_id" => owner(schema).map_or(ProximaValue::Null, ProximaValue::String),
         "created_at_ns" => timestamp(record.created_at_ns),
         "updated_at_ns" => timestamp(record.updated_at_ns),
         _ => ProximaValue::Json(proxima_tree_to_canonical_json(
@@ -48,6 +48,17 @@ pub(super) fn read(
             |key, node| !is_copied_column(record, key, node, schema),
         )),
     })
+}
+
+/// The tenant every row of the collection belongs to, as access checks read it. A row's own
+/// `tenant_id` does not say: it is empty in the rows REST wrote.
+fn owner(schema: &CatalogTableSchema) -> Option<String> {
+    let property = |name: &str| schema.properties.get(name).map(String::as_str);
+    match collection_entry_owner(property("owner"), property("tags")) {
+        CollectionOwner::Tenant(tenant) => Some(tenant),
+        CollectionOwner::Unattributed => Some(DEFAULT_TENANT.to_string()),
+        CollectionOwner::Conflicting(_) => None,
+    }
 }
 
 /// A row SQL inserted carries its key and its vector among its props as well. They are

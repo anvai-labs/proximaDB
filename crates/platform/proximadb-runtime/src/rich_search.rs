@@ -53,9 +53,7 @@ pub struct RichSearchResult {
     pub version: Option<u32>,
     pub timestamp: Option<i64>,
     pub source: Option<String>,
-    /// Whose record it is and when it was written. Set by a lookup by id; a search
-    /// leaves them empty and zero.
-    pub tenant_id: String,
+    /// When the record was written. Set by a lookup by id; a search leaves them zero.
     pub created_at_ns: i64,
     pub updated_at_ns: i64,
 }
