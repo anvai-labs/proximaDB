@@ -113,6 +113,7 @@ pub mod serialization; // New pure serialization layer // Slug codec for collect
 // Optimized WAL components (Phase 1 implementation) - now consolidated into WriteAheadLogManager
 pub mod simple_atomic_sync;
 pub mod wal_operations; // WAL operations for vector and graph
+mod write_time;
 
 // Embedding-precision rollout (PR 4 of EMBEDDING_PRECISION_LLD_2026_05_22).
 pub use proximadb_wal_segment_header::v2_segment_header;
@@ -1953,7 +1954,9 @@ impl WriteAheadLogManager {
             + (record.props.len() * 50)
             + 256;
 
-        let records = Arc::new(vec![record]);
+        let mut records = vec![record];
+        write_time::stamp(&mut records);
+        let records = Arc::new(records);
         let batch = WALVectorBatch {
             batch_id,
             vector_records: records.clone(),
@@ -2009,24 +2012,13 @@ impl WriteAheadLogManager {
         mut record: ProximaRecord,
     ) -> Result<u64> {
         record.record_version = record.record_version.saturating_add(1).max(1);
-        record.updated_at_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as i64)
-            .unwrap_or(record.updated_at_ns);
-
         self.insert_record(collection_id, record_id, record).await
     }
 
     /// Delete canonical record by identity (tombstone record).
     pub async fn delete_record(&self, collection_id: String, record_id: VectorId) -> Result<u64> {
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as i64)
-            .unwrap_or(0);
-
         let record = ProximaRecord {
             oid: record_id.clone(),
-            updated_at_ns: now_ns,
             valid_to_ns: Some(0),
             method: Some("delete".to_string()),
             ..ProximaRecord::default()
@@ -2258,9 +2250,11 @@ impl WriteAheadLogManager {
     async fn write_vector_batch_native_arc_with_mode(
         &self,
         collection_id: &str,
-        native_vectors: Arc<Vec<proximadb_records::ProximaRecord>>,
+        mut native_vectors: Arc<Vec<proximadb_records::ProximaRecord>>,
         insert_only: bool,
     ) -> Result<Vec<u64>> {
+        // Copies the records only if the caller keeps a handle to them.
+        write_time::stamp(Arc::make_mut(&mut native_vectors).as_mut_slice());
         debug!(
             "WAL write: {} vectors to collection {}",
             native_vectors.len(),
@@ -2514,7 +2508,7 @@ impl WriteAheadLogManager {
     pub async fn insert_vectors(
         &self,
         collection_id: String,
-        records: Vec<proximadb_records::ProximaRecord>,
+        mut records: Vec<proximadb_records::ProximaRecord>,
     ) -> Result<Vec<u64>> {
         if records.is_empty() {
             return Ok(Vec::new());
@@ -2522,6 +2516,7 @@ impl WriteAheadLogManager {
 
         // ADR-069 S4: shed load at the critical watermark before appending.
         self.admit_write(&collection_id).await?;
+        write_time::stamp(&mut records);
 
         // Create batch
         use crate::storage::memtable::specialized::wal_behavior::WALVectorBatch;

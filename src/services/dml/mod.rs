@@ -8622,10 +8622,9 @@ impl DmlService {
         // INSERT followed by an UPDATE within the same millisecond order the
         // UPDATE as OLDER under every ns-first comparator — the update was
         // invisible until another write.
-        let mut updated_at_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let updated_at_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         if let Some(timestamp_ns) = assigned_timestamp_ns {
             created_at_ns = Some(timestamp_ns);
-            updated_at_ns = timestamp_ns;
         }
         row_values.extend(assigned.iter().cloned());
         let has_vector = collection_columns::has_vector(&row_values, table_schema);

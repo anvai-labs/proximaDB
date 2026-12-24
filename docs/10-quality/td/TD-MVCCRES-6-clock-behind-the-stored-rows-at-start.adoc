@@ -1,0 +1,23 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-MVCCRES-6: a server that starts with its clock behind the stored rows loses updates to them
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-24)
+| Priority | **P2** — a committed write is not returned, but only after the clock was set back across a restart, or for rows that carry a client's time in the future from before TD-MVCCRES-4.
+| Component | `src/storage/persistence/write_ahead_log/write_time.rs`
+| Relates to | TD-MVCCRES-4
+|===
+
+== Problem
+
+The server gives every write a later time than the ones before it, but it remembers the last time only
+in memory. After a restart it starts from the clock. If a stored row has a later time than the clock,
+an update of that row is older than the stored copy, and reads return the stored one. By reading, not reproduced.
+
+== Fix
+
+Raise the remembered time to the latest `updated_at_ns` found while the log is replayed and the
+segments are opened, before the first write is accepted.
