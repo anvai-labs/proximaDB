@@ -2044,4 +2044,4 @@ bench_command = "PROXIMADB_IVF_NCOMP_FLOOR=<0|64> PROXIMADB_IVF_KMEANS_SEED=<uns
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-24"
-version = "feat/quant-calibrated-probe @ 51be4c00c with PROXIMADB_IVF_NCOMP_FLOOR set as above (MiniLM, arXiv). SIFT: test quant_matrix_two_plane_compacted_eval of feat/quant-bitplane-tier1 @ 124fe837f, its default sign-plane arm, PROXIMADB_SIFT_N=300000, same variables; that test is not on this branch. cargo test --release --features io-trace"
+version = "feat/quant-calibrated-probe @ 973b57dfd (run before a rebase, as 51be4c00c) with PROXIMADB_IVF_NCOMP_FLOOR set as above (MiniLM, arXiv). SIFT: test quant_matrix_two_plane_compacted_eval of feat/quant-bitplane-tier1 @ 124fe837f, its default sign-plane arm, PROXIMADB_SIFT_N=300000, same variables; that test is not on this branch. cargo test --release --features io-trace"
