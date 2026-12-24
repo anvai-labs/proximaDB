@@ -22,11 +22,11 @@ semantics.
 
 Python first; a Rust-facing DataFrame API is a later goal and is not in this TD. The transforms
 take Arrow record batches one partition at a time, and return them except for the sink action.
+Arbitrary closures over rows with lineage, as in Spark's RDD, are out of scope.
 
 Not part of the owner's decision, a fact for this work: the binding's `execute_distributed`
 method only calls `sql` today, whatever its comment says. What happens to it is to be decided
-with this work. Arbitrary closures over rows with
-lineage, as in Spark's RDD, are out of scope.
+with this work.
 
 == Plan
 
