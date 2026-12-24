@@ -1,8 +1,9 @@
 // ANN-Benchmarks runner for ProximaDB
 //
-// Entry point for running standardized ANN benchmarks.
+// The `io-cost` command measures recall and I/O cost. Every other invocation
+// reaches the ANN-benchmarks runner, which does not measure and returns an error.
 // Usage:
-//   cargo run --bin ann-benchmarks -- --dataset sift --algorithm hnsw --runs 100
+//   cargo run -p proximadb-ann-bench -- io-cost --help
 
 use std::path::PathBuf;
 use std::process;

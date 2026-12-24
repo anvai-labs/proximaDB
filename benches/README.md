@@ -21,18 +21,8 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 # Install ProximaDB
 cargo install --path .
 
-# Download benchmark datasets
-mkdir -p /data/ann_benchmarks
-cd /data/ann_benchmarks
-
-# SIFT (1M vectors, 128D, L2)
-wget http://ann-benchmarks.com/sift-128-euclidean.hdf5
-
-# GIST (1M vectors, 960D, L2)
-wget http://ann-benchmarks.com/gist-960-euclidean.hdf5
-
-# MNIST (60K vectors, 784D, L2)
-wget http://ann-benchmarks.com/mnist-784-euclidean.hdf5
+# The io-cost harness reads a TEXMEX SIFT directory (.fvecs files, --sift-dir)
+# or a Parquet file with id and vector columns (--parquet)
 ```
 
 ### Competitor comparisons
@@ -69,15 +59,6 @@ fixed statistics per algorithm. Use `proximadb-ann-bench io-cost` for measured r
 `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 
 ## Benchmark Datasets
-
-### Standard Datasets
-
-| Dataset | Vectors | Dimensions | Metric | Download |
-|---------|---------|------------|--------|----------|
-| SIFT | 1,000,000 | 128 | L2 | http://ann-benchmarks.com/sift-128-euclidean.hdf5 |
-| GIST | 1,000,000 | 960 | L2 | http://ann-benchmarks.com/gist-960-euclidean.hdf5 |
-| MNIST | 60,000 | 784 | L2 | http://ann-benchmarks.com/mnist-784-euclidean.hdf5 |
-| DEEP1B | 1,000,000,000 | 96 | Angular | Contact ANN-benchmarks |
 
 ### Synthetic Datasets
 

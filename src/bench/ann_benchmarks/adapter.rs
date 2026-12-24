@@ -1,10 +1,8 @@
 // ANN-Benchmarks adapter for ProximaDB
 //
-// Provides standardized interface for ANN-benchmarks competition.
-// Supports: SIFT, GIST, MNIST, DEEP1B datasets.
-//
-// Usage:
-//   cargo run --bin ann-benchmarks -- --dataset sift --algorithm hnsw
+// Holds the configuration, result and export types of an ANN-benchmarks run.
+// The runner itself does not measure: `ANNBenchmarksRunner::run` returns an
+// error (TD-SHAPE-1 S9). It knows the metadata of SIFT, GIST, MNIST and DEEP1B.
 
 use std::path::PathBuf;
 
