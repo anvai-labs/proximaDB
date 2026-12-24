@@ -118,8 +118,20 @@ heading is roadmap gate G4.
   link:../SUPPORTED_SURFACE.adoc[SUPPORTED_SURFACE.adoc]). ASOF joins, downsampling and immutable
   event logs, graduating as projections of the canonical record (ADR-096 D3).
 * **In-database inference** — embedding and reranking models served inside the engine.
-* **Distributed execution and elastic compute** — multi-node transport and failover (TD-077),
-  then elastic modes (TD-089).
+* **Arrow DataFrame with per-partition transforms** — status today: the Python DataFrame has
+  select, filter, sort, aggregate, join and SQL, and no per-partition operation. The target is
+  transforms over Arrow record batches, one partition at a time (after Spark's `mapInArrow` and
+  `foreachPartition`), run in parallel on one node first
+  (link:../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102],
+  Proposed; TD-LAKEIO-5). ProximaDB owns the
+  DataFrame frontend; the partition transforms run on the Anvai Frame, adopted through an adapter
+  (ADR-102 D2). Decided by the owner on 2026-12-24: Python first, with a Rust-facing
+  DataFrame API as a later goal; Arrow-batch transforms only, not arbitrary closures over rows
+  with lineage as in Spark's RDD.
+* **Distributed execution and elastic compute** — the same partitions fanned out to workers, then
+  stage exchange through object storage
+  (link:../12-design/adr/ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103],
+  Proposed); multi-node transport and failover (TD-077), then elastic modes (TD-089).
 * **External collections** — ProximaDB indexes over lake-resident Iceberg, Lance or Parquet data
   without copying it (TD-090, TD-091).
 * **Analytical reads and backfills** — a SQL user can join managed rows with a qualified

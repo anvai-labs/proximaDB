@@ -431,6 +431,27 @@ the system map's prose (its diagram label is unchanged), the Ballista blueprint'
 TD-OLAP-12 carry a dated note. RFC-0003, ADR-052, ADR-054 and ADR-102 D5 still name Ballista; ADR-103 lists the sentences it replaces in them, and they
 change when it is accepted.
 
+Terms, decided by the owner on 2026-12-24: the object a user creates is a _table_; a
+_collection_ is a table created through the vector API; _system tables_ are the tables the
+database owns that describe or govern it, the catalog relations a SQL client reads among them,
+and the phrase replaces "metadata tables" (the owner accepted the catalog relations; the
+definition was widened on review to cover ADR-018's use of the phrase, and is the owner's to
+narrow). The support contract
+carries the definitions. The change comes in three steps: the words in documents now; the SQL
+surface and its catalog listings through TD-SQLCOLL-1, the TD of gate G2's row; and the wire names of the vector
+API (`/api/v2/collections`, the `Collection` messages) are not renamed, a question decided at
+gate G4 from usage. Internal Rust names change only where a file is already being edited
+(TD-SHAPE-1 S14).
+
+The DataFrame, decided by the owner on 2026-12-24: the outcome is an Arrow DataFrame with
+per-partition transforms, run in parallel on one node first and then fanned out. It is Python
+first, with a Rust-facing API as a later goal, and it transforms Arrow record batches; arbitrary
+closures over rows with lineage, as in Spark's RDD, are out of scope, because a batch transform
+keeps data columnar and can be governed per partition. ProximaDB owns the DataFrame frontend; the
+partition transforms run on the Anvai Frame, adopted through an adapter (ADR-102 D2), which keeps
+lake reads with pgdatalake (§3.1). The vision and the requirements name it;
+it stays after gate G4, under ADR-102 and ADR-103 (both Proposed) and TD-LAKEIO-5.
+
 Coordination that needed no ruling, as the sessions reported it: the SQL-read slice
 (TD-SQLCOLL-1 with TD-USUB-2, TD-USUB-3 and TD-XMODAL-4) has one owner, on branch
 `feat/sql-query-over-rest-collections`; exact vectorized ordering by distance in DataFusion, which
