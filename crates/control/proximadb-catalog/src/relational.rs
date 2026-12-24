@@ -26,6 +26,15 @@ pub enum RelationalConstraintKind {
     ForeignKey,
     /// CHECK constraint evaluated to FALSE — SQLSTATE `23514`.
     Check,
+    /// NULL, or no value and no DEFAULT, for a NOT NULL column — SQLSTATE
+    /// `23502` (not_null_violation).
+    NotNull,
+    /// A statement whose shape is wrong whatever its data, like an INSERT with
+    /// more expressions than target columns — SQLSTATE `42601` (syntax_error).
+    SyntaxError,
+    /// A column list names one column twice — SQLSTATE `42701`
+    /// (duplicate_column).
+    DuplicateColumn,
     /// One `INSERT … ON CONFLICT DO UPDATE` statement would update a row it
     /// already inserted or updated — SQLSTATE `21000` (cardinality_violation).
     UpsertAffectsRowTwice,
@@ -91,6 +100,9 @@ impl RelationalConstraintKind {
             Self::Unique => "23505",
             Self::ForeignKey => "23503",
             Self::Check => "23514",
+            Self::NotNull => "23502",
+            Self::SyntaxError => "42601",
+            Self::DuplicateColumn => "42701",
             Self::UpsertAffectsRowTwice => "21000",
             Self::NoMatchingConflictTarget => "42P10",
             Self::UndefinedConstraint => "42704",
@@ -1040,12 +1052,22 @@ pub fn split_primary_key_tuple(encoded: &str) -> Vec<&str> {
     encoded.split('\u{1f}').collect()
 }
 
+/// An id for a row of a table with no key: the time in nanoseconds, moved past
+/// the last one given out. The clock alone repeats within a statement of many
+/// rows, and two rows under one id are one row.
 fn new_local_record_id(schema: &CatalogTableSchema) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
     let now_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    format!("{}:row:{}", schema.name, now_ns)
+        .map_or(0, |duration| duration.as_nanos() as u64);
+    let next = |last: u64| now_ns.max(last.saturating_add(1));
+    let last = LAST
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            Some(next(last))
+        })
+        .unwrap_or_else(|last| last);
+    format!("{}:row:{}", schema.name, next(last))
 }
 
 fn proxima_value_type_name(value: &ProximaValue) -> &'static str {
@@ -1673,5 +1695,30 @@ mod tests {
 
         CatalogRow::validate(&schema, values, &RelationalWriteProfile::oltp())
             .expect("nullable FK tuple with NULL does not require a reference probe");
+    }
+
+    /// Writers on every core, each as fast as it can: no id is given twice.
+    #[test]
+    fn generated_row_ids_never_repeat() {
+        let schema = CatalogTableSchema::new("keyless");
+        let mut ids: Vec<String> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..20_000)
+                            .map(|_| new_local_record_id(&schema))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .flat_map(|writer| writer.join().expect("writer"))
+                .collect()
+        });
+        let given = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), given);
     }
 }

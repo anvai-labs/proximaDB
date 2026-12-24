@@ -1051,6 +1051,13 @@ async fn object_store_bridge_insert_select_executes_through_datafusion_route() {
 
     assert_eq!(copy.rows_affected, 2);
     assert!(copy.message.contains("DataFusionLocal"));
+    let (catalog, facts) = dml
+        .catalog_manager
+        .resolve_table("facts")
+        .await
+        .expect("resolve");
+    let stats = catalog.get_statistics(&facts).await.unwrap_or_default();
+    assert_eq!(stats.row_count, 2, "a copy counts its rows, as INSERT does");
 
     let (_schema, mut records) = dml
         .scan_table_records("facts", None)
@@ -9112,24 +9119,23 @@ async fn ttl_expired_unique_holder_does_not_arbitrate() {
         .await
         .expect("resolve");
     let schema = catalog.get_table(&table_id).await.expect("schema");
-    let mut expired = dml
-        .build_mutation_record(
-            &[
-                "id".to_string(),
-                "email".to_string(),
-                "counter".to_string(),
-                "note".to_string(),
-            ],
-            &[
-                SqlValueLiteral::Integer(40),
-                SqlValueLiteral::String("ttl".to_string()),
-                SqlValueLiteral::Integer(4),
-                SqlValueLiteral::String("expired".to_string()),
-            ],
-            &schema,
-            RelationalMutationKind::Insert,
-        )
-        .expect("record");
+    let mut expired = DmlService::build_mutation_record(
+        &[
+            "id".to_string(),
+            "email".to_string(),
+            "counter".to_string(),
+            "note".to_string(),
+        ],
+        &[
+            SqlValueLiteral::Integer(40),
+            SqlValueLiteral::String("ttl".to_string()),
+            SqlValueLiteral::Integer(4),
+            SqlValueLiteral::String("expired".to_string()),
+        ],
+        &schema,
+        RelationalMutationKind::Insert,
+    )
+    .expect("record");
     expired.valid_to_ns = Some(1); // 1ns after the epoch: long expired
     let written = dml
         .record_store()
@@ -9547,9 +9553,13 @@ async fn dml3_plant(
         .expect("resolve");
     let schema = catalog.get_table(&table_id).await.expect("schema");
     let columns: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
-    let mut record = dml
-        .build_mutation_record(&columns, &values, &schema, RelationalMutationKind::Insert)
-        .expect("record");
+    let mut record = DmlService::build_mutation_record(
+        &columns,
+        &values,
+        &schema,
+        RelationalMutationKind::Insert,
+    )
+    .expect("record");
     record.valid_to_ns = Some(valid_to_ns);
     let written = dml
         .record_store()
@@ -9814,8 +9824,8 @@ async fn update_preserves_ttl_and_every_vector_column() {
 /// An update keeps everything a collection's record holds besides the assigned
 /// column. A SQL table carries the collection writer's markers too, and its row
 /// is still its declared columns only.
-#[tokio::test]
-async fn update_keeps_a_collections_record_and_not_an_adopted_tables() {
+#[test]
+fn update_keeps_a_collections_record_and_not_an_adopted_tables() {
     use proximadb_catalog::table_properties::{
         ADOPTED_TABLE_PROPERTY, COLLECTION_ID_PROPERTY, COLLECTION_PROVENANCE_PROPERTY,
         COLLECTION_PROVENANCE_VALUE,
@@ -9923,19 +9933,16 @@ async fn update_keeps_a_collections_record_and_not_an_adopted_tables() {
     assert_eq!(vectors(&both), [own, second.clone()]);
     let only_second = update(&both, &two_vectors, "embedding", ProximaValue::Null);
     assert_eq!(vectors(&only_second), [ProximaValue::Null, second.clone()]);
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let (dml, _) = dml3_counter_fixture(&temp_dir).await;
-    let inserted = dml
-        .build_mutation_record(
-            &["oid".to_string(), "image".to_string()],
-            &[
-                SqlValueLiteral::String("b".to_string()),
-                SqlValueLiteral::String("[1,2,3]".to_string()),
-            ],
-            &two_vectors,
-            RelationalMutationKind::Insert,
-        )
-        .expect("insert");
+    let inserted = DmlService::build_mutation_record(
+        &["oid".to_string(), "image".to_string()],
+        &[
+            SqlValueLiteral::String("b".to_string()),
+            SqlValueLiteral::String("[1,2,3]".to_string()),
+        ],
+        &two_vectors,
+        RelationalMutationKind::Insert,
+    )
+    .expect("insert");
     assert_eq!(vectors(&inserted), [ProximaValue::Null, second]);
 
     // The table's row names its columns; the undeclared prop is dropped.
@@ -9966,24 +9973,23 @@ async fn update_does_not_carry_undeclared_props() {
         .await
         .expect("resolve");
     let schema = catalog.get_table(&table_id).await.expect("schema");
-    let mut record = dml
-        .build_mutation_record(
-            &[
-                "id".to_string(),
-                "email".to_string(),
-                "counter".to_string(),
-                "note".to_string(),
-            ],
-            &[
-                SqlValueLiteral::Integer(60),
-                SqlValueLiteral::String("g".to_string()),
-                SqlValueLiteral::Integer(1),
-                SqlValueLiteral::String("n".to_string()),
-            ],
-            &schema,
-            RelationalMutationKind::Insert,
-        )
-        .expect("record");
+    let mut record = DmlService::build_mutation_record(
+        &[
+            "id".to_string(),
+            "email".to_string(),
+            "counter".to_string(),
+            "note".to_string(),
+        ],
+        &[
+            SqlValueLiteral::Integer(60),
+            SqlValueLiteral::String("g".to_string()),
+            SqlValueLiteral::Integer(1),
+            SqlValueLiteral::String("n".to_string()),
+        ],
+        &schema,
+        RelationalMutationKind::Insert,
+    )
+    .expect("record");
     record.props.insert(
         "secret".to_string(),
         ProximaTreeNode::Value(ProximaValue::String("dropped-value".to_string())),
