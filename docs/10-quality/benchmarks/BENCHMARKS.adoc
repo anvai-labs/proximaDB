@@ -58,10 +58,11 @@ link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence r
 |===
 
 Not measured, so not listed: the FP16 rerank tier on the engine's default path (the cascade cannot
-select it), INT8, TurboQuant, product quantization, any 768-d corpus and the compacted layout.
+select it), INT8, TurboQuant, and SIFT in the compacted layout.
 The INT8 distance is a real number since the scalar-kernels change (TD-QTIER-7) and is
-not on the engine's default cascade; it has no measured row. The product-quantization encoder
-still assigns its codes by hashing, and it has no measured row.
+not on the engine's default cascade; it has no measured row. Product-quantization
+is measured on its own and is not a path a collection can select: 0.440 recall@10 with 8-byte codes
+on 100,000 SIFT rows (`quant_pq8_recall_sift100000`, TD-QTIER-7).
 The matrix is produced by the `proximadb-ann-bench io-cost` harness:
 link:../td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1].
 
