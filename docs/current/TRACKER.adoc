@@ -7,8 +7,8 @@
 Queue reconciled against `origin/develop` at `641affe07` and open PRs on 2026-12-21.
 The changes since the https://github.com/anvai-labs/proximaDB/compare/6cf0f1f11...641affe07[previous review]
 include native reader admission, transport fixes and the local replay controls.
-Unmerged work, including lazy document scans (#2723), retained its PR gates at that date.
-SQL parity (#2738), quantization (#2739–2741) and verification guidance (#2748) have merged since.
+The work it listed as unmerged has merged since: lazy document scans (#2723), SQL parity (#2738),
+quantization (#2739–2741) and verification guidance (#2748).
 See the link:README.adoc#_weekly_tracker_review[weekly review procedure].
 Scope is repository state. Recheck ownership and PR heads at pickup.
 An unassigned residual does not imply a failed test or a release decision.

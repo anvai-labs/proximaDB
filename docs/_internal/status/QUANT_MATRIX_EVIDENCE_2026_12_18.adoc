@@ -770,7 +770,7 @@ What the number of cells, the number read and the shortlist each decide, one pla
 compacted segment, 299,900 rows (MiniLM, arXiv) or 300,000 (SIFT), top-10, 100 queries, warm,
 survivor range cache disarmed, the default projection width. Each setting is one clustering
 draw. A cell is the best recall@10 over every shortlist tried, then the smallest shortlist
-within 0.002 of it. Shortlists tried: 20 to 5,000 rows. Ledger entry
+within 0.002 of it. Shortlists tried: 20, 50, 100, 200, 500, 1,000 and 5,000 rows, so 5,000 is a lower bound where it appears. Ledger entry
 `quant_probe_share_and_shortlist_sweep`; what follows from it is in TD-RDSTRAT-15.
 
 [cols="^1,^1,^1,^2,^2,^2",options="header"]
