@@ -1,0 +1,24 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-FLUSH-10: rows without a vector stay in the write-ahead log
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-24)
+| Priority | **MEDIUM** — memory and disk grow; no row is lost.
+| Component | the flush (`src/storage/flush_materializer.rs`) and the segment writers
+| Relates to | TD-FLUSH-9, TD-WAL-2
+|===
+
+== Problem
+
+A flush publishes rows with a vector only. A row without one, and a tombstone, stays in memory, and
+its WAL file stays on disk. A file that also holds rows with a vector stays whole. A table whose
+vector column is mostly NULL therefore grows in memory with every write. By reading; the growth is
+not measured.
+
+== Fix
+
+Let a segment hold a row without a vector and a tombstone, then claim whole batches again. Measure
+memory and WAL size first on a table where half of the rows have no vector.

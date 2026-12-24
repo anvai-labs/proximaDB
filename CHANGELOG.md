@@ -4,6 +4,10 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (flush):** one INSERT that has rows with and without a vector no longer
+blocks every later flush of its table. The rows without a vector stay in the
+write-ahead log (TD-FLUSH-10).
+
 **Fixed (lost rows and wrong results, SQL on collections):** `props`,
 `tenant_id`, `created_at_ns` and `updated_at_ns` of a collection (a table created
 through the vector API) read as NULL in SQL. `WHERE props->>'lang' = 'en'` found nothing, and

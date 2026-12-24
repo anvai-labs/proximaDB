@@ -1,0 +1,30 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-FLUSH-9: one INSERT with and without a vector blocks every later flush of the table
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved** (filed and fixed 2026-12-24)
+| Priority | **HIGH** — an ordinary INSERT stops the flush of its table.
+| Component | the write buffer (`src/storage/memtable/specialized/wal_behavior.rs`) and the flush (`src/storage/flush_materializer.rs`)
+| Relates to | TD-FLUSH-10, TD-WAL-2
+|===
+
+== Problem
+
+`INSERT INTO t VALUES ('a', '[1,0]'), ('b', NULL)` wrote one batch with a row that has a vector and
+one that has none. The flush counted `b` as a tombstone and refused the whole table: "contains mixed
+vector/tombstone WAL batches". It refused again at every later flush, also after a restart. The rows
+stayed readable, and the write-ahead log of the table was not reclaimed. Observed on one server; the
+same rows in two INSERTs flushed.
+
+== Fix
+
+A flush claims the rows of such a batch that have a vector. When the segment is published, the other
+rows replace the batch in memory, under its id. The WAL file is kept, because it is their durable
+copy. All copies of one row in a batch stay together.
+
+After a restart the file is replayed whole, so rows already in a segment are read once more. Newer
+versions and deletes still win, over two restarts:
+`tests/pgwire_flush_rows_without_a_vector_e2e.rs`.

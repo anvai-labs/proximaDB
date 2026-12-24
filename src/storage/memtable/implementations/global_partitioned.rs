@@ -1556,6 +1556,10 @@ impl GlobalPartitionedMemtable {
         &self,
         collection_id: &str,
         batch_ids: &[String],
+        remainders: &HashMap<
+            String,
+            crate::storage::memtable::specialized::wal_behavior::WALVectorBatch,
+        >,
     ) -> Result<usize> {
         let mut collections = self.collections.write().await;
         let Some(partition) = collections.get_mut(collection_id) else {
@@ -1574,13 +1578,14 @@ impl GlobalPartitionedMemtable {
 
         let mut removed_records = 0usize;
         for batch_id in batch_ids {
-            let (removed_batch, _) = partition.wal_batches.remove(batch_id).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "claimed batch '{}:{}' disappeared during exact retirement",
-                    collection_id,
-                    batch_id
-                )
-            })?;
+            let (removed_batch, sequence) =
+                partition.wal_batches.remove(batch_id).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "claimed batch '{}:{}' disappeared during exact retirement",
+                        collection_id,
+                        batch_id
+                    )
+                })?;
             removed_records += removed_batch.vector_records.len();
             partition.vector_count = partition
                 .vector_count
@@ -1599,6 +1604,25 @@ impl GlobalPartitionedMemtable {
                 {
                     partition.vector_id_index.remove(&record.oid);
                 }
+            }
+
+            // What stays keeps the batch's id and its place in the write order.
+            if let Some(remainder) = remainders.get(batch_id) {
+                removed_records -= remainder.vector_records.len();
+                partition.vector_count += remainder.vector_records.len();
+                partition.total_size += remainder.total_size_bytes;
+                partition.batch_count += 1;
+                for record in remainder.vector_records.iter() {
+                    if !record.oid.is_empty() {
+                        partition
+                            .vector_id_index
+                            .entry(record.oid.clone())
+                            .or_insert_with(|| batch_id.clone());
+                    }
+                }
+                partition
+                    .wal_batches
+                    .insert(batch_id.clone(), (remainder.clone(), sequence));
             }
         }
         partition.scan_index = None;

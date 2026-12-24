@@ -762,8 +762,8 @@ async fn materialize_collection_scoped(
     let mut claim_ticket = FlushClaimTicket::new(&collection_id_text, claim.batch_ids().len());
 
     // Vector-proportional work starts here, inside the admitted job. The claim
-    // contains only vector-only batches, so exact batch retirement cannot drop
-    // a tombstone that the current segment writer cannot represent.
+    // holds only rows with a vector. Completing it leaves the other rows of the
+    // same batches in the WAL, so no row the segment cannot hold is dropped.
     let vector_records: Vec<proximadb_records::ProximaRecord> = claim
         .batches()
         .iter()
@@ -849,7 +849,7 @@ async fn materialize_collection_scoped(
     // WAL cleanup after successful publication retires only the exact claim.
     // Batches appended while the segment encoded remain unflushed.
     if free_wal {
-        let batch_id_strings = claim.batch_ids().to_vec();
+        let batch_id_strings = claim.whole_batch_ids();
         if let Err(error) = retire_flush_claim(write_buffer, &mut claim).await {
             return Err(error).with_context(|| {
                 format!(
@@ -1313,7 +1313,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mixed_vector_tombstone_batch_fails_closed_before_segment_write() {
+    async fn mixed_vector_tombstone_batch_publishes_its_vectors_and_keeps_the_tombstone() {
         let coordinator = FlushExecutionCoordinator::new(1);
         let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
         add_records_batch(&write_buffer, 114, vec![record("live"), tombstone("dead")]).await;
@@ -1322,10 +1322,7 @@ mod tests {
         coordinator
             .register_engine(ProtoStorageEngine::Sst, engine.clone())
             .await;
-        coordinator
-            .register_engine(ProtoStorageEngine::Sst, engine.clone())
-            .await;
-        let error = materialize_collection_with_coordinator(
+        let outcome = materialize_collection_with_coordinator(
             &coordinator,
             &write_buffer,
             &plan(114),
@@ -1335,20 +1332,16 @@ mod tests {
             None,
         )
         .await
-        .expect_err("mixed batch must not be partially published");
+        .expect("a mixed batch must not block the flush")
+        .expect("its vector must produce a segment");
 
-        assert!(error.to_string().contains("mixed vector/tombstone"));
-        assert_eq!(engine.preflight_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(engine.flush_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(outcome.vectors_submitted, 1);
+        assert_eq!(engine.flush_calls.load(Ordering::SeqCst), 1);
         assert_eq!(write_buffer.claimed_flush_batch_count("114").unwrap(), 0);
-        assert_eq!(
-            write_buffer
-                .get_unflushed_batches("114")
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        let remaining = write_buffer.get_unflushed_batches("114").await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].vector_records.len(), 1);
+        assert_eq!(remaining[0].vector_records[0].oid, "dead");
     }
 
     #[tokio::test]

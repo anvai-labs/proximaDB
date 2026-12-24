@@ -66,21 +66,55 @@ pub struct WALVectorBatch {
 }
 
 impl WALVectorBatch {
-    fn flush_shape(&self) -> WALFlushBatchShape {
-        let materializable_records = self
+    /// The batch's rows as (those a segment can hold, those that stay in the WAL).
+    ///
+    /// A segment holds rows with a vector; a tombstone and a row without a vector stay. All
+    /// copies of one row stay together, so no copy outlives a newer one of the same batch.
+    fn split_for_segment(&self) -> (Option<Self>, Option<Self>) {
+        let has_vector = |record: &ProximaRecord| {
+            record
+                .embeddings
+                .first()
+                .is_some_and(|embedding| !embedding.values.is_empty())
+        };
+        let staying: std::collections::HashSet<&str> = self
             .vector_records
             .iter()
-            .filter(|record| {
-                record
-                    .embeddings
-                    .first()
-                    .is_some_and(|embedding| !embedding.values.is_empty())
+            .filter(|record| !has_vector(record))
+            .map(|record| record.oid.as_str())
+            .collect();
+        if staying.is_empty() {
+            return (Some(self.clone()), None);
+        }
+        let stays_in_wal = |record: &ProximaRecord| {
+            !has_vector(record) || (!record.oid.is_empty() && staying.contains(record.oid.as_str()))
+        };
+        let part = |stays: bool| {
+            let records: Vec<ProximaRecord> = self
+                .vector_records
+                .iter()
+                .filter(|record| stays_in_wal(record) == stays)
+                .cloned()
+                .collect();
+            (!records.is_empty()).then(|| Self {
+                total_size_bytes: Self::estimate_records_size(&records),
+                vector_records: Arc::new(records),
+                metadata_bloom_filter: None,
+                ..self.clone()
             })
-            .count();
-        match (materializable_records, self.vector_records.len()) {
-            (0, _) => WALFlushBatchShape::DeferredOnly,
-            (materializable, total) if materializable == total => WALFlushBatchShape::VectorsOnly,
-            _ => WALFlushBatchShape::Mixed,
+        };
+        match part(false) {
+            Some(publishable) => {
+                let mut remainder = part(true);
+                if let Some(remainder) = &mut remainder
+                    && let Err(error) = remainder.create_bloom_filter()
+                {
+                    // Without a filter the batch is searched, not skipped.
+                    tracing::warn!(%error, "no bloom filter for the rest of a flushed batch");
+                }
+                (Some(publishable), remainder)
+            }
+            None => (None, Some(self.clone())),
         }
     }
 
@@ -184,13 +218,6 @@ impl WALVectorBatch {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WALFlushBatchShape {
-    VectorsOnly,
-    DeferredOnly,
-    Mixed,
-}
-
 #[derive(Clone, Copy)]
 enum WALFlushClaimMode {
     All,
@@ -209,6 +236,8 @@ pub struct WALFlushBatchClaim {
     claim_id: u64,
     batch_ids: Vec<String>,
     batches: Vec<WALVectorBatch>,
+    /// What stays in the WAL of the claimed batches that a segment holds only in part.
+    remainders: HashMap<String, WALVectorBatch>,
     registry: Arc<StdMutex<FlushClaimRegistry>>,
     finalized: bool,
 }
@@ -226,8 +255,19 @@ impl WALFlushBatchClaim {
         &self.batch_ids
     }
 
+    /// The claimed rows. Of a batch with a remainder, only those the segment holds.
     pub fn batches(&self) -> &[WALVectorBatch] {
         &self.batches
+    }
+
+    /// The batches the flush takes whole. Only their WAL files may be deleted: the file of
+    /// a batch with a remainder is the durable copy of the rows that stay.
+    pub fn whole_batch_ids(&self) -> Vec<String> {
+        self.batch_ids
+            .iter()
+            .filter(|batch_id| !self.remainders.contains_key(*batch_id))
+            .cloned()
+            .collect()
     }
 
     fn finalize(&mut self) -> Result<()> {
@@ -432,8 +472,14 @@ impl BatchCoordinator {
         Ok(())
     }
 
-    /// Remove an exact, pre-validated set of batches as one coordinator update.
-    fn remove_batches_exact(&mut self, collection_id: &str, batch_ids: &[String]) -> Result<usize> {
+    /// Remove an exact, pre-validated set of batches as one coordinator update, each down
+    /// to its remainder if it has one.
+    fn remove_batches_exact(
+        &mut self,
+        collection_id: &str,
+        batch_ids: &[String],
+        remainders: &HashMap<String, WALVectorBatch>,
+    ) -> Result<usize> {
         self.validate_batches_exact(collection_id, batch_ids)?;
 
         let mut removed_records = 0usize;
@@ -460,6 +506,24 @@ impl BatchCoordinator {
                 }
             }
             self.credit_predicted(collection_id, batch_id);
+            if let Some(remainder) = remainders.get(batch_id) {
+                removed_records -= remainder.vector_records.len();
+                for (index, record) in remainder.vector_records.iter().enumerate() {
+                    // A newer batch that holds the row keeps its entry.
+                    self.vector_index
+                        .entry(record.oid.clone())
+                        .and_modify(|entry| {
+                            if entry.1 == *batch_id {
+                                entry.2 = index;
+                            }
+                        })
+                        .or_insert_with(|| (collection_id.to_string(), batch_id.clone(), index));
+                }
+                self.batches
+                    .entry(collection_id.to_string())
+                    .or_default()
+                    .insert(batch_id.clone(), remainder.clone());
+            }
         }
         Ok(removed_records)
     }
@@ -951,14 +1015,13 @@ impl WALBehaviorWrapper {
             .await
     }
 
-    /// Atomically claim only batches that the current immutable-segment writers
-    /// can publish without dropping records.
+    /// Atomically claim the rows that the current immutable-segment writers can
+    /// publish.
     ///
-    /// A vector-only batch is eligible. A tombstone-only batch remains durable
-    /// and visible in the WAL until deletion vectors (or a tombstone segment
-    /// format) can publish it. A mixed batch fails closed: retirement is
-    /// batch-granular, so publishing only its vector records would silently
-    /// retire the colocated tombstones.
+    /// Tombstones and rows without a vector remain durable and visible in the
+    /// WAL until deletion vectors (or a segment format for them) can publish
+    /// them. A batch that holds both kinds is claimed for its other rows; what
+    /// stays replaces it when the claim completes, and its WAL file is kept.
     pub async fn claim_segment_materializable_batches(
         &self,
         collection_id: &str,
@@ -1009,22 +1072,19 @@ impl WALBehaviorWrapper {
             unclaimed.push((batch_id, batch));
         }
 
+        let mut remainders = HashMap::new();
         if matches!(mode, WALFlushClaimMode::SegmentMaterializable) {
-            let mixed_batch_ids: Vec<&str> = unclaimed
-                .iter()
+            unclaimed = unclaimed
+                .into_iter()
                 .filter_map(|(batch_id, batch)| {
-                    (batch.flush_shape() == WALFlushBatchShape::Mixed).then_some(batch_id.as_str())
+                    let (publishable, remainder) = batch.split_for_segment();
+                    let publishable = publishable?;
+                    if let Some(remainder) = remainder {
+                        remainders.insert(batch_id.clone(), remainder);
+                    }
+                    Some((batch_id, publishable))
                 })
                 .collect();
-            if !mixed_batch_ids.is_empty() {
-                anyhow::bail!(
-                    "flush: collection '{}' contains mixed vector/tombstone WAL batches [{}]; \
-                     refusing partial segment publication because retirement is batch-granular",
-                    collection_id,
-                    mixed_batch_ids.join(",")
-                );
-            }
-            unclaimed.retain(|(_, batch)| batch.flush_shape() == WALFlushBatchShape::VectorsOnly);
         }
 
         if unclaimed.is_empty() {
@@ -1047,6 +1107,7 @@ impl WALBehaviorWrapper {
             claim_id,
             batch_ids,
             batches,
+            remainders,
             registry: self.flush_claims.clone(),
             finalized: false,
         }))
@@ -1086,10 +1147,13 @@ impl WALBehaviorWrapper {
         coordinator.validate_batches_exact(&claim.collection_id, &claim.batch_ids)?;
         let removed = self
             .inner
-            .remove_batches_exact(&claim.collection_id, &claim.batch_ids)
+            .remove_batches_exact(&claim.collection_id, &claim.batch_ids, &claim.remainders)
             .await?;
-        let coordinator_removed =
-            coordinator.remove_batches_exact(&claim.collection_id, &claim.batch_ids)?;
+        let coordinator_removed = coordinator.remove_batches_exact(
+            &claim.collection_id,
+            &claim.batch_ids,
+            &claim.remainders,
+        )?;
         if coordinator_removed != removed {
             tracing::warn!(
                 collection_id = %claim.collection_id,
@@ -2029,30 +2093,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn segment_claim_rejects_mixed_batch_without_partial_ownership() {
+    async fn segment_claim_takes_the_rows_with_a_vector_and_leaves_the_rest() {
         let wal = WALBehaviorWrapper::new(MemtableConfig::default());
-        wal.add_vector_batch(
-            "segment_mixed",
-            test_wal_batch(vec![
-                test_vector_record("live", vec![1.0, 0.0]),
-                test_vector_record("dead", Vec::new()),
-            ]),
-        )
-        .await
-        .unwrap();
+        let batch = test_wal_batch(vec![
+            test_vector_record("live", vec![1.0, 0.0]),
+            test_vector_record("none", Vec::new()),
+            // Two copies of one row: neither may leave without the other.
+            test_vector_record("twice", vec![0.0, 1.0]),
+            test_vector_record("twice", Vec::new()),
+        ]);
+        let batch_id = batch.batch_id.to_base62();
+        wal.add_vector_batch("segment_mixed", batch).await.unwrap();
+        // A newer batch holds the row that stays: its index entry must survive.
+        let newer = test_wal_batch(vec![test_vector_record("none", Vec::new())]);
+        let newer_id = newer.batch_id.to_base62();
+        wal.add_vector_batch("segment_mixed", newer).await.unwrap();
+        let oids = |batch: &WALVectorBatch| -> Vec<String> {
+            batch.vector_records.iter().map(|r| r.oid.clone()).collect()
+        };
 
-        let error = wal
+        // An abandoned claim changes nothing.
+        let claim = wal
             .claim_segment_materializable_batches("segment_mixed")
             .await
-            .expect_err("mixed source cannot be published or retired partially");
-        assert!(error.to_string().contains("mixed vector/tombstone"));
-        assert_eq!(wal.claimed_flush_batch_count("segment_mixed").unwrap(), 0);
-        assert_eq!(
-            wal.get_unflushed_batches("segment_mixed")
+            .unwrap()
+            .expect("claim");
+        assert_eq!(claim.batches().len(), 1);
+        assert_eq!(oids(&claim.batches()[0]), ["live"]);
+        assert!(
+            claim.whole_batch_ids().is_empty(),
+            "the WAL file still holds rows"
+        );
+        drop(claim);
+        assert!(
+            wal.vector_by_id("segment_mixed", "live")
                 .await
                 .unwrap()
-                .len(),
-            1
+                .is_some()
+        );
+
+        let mut claim = wal
+            .claim_segment_materializable_batches("segment_mixed")
+            .await
+            .unwrap()
+            .expect("claim again");
+        assert_eq!(wal.complete_flush_claim(&mut claim).await.unwrap(), 1);
+        assert!(
+            wal.vector_by_id("segment_mixed", "live")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let left = wal.get_unflushed_batches("segment_mixed").await.unwrap();
+        let left = left
+            .iter()
+            .find(|batch| batch.batch_id.to_base62() == batch_id)
+            .expect("the remainder keeps the batch id");
+        assert_eq!(oids(left), ["none", "twice", "twice"]);
+        assert_eq!(
+            left.total_size_bytes,
+            WALVectorBatch::estimate_records_size(&left.vector_records)
+        );
+        let coordinator = wal.batch_coordinator.read().await;
+        assert_eq!(coordinator.vector_index["none"].1, newer_id);
+        assert_eq!(coordinator.vector_index["twice"].1, batch_id);
+        assert!(!coordinator.vector_index.contains_key("live"));
+        drop(coordinator);
+        // Nothing left that a segment can hold.
+        assert!(
+            wal.claim_segment_materializable_batches("segment_mixed")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 
