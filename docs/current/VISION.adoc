@@ -141,6 +141,9 @@ link:PLATFORM_PLAN.adoc#embedded-cloud-lifecycle[platform plan].
   being built in compatibility levels behind default-off gates
   (link:../12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095]);
   stored procedures, triggers and multi-writer sharding are not on that path.
+  _Superseded 2026-12-24 in one part (ADR-105 §3.2 R4): "behind default-off gates" no longer
+  holds for pgwire transactions. Atomic explicit and implicit transactions are on by default;
+  the rest of the levels stays behind its gates, and pgwire stays Beta._
 * **Not a pure vector database.** Vector retrieval is a first-class capability of the engine,
   not the whole product. Strong vector products also store payloads and filters; ProximaDB must
   win on governed composition with SQL and on measured object-storage economics.
