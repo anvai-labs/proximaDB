@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **In progress.** S1–S2 are implemented **default-OFF** behind `[oltp] atomic_commit` / `PROXIMADB_OLTP_ATOMIC_COMMIT`. S4a (autocommit through the atomic path) is implemented. S3 (cross-session group commit) and S4b (default flip) are open. **Priority 1** of ADR-095.
+| Status | **In progress.** S1–S2 are implemented **default-OFF** behind `[oltp] atomic_commit` / `PROXIMADB_OLTP_ATOMIC_COMMIT`. _Superseded 2026-12-24 over pgwire (ADR-105 §3.2 R4): "default-OFF" no longer holds there; every pgwire transaction is one group frame whatever the setting says._ S4a (autocommit through the atomic path) is implemented. S3 (cross-session group commit) and S4b (default flip) are open. **Priority 1** of ADR-095.
 | Severity | **High (correctness).** On the legacy path, a failure partway through COMMIT leaves a partially applied transaction durable.
 | Component | `src/services/canonical_wal.rs` (group frame), `src/services/txn_staging.rs` (staging decorator), `src/services/record_store.rs` (`commit_atomic`), `src/services/dml/mod.rs` (`fork_for_transaction`), `src/network/postgres/protocol.rs` (`commit_buffer_atomically`)
 | Realizes | link:../../12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095] D3
@@ -164,6 +164,8 @@ Third adversarial review (of `706dd630e` and `3467cf1ec`) — findings and resol
     the durable lease is tombstoned while that writer still runs.
   * Retention widens that window. Fix: reference-count per (pod, scope), or take leases after the
     op-locks.
+  * A zero-row UPDATE still released its lease when the statement ended; since 2026-12-24 it keeps
+    it until the unit ends, as DELETE does (same test).
 * **F6** Deferred statistics were applied after the op-locks were dropped, so concurrent bumps
   were lost. They are now applied inside the commit task, before the locks are released, which is
   also cancellation-safe.
@@ -223,7 +225,8 @@ The REST `/api/v2/sql` and gRPC `ExecuteQuery` DML paths still call `DmlService`
   ** router refusing a split commit
 * pgwire e2e (`tests/pgwire_atomic_commit_e2e.rs`):
   ** a mid-COMMIT failure leaves **nothing** durable (red on the legacy path with
-     `PROXIMADB_OLTP_ATOMIC_COMMIT=0`)
+     `PROXIMADB_OLTP_ATOMIC_COMMIT=0`). _Superseded 2026-12-24 (ADR-105 §3.2 R4): the legacy
+     path is gone, so the test passes with the gate off too._
   ** multi-table all-or-nothing
   ** INSERT then UPDATE in one transaction
   ** `fail_before_append`

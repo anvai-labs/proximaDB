@@ -1,0 +1,47 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-PGOLTP-12: pgwire writes take no table lease, and a commit does not check that its leases cover its batches
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-24, with implicit pgwire transactions on by default: ADR-105 §3.2 R4).
+| Severity | High where two pods can write one table; none on one pod, where the table op-locks serialize writers.
+| Component | `src/network/postgres/protocol.rs` (`with_direct_catalog_manager`), `src/network/postgres/mod.rs`, `src/network/shared_services.rs`, `src/services/txn_staging.rs` (`StagedTableWrite`), `src/services/record_store.rs` (`commit_atomic_with_dml_guards`)
+| Realizes | link:../../12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc#_d3_pgwire_implicit_units[ADR-095 D3], "PgWire implicit units" and "Retained DML lease generations at append"
+| Relates to | TD-PGOLTP-1 (the retained guards), TD-PGOLTP-2 (writer epoch), TD-PGOLTP-4 (row locks)
+|===
+
+== Premise (read in source 2026-12-24)
+
+* `SharedServices` attaches the table lease service (`DmlLockService`) to the `DmlService` that
+  REST and gRPC use. The pgwire connection builds its own `DmlService` in
+  `with_direct_catalog_manager` and attaches the key store and the live-delete publish lease, but
+  not that service. `acquire_table_dml_lock` then returns no guard, so a pgwire write neither
+  takes a table lease nor respects one that another pod holds.
+* This is older than implicit transactions. What they change is the time: a unit stays open across
+  statements, so the window in which another pod can write the same table is longer.
+* The shared unit is ready for the service: it keeps every guard until it ends, a zero-row UPDATE
+  or DELETE included (`transaction_fork_retains_dml_leases_until_released`), and the framed WAL
+  checks each retained generation under its append lock
+  (`guarded_commit_rechecks_generation_after_waiting_for_wal`).
+* `commit_atomic_with_dml_guards` receives the batches and the guards as two lists. It checks that
+  the guards it was given are live. It does not check that each batch has one, so a batch whose
+  guard is missing would commit.
+
+== Work
+
+. Attach the shared `DmlLockService` to the pgwire `DmlService`, as REST and gRPC have it. The wait
+  for a lease must be under the statement's bounded wait, and a conflict is 55P03.
+. Bind each staged batch to the guard of its resolved table (tenant, namespace, table, generation),
+  and refuse a unit with an unbound batch when a lease service is attached.
+. Decide what a unit does when a lease expires between two of its statements (the append refuses it
+  with 40001 today).
+
+== Acceptance
+
+* Over pgwire, on two servers that share one lease store: while a transaction on the first has
+  written a table, a zero-row UPDATE or DELETE included, a write to it on the second is refused or
+  waits, and succeeds after the first ends.
+* A unit whose lease was lost before COMMIT gets 40001 and leaves nothing.
+* A staged batch without a guard is refused before any frame byte is written.

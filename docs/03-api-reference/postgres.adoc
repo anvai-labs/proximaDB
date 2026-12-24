@@ -99,7 +99,10 @@ line below names the test that proves it.
 * **Foreign keys** — `ON DELETE RESTRICT | CASCADE | SET NULL` on single-column keys
   (`tests/pgwire_fk_referential_actions_e2e.rs`).
 * **Transactions** — `BEGIN` / `COMMIT` / `ROLLBACK` and read-only transactions (ADR-018 P2.D,
-  `tests/pgwire_transaction_e2e.rs`). *Unreleased (on `develop`):* COMMIT is all-or-nothing and
+  `tests/pgwire_transaction_e2e.rs`). *Since v0.5.0:* with the opt-in
+  `[oltp] atomic_commit`, COMMIT is all-or-nothing and crash-atomic (ADR-095,
+  `tests/pgwire_atomic_commit_e2e.rs`). _Superseded 2026-12-24 (ADR-105 §3.2 R4):_ on `develop` no
+  setting is needed; COMMIT is all-or-nothing and
   crash-atomic, a transaction reads its own writes, and a simple Query message or a Sync group is one
   implicit transaction (`tests/pgwire_implicit_transaction_e2e.rs`).
 * **Vectors (Beta)** — `ORDER BY embedding <-> '<literal>'::vector LIMIT k`, over a collection
@@ -173,6 +176,9 @@ These return a specific SQLSTATE instead of running:
 * **Savepoints and two-phase commit** (`SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE`,
   `PREPARE TRANSACTION`) — `0A000`; ADR-018 defers them to Phase 3.
 * **DDL and `COPY` inside a transaction** — `0A000` (ADR-018 P2.D).
+* **`INSERT … SELECT` inside an atomic transaction** — `0A000`, only when the unreleased
+  `[oltp] atomic_commit` gate is on (TD-PGOLTP-1). _Superseded 2026-12-24 (ADR-105 §3.2 R4) by the next
+  line: on `develop` every transaction is atomic, whatever the gate says._
 * **`TRUNCATE`, `INSERT … SELECT`, `EXPLAIN ANALYZE` of a write, and a write to a table with a
   `VECTOR` column inside a transaction** — `0A000` (TD-PGOLTP-1, TD-PGOLTP-9; on `develop`).
 * **A query over a materialized table the open transaction has written** — `0A000` (on `develop`).
@@ -197,8 +203,9 @@ These run, but the result can differ from what PostgreSQL would return:
   yet tested). The simple query protocol (psql, psycopg 2, `simple_query`) works.
 * **No read-your-own-writes for `SELECT` inside a transaction.** A `SELECT` in an open transaction
   does not see the transaction's own uncommitted writes. DML is buffered until COMMIT and then
-  applied in order, so later statements do act on earlier ones' rows. This holds in the released
-  versions; on `develop` a transaction reads its own writes (ADR-018 amendment 2026-12-21).
+  applied in order, so later statements do act on earlier ones' rows. This holds in v0.4.x and on
+  `develop`, with or without `[oltp] atomic_commit` (ADR-018 P2.D; TD-PGOLTP-4). _Superseded
+  2026-12-24 for `develop`:_ there a transaction reads its own writes (ADR-018 amendment 2026-12-21).
 * **`UPDATE`, `DELETE` and `INSERT … SELECT` report zero rows inside a transaction.** Buffered
   statements are acknowledged as `UPDATE 0` / `DELETE 0` / `INSERT 0 0` whatever they will affect
   (`INSERT … VALUES` reports its real count), so ORM
@@ -210,7 +217,9 @@ These run, but the result can differ from what PostgreSQL would return:
   another writer of that table waits up to `lock_timeout` (10 s by default), then gets `55P03`. Two
   transactions that write two tables in crossing order both fail that way (TD-PGOLTP-4).
 * **COMMIT is not atomic.** A COMMIT that fails partway leaves its earlier statements durable. v0.4.x
-  has no opt-in; on `develop` it is all-or-nothing (TD-PGOLTP-1).
+  has no opt-in; since v0.5.0, `[oltp] atomic_commit` makes it
+  all-or-nothing (TD-PGOLTP-1). _Superseded 2026-12-24 (ADR-105 §3.2 R4):_ on `develop` it is
+  all-or-nothing with no setting.
 * **`INSERT … SELECT` is not one atomic unit** — it writes in 1,024-row batches (TD-PGOLTP-1).
 * **`RETURNING` is not implemented** — the clause is not applied to DML results; sequences are
   also missing (TD-PGOLTP-5).
