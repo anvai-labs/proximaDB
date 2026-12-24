@@ -179,7 +179,9 @@ fn assigned_literal(value: ProximaValue, target: &ProximaType) -> Result<SqlValu
         ProximaValue::Float64(value) => SqlValueLiteral::Float(value),
         ProximaValue::Decimal(value) => SqlValueLiteral::NumericText(value),
         ProximaValue::String(value) | ProximaValue::Symbol(value) => SqlValueLiteral::String(value),
-        ProximaValue::Uuid(value) => SqlValueLiteral::String(input_text::uuid_output(&value)),
+        ProximaValue::Uuid(value) => {
+            SqlValueLiteral::String(proximadb_data_model::uuid_text(&value))
+        }
         ProximaValue::Date(days) => temporal_literal(
             &ProximaType::Date,
             i64::from(days) * input_text::DAY_MICROSECONDS,
