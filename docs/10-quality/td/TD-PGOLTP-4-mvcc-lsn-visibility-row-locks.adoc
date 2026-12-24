@@ -60,4 +60,5 @@ end of the transaction, not only during COMMIT. Until the key-lock table above e
   exists, write tables in one order, or set a short `lock_timeout`.
 * A statement that waited reads everything the transaction it waited for committed, rows that one
   inserted included. PostgreSQL's READ COMMITTED snapshot leaves those out of an UPDATE or DELETE.
-* Another connection can count a commit that is partly applied.
+* Another connection can count a commit that is partly applied. Transactions are on by default over
+  pgwire with this open (2026-12-24, ADR-105 §3.2 R4).

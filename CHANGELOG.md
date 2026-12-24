@@ -187,24 +187,6 @@ instead of leaving it out (TD-PGWIRE-COPY-2).
 (`enable_axis_indexes`, off by default), a search after a restart could miss
 stored rows once enough new ones had arrived (TD-SEARCH-5).
 
-**Changed (pgwire transactions):** a simple Query message, or the statements between two Syncs,
-is one implicit transaction, a lone statement included: an error undoes all of it. A
-transaction reads its own writes, its command tags count the rows it touched, and
-`RETURNING` returns columns. A transaction holds each table it writes until it ends. A write
-that waits for one ends at `lock_timeout` (now 10 s when unset, `55P03`) or
-`statement_timeout` (`57014`), and then acts on the rows that transaction left; a write whose
-client has gone while it waited is not applied. A transaction that already holds 64 MiB of
-staged rows takes no more (`54000`).
-
-**Changed (pgwire session settings):** `RESET` and `DISCARD ALL` reset session parameters (they
-did nothing), `SET default_transaction_read_only` takes effect, a `SET` in a transaction
-that does not commit is undone, and `SET LOCAL` ends with its transaction. A pool that
-sends `DISCARD ALL` must set `proximadb.write.tenant_id` again.
-
-**Changed (write buffer):** the size estimate that triggers flushes, back-pressure and the bulk
-write lane counts text, binary and nested property values. It charged 96 bytes for each,
-whatever its length, so collections with long text now flush earlier.
-
 **Fixed (data loss):** over pgwire, a `DELETE` or `UPDATE` could change rows its
 `WHERE` does not match: `d > '2026-01-15'` on a `DATE` column, `f < 1e400`,
 `i NOT LIKE NULL OR i LIKE '%'` on an integer column, or a malformed date or
