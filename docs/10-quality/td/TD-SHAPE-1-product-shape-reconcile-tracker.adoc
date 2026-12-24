@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-12-22).** The owner accepted ADR-105 D1 to D9 on 2026-12-23 (D1 to D3 first, then D4 to D9 and the items of its §3.1 as one set), so every slice can start. Done so far: S7, S10's first part and its SWIFT code removal, S11's status lines (2026-12-23), S6, and S9's first step (2026-12-24; see the slices). Nothing else here is started.
+| Status | **Open (filed 2026-12-22).** The owner accepted ADR-105 D1 to D9 on 2026-12-23 (D1 to D3 first, then D4 to D9 and the items of its §3.1 as one set), so every slice can start. Done so far: S7, S10's first part and its SWIFT code removal, S11's status lines (2026-12-23), S6, S9's first step and S14's first step (2026-12-24; see the slices). Nothing else here is started.
 | Priority | **HIGH for S1–S3, S7 and S13** (they decide what the next release contains and how work is admitted); MEDIUM for the rest.
 | Component | Build profiles (`Cargo.toml` features, CI lanes), `docs/current/ROADMAP.adoc`, the documentation guards under `scripts/`, `src/query/table_write_plan.rs`
 | Relates to | link:../../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] (the decisions), ADR-096 D5 (the audit this repeats), link:TD-ENVGATE-1-rename-backfill-prune-program.adoc[TD-ENVGATE-1], link:TD-WAL-2-multimodal-wal-convergence.adoc[TD-WAL-2], link:TD-HYBRID-1-cost-based-hybrid-filter-planner.adoc[TD-HYBRID-1], link:TD-CTXCORR-1-context-corridor-evidence-arc.adoc[TD-CTXCORR-1]
@@ -96,7 +96,7 @@ the filing convention, verify each premise against current source before startin
 
 | S14
 | §3.2
-| **One vocabulary: table, collection, system tables** (owner, 2026-12-24). Step 1, the words: the support contract defines the three terms and the vision uses them; new pages follow, existing pages change when next edited. Step 2, at gate G2 with TD-SQLCOLL-1: the SQL surface says "table" for every such object and lists them through system tables. Step 3, decided at gate G4 from usage: whether the vector API's wire names are renamed; until then `/api/v2/collections` and the `Collection` messages keep their names. Internal Rust names change only in a file that is already being edited.
+| **One vocabulary: table, collection, system tables** (owner, 2026-12-24). Step 1, the words: the support contract defines the three terms and the vision uses them; new pages follow, existing pages change when next edited. Step 2, through TD-SQLCOLL-1, the TD of gate G2's row: the SQL surface says "table" for every such object and lists them through system tables. Step 3, decided at gate G4 from usage: whether the vector API's wire names are renamed; until then `/api/v2/collections` and the `Collection` messages keep their names. Internal Rust names change only in a file that is already being edited.
 | Step 1 done 2026-12-24. Step 2 closes with TD-SQLCOLL-1's system-table work. Step 3 closes with a recorded decision at G4.
 |===
 

@@ -21,7 +21,9 @@ semantics.
 == Scope decided (owner, 2026-12-24; ADR-105 §3.2)
 
 Python first; a Rust-facing DataFrame API is a later goal and is not in this TD. The transforms
-take and return Arrow record batches, one partition at a time. Arbitrary closures over rows with
+take Arrow record batches one partition at a time, and return them except for the sink action.
+The binding's `execute_distributed` method only calls `sql` today, whatever its comment says; it
+is renamed or removed with this work. Arbitrary closures over rows with
 lineage, as in Spark's RDD, are out of scope.
 
 == Plan

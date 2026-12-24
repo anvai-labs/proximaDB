@@ -123,7 +123,9 @@ heading is roadmap gate G4.
   transforms over Arrow record batches, one partition at a time (after Spark's `mapInArrow` and
   `foreachPartition`), run in parallel on one node first
   (link:../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102],
-  Proposed; TD-LAKEIO-5). Decided by the owner on 2026-12-24: Python first, with a Rust-facing
+  Proposed; TD-LAKEIO-5). ProximaDB owns the
+  DataFrame frontend; the partition transforms run on the Anvai Frame, adopted through an adapter
+  (ADR-102 D2). Decided by the owner on 2026-12-24: Python first, with a Rust-facing
   DataFrame API as a later goal; Arrow-batch transforms only, not arbitrary closures over rows
   with lineage as in Spark's RDD.
 * **Distributed execution and elastic compute** — the same partitions fanned out to workers, then

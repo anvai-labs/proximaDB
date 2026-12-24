@@ -59,21 +59,23 @@ when they are next edited, and no wire name changes with this section.
 | Term | Meaning
 
 | *Table*
-| The one object a user creates and queries. It has columns, rows and a primary key, in a
-  namespace owned by a tenant.
+| The one object a user creates and queries. It has columns and rows, and usually a primary key, in
+  a namespace owned by a tenant.
 
 | *Collection*
-| A table created through the vector API (REST v2, gRPC, the SDKs): it has a vector column and a
-  vector index. "Collection" stays the name on those surfaces (`/api/v2/collections`, the
-  `Collection` messages). It is a kind of table, not a second kind of object. Reading such a
+| A table created through the vector API (REST v2, gRPC, the SDKs): it has a vector column and is
+  searched by vector. "Collection" stays the name on those surfaces (`/api/v2/collections`, the
+  `Collection` messages). It is a kind of table, not a second kind of object (one table namespace across pgwire and
+  REST was decided on 2026-12-16, TD-CONN-1). Reading such a
   table from SQL is incomplete today: TD-SQLCOLL-1 lists what works and what does not.
 
 | *System tables*
-| The read-only relations that describe the database itself: the catalog listings a SQL client
-  reads through `information_schema` and `pg_catalog`. This replaces "metadata tables" as the
-  name. The PostgreSQL reference says which answer today; `SHOW TABLES` and
-  `information_schema.tables` do not yet list every table correctly (TD-SQLCOLL-1), and fixing
-  that is part of roadmap gate G2.
+| The tables the database owns, which describe or govern it. This replaces "metadata tables" as
+  the name. Today they are the catalog relations a SQL client reads through `pg_catalog` and
+  `information_schema`: the PostgreSQL reference covers the `pg_catalog` views psql needs, and
+  `SHOW TABLES` and `information_schema.tables` do not yet list every table correctly
+  (TD-SQLCOLL-1, the TD of roadmap gate G2's row "Collections are SQL tables"). ADR-018 names
+  tenant tier, DR policy, RBAC, audit and billing records as tables of this kind to come.
 |===
 
 The wire names of the vector API are not renamed. Whether they ever are is decided at roadmap gate
