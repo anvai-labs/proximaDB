@@ -107,6 +107,17 @@ never touch it. They go to **one shared framed log**, `<data_dir>/pgwire/canonic
 prefix of a single multi-row INSERT. D3 is therefore implemented as a **group frame in that log**
 (TD-PGOLTP-1 premise correction). `BatchSyncCoordinator` has no production caller.
 
+**Correction (2026-12-21, with the pgwire implicit-transaction PR).** Three rows of the table
+above describe the state before #2687 and its wire integration: a pgwire transaction no longer
+buffers statement text for replay at COMMIT — every transaction (explicit, or the implicit unit of
+a simple Query message / an extended Sync group, a lone statement included) stages its DML at statement time through
+`StagedDmlTransaction` and commits as one record; **read-your-own-writes** holds inside it (the
+read path goes through the unit's staged view); and DML `RETURNING` columns are delivered. The
+contract and PostgreSQL's answers are in link:ADR-018-pgwire-sql-parity-roadmap.adoc[ADR-018],
+amendments 2026-12-15 and 2026-12-21. `[oltp] atomic_commit` no longer selects a pgwire COMMIT
+path (it keeps the direct-path multi-row append frame). D4's snapshots, REPEATABLE READ and row
+locks (TD-PGOLTP-4) remain open: a unit still holds its tables' op-locks until it ends.
+
 **Reading:** the storage spine (WAL → memtable → PAX/Parquet on object store, LSN-tracked
 truncation) is in place. What is missing is the **transaction layer on top of it**: atomic commit,
 snapshots, row-level concurrency, integrity enforced in the same atomic unit, and a WAL that can
