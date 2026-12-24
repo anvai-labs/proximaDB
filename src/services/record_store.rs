@@ -4714,57 +4714,18 @@ fn canonical_open_table_format(format: &CatalogPhysicalFormat) -> Option<Canonic
 }
 
 pub(crate) fn proxima_record_to_get_response(
-    record: ProximaRecord,
+    mut record: ProximaRecord,
     _table_schema: &CatalogTableSchema,
     include_vector: bool,
     include_props: bool,
 ) -> RichSearchResult {
-    let vector = if include_vector {
-        record
-            .embeddings
-            .first()
-            .map(|embedding| embedding.values.to_fp32_owned())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let props = if include_props {
-        record
-            .props
-            .iter()
-            .filter_map(|(key, node)| match node {
-                ProximaTreeNode::Value(value) => Some((key.clone(), value.clone())),
-                ProximaTreeNode::Object(_) => None,
-            })
-            .collect()
-    } else {
-        Default::default()
-    };
-
-    RichSearchResult {
-        id: if record.oid.is_empty() {
-            "unknown".to_string()
-        } else {
-            record.oid
-        },
-        score: 1.0,
-        similarity: None,
-        vector,
-        props,
-        version: if record.record_version == 0 {
-            None
-        } else {
-            Some(record.record_version as u32)
-        },
-        timestamp: if record.created_at_ns == 0 {
-            None
-        } else {
-            Some(record.created_at_ns / 1_000_000)
-        },
-        source: record.origin,
-        created_at_ns: record.created_at_ns,
-        updated_at_ns: record.updated_at_ns,
+    if !include_vector {
+        record.embeddings.clear();
     }
+    if !include_props {
+        record.props.clear();
+    }
+    crate::services::operations::vectors::vector_record_to_rich_result(record)
 }
 
 #[cfg(test)]

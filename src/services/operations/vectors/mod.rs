@@ -71,12 +71,12 @@ pub use input_validation::{
     collection_not_found, is_client_argument_error, label_client_collection,
     relabel_client_collection,
 };
-pub(crate) use legacy::rich_filters_to_filter_expression;
 pub use legacy::{
     RichFilterCondition, RichFilterOperator, RichRecordBatchRequest, RichRecordDeleteBatchRequest,
     RichRecordGetRequest, RichRecordGetResponse, RichSearchRequest, RichSearchResponse,
     RichSearchResult, VectorOperationsService, VectorOpsCollectionCompactor,
 };
+pub(crate) use legacy::{rich_filters_to_filter_expression, vector_record_to_rich_result};
 pub use search::{
     executor::{VectorSearchExecutorResult, proto_results_to_vector_records},
     pipeline::{ProgressiveSearchPipeline, StageResult, default_progressive_stages},

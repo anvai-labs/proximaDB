@@ -447,7 +447,7 @@ pub(crate) fn corroborate_tenant_label(
     }
 }
 
-fn vector_record_to_rich_result(record: ProximaRecord) -> RichSearchResult {
+pub(crate) fn vector_record_to_rich_result(record: ProximaRecord) -> RichSearchResult {
     // INT-2.5b: RichSearchResult holds Vec<f32>; promote non-Fp32 variants.
     let vector: Vec<f32> = record
         .embeddings
