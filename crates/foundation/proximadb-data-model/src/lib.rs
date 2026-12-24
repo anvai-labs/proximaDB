@@ -709,7 +709,46 @@ pub enum ProximaValue {
 /// consolidation; they must agree on the shape: magic + JSON text).
 pub const JSONB_LEGACY_MAGIC: &[u8] = b"\xff\xfeJSNB";
 
+/// The bytes a JSON document's strings and nested nodes hold.
+fn json_payload_bytes(value: &serde_json::Value) -> usize {
+    const NODE: usize = std::mem::size_of::<serde_json::Value>();
+    match value {
+        serde_json::Value::String(text) => text.len(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|item| NODE + json_payload_bytes(item))
+            .sum(),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .map(|(name, item)| name.len() + NODE + json_payload_bytes(item))
+            .sum(),
+        _ => 0,
+    }
+}
+
 impl ProximaValue {
+    /// The bytes this value holds beyond its own fixed size: text, binary,
+    /// vectors and nested values. Zero for a number, a date or NULL. An estimate
+    /// for memory accounting (string lengths, not allocated capacities).
+    pub fn payload_bytes(&self) -> usize {
+        const NODE: usize = std::mem::size_of::<ProximaValue>();
+        match self {
+            Self::Decimal(text) | Self::String(text) | Self::Symbol(text) => text.len(),
+            Self::Binary(bytes) | Self::BinaryVector(bytes) => bytes.len(),
+            Self::Json(value) | Self::Jsonb(value) => json_payload_bytes(value),
+            Self::Array(items) => items.iter().map(|item| NODE + item.payload_bytes()).sum(),
+            Self::Map(fields) | Self::Struct(fields) => fields
+                .iter()
+                .map(|(name, item)| name.len() + NODE + item.payload_bytes())
+                .sum(),
+            Self::DenseVector(values) => std::mem::size_of_val(values.as_slice()),
+            Self::SparseVector { indices, values } => {
+                std::mem::size_of_val(indices.as_slice()) + std::mem::size_of_val(values.as_slice())
+            }
+            _ => 0,
+        }
+    }
+
     /// Read a primitive integer or floating-point value as `f64`.
     ///
     /// Uses Rust's numeric casts: large integers may lose precision, and
