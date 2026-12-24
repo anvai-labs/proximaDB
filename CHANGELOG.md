@@ -69,6 +69,18 @@ stale at the next write. Window functions need that copy and stay refused with
 a transaction that writes to a collection is refused, as it already was for
 such tables (TD-SQLCOLL-1).
 
+**Fixed (wrong results, SST collections):** a vector search by cosine or by dot
+product could keep the wrong rows for its rerank when the vectors of the collection
+share a direction, as text embeddings do. The first stage of the search ranked by
+the inner product of two residuals; it now ranks by the metric. On InstructorXL
+embeddings of 300,000 arXiv abstracts (768 dimensions, cosine), after a full
+compaction, a shortlist of 100 rows keeps 97.2% of the nearest neighbours
+where it kept 81.4%, and the engine's default shortlist keeps 97.2%
+where it kept 96.5%. A cosine search took 2% to 12% longer at the default shortlist in
+our runs. Stored segments are unchanged. Recall is still
+lower in a cosine collection whose vectors differ much in length; store unit
+vectors there (TD-QTIER-9).
+
 **Fixed:** `ALTER TABLE … MATERIALIZE` failed with an internal error on a table
 with a `VECTOR` column. Flushing a table with a `VECTOR` and a JSON column failed
 too when the table keeps its rows in Parquet segments.

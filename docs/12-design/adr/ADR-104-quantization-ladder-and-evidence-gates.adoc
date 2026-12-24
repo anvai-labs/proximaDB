@@ -88,6 +88,19 @@ recall@k, GETs, bytes, p50/p95, and flush and compaction time.
   GETs and bytes against a pinned shortlist; G3 recall of a prefix of the rotated code; G4
   the filter-column region's bake criterion.
 
+==== Amendment (2026-12-23)
+
+A cell is evidence for a ranking only where two rankings can differ. The cosine
+ratchet ran on an isotropic corpus: its mean vector is next to zero, and there the ranking then in
+production, the inner product of two residuals, is close to the metric's own (0.928
+against 0.932). On unit
+vectors that share a direction, as text embeddings do, it kept 0.673 of the neighbours in a
+shortlist of 100 in 3,000 where the metric's ranking keeps 0.830
+(link:../../10-quality/td/TD-QTIER-9-stage-one-ranks-cosine-and-inner-product-by-the-metric.adoc[TD-QTIER-9]). A recall floor for cosine or for
+inner product therefore runs on a corpus that shares a direction as well as on an isotropic
+one, and the matrix states the length of a corpus's mean vector: 0.84 for InstructorXL embeddings
+of arXiv abstracts, 0.28 for Hacker News MiniLM.
+
 === D2. The rotation is structured, and its kind is carried by the seed
 
 The RaBitQ rotation is a block-diagonal Walsh–Hadamard transform with random sign
