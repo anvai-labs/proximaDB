@@ -24,7 +24,7 @@ and search, filtered vector search, PAX segments on object storage.
 | **HELIX**
 | Beta
 | High-dimensional embeddings where locality ordering (PCA + Hilbert) helps. Measure recall on your
-own data first: HELIX recall is open work (TD-HELIX-1..3), and roadmap v0.6 either fixes or
+own data first: HELIX recall is open work (TD-HELIX-1..3), and roadmap gate G2 either fixes or
 demotes it.
 
 | **NOVA**
@@ -41,7 +41,7 @@ demotes it.
 
 | **RAPTOR**
 | Experimental, off by default
-| Not for product use; its deletion is a roadmap v0.6 exit criterion (ADR-006) and is still open.
+| Not for product use; its deletion is a roadmap gate G2 exit criterion (ADR-006) and is still open.
 |===
 
 [NOTE]
@@ -104,7 +104,7 @@ Both are Beta: compare recall and per-query I/O against SST before switching.
 ====
 **RAPTOR is experimental and OFF by default.** It lives behind the
 `experimental-engines` cargo feature; a stock build rejects it at the engine
-factory. It is *not* part of the supported surface, and its deletion is an open roadmap v0.6 exit criterion. Enable only with `cargo build --features experimental-engines`.
+factory. It is *not* part of the supported surface, and its deletion is an open roadmap gate G2 exit criterion. Enable only with `cargo build --features experimental-engines`.
 
 **SWIFT was removed on 2026-12-22 (#2764, ADR-096 §3).** No build can create a SWIFT
 collection: the factory rejects the retained wire value. Use **SST** for the small,

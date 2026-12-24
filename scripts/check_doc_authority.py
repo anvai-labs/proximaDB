@@ -25,7 +25,7 @@ Rules are declarative (regex + allow-list), not asciidoc-table parsing (brittle)
      ADR-018 P2.D) but Beta, so customer-facing docs may not claim
      multi-statement transactions as a supported capability or recommend pgwire
      for transactional batches until pgwire enters the supported corridor
-     (roadmap v1.0). This rule was written when pgwire was autocommit-only; the
+     (roadmap gate G4). This rule was written when pgwire was autocommit-only; the
      patterns are unchanged, only the reason is.
 
 Exit 0 = clean, 1 = violation(s) found, 2 = usage error.
@@ -157,7 +157,7 @@ def check_file(p: Path) -> list[str]:
             line = text.count("\n", 0, match.start()) + 1
             violations.append(
                 f"{rel_p}:{line}: {label} claims more than the support contract — "
-                f"pgwire and its transaction control are Beta until roadmap v1.0"
+                f"pgwire and its transaction control are Beta until roadmap gate G4"
             )
 
     return violations
@@ -175,7 +175,7 @@ def main() -> int:
             violations.append(
                 f"{rel(SUPPORT_AUTHORITY)}:{line}: {label} claims more than the "
                 f"support contract's own tier — pgwire and its transaction control are "
-                f"Beta until roadmap v1.0"
+                f"Beta until roadmap gate G4"
             )
 
     if violations:

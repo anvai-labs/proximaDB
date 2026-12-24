@@ -301,7 +301,7 @@ worker_threads = 8  # Set to CPU cores
 | Mixed read/write layout | NOVA collection | Beta; measure against SST first |
 
 VIPER and SWIFT were removed (ADR-093 stage 3; #2764) and RAPTOR is experimental (its deletion is a
-roadmap v0.6 exit criterion); do not create new collections on them. See the storage engine guide
+roadmap gate G2 exit criterion); do not create new collections on them. See the storage engine guide
 (`docs/05-concepts/storage-engines.adoc`).
 
 ---

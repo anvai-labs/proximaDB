@@ -13,7 +13,7 @@ Reconciliation (2026-10-15): §1 done (`crate-type = ["rlib"]`). §3 was **not e
 written**: SWIFT/RAPTOR were not moved to `archive/`; they remain in-tree behind the
 `experimental-engines` feature (`src/storage/engines/{swift,raptor}`,
 `crates/*/proximadb-raptor-engine`), as ADR-093 records. *Decided 2026-10-17 (owner, ADR-096 reconcile):* §3 is executed by
-**deleting** SWIFT and RAPTOR in roadmap release v0.6, together with VIPER's ADR-093 stage-3
+**deleting** SWIFT and RAPTOR in roadmap release v0.6 (named gate G2 since 2026-12-23), together with VIPER's ADR-093 stage-3
 removal, rather than moving them to an archive directory. §4 Pulsar is superseded (retired, ORION
 only — see the in-section note). §2/§5/§6/§7 not re-verified; `src/cdc/connectors/postgres/`
 named in the File Plan does not exist. File Plan paths below are historical.

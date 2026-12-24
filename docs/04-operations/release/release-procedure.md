@@ -47,6 +47,12 @@ breaks publishing until the owner re-registers on npmjs.com / pypi.org.
    PyPI projects. A version consumed on any one of them (even by a failed or
    partial release) is burned for all of them; move to the next patch.
 
+   The same PR adds the written notes, `docs/release-notes/vX.Y.Z.md`. Their
+   summary carries one line that names the roadmap gates the release closed
+   (G1 to G4, `docs/current/ROADMAP.adoc`), or says "closes no gate". The
+   GitHub release body that `release.yml` generates is install instructions
+   only and does not replace this line.
+
 2. **Dry-run before tagging** (no publishing):
 
    ```bash

@@ -617,7 +617,7 @@ within that direction:
 
 * MVP wedge: object-storage-native context serving for typed JSON properties and vector retrieval.
 * The SQL front door (pgwire) is the direction and is Beta today; it is not claimed as Supported until
-  it enters the MVP corridor (roadmap v1.0).
+  it enters the MVP corridor (read-only SQL first, ADR-105 D2; writes and transactions at roadmap gate G4).
 * One canonical REST v2 record path with SST as the Supported single-node engine (the default for a create that omits the engine since v0.5.0, TD-ENGSEL-1).
 * Best fit today for metadata-aware semantic retrieval without a separate vector/payload join.
 * Not yet a like-for-like replacement for best-in-class distributed vector, graph, document, or observability platforms.
