@@ -1,0 +1,52 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-INSSEL-1: INSERT … SELECT copies one whole table; other sources, and two gaps in the bulk lane, stay open
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-24 with the change that made copied rows rows of the target).
+| Priority | **MEDIUM** — refused forms answer `0A000` and write nothing; the lane gaps need a warehouse bridge no server wires today.
+| Component | `src/services/dml/insert_select.rs`, `src/query/table_write_executor.rs`, `DmlService::plan_table_write`
+| Relates to | TD-PGOLTP-1 (statement and transaction atomicity), TD-PGOLTP-9, ADR-018 (pgwire SQL parity)
+|===
+
+== What works
+
+`INSERT INTO b [(columns)] SELECT * FROM a` over the simple and the extended protocol. Each source
+row is converted once, in the source reader, into a row of `b`: by position, to the column types,
+with `DEFAULT` and the row constraints, by the function `INSERT … VALUES` uses. Every lane then
+writes rows of the target. The record store takes them in one write.
+`tests/pgwire_insert_select_e2e.rs` holds the answers.
+
+== What stays open
+
+. **Sources.** A projection, `WHERE`, `ORDER BY`, `LIMIT`, a join or an expression is refused with
+  `0A000`. PostgreSQL runs them. The relational pipeline can already run the query; its output
+  rows would be assigned by the same `RowAssignment`.
+. **`ON CONFLICT` and `RETURNING`** with a `SELECT` source are refused (`42601` and `0A000`).
+. **An explicit transaction** refuses the statement (`0A000`): the writer does not stage. In an
+  implicit unit it commits what came before it first (TD-PGOLTP-9).
+. **Memory.** The whole source is held in memory, as before the change; the native lane holds the
+  converted rows until the one write.
+. **Vector and binary columns into text** are refused with `0A000`.
+. **Source read context.** With `abac-policy`, the source is read with a system context, so the
+  caller's row policy on the source table does not apply to the copy. By reading; unverified.
+. **The DataFusion lanes** run only with an `ObjectStoreBridge`, which no server configures. They do
+  not check FOREIGN KEY, and the bulk Parquet lane does not check PRIMARY KEY or UNIQUE. If a bulk
+  statement fails after a part was uploaded, the part stays in the data directory and the table's
+  first publication adopts it.
+
+== Rows copied before the fix
+
+Such a row is stored in the target's partition with the source's `variation_id`, the source's
+column names and the source's key. A fixed server does not repair it. Observed on a data directory an
+earlier build wrote and a fixed one opened:
+
+* a scan, a count and a filter on another column leave the row out;
+* `WHERE key = …` finds it, with NULL in each column whose name the source did not have;
+* its key stays taken: an `INSERT` or a new copy is 23505, and `TRUNCATE` does not remove it;
+* `DELETE … WHERE key = …` removes it and frees the key. `UPDATE … WHERE key = …` rewrites it as a
+  row of the target, which scans then show.
+
+In a table with no key there is no such handle: recreate the table.

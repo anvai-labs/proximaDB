@@ -208,6 +208,24 @@ and a `NaN`, time or interval parameter are read by their type or refused.
 a `NUMERIC` column has the six digits it is good for, a `DOUBLE PRECISION` 15.
 Rows stored before keep their value.
 
+**Fixed (missing rows, wrong data):** over pgwire, the rows `INSERT INTO b SELECT *
+FROM a` copied were found by key only: a scan or a count of `b` left them out.
+They are now rows of `b`. Values go to `b`'s columns by position (it was by name,
+and a value whose name `b` lacks was lost) or to the columns the statement lists,
+become those columns' types, and `DEFAULT`, `NOT NULL`, `CHECK`, `UNIQUE` and
+`FOREIGN KEY` apply. The statement writes all its rows or none; a large one could
+stop part way. It waits for a transaction that has written `b`. Rows an earlier
+version copied stay hidden and keep their keys taken: `DELETE` them by key and
+copy them again (TD-INSSEL-1).
+
+**Changed (pgwire):** `INSERT … SELECT` from anything but `SELECT * FROM one_table`,
+and with `RETURNING`, is refused with `0A000`; the first said `XX000`, the second
+returned no rows. A `NOT NULL` violation in any `INSERT` is `23502`, not `XX000`.
+
+**Fixed (wrong row changed):** a `DELETE` or `UPDATE` of the row whose `TEXT` primary
+key is the empty string changed the row whose key is `unknown`, if there was one,
+and never its own.
+
 **Fixed (performance):** a cast over float arithmetic was evaluated twice at every
 level, so each nested cast doubled the time of a statement.
 
