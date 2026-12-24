@@ -27,7 +27,7 @@ absolute figures were not that path's output: it returns 5,000 QPS and 0.95 reca
 and the page said 5,234 and 94.8%. The tables followed its rule without coming from a recorded
 run. The engine
 serves no DiskANN index (`src/index/diskann` was removed on 2026-05-28, `c42810148`; the roadmap lists DiskANN
-after v1.0). The per-engine table was labelled a historical measurement and named no run.
+after gate G4). The per-engine table was labelled a historical measurement and named no run.
 
 The project's rule is that a number without a ledger entry is not a claim
 (`docs/current/VISION.adoc`, "Measure, don't assert"). The earlier text is in git history.
