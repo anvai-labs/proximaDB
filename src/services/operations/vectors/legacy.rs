@@ -4857,17 +4857,15 @@ impl VectorOperationsService {
         // MVCC merge against the WAL snapshot (the get-by-id rule, mandate 16;
         // pick the winner, then dead-filter — PR #2063). WAL hits are the live,
         // matching, FRESHEST version of each unflushed OID. A persisted or
-        // indexed copy of an OID with a live unflushed version is superseded
-        // (even when the query skipped that version as non-matching); against
-        // a dead unflushed version it survives only if strictly newer, so a
-        // stale retained tombstone no longer hides a newer flushed re-insert.
+        // indexed copy of an OID with an unflushed version, even one the query
+        // skipped as non-matching, survives only if strictly newer: a flush
+        // leaves tombstones and rows without a vector, which can be older.
         use crate::core::search::merge::{CandidateSource, reconcile_against_wal_state};
-        let wal_state = |oid: &str| {
-            crate::storage::persistence::write_ahead_log::WriteAheadLogManager::unflushed_oid_state(
+        let wal_updated_at_ms = |oid: &str| {
+            crate::storage::persistence::write_ahead_log::WriteAheadLogManager::unflushed_updated_at_ms(
                 &wal_snapshot,
                 &wal_index,
                 oid,
-                now_ns,
             )
         };
         let id_to_result: HashMap<String, crate::core::search::results::OptimizedSearchRecord> =
@@ -4881,7 +4879,7 @@ impl VectorOperationsService {
                             .into_iter()
                             .map(|r| (CandidateSource::Storage, r)),
                     ),
-                &wal_state,
+                &wal_updated_at_ms,
                 now_ns,
             );
 

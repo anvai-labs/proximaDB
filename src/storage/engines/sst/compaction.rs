@@ -4675,6 +4675,12 @@ impl Compaction {
 
         let resolver = MvccResolver::with_timestamp_ns(current_time_ns);
         let records = resolver.resolve_sorted_batch(records);
+        // An id whose newest copy is live was written again after it expired.
+        deleted_vector_ids.retain(|oid| {
+            records
+                .binary_search_by(|record| record.oid.as_str().cmp(oid))
+                .is_err()
+        });
         let merged_vectors = match merged_vector_tracking {
             MergedVectorTracking::Disabled => Vec::new(),
             MergedVectorTracking::Enabled => records

@@ -1,0 +1,28 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-MVCCRES-2: a row written without a vector hides the flushed copy that added one
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved** (filed and fixed 2026-12-24)
+| Priority | **HIGH** — a committed vector was lost.
+| Component | `src/services/operations/vectors/read.rs`, `src/core/search/merge.rs`
+| Relates to | TD-MVCCRES-1, TD-USUB-1
+|===
+
+== Problem
+
+A flush publishes rows with a vector and leaves the others in the write-ahead log. After INSERT with
+a NULL vector, UPDATE that sets the vector, and a flush, the older copy is the one still in memory.
+Observed on `develop` 68d7d72bb: a read by key returned the row without its vector, and the next
+UPDATE was built on that copy, so the vector was gone from every read.
+
+== Fix
+
+A read by key takes the unflushed copy at once only if it has a vector. Otherwise it also reads the
+stored copy, and the newer one wins. This costs a storage lookup for each read by key of an
+unflushed row without a vector. Vector search drops a stored candidate only if the unflushed copy of
+its row is not older.
+
+Test: `tests/pgwire_newest_version_wins_e2e.rs`.

@@ -943,7 +943,10 @@ pub fn is_record_dead(valid_to_ns: Option<i64>, now_ns: i64) -> bool {
 /// beat its own delete); then `version`. Pick the winner FIRST, then apply
 /// the dead filter to it (the PR #2063 rule). Filtering dead copies before
 /// resolution lets an older live copy resurface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// The derived `Ord` IS this order: it compares the fields as declared, so do
+/// not reorder them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct VersionKey {
     /// Last-write time in NANOSECONDS. Full precision on purpose: the WAL
     /// (`unflushed_supersedes`), memtable and get-by-id orders compare ns, and a
@@ -961,13 +964,7 @@ impl VersionKey {
     /// Strictly newer than `other` under the shared order. Equal keys are not
     /// newer (the caller keeps whichever it saw first).
     pub fn supersedes(&self, other: &Self) -> bool {
-        if self.updated_at_ns != other.updated_at_ns {
-            return self.updated_at_ns > other.updated_at_ns;
-        }
-        if self.tombstone != other.tombstone {
-            return self.tombstone;
-        }
-        self.version > other.version
+        self > other
     }
 }
 

@@ -17,7 +17,7 @@ use proximadb_storage_common::segment_layout::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::core::search::mvcc_resolution::{effective_version, is_append_only_oid};
+use crate::core::search::mvcc_resolution::is_append_only_oid;
 use crate::storage::engines::sst::error::{Result, SstError};
 use crate::storage::persistence::filesystem::FilesystemFactory;
 
@@ -942,9 +942,7 @@ fn spill_order(left: &SpillRecord, right: &SpillRecord) -> Ordering {
     left.record
         .oid
         .cmp(&right.record.oid)
-        .then_with(|| effective_version(&left.record).cmp(&effective_version(&right.record)))
-        .then_with(|| left.record.created_at_ns.cmp(&right.record.created_at_ns))
-        .then_with(|| left.record.updated_at_ns.cmp(&right.record.updated_at_ns))
+        .then_with(|| left.record.version_key().cmp(&right.record.version_key()))
         .then_with(|| left.source_ordinal.cmp(&right.source_ordinal))
 }
 
@@ -1020,53 +1018,6 @@ fn merge_sorted_runs(paths: &[PathBuf], output: &Path) -> Result<u64> {
     writer.finish()
 }
 
-struct VersionGroup {
-    oid: String,
-    expected_version: u64,
-    blocked_by_gap: bool,
-    deleted: bool,
-    winner: Option<SpillRecord>,
-}
-
-impl VersionGroup {
-    fn begin(record: &SpillRecord) -> Self {
-        let start = effective_version(&record.record);
-        Self {
-            oid: record.record.oid.clone(),
-            expected_version: start,
-            blocked_by_gap: start > 1,
-            deleted: false,
-            winner: None,
-        }
-    }
-
-    fn push(&mut self, record: SpillRecord, current_timestamp_ns: i64) {
-        if is_expired(&record.record, current_timestamp_ns) {
-            self.deleted = true;
-            self.winner = None;
-            return;
-        }
-        if self.deleted || self.blocked_by_gap {
-            return;
-        }
-        let version = effective_version(&record.record);
-        if version == self.expected_version {
-            self.winner = Some(record);
-            self.expected_version = self.expected_version.saturating_add(1);
-        } else if version > self.expected_version {
-            // Match MvccResolver: retain the last contiguous winner and ignore
-            // every version after the first gap.
-            self.blocked_by_gap = true;
-        }
-        // version < expected is a later duplicate of an already selected
-        // version, ordered after it by timestamp/ordinal, so it is ignored.
-    }
-
-    fn finish(self) -> Option<SpillRecord> {
-        if self.deleted { None } else { self.winner }
-    }
-}
-
 fn write_mvcc_winners(
     paths: &[PathBuf],
     output: &Path,
@@ -1074,39 +1025,32 @@ fn write_mvcc_winners(
 ) -> Result<(u64, u64)> {
     let (mut readers, mut heap) = open_merge_heap(paths)?;
     let mut writer = FramedRunWriter::create(output)?;
-    let mut group: Option<VersionGroup> = None;
+    // Copies of one id arrive oldest first, so the last one is the newest.
+    let mut newest: Option<SpillRecord> = None;
     let mut output_records = 0u64;
+    let mut write_winner = |winner: &SpillRecord| -> Result<()> {
+        if !is_expired(&winner.record, current_timestamp_ns) {
+            writer.write_record(winner)?;
+            output_records = output_records.saturating_add(1);
+        }
+        Ok(())
+    };
 
     while let Some(entry) = heap.pop() {
         let run_index = entry.run_index;
         let record = entry.record;
-        let is_new_group = group
-            .as_ref()
-            .is_some_and(|current| current.oid != record.record.oid);
-        if is_new_group && let Some(winner) = group.take().and_then(VersionGroup::finish) {
-            writer.write_record(&winner)?;
-            output_records = output_records.saturating_add(1);
+        if let Some(previous) = newest.take()
+            && (is_append_only_oid(&previous.record.oid)
+                || previous.record.oid != record.record.oid)
+        {
+            write_winner(&previous)?;
         }
-
-        if is_append_only_oid(&record.record.oid) {
-            if !is_expired(&record.record, current_timestamp_ns) {
-                writer.write_record(&record)?;
-                output_records = output_records.saturating_add(1);
-            }
-        } else {
-            if group.is_none() {
-                group = Some(VersionGroup::begin(&record));
-            }
-            if let Some(current) = group.as_mut() {
-                current.push(record, current_timestamp_ns);
-            }
-        }
+        newest = Some(record);
         advance_run(&mut readers, &mut heap, run_index)?;
     }
 
-    if let Some(winner) = group.and_then(VersionGroup::finish) {
-        writer.write_record(&winner)?;
-        output_records = output_records.saturating_add(1);
+    if let Some(winner) = newest {
+        write_winner(&winner)?;
     }
     Ok((writer.finish()?, output_records))
 }
