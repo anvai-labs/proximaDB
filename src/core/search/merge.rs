@@ -173,10 +173,10 @@ pub fn resolve_freshest(
 /// about persisted and indexed copies of the OID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalOidState {
-    /// A live version with a vector: no flush has passed it, so it is the newest copy (the
-    /// get-by-id rule). If it is not a WAL hit, the OID is not a result.
+    /// A version with a vector: no flush has passed it, so it is the newest copy (the
+    /// get-by-id rule). If it is not a live WAL hit, the OID is not a result.
     Newest,
-    /// A tombstone, an expired version or a row without a vector. A flush leaves these in
+    /// A tombstone or a row without a vector. A flush leaves these in
     /// the WAL, so a persisted copy can be newer; one of the same millisecond is not.
     MayBeOlder { updated_at_ms: i64 },
 }
@@ -516,7 +516,7 @@ mod tests {
             (CandidateSource::Axis, live("has_dead_wal", 0.7)),
         ];
         let state = |oid: &str| match oid {
-            "has_live_wal" => Some(200),
+            "has_live_wal" => Some(WalOidState::Newest),
             "has_dead_wal" => Some(WalOidState::MayBeOlder { updated_at_ms: 1 }),
             _ => None,
         };
@@ -535,7 +535,7 @@ mod tests {
         ];
         let others = vec![(CandidateSource::Storage, versioned("w", 0.95, 100, false))];
         let state = |oid: &str| match oid {
-            "w" => Some(200),
+            "w" => Some(WalOidState::Newest),
             "t" => Some(WalOidState::MayBeOlder { updated_at_ms: 400 }),
             _ => None,
         };

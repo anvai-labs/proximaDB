@@ -4857,7 +4857,7 @@ impl VectorOperationsService {
         // MVCC merge against the WAL snapshot (the get-by-id rule, mandate 16;
         // pick the winner, then dead-filter — PR #2063). WAL hits are the live,
         // matching, FRESHEST version of each unflushed OID. A persisted or
-        // indexed copy of an OID with a live unflushed vector is superseded
+        // indexed copy of an OID with an unflushed vector is superseded
         // (even when the query skipped that version as non-matching); against a
         // tombstone or a row without a vector, which a flush leaves behind, it
         // survives if strictly newer.
@@ -4867,7 +4867,6 @@ impl VectorOperationsService {
                 &wal_snapshot,
                 &wal_index,
                 oid,
-                now_ns,
             )
         };
         let id_to_result: HashMap<String, crate::core::search::results::OptimizedSearchRecord> =

@@ -2729,12 +2729,11 @@ impl WriteAheadLogManager {
         snapshot: &[crate::storage::memtable::specialized::wal_behavior::WALVectorBatch],
         index: &std::collections::HashMap<&str, (usize, usize)>,
         oid: &str,
-        now_ns: i64,
     ) -> Option<crate::core::search::merge::WalOidState> {
         use crate::core::search::merge::WalOidState;
         let &(bi, ri) = index.get(oid)?;
         let record = &snapshot[bi].vector_records[ri];
-        Some(if record.has_vector() && !record.is_dead(now_ns) {
+        Some(if record.has_vector() {
             WalOidState::Newest
         } else {
             WalOidState::MayBeOlder {
@@ -4603,10 +4602,10 @@ mod freshest_unflushed_tests {
         );
     }
 
-    /// Only a live version with a vector outranks the persisted copies whatever its time:
-    /// a client can send an old one.
+    /// A version with a vector outranks the persisted copies whatever its time (a client can
+    /// send an old one), also when it has expired.
     #[test]
-    fn a_live_version_with_a_vector_is_the_newest_copy() {
+    fn a_version_with_a_vector_is_the_newest_copy() {
         use crate::core::search::merge::WalOidState;
         let mut without_vector = rec("bare", 7_000_000, 1, 3, 1.0);
         without_vector.embeddings.clear();
@@ -4622,9 +4621,10 @@ mod freshest_unflushed_tests {
             1,
         )];
         let index = WriteAheadLogManager::freshest_unflushed_index(&batches);
-        let state = |oid| WriteAheadLogManager::unflushed_oid_state(&batches, &index, oid, 1_000);
+        let state = |oid| WriteAheadLogManager::unflushed_oid_state(&batches, &index, oid);
         assert_eq!(state("live"), Some(WalOidState::Newest));
-        for (oid, updated_at_ms) in [("bare", 7), ("expired", 8), ("dead", 9)] {
+        assert_eq!(state("expired"), Some(WalOidState::Newest));
+        for (oid, updated_at_ms) in [("bare", 7), ("dead", 9)] {
             assert_eq!(state(oid), Some(WalOidState::MayBeOlder { updated_at_ms }));
         }
         assert_eq!(state("absent"), None);

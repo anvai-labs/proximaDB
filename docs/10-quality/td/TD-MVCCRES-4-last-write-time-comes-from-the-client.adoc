@@ -26,6 +26,7 @@ compaction routes.
 
 == Fix
 
-Set `updated_at_ns` on the server where a write enters, and keep the client's time in
+Set `updated_at_ns` on the server where a write enters, in full nanoseconds (REST rounds to
+milliseconds today), and use one rule for equal times in reads and compaction. Also keep the client's time in
 `created_at_ns` or in its own column. First reproduce it over gRPC: insert, flush, upsert without a
 time, flush, read.
