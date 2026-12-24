@@ -105,6 +105,30 @@ pub use proximadb_runtime::bootstrap_config::{
 // All existing call sites using `crate::network::multi_server::SharedServices` continue to work.
 pub use crate::network::shared_services::{ServiceProfile, SharedServices};
 
+/// Concrete Tower layer stack applied to every Tonic gRPC server builder.
+type GrpcEdgeLayerStack = tower::layer::util::Stack<
+    crate::network::grpc::auth::GrpcRequestScopeLayer,
+    tower::layer::util::Stack<
+        crate::network::grpc::edge::GrpcKouMeteringLayer,
+        tower::layer::util::Stack<
+            tower::util::Either<
+                crate::network::grpc::auth::GrpcAuthLayer,
+                tower::layer::util::Identity,
+            >,
+            tower::layer::util::Stack<
+                tower::util::Either<
+                    crate::network::grpc::edge::GrpcRateLimitLayer,
+                    tower::layer::util::Identity,
+                >,
+                tower::layer::util::Stack<
+                    crate::network::grpc::auth::GrpcTenantModeLayer,
+                    tower::layer::util::Identity,
+                >,
+            >,
+        >,
+    >,
+>;
+
 /// Multi-server manager that coordinates HTTP and gRPC servers with thin handlers
 /// Responsibilities: ports, TLS, server lifecycle, protocol orchestration
 pub struct MultiServer {
@@ -597,9 +621,10 @@ impl MultiServer {
         // calls the engine's services directly (no REST/gRPC self-hop).
         self.spawn_mcp_surface();
 
-        // Check for unified mode (Phase 14)
+        // Check for unified mode (Phase 14). Boxed so `start()`'s async state
+        // machine does not inline `start_unified()`'s entire debug stack frame.
         if self.config.is_unified_mode() {
-            return self.start_unified().await;
+            return Box::pin(self.start_unified()).await;
         }
 
         // Legacy multi-port mode
@@ -620,252 +645,13 @@ impl MultiServer {
                 api_handlers: services.api_handlers.clone(),
             });
 
-        // Start gRPC server on port 5679 if configured
+        // Start gRPC server on port 5679 if configured. Boxed to keep
+        // `MultiServer::start()`'s debug future small on 2 MiB test stacks.
         if self.config.grpc_config.enable_grpc {
-            info!("🔗 Starting gRPC Server on port 5679");
-
-            // Check TLS configuration early
-            let tls_enabled = self.config.grpc_config.is_tls_enabled();
-            let mtls_enabled = self.config.tls_config.is_mtls_enabled();
-            let cert_path = self
-                .config
-                .grpc_config
-                .tls_cert_file
-                .clone()
-                .or_else(|| self.config.tls_config.cert_file.clone());
-            let key_path = self
-                .config
-                .grpc_config
-                .tls_key_file
-                .clone()
-                .or_else(|| self.config.tls_config.key_file.clone());
-            let ca_path = self.config.tls_config.ca_file.clone();
-
-            // Create gRPC server builder with TLS if configured
-            let server_builder = if tls_enabled || mtls_enabled {
-                if let (Some(cert), Some(key)) = (&cert_path, &key_path) {
-                    use tonic::transport::{Certificate, Identity, ServerTlsConfig};
-
-                    // Load certificate and key
-                    let cert_data = std::fs::read(cert)
-                        .map_err(|e| anyhow::anyhow!("Failed to read TLS certificate: {}", e))?;
-                    let key_data = std::fs::read(key)
-                        .map_err(|e| anyhow::anyhow!("Failed to read TLS key: {}", e))?;
-
-                    let identity = Identity::from_pem(cert_data, key_data);
-
-                    // Build TLS config - with or without client CA for mTLS
-                    let tls_config = if mtls_enabled {
-                        if let Some(ref ca) = ca_path {
-                            let ca_data = std::fs::read(ca).map_err(|e| {
-                                anyhow::anyhow!("Failed to read CA certificate: {}", e)
-                            })?;
-                            let client_ca = Certificate::from_pem(ca_data);
-                            info!("Configuring gRPC with mTLS (client certificates required)");
-                            ServerTlsConfig::new()
-                                .identity(identity)
-                                .client_ca_root(client_ca)
-                        } else {
-                            warn!("mTLS enabled but no CA certificate - using standard TLS");
-                            ServerTlsConfig::new().identity(identity)
-                        }
-                    } else {
-                        info!("Configuring gRPC with TLS");
-                        ServerTlsConfig::new().identity(identity)
-                    };
-
-                    tonic::transport::Server::builder()
-                        .tls_config(tls_config)
-                        .map_err(|e| anyhow::anyhow!("Failed to configure TLS: {}", e))?
-                } else {
-                    warn!("TLS enabled but certificate/key paths not configured - using plaintext");
-                    tonic::transport::Server::builder()
-                }
-            } else {
-                tonic::transport::Server::builder()
-            };
-            let mut server_builder = server_builder
-                .layer(crate::network::grpc::auth::GrpcTenantModeLayer::new(
-                    self.tenant_deployment_mode.clone(),
-                ))
-                // TD-AUTH-FC (D3): attach whenever the coordinator exists.
-                // The former `rest_auth_enabled` gate fail-opened posture B
-                // (security enabled + authentication disabled) — every gRPC
-                // call was served unauthenticated despite the security
-                // subsystem being active. Fail closed: credentials required.
-                .layer(tower::util::option_layer(
-                    if self.security_coordinator.is_some() {
-                        self.security_coordinator.clone().map(|sc| {
-                            let stable_id_resolver =
-                                Arc::new(crate::security::CatalogTenantStableIdResolver::new(
-                                    self.shared_services.catalog_manager.clone(),
-                                ))
-                                    as Arc<dyn proximadb_tenant::TenantStableIdResolver>;
-                            crate::network::grpc::auth::GrpcAuthLayer::new(sc)
-                                .with_header_trust(self.tenant_header_trust)
-                                .with_tier_header_trust(self.tier_header_trust)
-                                .with_stable_id_resolver(stable_id_resolver)
-                        })
-                    } else {
-                        None
-                    },
-                ))
-                .layer(crate::network::grpc::auth::GrpcRequestScopeLayer);
-
-            // ── Create backend services (doc + observability need data-dir paths) ──
-
-            // ADR-009 document convergence: reuse the ONE shared, route-wired DocumentService
-            // instead of building a second WAL-backed instance here — a separate instance would
-            // re-open the store-split (its own document_wal + no canonical route). The shared
-            // instance carries the default-OFF canonical-vector route wired in SharedServices.
-            let doc_storage_service = services.document_service.clone();
-
-            let obs_base_path = self.config.data_dir.join("observability");
-            let obs_path_str = obs_base_path.to_string_lossy().to_string();
-            let obs_storage = match crate::observability::ObservabilityStorage::new_with_wal(
-                &obs_path_str,
-            )
-            .await
-            {
-                Ok(storage) => Arc::new(storage),
-                Err(e) => {
-                    warn!(
-                        "Failed to create ObservabilityStorage with WAL: {}. Using non-durable storage.",
-                        e
-                    );
-                    Arc::new(crate::observability::ObservabilityStorage::new(
-                        &obs_path_str,
-                    ))
-                }
-            };
-            let obs_service = match crate::observability::ObservabilityService::new(obs_storage)
-                .await
-            {
-                Ok(svc) => Arc::new(svc),
-                Err(e) => {
-                    warn!(
-                        "Failed to create ObservabilityService: {}. Creating minimal instance.",
-                        e
-                    );
-                    let fallback_storage = Arc::new(
-                        crate::observability::ObservabilityStorage::new(&obs_path_str),
-                    );
-                    match crate::observability::ObservabilityService::new(fallback_storage).await {
-                        Ok(svc) => Arc::new(svc),
-                        Err(fallback_err) => {
-                            return Err(anyhow::anyhow!(
-                                "Failed to create fallback observability service: {}",
-                                fallback_err
-                            ));
-                        }
-                    }
-                }
-            };
-
-            // ── Wrap concrete impls as port objects for the factory ────────────
-
-            let graph_port: Arc<dyn proximadb_runtime::GraphPort> =
-                Arc::new(crate::network::grpc::GraphServiceImpl::with_adapter(
-                    services.graph_service.clone(),
-                    services.api_handlers.clone(),
-                    services.query_adapter(),
-                ));
-            // ADR-015 step 2: bare DocumentService impls DocumentPort directly;
-            // the gRPC DocumentServiceImpl wrapper is no longer in the port chain.
-            let doc_port: Arc<dyn proximadb_runtime::DocumentPort> = doc_storage_service.clone();
-            let obs_port: Arc<dyn proximadb_runtime::ObservabilityPort> = Arc::new(
-                crate::network::grpc::ObservabilityServiceImpl::new(obs_service),
-            );
-
-            // Clone ports for REST server before they are consumed by the gRPC factory
-            rest_ports_opt = Some(crate::network::rest::server::RestServerPorts {
-                doc_port: Some(doc_port.clone()),
-                graph_port: Some(graph_port.clone()),
-                obs_port: Some(obs_port.clone()),
-                api_handlers: self.shared_services.api_handlers.clone(),
-            });
-
-            // gRPC v1 compatibility services were removed in TD-V1SUNSET-1 (the
-            // v1 surface had been default-off through its sunset window). Only the
-            // canonical v2 services are registered below.
-
-            // Standard grpc.health.v1.Health service for k8s/LB probes.
-            let (health_reporter, standard_health_server) = tonic_health::server::health_reporter();
-            health_reporter
-                .set_service_status("", tonic_health::ServingStatus::Serving)
-                .await;
-
-            // Canonical v2 surfaces are always registered: ProximaRecordService +
-            // ProximaGraphService + ProximaEntityService + grpc.health.v1.Health
-            // (+ optional reflection below). Service construction is centralized in the
-            // `canonical_*_grpc_service` helpers so all startup modes match.
-            let mut server = server_builder
-                .add_service(Self::canonical_record_grpc_service(&services))
-                .add_service(Self::canonical_graph_grpc_service(&services))
-                .add_service(Self::canonical_document_grpc_service(&services))
-                .add_service(Self::canonical_fusion_grpc_service(&services))
-                .add_service(Self::canonical_entity_grpc_service(&services))
-                .add_service(Self::canonical_model_registry_grpc_service(&services))
-                .add_service(standard_health_server);
-
-            // Experimental transactional ledger service (ADR-071 / TD-LEDGER-1): registered only
-            // under the `experimental-ledger` feature (off by default).
-            #[cfg(feature = "experimental-ledger")]
-            {
-                server = server.add_service(Self::canonical_ledger_grpc_service(&services));
-            }
-
-            // Optional grpc.reflection.v1.ServerReflection for runtime discovery.
-            if self.config.grpc_config.enable_reflection {
-                debug!("Adding gRPC reflection service");
-                let reflection_service = build_grpc_reflection_service()?;
-                server = server.add_service(reflection_service);
-            }
-
-            let grpc_bind_target = self.config.grpc_bind_target();
-
-            // Determine the TLS mode for logging
-            let mode = if mtls_enabled && cert_path.is_some() && ca_path.is_some() {
-                "mTLS"
-            } else if (tls_enabled || mtls_enabled) && cert_path.is_some() {
-                "TLS"
-            } else {
-                "plaintext"
-            };
-
-            // Start the gRPC server (TLS already configured at builder level if needed).
-            // TCP in server mode; a Unix-domain socket in portless embedded mode.
-            let grpc_target_log = format!("{grpc_bind_target:?}");
-            let grpc_handle = tokio::spawn(async move {
-                let result = match grpc_bind_target {
-                    BindTarget::Tcp(addr) => server.serve(addr).await,
-                    #[cfg(unix)]
-                    BindTarget::Uds(path) => match crate::network::uds::bind_unix_listener(&path) {
-                        Ok(listener) => {
-                            let incoming =
-                                tokio_stream::wrappers::UnixListenerStream::new(listener);
-                            server.serve_with_incoming(incoming).await
-                        }
-                        Err(e) => {
-                            tracing::error!("gRPC UDS bind failed at {}: {}", path.display(), e);
-                            return;
-                        }
-                    },
-                    #[cfg(not(unix))]
-                    BindTarget::Uds(path) => {
-                        tracing::error!(
-                            "gRPC UDS (unix:{}) is not supported on this platform; use TCP",
-                            path.display()
-                        );
-                        return;
-                    }
-                };
-                if let Err(e) = result {
-                    tracing::error!("gRPC server error: {}", e);
-                }
-            });
+            let (grpc_handle, ports) =
+                Box::pin(self.spawn_multiport_grpc_server(&services)).await?;
+            rest_ports_opt = Some(ports);
             handles.push(grpc_handle);
-            info!("gRPC Server started on {} ({})", grpc_target_log, mode);
         }
 
         // Start Arrow IPC (Flight) server on port 5680 if configured
@@ -1114,62 +900,9 @@ impl MultiServer {
 
         let mut handles = Vec::new();
 
-        // Create doc and observability backing services once; both REST and gRPC
-        // use Arc clones so there is a single WAL-backed instance per service.
-        let shared_services_ref = self.shared_services.clone();
-
-        // ADR-009 document convergence: reuse the ONE shared, route-wired DocumentService
-        // rather than a second WAL-backed instance (which would re-open the store-split).
-        let doc_storage_service: Arc<crate::storage::document::DocumentService> =
-            shared_services_ref.document_service.clone();
-
-        let obs_base_path = self.config.data_dir.join("observability");
-        let obs_path_str = obs_base_path.to_string_lossy().to_string();
-        let obs_storage =
-            match crate::observability::ObservabilityStorage::new_with_wal(&obs_path_str).await {
-                Ok(storage) => Arc::new(storage),
-                Err(e) => {
-                    warn!(
-                        "Failed to create ObservabilityStorage with WAL: {}. Using non-durable.",
-                        e
-                    );
-                    Arc::new(crate::observability::ObservabilityStorage::new(
-                        &obs_path_str,
-                    ))
-                }
-            };
-        let obs_service: Arc<crate::observability::ObservabilityService> =
-            match crate::observability::ObservabilityService::new(obs_storage).await {
-                Ok(svc) => Arc::new(svc),
-                Err(e) => {
-                    return Err(anyhow::anyhow!(
-                        "Failed to create ObservabilityService in unified mode: {}",
-                        e
-                    ));
-                }
-            };
-
-        // Build REST port objects (each wraps its own ServiceImpl over a shared Arc).
-        let rest_ports = {
-            let services = self.shared_services.clone();
-            let graph_port: Arc<dyn proximadb_runtime::GraphPort> =
-                Arc::new(crate::network::grpc::GraphServiceImpl::with_adapter(
-                    services.graph_service.clone(),
-                    services.api_handlers.clone(),
-                    services.query_adapter(),
-                ));
-            // ADR-015 step 2 (DocumentPort).
-            let doc_port: Arc<dyn proximadb_runtime::DocumentPort> = doc_storage_service.clone();
-            let obs_port: Arc<dyn proximadb_runtime::ObservabilityPort> = Arc::new(
-                crate::network::grpc::ObservabilityServiceImpl::new(obs_service.clone()),
-            );
-            crate::network::rest::server::RestServerPorts {
-                doc_port: Some(doc_port),
-                graph_port: Some(graph_port),
-                obs_port: Some(obs_port),
-                api_handlers: services.api_handlers.clone(),
-            }
-        };
+        // Build REST port objects (document, graph, observability) backed by
+        // the shared services so REST and gRPC share one WAL-backed instance.
+        let rest_ports = self.build_rest_ports(&self.shared_services, false).await?;
 
         // 1. Start REST server on internal port (HTTP/1.1) using axum with port-backed handlers
         {
@@ -1253,7 +986,7 @@ impl MultiServer {
             handles.push(handle);
         }
 
-        // 2. Start gRPC server on internal port (HTTP/2)
+        // 2. Start gRPC server on internal port (HTTP/2).
         if self.config.grpc_config.enable_grpc {
             let services = self.shared_services.clone();
 
@@ -1267,8 +1000,6 @@ impl MultiServer {
                     services.collection_service.clone(),
                     services.graph_service.clone(),
                 )
-                // TD-AUTH-FC (D3): coordinator presence decides (Flight
-                // fail-closed rule), not the REST auth flag.
                 .with_security_coordinator(self.security_coordinator.clone())
                 .with_tenant_header_trust(self.tenant_header_trust)
                 .with_tier_header_trust(self.tier_header_trust)
@@ -1285,98 +1016,9 @@ impl MultiServer {
                     .max_encoding_message_size(512 * 1024 * 1024)
                     .max_decoding_message_size(512 * 1024 * 1024);
 
-            let mut server_builder = tonic::transport::Server::builder()
-                .layer(crate::network::grpc::auth::GrpcTenantModeLayer::new(
-                    self.tenant_deployment_mode.clone(),
-                ))
-                // TD-AUTH-FC (D3): attach whenever the coordinator exists.
-                // The former `rest_auth_enabled` gate fail-opened posture B
-                // (security enabled + authentication disabled) — every gRPC
-                // call was served unauthenticated despite the security
-                // subsystem being active. Fail closed: credentials required.
-                .layer(tower::util::option_layer(
-                    if self.security_coordinator.is_some() {
-                        self.security_coordinator.clone().map(|sc| {
-                            let stable_id_resolver =
-                                Arc::new(crate::security::CatalogTenantStableIdResolver::new(
-                                    self.shared_services.catalog_manager.clone(),
-                                ))
-                                    as Arc<dyn proximadb_tenant::TenantStableIdResolver>;
-                            crate::network::grpc::auth::GrpcAuthLayer::new(sc)
-                                .with_header_trust(self.tenant_header_trust)
-                                .with_tier_header_trust(self.tier_header_trust)
-                                .with_stable_id_resolver(stable_id_resolver)
-                        })
-                    } else {
-                        None
-                    },
-                ))
-                .layer(crate::network::grpc::auth::GrpcRequestScopeLayer);
-
-            // Standard grpc.health.v1.Health service for k8s/LB probes.
-            let (health_reporter, standard_health_server) = tonic_health::server::health_reporter();
-            health_reporter
-                .set_service_status("", tonic_health::ServingStatus::Serving)
-                .await;
-
-            // Canonical surfaces always on: proximadb.v2.ProximaRecordService +
-            // ProximaGraphService + ProximaEntityService + ProximaDocumentService,
-            // Arrow Flight, and grpc.health.v1.Health (+
-            // optional reflection below). Construction centralized in the
-            // `canonical_*_grpc_service` helpers.
-            let mut server = server_builder
-                .add_service(Self::canonical_record_grpc_service(&services))
-                .add_service(Self::canonical_graph_grpc_service(&services))
-                .add_service(Self::canonical_document_grpc_service(&services))
-                .add_service(Self::canonical_fusion_grpc_service(&services))
-                .add_service(Self::canonical_entity_grpc_service(&services))
-                .add_service(Self::canonical_model_registry_grpc_service(&services))
-                .add_service(flight_server)
-                .add_service(standard_health_server);
-
-            // Experimental transactional ledger service (ADR-071 / TD-LEDGER-1): registered only
-            // under the `experimental-ledger` feature (off by default).
-            #[cfg(feature = "experimental-ledger")]
-            {
-                server = server.add_service(Self::canonical_ledger_grpc_service(&services));
-            }
-
-            // Optional grpc.reflection.v1.ServerReflection for runtime discovery.
-            if self.config.grpc_config.enable_reflection {
-                debug!("Adding gRPC reflection service (unified mode)");
-                let reflection_service = build_grpc_reflection_service()?;
-                server = server.add_service(reflection_service);
-            }
-
-            info!(
-                "🔗 gRPC + Arrow Flight Server starting on {} (internal)",
-                internal_grpc_addr
+            handles.push(
+                Box::pin(self.spawn_unified_grpc_server(internal_grpc_addr, flight_server)).await?,
             );
-
-            // TD-NET-1 S2 (fail-closed): the spawned tonic serve below detaches
-            // its bind result into a task, so a bind failure used to be
-            // log-only while the multiplexer kept forwarding HTTP/2 to whatever
-            // foreign process owned the port. Pre-flight the bind so startup
-            // fails instead of silently routing to another instance.
-            drop(
-                std::net::TcpListener::bind(internal_grpc_addr).map_err(|e| {
-                    anyhow::anyhow!(
-                        "TD-NET-1: cannot bind the internal gRPC/Arrow-Flight upstream {} for the \
-                     unified-port multiplexer ({}). The port is likely owned by another \
-                     process/instance; set [api] internal_mux_port or \
-                     PROXIMADB_INTERNAL_MUX_PORT to a free port. Refusing to start fail-open.",
-                        internal_grpc_addr,
-                        e
-                    )
-                })?,
-            );
-
-            let grpc_handle = tokio::spawn(async move {
-                if let Err(e) = server.serve(internal_grpc_addr).await {
-                    tracing::error!("Internal gRPC server error: {}", e);
-                }
-            });
-            handles.push(grpc_handle);
         }
 
         // 3. Start TCP multiplexer on unified port (routes to internal servers)
@@ -1548,6 +1190,315 @@ impl MultiServer {
             })
     }
 
+    /// Opt-in per-IP gRPC rate-limit layer (`PROXIMADB_GRPC_RATE_LIMIT_RPM`).
+    /// Shared across multi-port, unified, and cluster Tonic server builders.
+    fn grpc_rate_limit_layer() -> Option<crate::network::grpc::edge::GrpcRateLimitLayer> {
+        crate::network::grpc::edge::grpc_rate_limiter_from_env()
+            .map(crate::network::grpc::edge::GrpcRateLimitLayer::new)
+    }
+
+    /// Build the fail-closed gRPC auth layer whenever a security coordinator is
+    /// present (TD-AUTH-FC D3), shared across all Tonic server builders.
+    fn grpc_auth_layer(&self) -> Option<crate::network::grpc::auth::GrpcAuthLayer> {
+        self.security_coordinator.clone().map(|sc| {
+            let stable_id_resolver = Arc::new(crate::security::CatalogTenantStableIdResolver::new(
+                self.shared_services.catalog_manager.clone(),
+            ))
+                as Arc<dyn proximadb_tenant::TenantStableIdResolver>;
+            crate::network::grpc::auth::GrpcAuthLayer::new(sc)
+                .with_header_trust(self.tenant_header_trust)
+                .with_tier_header_trust(self.tier_header_trust)
+                .with_stable_id_resolver(stable_id_resolver)
+        })
+    }
+
+    /// Build a Tonic `Server` configured with TLS/mTLS if enabled, returning
+    /// the builder and a human-readable mode label (`"mTLS"`, `"TLS"`, or
+    /// `"plaintext"`). Shared by multi-port and cluster gRPC startup paths.
+    fn build_grpc_tls_server(&self) -> Result<(tonic::transport::Server, &'static str)> {
+        let tls_enabled = self.config.grpc_config.is_tls_enabled();
+        let mtls_enabled = self.config.tls_config.is_mtls_enabled();
+        let cert_path = self
+            .config
+            .grpc_config
+            .tls_cert_file
+            .clone()
+            .or_else(|| self.config.tls_config.cert_file.clone());
+        let key_path = self
+            .config
+            .grpc_config
+            .tls_key_file
+            .clone()
+            .or_else(|| self.config.tls_config.key_file.clone());
+        let ca_path = self.config.tls_config.ca_file.clone();
+
+        let mode = if mtls_enabled && cert_path.is_some() && ca_path.is_some() {
+            "mTLS"
+        } else if (tls_enabled || mtls_enabled) && cert_path.is_some() {
+            "TLS"
+        } else {
+            "plaintext"
+        };
+
+        let server_builder = if tls_enabled || mtls_enabled {
+            if let (Some(cert), Some(key)) = (&cert_path, &key_path) {
+                use tonic::transport::{Certificate, Identity, ServerTlsConfig};
+
+                let cert_data = std::fs::read(cert)
+                    .map_err(|e| anyhow::anyhow!("Failed to read TLS certificate: {}", e))?;
+                let key_data = std::fs::read(key)
+                    .map_err(|e| anyhow::anyhow!("Failed to read TLS key: {}", e))?;
+                let identity = Identity::from_pem(cert_data, key_data);
+
+                let tls_config = if mtls_enabled {
+                    if let Some(ref ca) = ca_path {
+                        let ca_data = std::fs::read(ca)
+                            .map_err(|e| anyhow::anyhow!("Failed to read CA certificate: {}", e))?;
+                        let client_ca = Certificate::from_pem(ca_data);
+                        info!("Configuring gRPC with mTLS (client certificates required)");
+                        ServerTlsConfig::new()
+                            .identity(identity)
+                            .client_ca_root(client_ca)
+                    } else {
+                        warn!("mTLS enabled but no CA certificate - using standard TLS");
+                        ServerTlsConfig::new().identity(identity)
+                    }
+                } else {
+                    info!("Configuring gRPC with TLS");
+                    ServerTlsConfig::new().identity(identity)
+                };
+
+                tonic::transport::Server::builder()
+                    .tls_config(tls_config)
+                    .map_err(|e| anyhow::anyhow!("Failed to configure TLS: {}", e))?
+            } else {
+                warn!("TLS enabled but certificate/key paths not configured - using plaintext");
+                tonic::transport::Server::builder()
+            }
+        } else {
+            tonic::transport::Server::builder()
+        };
+
+        Ok((server_builder, mode))
+    }
+
+    /// Build the REST port facade (document, graph, observability) shared by
+    /// multi-port and unified startup paths.
+    async fn build_rest_ports(
+        &self,
+        services: &SharedServices,
+        allow_fallback_observability: bool,
+    ) -> Result<crate::network::rest::server::RestServerPorts> {
+        let obs_base_path = self.config.data_dir.join("observability");
+        let obs_path_str = obs_base_path.to_string_lossy().to_string();
+        let obs_storage = match crate::observability::ObservabilityStorage::new_with_wal(
+            &obs_path_str,
+        )
+        .await
+        {
+            Ok(storage) => Arc::new(storage),
+            Err(e) => {
+                warn!(
+                    "Failed to create ObservabilityStorage with WAL: {}. Using non-durable storage.",
+                    e
+                );
+                Arc::new(crate::observability::ObservabilityStorage::new(
+                    &obs_path_str,
+                ))
+            }
+        };
+        let obs_service = match crate::observability::ObservabilityService::new(obs_storage).await {
+            Ok(svc) => Arc::new(svc),
+            Err(e) if allow_fallback_observability => {
+                warn!(
+                    "Failed to create ObservabilityService: {}. Creating minimal instance.",
+                    e
+                );
+                let fallback_storage = Arc::new(crate::observability::ObservabilityStorage::new(
+                    &obs_path_str,
+                ));
+                crate::observability::ObservabilityService::new(fallback_storage)
+                    .await
+                    .map(Arc::new)
+                    .map_err(|fallback_err| {
+                        anyhow::anyhow!(
+                            "Failed to create fallback observability service: {}",
+                            fallback_err
+                        )
+                    })?
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "Failed to create ObservabilityService in unified mode: {}",
+                    e
+                ));
+            }
+        };
+
+        let graph_port: Arc<dyn proximadb_runtime::GraphPort> =
+            Arc::new(crate::network::grpc::GraphServiceImpl::with_adapter(
+                services.graph_service.clone(),
+                services.api_handlers.clone(),
+                services.query_adapter(),
+            ));
+        let doc_port: Arc<dyn proximadb_runtime::DocumentPort> = services.document_service.clone();
+        let obs_port: Arc<dyn proximadb_runtime::ObservabilityPort> = Arc::new(
+            crate::network::grpc::ObservabilityServiceImpl::new(obs_service),
+        );
+
+        Ok(crate::network::rest::server::RestServerPorts {
+            doc_port: Some(doc_port),
+            graph_port: Some(graph_port),
+            obs_port: Some(obs_port),
+            api_handlers: services.api_handlers.clone(),
+        })
+    }
+
+    /// Attach the shared gRPC edge middleware stack (rate limiting, fail-closed
+    /// auth, KOU result-egress metering, request-tenant scoping) and all
+    /// canonical v2 + health (+ optional ledger / reflection) gRPC services.
+    async fn attach_grpc_edge_and_canonical_services(
+        &self,
+        server_builder: tonic::transport::Server<
+            tower::layer::util::Stack<
+                crate::network::grpc::auth::GrpcTenantModeLayer,
+                tower::layer::util::Identity,
+            >,
+        >,
+        services: &SharedServices,
+    ) -> Result<tonic::transport::server::Router<GrpcEdgeLayerStack>> {
+        let mut server_builder = server_builder
+            .layer(tower::util::option_layer(Self::grpc_rate_limit_layer()))
+            .layer(tower::util::option_layer(self.grpc_auth_layer()))
+            .layer(crate::network::grpc::edge::GrpcKouMeteringLayer::new())
+            .layer(crate::network::grpc::auth::GrpcRequestScopeLayer);
+
+        let (health_reporter, standard_health_server) = tonic_health::server::health_reporter();
+        health_reporter
+            .set_service_status("", tonic_health::ServingStatus::Serving)
+            .await;
+
+        let mut server = server_builder
+            .add_service(Self::canonical_record_grpc_service(services))
+            .add_service(Self::canonical_graph_grpc_service(services))
+            .add_service(Self::canonical_document_grpc_service(services))
+            .add_service(Self::canonical_fusion_grpc_service(services))
+            .add_service(Self::canonical_entity_grpc_service(services))
+            .add_service(Self::canonical_model_registry_grpc_service(services))
+            .add_service(standard_health_server);
+
+        #[cfg(feature = "experimental-ledger")]
+        {
+            server = server.add_service(Self::canonical_ledger_grpc_service(services));
+        }
+
+        if self.config.grpc_config.enable_reflection {
+            debug!("Adding gRPC reflection service");
+            let reflection_service = build_grpc_reflection_service()?;
+            server = server.add_service(reflection_service);
+        }
+
+        Ok(server)
+    }
+
+    /// Build and spawn the multi-port gRPC server (TCP/TLS/mTLS or UDS).
+    async fn spawn_multiport_grpc_server(
+        &self,
+        services: &SharedServices,
+    ) -> Result<(
+        tokio::task::JoinHandle<()>,
+        crate::network::rest::server::RestServerPorts,
+    )> {
+        info!("🔗 Starting gRPC Server on port 5679");
+
+        let rest_ports = self.build_rest_ports(services, true).await?;
+        let tenant_mode_layer = crate::network::grpc::auth::GrpcTenantModeLayer::new(
+            self.tenant_deployment_mode.clone(),
+        );
+        let (tls_server, mode) = self.build_grpc_tls_server()?;
+        let server = self
+            .attach_grpc_edge_and_canonical_services(tls_server.layer(tenant_mode_layer), services)
+            .await?;
+
+        let grpc_bind_target = self.config.grpc_bind_target();
+        let grpc_target_log = format!("{grpc_bind_target:?}");
+        let grpc_handle = tokio::spawn(async move {
+            let result = match grpc_bind_target {
+                BindTarget::Tcp(addr) => server.serve(addr).await,
+                #[cfg(unix)]
+                BindTarget::Uds(path) => match crate::network::uds::bind_unix_listener(&path) {
+                    Ok(listener) => {
+                        let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+                        server.serve_with_incoming(incoming).await
+                    }
+                    Err(e) => {
+                        tracing::error!("gRPC UDS bind failed at {}: {}", path.display(), e);
+                        return;
+                    }
+                },
+                #[cfg(not(unix))]
+                BindTarget::Uds(path) => {
+                    tracing::error!(
+                        "gRPC UDS (unix:{}) is not supported on this platform; use TCP",
+                        path.display()
+                    );
+                    return;
+                }
+            };
+            if let Err(e) = result {
+                tracing::error!("gRPC server error: {}", e);
+            }
+        });
+        info!("gRPC Server started on {} ({})", grpc_target_log, mode);
+        Ok((grpc_handle, rest_ports))
+    }
+
+    /// Build and spawn the unified-mode internal gRPC + Arrow Flight server.
+    async fn spawn_unified_grpc_server(
+        &self,
+        internal_grpc_addr: SocketAddr,
+        flight_server: arrow_flight::flight_service_server::FlightServiceServer<
+            crate::network::arrow_ipc::service::ProximaFlightService,
+        >,
+    ) -> Result<tokio::task::JoinHandle<()>> {
+        let services = self.shared_services.clone();
+
+        let server_builder = tonic::transport::Server::builder().layer(
+            crate::network::grpc::auth::GrpcTenantModeLayer::new(
+                self.tenant_deployment_mode.clone(),
+            ),
+        );
+        let server = self
+            .attach_grpc_edge_and_canonical_services(server_builder, &services)
+            .await?
+            .add_service(flight_server);
+
+        info!(
+            "🔗 gRPC + Arrow Flight Server starting on {} (internal)",
+            internal_grpc_addr
+        );
+
+        drop(
+            std::net::TcpListener::bind(internal_grpc_addr).map_err(|e| {
+                anyhow::anyhow!(
+                    "TD-NET-1: cannot bind the internal gRPC/Arrow-Flight upstream {} for the \
+                 unified-port multiplexer ({}). The port is likely owned by another \
+                 process/instance; set [api] internal_mux_port or \
+                 PROXIMADB_INTERNAL_MUX_PORT to a free port. Refusing to start fail-open.",
+                    internal_grpc_addr,
+                    e
+                )
+            })?,
+        );
+
+        let grpc_handle = tokio::spawn(async move {
+            if let Err(e) = server.serve(internal_grpc_addr).await {
+                tracing::error!("Internal gRPC server error: {}", e);
+            }
+        });
+        Ok(grpc_handle)
+    }
+
     /// Start gRPC server with TLS configuration
     ///
     /// This helper method configures and starts the gRPC server with TLS/mTLS support.
@@ -1692,126 +1643,15 @@ impl MultiServer {
         if self.config.grpc_config.enable_grpc {
             info!("Starting gRPC Server on port 5679 with cluster services");
 
-            // Check TLS configuration
-            let tls_enabled = self.config.grpc_config.is_tls_enabled();
-            let mtls_enabled = self.config.tls_config.is_mtls_enabled();
-            let cert_path = self
-                .config
-                .grpc_config
-                .tls_cert_file
-                .clone()
-                .or_else(|| self.config.tls_config.cert_file.clone());
-            let key_path = self
-                .config
-                .grpc_config
-                .tls_key_file
-                .clone()
-                .or_else(|| self.config.tls_config.key_file.clone());
-            let ca_path = self.config.tls_config.ca_file.clone();
-
-            // Create gRPC server builder with TLS if configured
-            let server_builder = if tls_enabled || mtls_enabled {
-                if let (Some(cert), Some(key)) = (&cert_path, &key_path) {
-                    use tonic::transport::{Certificate, Identity, ServerTlsConfig};
-
-                    let cert_data = std::fs::read(cert)
-                        .map_err(|e| anyhow::anyhow!("Failed to read TLS certificate: {}", e))?;
-                    let key_data = std::fs::read(key)
-                        .map_err(|e| anyhow::anyhow!("Failed to read TLS key: {}", e))?;
-
-                    let identity = Identity::from_pem(cert_data, key_data);
-
-                    let tls_config = if mtls_enabled {
-                        if let Some(ref ca) = ca_path {
-                            let ca_data = std::fs::read(ca).map_err(|e| {
-                                anyhow::anyhow!("Failed to read CA certificate: {}", e)
-                            })?;
-                            let client_ca = Certificate::from_pem(ca_data);
-                            info!("Configuring gRPC with mTLS (client certificates required)");
-                            ServerTlsConfig::new()
-                                .identity(identity)
-                                .client_ca_root(client_ca)
-                        } else {
-                            warn!("mTLS enabled but no CA certificate - using standard TLS");
-                            ServerTlsConfig::new().identity(identity)
-                        }
-                    } else {
-                        info!("Configuring gRPC with TLS");
-                        ServerTlsConfig::new().identity(identity)
-                    };
-
-                    tonic::transport::Server::builder()
-                        .tls_config(tls_config)
-                        .map_err(|e| anyhow::anyhow!("Failed to configure TLS: {}", e))?
-                } else {
-                    warn!("TLS enabled but certificate/key paths not configured - using plaintext");
-                    tonic::transport::Server::builder()
-                }
-            } else {
-                tonic::transport::Server::builder()
-            };
-            let mut server_builder = server_builder
-                .layer(crate::network::grpc::auth::GrpcTenantModeLayer::new(
+            // Check TLS configuration and attach shared edge + canonical gRPC services.
+            let (server_builder, mode) = self.build_grpc_tls_server()?;
+            let server_builder =
+                server_builder.layer(crate::network::grpc::auth::GrpcTenantModeLayer::new(
                     self.tenant_deployment_mode.clone(),
-                ))
-                // TD-AUTH-FC (D3): attach whenever the coordinator exists.
-                // The former `rest_auth_enabled` gate fail-opened posture B
-                // (security enabled + authentication disabled) — every gRPC
-                // call was served unauthenticated despite the security
-                // subsystem being active. Fail closed: credentials required.
-                .layer(tower::util::option_layer(
-                    if self.security_coordinator.is_some() {
-                        self.security_coordinator.clone().map(|sc| {
-                            let stable_id_resolver =
-                                Arc::new(crate::security::CatalogTenantStableIdResolver::new(
-                                    self.shared_services.catalog_manager.clone(),
-                                ))
-                                    as Arc<dyn proximadb_tenant::TenantStableIdResolver>;
-                            crate::network::grpc::auth::GrpcAuthLayer::new(sc)
-                                .with_header_trust(self.tenant_header_trust)
-                                .with_tier_header_trust(self.tier_header_trust)
-                                .with_stable_id_resolver(stable_id_resolver)
-                        })
-                    } else {
-                        None
-                    },
-                ))
-                .layer(crate::network::grpc::auth::GrpcRequestScopeLayer);
-
-            // Standard grpc.health.v1.Health service for k8s/LB probes.
-            let (std_health_reporter, standard_health_server) =
-                tonic_health::server::health_reporter();
-            std_health_reporter
-                .set_service_status("", tonic_health::ServingStatus::Serving)
-                .await;
-
-            // Canonical v2 surfaces always on: ProximaRecordService +
-            // ProximaGraphService + ProximaEntityService + ProximaDocumentService
-            // + grpc.health.v1.Health (+ optional reflection /
-            // cluster services below). Construction centralized in the
-            // `canonical_*_grpc_service` helpers.
-            let mut server = server_builder
-                .add_service(Self::canonical_record_grpc_service(&services))
-                .add_service(Self::canonical_graph_grpc_service(&services))
-                .add_service(Self::canonical_document_grpc_service(&services))
-                .add_service(Self::canonical_fusion_grpc_service(&services))
-                .add_service(Self::canonical_entity_grpc_service(&services))
-                .add_service(Self::canonical_model_registry_grpc_service(&services))
-                .add_service(standard_health_server);
-
-            // Experimental transactional ledger service (ADR-071 / TD-LEDGER-1): registered only
-            // under the `experimental-ledger` feature (off by default).
-            #[cfg(feature = "experimental-ledger")]
-            {
-                server = server.add_service(Self::canonical_ledger_grpc_service(&services));
-            }
-
-            // Optional grpc.reflection.v1.ServerReflection for runtime discovery.
-            if self.config.grpc_config.enable_reflection {
-                debug!("Adding gRPC reflection service (cluster mode)");
-                let reflection_service = build_grpc_reflection_service()?;
-                server = server.add_service(reflection_service);
-            }
+                ));
+            let mut server = self
+                .attach_grpc_edge_and_canonical_services(server_builder, &services)
+                .await?;
 
             // Add consensus service if enabled
             if cluster_config.enable_consensus {
@@ -1844,13 +1684,6 @@ impl MultiServer {
             }
 
             let grpc_bind_addr = self.config.grpc_bind_address();
-            let mode = if mtls_enabled && cert_path.is_some() && ca_path.is_some() {
-                "mTLS"
-            } else if (tls_enabled || mtls_enabled) && cert_path.is_some() {
-                "TLS"
-            } else {
-                "plaintext"
-            };
 
             let grpc_handle = tokio::spawn(async move {
                 if let Err(e) = server.serve(grpc_bind_addr).await {
