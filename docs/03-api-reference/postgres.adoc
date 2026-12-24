@@ -92,7 +92,7 @@ line below names the test that proves it.
   (`tests/pgwire_insert_props_e2e.rs`).
 * **Metadata of a collection** — a table created through the vector API (a collection) has its metadata in
   the JSON column `props`: `SELECT … WHERE props->>'lang' = 'en'`, and `INSERT` or `UPDATE … SET props = '{…}'`,
-  which replaces all of it. `tenant_id`, `created_at_ns` and `updated_at_ns` are set by the server
+  which replaces the metadata and leaves the declared columns: those are set by name. `tenant_id`, `created_at_ns` and `updated_at_ns` are set by the server
   (`tests/pgwire_crossmodal_join_e2e.rs`). Some comparisons are refused (TD-SQLCOLL-2).
 * **Foreign keys** — `ON DELETE RESTRICT | CASCADE | SET NULL` on single-column keys
   (`tests/pgwire_fk_referential_actions_e2e.rs`).

@@ -11,8 +11,9 @@ through the vector API) read as NULL in SQL. `WHERE props->>'lang' = 'en'` found
 in SELECT, UPDATE and DELETE; `tenant_id` is the collection's owner. `WHERE
 embedding IS NULL` matched rows that have a vector, and a metadata field named
 `oid` or `embedding` hid the real one; both are fixed. SQL can write `props` as
-a JSON object, which replaces the whole metadata; the server sets the other
-three. Comparing a timestamp or the whole `props` object can be refused
+a JSON object, which replaces the metadata and leaves the declared columns; a
+declared column is set by its name and refused inside `props`. The server sets
+the other three. Comparing a timestamp or the whole `props` object can be refused
 (TD-SQLCOLL-2).
 
 **Breaking (SQL on collections):** a metadata field that has the name of

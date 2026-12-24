@@ -9908,6 +9908,28 @@ async fn update_keeps_a_collections_record_and_not_an_adopted_tables() {
     assert_eq!(updated.props, want);
     assert_eq!(updated.record_version, stored.record_version + 1);
 
+    // `props` replaces the metadata; the declared column stays.
+    let metadata = serde_json::json!({ "new": 1 });
+    let replaced = update(&stored, &collection, "props", ProximaValue::Json(metadata));
+    let mut names: Vec<_> = replaced.props.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["new", "tier"]);
+
+    // The record's vector is the first vector column's, and not a second one's.
+    let mut image = collection.columns[2].clone();
+    (image.id, image.name) = (3, "image".to_string());
+    image
+        .properties
+        .insert("dimension".to_string(), "3".to_string());
+    let two_vectors = collection.clone().with_column(image);
+    let row = DmlService::project_one_record(&stored, &two_vectors, &two_vectors.columns)
+        .expect("project");
+    assert_eq!(row[2], ProximaValue::DenseVector(vec![1.0, 2.0]));
+    assert_eq!(row[3], ProximaValue::Null);
+    let gold = ProximaValue::String("gold".to_string());
+    let updated = update(&stored, &two_vectors, "tier", gold);
+    assert_eq!(updated.embeddings, stored.embeddings);
+
     // The table's row names its columns; the undeclared prop is dropped.
     stored.props.insert("oid".to_string(), text("a"));
     stored.props.insert("tier".to_string(), text("basic"));
@@ -11112,4 +11134,43 @@ async fn empty_text_is_a_value_and_only_null_is_unknown_in_predicates() {
         let delete = run_dml(&dml, &parser, sql).await.expect(sql);
         assert_eq!(delete.rows_affected, 0, "{sql}");
     }
+}
+
+/// The store holds no tenant for the rows REST wrote: a filter on it would skip them.
+#[test]
+fn the_tenant_of_a_collection_is_not_pushed_down() {
+    use proximadb_catalog::table_properties::{
+        COLLECTION_PROVENANCE_PROPERTY, COLLECTION_PROVENANCE_VALUE,
+    };
+    let table = CatalogTableSchema::new("c".to_string())
+        .with_column(CatalogColumn::new(1, "tenant_id", ProximaType::String))
+        .with_column(CatalogColumn::new(2, "tier", ProximaType::String));
+    let mut collection = table.clone();
+    collection.properties.insert(
+        COLLECTION_PROVENANCE_PROPERTY.to_string(),
+        COLLECTION_PROVENANCE_VALUE.to_string(),
+    );
+    let equals = |column: usize| {
+        RelationalPredicateTree::Leaf(RelationalSelectPredicate {
+            column: table.columns[column].clone(),
+            condition: RelationalSelectPredicateCondition::Comparison {
+                operator: RelationalSelectPredicateOperator::Equal,
+                literal: "x".to_string(),
+            },
+        })
+    };
+    let both = || vec![equals(0), equals(1)];
+    let fields = |tree: &RelationalPredicateTree, schema: &CatalogTableSchema| {
+        let pushed = predicate_tree_to_filter_expression(tree, schema);
+        let text = format!("{pushed:?}");
+        ["tenant_id", "tier"].map(|name| text.contains(name))
+    };
+    let (and, or) = (
+        RelationalPredicateTree::And(both()),
+        RelationalPredicateTree::Or(both()),
+    );
+    assert_eq!(fields(&and, &table), [true, true]);
+    assert_eq!(fields(&or, &table), [true, true]);
+    assert_eq!(fields(&and, &collection), [false, true]);
+    assert_eq!(fields(&or, &collection), [false, false]);
 }

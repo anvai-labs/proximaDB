@@ -40,7 +40,8 @@ pub(super) fn read(
     if schema.primary_key.first() == Some(&column.name) {
         return Some(ProximaValue::String(record.oid.clone()));
     }
-    if is_vector(column) {
+    // The record's vector is the first vector column. Another one is a metadata field.
+    if schema.columns.iter().find(|column| is_vector(column)) == Some(column) {
         let vector = record.embeddings.first();
         return Some(vector.map_or(ProximaValue::Null, |vector| {
             ProximaValue::DenseVector(vector.values.to_fp32_owned())
@@ -155,58 +156,33 @@ pub(super) fn can_push_down(column: &CatalogColumn, schema: &CatalogTableSchema)
     column.name != "tenant_id" || !is_collection(schema)
 }
 
-/// Moves each field of an assigned `props` object that is a declared column into `row`,
-/// typed by `coerce` as if the statement had named the column. A column it does name wins.
-/// The key and the vector are not metadata: they are refused here.
-pub(super) fn name_declared_fields(
-    row: &mut Vec<(String, ProximaValue)>,
-    schema: &CatalogTableSchema,
-    coerce: impl Fn(&str, ProximaValue) -> Result<ProximaValue>,
-) -> Result<()> {
-    if !is_collection(schema) {
-        return Ok(());
-    }
-    let mut declared = Vec::new();
-    for (name, value) in row.iter_mut() {
-        let (
-            PROPS,
-            ProximaValue::Json(serde_json::Value::Object(fields))
-            | ProximaValue::Jsonb(serde_json::Value::Object(fields)),
-        ) = (name.as_str(), value)
-        else {
-            continue;
-        };
-        for column in &schema.columns {
-            let name = column.name.as_str();
-            if name == PROPS || SERVER_SET.contains(&name) {
-                continue;
-            }
-            let Some(field) = fields.remove(name) else {
-                continue;
-            };
-            if is_vector(column) || schema.primary_key.contains(&column.name) {
-                return Err(refusal(format!(
-                    "\"{name}\" is a column of the collection and cannot be a field of \"props\""
-                )));
-            }
-            declared.push((name.to_string(), coerce(name, json_to_proxima(&field))?));
-        }
-    }
-    declared.retain(|(name, _)| row.iter().all(|(named, _)| named != name));
-    row.extend(declared);
-    Ok(())
+/// Whether `name` is a column whose value is kept among the metadata fields: a declared one,
+/// and the copies of the key and the vector.
+fn is_kept_in_props(name: &str, schema: &CatalogTableSchema) -> bool {
+    name != PROPS
+        && !SERVER_SET.contains(&name)
+        && schema.columns.iter().any(|column| column.name == name)
 }
 
-/// Lays `assigned` over the metadata of a collection's record. `props` replaces the whole
-/// object; a column named beside it is laid over that.
+/// Lays `assigned` over the metadata of a collection's record. `props` replaces the fields
+/// that are not columns. A column is set by its name only, so that its type, its constraints
+/// and `EXCLUDED` hold for it: inside `props` it is refused.
 pub(super) fn assign(
     props: &mut ProximaTree,
     assigned: impl IntoIterator<Item = (String, ProximaValue)>,
+    schema: &CatalogTableSchema,
 ) -> Result<()> {
     let mut named = Vec::new();
     for (name, value) in assigned {
         if name == PROPS {
-            *props = object(value)?;
+            let metadata = object(value)?;
+            if let Some(column) = metadata.keys().find(|key| is_kept_in_props(key, schema)) {
+                return Err(refusal(format!(
+                    "\"{column}\" is a column of the collection: set it by name, not inside \"props\""
+                )));
+            }
+            props.retain(|key, _| is_kept_in_props(key, schema));
+            props.extend(metadata);
         } else if !SERVER_SET.contains(&name.as_str()) {
             named.push((name, ProximaTreeNode::Value(value)));
         } else if !matches!(value, ProximaValue::Null) {

@@ -888,8 +888,8 @@ async fn sql_reads_and_writes_the_metadata_of_a_rest_collection() {
             "0A000",
         ),
         (
-            format!("UPDATE {docs} SET props = '{{\"score\":\"high\"}}' WHERE oid = 'a'"),
-            "22P02",
+            format!("UPDATE {docs} SET props = '{{\"score\":5}}' WHERE oid = 'a'"),
+            "0A000",
         ),
         (
             format!("UPDATE {docs} SET created_at_ns = '2026-01-01' WHERE oid = 'a'"),
@@ -917,24 +917,33 @@ async fn sql_reads_and_writes_the_metadata_of_a_rest_collection() {
         }
     }
 
-    // A declared column inside `props` is that column, and NULL clears the metadata.
-    for sql in [
-        format!("INSERT INTO {docs} (oid, embedding, props) VALUES ('n', '[9,9]'::vector, NULL)"),
-        format!("UPDATE {docs} SET props = '{{\"score\":5,\"k\":1}}' WHERE oid = 'n'"),
+    // `props` replaces the metadata and leaves the declared columns; NULL clears it.
+    for (sql, row) in [
+        (
+            format!(
+                "INSERT INTO {docs} (oid, embedding, score, props) VALUES ('n', '[9,9]'::vector, 5, NULL)"
+            ),
+            r#"n|5|{"score":5.0}"#,
+        ),
+        (
+            format!(
+                "INSERT INTO {docs} (oid, embedding, props) VALUES ('n', '[9,9]'::vector, '{{\"k\":1}}') \
+                     ON CONFLICT (oid) DO UPDATE SET props = EXCLUDED.props"
+            ),
+            r#"n|5|{"k":1,"score":5.0}"#,
+        ),
+        (
+            format!("UPDATE {docs} SET props = NULL WHERE oid = 'n'"),
+            r#"n|5|{"score":5.0}"#,
+        ),
     ] {
-        run(sql).await;
+        run(sql.clone()).await;
+        let read = [(
+            format!("SELECT oid, score, props FROM {docs} WHERE oid = 'n'"),
+            vec![row],
+        )];
+        compare_reads(&client, &sql, &read, &mut failures).await;
     }
-    let declared = [(
-        format!("SELECT score, props FROM {docs} WHERE score > 4.5"),
-        vec![r#"5|{"k":1,"score":5.0}"#],
-    )];
-    compare_reads(&client, "declared in props", &declared, &mut failures).await;
-    run(format!("UPDATE {docs} SET props = NULL WHERE oid = 'n'")).await;
-    let cleared = [(
-        format!("SELECT oid, score, props FROM {docs} WHERE oid = 'n'"),
-        vec!["n||{}"],
-    )];
-    compare_reads(&client, "cleared", &cleared, &mut failures).await;
     run(format!("DELETE FROM {docs} WHERE oid = 'n'")).await;
 
     // The time a row was written is the same by key and by scan, and it is today.

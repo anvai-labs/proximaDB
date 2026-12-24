@@ -31,11 +31,9 @@ well as in `id` and `vector`. SQL hides those copies. The primary-key check read
 
 Found by review, by reading, not run:
 
-* UPDATE of a row whose REST metadata has a field named `oid` with another value is refused, because
-  the update derives the key from `props`.
-* Reading `props` and writing the same text back changes values JSON has no type for: a date or a
-  timestamp becomes a number, a decimal a string. A declared column is typed again on the way in; for
-  a timestamp the unit may differ.
+* Reading `props` and writing the same text back is refused when the collection has declared columns,
+  because `props` shows them and takes only the other fields. It also changes values JSON has no
+  type for: a date or a timestamp becomes a number, a decimal a string.
 * The `metadata` output column of a search ordered by `<->` still tags each value with its type,
   `{"lang":{"String":"en"}}`; `vector_search()` does not.
 

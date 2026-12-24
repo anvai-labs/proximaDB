@@ -7184,11 +7184,6 @@ impl DmlService {
                 }
                 assigned.push((column_name.clone(), value));
             }
-            collection_columns::name_declared_fields(
-                &mut assigned,
-                &table_schema,
-                |name, value| self.coerce_assigned_value(name, value, &table_schema),
-            )?;
             let record = Self::updated_record_from_values(
                 &existing,
                 existing_values,
@@ -8328,11 +8323,6 @@ impl DmlService {
         }
 
         let typed_values = row_values.clone();
-        let mut row_values: Vec<_> = row_values.into_iter().collect();
-        collection_columns::name_declared_fields(&mut row_values, table_schema, |name, value| {
-            self.coerce_assigned_value(name, value, table_schema)
-        })?;
-        let row_values = row_values.into_iter().collect();
         let catalog_row =
             CatalogRow::validate(table_schema, row_values, &RelationalWriteProfile::oltp())?;
         let mut record = catalog_row.to_mutation_record(
@@ -8350,7 +8340,7 @@ impl DmlService {
                 ProximaTreeNode::Value(value) => Some((name, value)),
                 ProximaTreeNode::Object(_) => None,
             });
-            collection_columns::assign(&mut record.props, values)?;
+            collection_columns::assign(&mut record.props, values, table_schema)?;
         }
         Ok((record, typed_values))
     }
@@ -8590,9 +8580,6 @@ impl DmlService {
             }
             assigned.push((column_name.clone(), proxima_value));
         }
-        collection_columns::name_declared_fields(&mut assigned, table_schema, |name, value| {
-            self.coerce_assigned_value(name, value, table_schema)
-        })?;
         Self::updated_record_from_values(
             &existing,
             row_values,
@@ -8692,7 +8679,7 @@ impl DmlService {
                     })
                 });
                 let mut props = previous.props.clone();
-                collection_columns::assign(&mut props, assigned)?;
+                collection_columns::assign(&mut props, assigned, table_schema)?;
                 return Ok(ProximaRecord {
                     props,
                     embeddings: if assigns_vector {
