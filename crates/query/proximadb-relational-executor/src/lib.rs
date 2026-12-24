@@ -25,6 +25,7 @@
 //! registry.
 
 use async_trait::async_trait;
+use proximadb_data_model::value_order::order_of;
 use proximadb_data_model::{ProximaType, ProximaValue, TimeUnit};
 use proximadb_functions::builtins;
 use proximadb_relational_algebra::{
@@ -73,6 +74,22 @@ pub enum ExecError {
 
     #[error("internal executor error: {0}")]
     Internal(String),
+}
+
+impl ExecError {
+    /// PostgreSQL's (SQLSTATE, message) for a failure whose class the typed
+    /// error names — an operator's expression failed with an overflow (22003),
+    /// a division by zero (22012) or an operator its operand types do not
+    /// define (42883), directly or through a reader's pushed predicate — so
+    /// the wire sends PostgreSQL's own code and words. `None` for any other
+    /// failure, which keeps the executor's message.
+    pub fn postgresql(&self) -> Option<(&'static str, String)> {
+        match self {
+            Self::Expr(expression) => expression.postgresql(),
+            Self::Reader(ReaderError::PredicateEval(expression)) => expression.postgresql(),
+            _ => None,
+        }
+    }
 }
 
 // =========================================================================
@@ -1520,9 +1537,9 @@ fn compare_values(a: &ProximaValue, b: &ProximaValue) -> std::cmp::Ordering {
         (V::UInt32(x), V::UInt32(y)) => x.cmp(y),
         (V::UInt64(x), V::UInt64(y)) => x.cmp(y),
         (V::Float32(x), V::Float32(y)) | (V::Float16(x), V::Float16(y)) => {
-            x.partial_cmp(y).unwrap_or(Ordering::Equal)
+            proximadb_data_model::numeric_order::float_order(f64::from(*x), f64::from(*y))
         }
-        (V::Float64(x), V::Float64(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (V::Float64(x), V::Float64(y)) => proximadb_data_model::numeric_order::float_order(*x, *y),
         (V::Decimal(x), V::Decimal(y)) => x.cmp(y),
         (V::String(x), V::String(y)) => x.cmp(y),
         (V::Symbol(x), V::Symbol(y)) => x.cmp(y),
@@ -1533,10 +1550,45 @@ fn compare_values(a: &ProximaValue, b: &ProximaValue) -> std::cmp::Ordering {
         (V::TimestampTz(x, _), V::TimestampTz(y, _)) => x.cmp(y),
         (V::Uuid(x), V::Uuid(y)) => x.cmp(y),
         (V::ULID(x), V::ULID(y)) => x.cmp(y),
-        // Mixed types or unsupported: treat as equal so we degrade
-        // gracefully rather than panicking. Phase 3 enforces type
-        // homogeneity at plan-time.
+        // Integers and floats of two types, as in `max(CASE … THEN i ELSE 0
+        // END)`, have one exact order. Any other pair of types is treated as
+        // equal, and a decimal is ordered by its text: such a value may be one
+        // whose cast to text the frontend dropped (TD-RELCAST-1), so `order_of`
+        // cannot take over here before that is fixed (TD-ROWORDER-1).
+        _ if a.as_numeric_f64().is_some() && b.as_numeric_f64().is_some() => order_of(a, b),
         _ => Ordering::Equal,
+    }
+}
+
+#[cfg(test)]
+mod compare_values_tests {
+    use super::compare_values;
+    use proximadb_data_model::ProximaValue::{Float32, Float64, Int16, Int32, Int64};
+    use std::cmp::Ordering;
+
+    #[test]
+    fn numbers_of_two_widths_have_an_order() {
+        for (low, high) in [
+            (Int64(0), Int32(12)),
+            (Int32(12), Int64(9_007_199_254_740_993)),
+            (Int16(3), Int32(7)),
+            (Int64(9_007_199_254_740_992), Int64(9_007_199_254_740_993)),
+            (Int32(1), Float64(1.5)),
+            (Float32(1.5), Float64(2.0)),
+            (Int64(5), Float64(f64::NAN)),
+        ] {
+            assert_eq!(
+                compare_values(&low, &high),
+                Ordering::Less,
+                "{low:?} {high:?}"
+            );
+            assert_eq!(
+                compare_values(&high, &low),
+                Ordering::Greater,
+                "{high:?} {low:?}"
+            );
+        }
+        assert_eq!(compare_values(&Int32(7), &Int64(7)), Ordering::Equal);
     }
 }
 
@@ -2348,6 +2400,23 @@ enum Accumulator {
     },
 }
 
+/// Keeps `value` where it stands `wanted` to the one kept so far; no NULL counts.
+fn keep_extremum(
+    current: &mut Option<ProximaValue>,
+    value: ProximaValue,
+    wanted: std::cmp::Ordering,
+) {
+    if matches!(value, ProximaValue::Null) {
+        return;
+    }
+    if current
+        .as_ref()
+        .is_none_or(|kept| compare_values(&value, kept) == wanted)
+    {
+        *current = Some(value);
+    }
+}
+
 impl Accumulator {
     fn new(agg: &AggregateExpr) -> Self {
         match agg {
@@ -2459,33 +2528,19 @@ impl Accumulator {
                 Ok(())
             }
             (Accumulator::Min { current }, AggregateExpr::Min { arg }) => {
-                let v = arg.eval(row, builtins())?;
-                if matches!(v, ProximaValue::Null) {
-                    return Ok(());
-                }
-                match current {
-                    None => *current = Some(v),
-                    Some(c) => {
-                        if compare_values(&v, c) == std::cmp::Ordering::Less {
-                            *current = Some(v);
-                        }
-                    }
-                }
+                keep_extremum(
+                    current,
+                    arg.eval(row, builtins())?,
+                    std::cmp::Ordering::Less,
+                );
                 Ok(())
             }
             (Accumulator::Max { current }, AggregateExpr::Max { arg }) => {
-                let v = arg.eval(row, builtins())?;
-                if matches!(v, ProximaValue::Null) {
-                    return Ok(());
-                }
-                match current {
-                    None => *current = Some(v),
-                    Some(c) => {
-                        if compare_values(&v, c) == std::cmp::Ordering::Greater {
-                            *current = Some(v);
-                        }
-                    }
-                }
+                keep_extremum(
+                    current,
+                    arg.eval(row, builtins())?,
+                    std::cmp::Ordering::Greater,
+                );
                 Ok(())
             }
             (_, AggregateExpr::StringAgg { .. }) => {
@@ -2550,7 +2605,7 @@ fn numeric_to_f64(v: &ProximaValue) -> Result<f64, ExecError> {
 
 /// Hashable canonicalization of a row of ProximaValues. Used for
 /// distinct, group-by, and hash-join keys. Floats are stored by
-/// bit pattern so NaN == NaN (acceptable for grouping); nested
+/// bit pattern, with one pattern for every NaN; nested
 /// types (Json, Array, Map, Struct, vectors) error out — MVP
 /// declines to define group equality for them.
 // Internal run ordering must agree with grouping equality, including float
@@ -2596,11 +2651,7 @@ impl GroupKey {
     }
 
     fn can_match_join(&self) -> bool {
-        self.0.iter().all(|k| match k {
-            KeyComponent::Null => false,
-            KeyComponent::Float(bits) => !f64::from_bits(*bits).is_nan(),
-            _ => true,
-        })
+        !self.0.contains(&KeyComponent::Null)
     }
 
     fn from_row(row: &RelationalRow) -> Result<Self, ExecError> {
@@ -2615,21 +2666,21 @@ impl GroupKey {
     }
 }
 
+/// Every NaN is one key: it equals a NaN, whatever its bits.
+fn float_key(x: f64) -> KeyComponent {
+    KeyComponent::Float(if x.is_nan() { f64::NAN } else { x }.to_bits())
+}
+
 fn value_to_key(v: &ProximaValue) -> Result<KeyComponent, ExecError> {
     use ProximaValue as V;
+    if let Some(integer) = v.as_integer() {
+        return Ok(KeyComponent::Int(integer));
+    }
     Ok(match v {
         V::Null => KeyComponent::Null,
         V::Boolean(b) => KeyComponent::Boolean(*b),
-        V::Int8(x) => KeyComponent::Int(*x as i128),
-        V::Int16(x) => KeyComponent::Int(*x as i128),
-        V::Int32(x) => KeyComponent::Int(*x as i128),
-        V::Int64(x) => KeyComponent::Int(*x as i128),
-        V::UInt8(x) => KeyComponent::Int(*x as i128),
-        V::UInt16(x) => KeyComponent::Int(*x as i128),
-        V::UInt32(x) => KeyComponent::Int(*x as i128),
-        V::UInt64(x) => KeyComponent::Int(*x as i128),
-        V::Float16(x) | V::Float32(x) => KeyComponent::Float((*x as f64).to_bits()),
-        V::Float64(x) => KeyComponent::Float(x.to_bits()),
+        V::Float16(x) | V::Float32(x) => float_key(f64::from(*x)),
+        V::Float64(x) => float_key(*x),
         V::Decimal(s) => KeyComponent::Decimal(s.clone()),
         V::String(s) => KeyComponent::String(s.clone()),
         V::Symbol(s) => KeyComponent::Symbol(s.clone()),
@@ -3680,7 +3731,9 @@ mod tests {
             (T::Int64, V::Int64(0), 0.0, 1),
             (T::Int64, V::Int64(1), 1.0, 1),
             (T::Float64, V::Float64(-0.0), 0.0, 1),
-            (T::Float64, V::Float64(f64::NAN), f64::NAN, 0),
+            (T::Float64, V::Float64(f64::NAN), f64::NAN, 1),
+            (T::Float64, V::Float64(f64::NAN), -f64::NAN, 1),
+            (T::Float64, V::Float64(f64::NAN), 1.0, 0),
         ] {
             let on = Expr::bin(BinaryOp::Eq, col(0, ty.clone()), col(1, T::Float64));
             for strategy in [

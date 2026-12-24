@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Write the golden values of `relational_pipeline::order_of`.
+"""Write the golden values of `value_order::order_of`.
 
-The table `src/network/postgres/relational_pipeline_order_golden.rs` is this
+The table `crates/foundation/proximadb-data-model/src/value_order_golden.rs` is this
 script's output and nothing else: every value is computed by Python's `decimal`
 and `fractions`, which are exact, never by the code under test. Regenerate with
 
-    python3 scripts/gen_order_golden.py src/network/postgres/relational_pipeline_order_golden.rs
+    python3 scripts/gen_order_golden.py crates/foundation/proximadb-data-model/src/value_order_golden.rs
 
 and commit the two together. A test that turns red after a regeneration is a
 finding about `order_of`, not a fixture to adjust.
