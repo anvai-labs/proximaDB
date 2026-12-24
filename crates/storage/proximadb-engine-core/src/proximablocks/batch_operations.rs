@@ -1,4 +1,4 @@
-// Shared Batch Operations for the SST engine
+// Shared Batch Operations for the engines built on ProximaBlocks
 // Efficient batch processing with memory pool integration
 
 use anyhow::Result;

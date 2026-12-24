@@ -337,4 +337,28 @@ mod tests {
         assert_eq!(readers[0].engine_type(), "SST");
         assert_eq!(readers[1].engine_type(), "NOVA");
     }
+
+    #[tokio::test]
+    async fn a_removed_engine_has_no_reader() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = crate::storage::persistence::filesystem::FilesystemConfig::default();
+        let filesystem_factory = Arc::new(FilesystemFactory::create(config).await.unwrap());
+
+        // SWIFT was removed (ADR-096 §3): it gets an error, not an SST reader.
+        let readers = ZeroCopyReaderIntegration::create_enhanced_readers_batch(
+            "test_collection",
+            temp_dir.path().to_str().unwrap(),
+            filesystem_factory,
+            vec!["SWIFT"],
+        )
+        .await;
+
+        match readers {
+            Err(e) => assert!(
+                e.to_string().contains("Unsupported engine type: SWIFT"),
+                "{e}"
+            ),
+            Ok(_) => panic!("SWIFT must not get a reader"),
+        }
+    }
 }

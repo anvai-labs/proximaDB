@@ -1,7 +1,7 @@
 //! # Proxima Block Structures - High-Performance Columnar Storage Format
 //!
 //! This module implements the Proxima block format, a SIMD-optimized columnar storage
-//! format shared between the SST storage engine. Proxima provides efficient
+//! format shared by the storage engines built on ProximaBlocks. Proxima provides efficient
 //! encoding, compression, and access patterns for vector data.
 //!
 //! ## Proxima Encoding Philosophy
@@ -191,7 +191,7 @@ pub struct BlockMetadataStats {
 
 /// Shared data block structure using Proxima columnar encoding
 ///
-/// This is the core data structure for storing vectors in both the SST engine.
+/// This is the core data structure for storing vectors in the engines built on ProximaBlocks.
 /// It provides SIMD-optimized columnar storage with multiple encoding schemes,
 /// quantization levels, and compression algorithms.
 ///
@@ -310,7 +310,7 @@ pub struct ProximaDataBlock {
 }
 
 /// Block metadata for Proxima encoded blocks
-/// Shared between the SST engine
+/// Shared by the engines built on ProximaBlocks
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProximaBlockMetadata {
     /// Basic information

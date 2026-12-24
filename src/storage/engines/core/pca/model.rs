@@ -14,7 +14,7 @@ use crate::proto::proximadb_v1::VectorRecord;
 ///
 /// This model is shared across all storage engines (SST, HELIX) for
 /// dimensionality reduction before spatial curve encoding. Each engine uses
-/// a different spatial curve (Z-order, Hilbert, AdaCurve) but they all share
+/// a different spatial curve (Z-order, Hilbert) but they all share
 /// this PCA infrastructure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnhancedPCAModel {

@@ -263,12 +263,11 @@ pub mod utils {
 
     /// Get recommended migration strategy for engine pair
     pub fn recommend_migration_strategy(
-        source: ProtoStorageEngine,
-        target: ProtoStorageEngine,
+        _source: ProtoStorageEngine,
+        _target: ProtoStorageEngine,
         data_size_gb: f64,
     ) -> MigrationStrategy {
         // No engine pair has a cheaper same-paradigm path; the data size decides.
-        let _ = (source, target);
         if data_size_gb < 50.0 {
             MigrationStrategy::CopyThenSwitch
         } else {
@@ -278,13 +277,12 @@ pub mod utils {
 
     /// Estimate migration time
     pub fn estimate_migration_time(
-        source: ProtoStorageEngine,
-        target: ProtoStorageEngine,
+        _source: ProtoStorageEngine,
+        _target: ProtoStorageEngine,
         data_size_gb: f64,
         config: &MigrationPerformanceConfig,
     ) -> chrono::Duration {
-        // Base throughput estimates (GB/hour)
-        let _ = (source, target);
+        // Base throughput estimate (GB/hour); the same for every engine pair.
         let throughput = 20.0;
 
         // Adjust for parallelization

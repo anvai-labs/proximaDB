@@ -200,7 +200,7 @@ def test_rl_with_different_engines():
     """
     print("\n=== Test: RL with the Storage Engines ===")
 
-    # All 6 ProximaDB storage engines
+    # The ProximaDB storage engines this test creates
     engines = ["sst", "helix", "nova", "raptor"]
 
     with tempfile.TemporaryDirectory() as temp_dir:

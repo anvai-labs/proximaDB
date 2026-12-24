@@ -23,14 +23,10 @@
 //! 1. **SST (SSTEngine)**: Hybrid columnar (ProximaBlocks), write-optimized with three-stage filtering
 //!    - Best for: Real-time queries, frequent updates, OLTP workloads
 //!
-//!    - Best for: Analytics, batch operations, compression, OLAP workloads
-//!
-//! 3. **NOVA (NovaEngine)**: Next-gen columnar with integrated quantization
+//! 2. **NOVA (NovaEngine)**: Next-gen columnar with integrated quantization
 //!    - Best for: Mixed workloads, progressive search optimization
 //!
-//!    - Best for: Fast traversal, hot data caching
-//!
-//! 5. **RAPTOR (RaptorEngine)**: Experimental parallel tiered storage
+//! 3. **RAPTOR (RaptorEngine)**: Experimental parallel tiered storage
 //!    - Best for: Research and development of new storage patterns
 //!
 //! ## Integration Points

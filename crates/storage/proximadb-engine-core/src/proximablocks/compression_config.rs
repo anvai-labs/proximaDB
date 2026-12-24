@@ -1,4 +1,4 @@
-// Shared Compression Configuration for the SST engine
+// Shared Compression Configuration for the engines built on ProximaBlocks
 // Unified compression strategies and configuration management
 
 use std::collections::HashMap;

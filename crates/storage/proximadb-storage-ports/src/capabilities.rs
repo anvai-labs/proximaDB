@@ -472,6 +472,9 @@ impl CapabilityFactory {
             StorageEngine::Sst => Box::new(SstCapabilities),
             StorageEngine::Helix => Box::new(HelixCapabilities),
             // VIPER removed (ADR-093): fall through to the SST baseline below
+            // SWIFT removed (ADR-096 §3): the wire value is kept and the engine
+            // factory rejects it; capabilities answer the SST baseline.
+            StorageEngine::Swift => Box::new(SstCapabilities),
             StorageEngine::Nova => Box::new(NovaCapabilities),
             StorageEngine::Tst => Box::new(TstCapabilities),
             StorageEngine::Raptor => Box::new(RaptorCapabilities),
@@ -558,6 +561,10 @@ mod tests {
         // VIPER was removed (ADR-093): the wire value falls back to the SST
         // baseline rather than naming a removed engine.
         let caps = CapabilityFactory::from_proto_engine(StorageEngine::Viper);
+        assert_eq!(caps.engine_name(), "SST");
+
+        // SWIFT was removed (ADR-096 §3): same treatment as VIPER.
+        let caps = CapabilityFactory::from_proto_engine(StorageEngine::Swift);
         assert_eq!(caps.engine_name(), "SST");
     }
 

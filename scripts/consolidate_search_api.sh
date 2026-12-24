@@ -117,12 +117,6 @@ if [ -f "src/storage/engines/sst/mod.rs" ]; then
     print_status "Removed search_unified from SST engine"
 fi
 
-# SWIFT engine: Remove search_optimized and search_without_index
-if [ -f "src/storage/engines/swift/engine.rs" ]; then
-    sed -i.bak '/pub async fn search_optimized(/,/^    \}$/d' src/storage/engines/swift/engine.rs
-    sed -i.bak '/pub async fn search_without_index(/,/^    \}$/d' src/storage/engines/swift/engine.rs
-    print_status "Removed duplicate methods from SWIFT engine"
-fi
 
 # Clean up backup files
 find src -name "*.rs.bak" -delete

@@ -1,4 +1,4 @@
-// Shared Utilities for the SST engine
+// Shared Utilities for the engines built on ProximaBlocks
 // Common utility functions and helpers
 
 use std::collections::HashMap;

@@ -349,7 +349,7 @@ Dispositions under item 2 (2026-12-23):
   2026-11-20 rule that a pre-GA break is documented, not gated. RAPTOR's removal is already
   decided (D3) and is a separate change. _As carried out:_ the wire value `SWIFT = 5` stays in
   the proto and is rejected by name, as VIPER's is. It is not marked reserved, because that
-  would make it an unknown value and several mapping sites answer SST for an unknown value;
+  would make it an unknown value and the read path's resolver answers SST for an unknown value;
   reserving the VIPER and SWIFT values together is a wire change of its own.
 * **Small items.** The two cover images under `assets/cover/` that advertised seven storage
   engines as production ready are deleted with this change (no file referred to either). The corridor's binary targets stay the two

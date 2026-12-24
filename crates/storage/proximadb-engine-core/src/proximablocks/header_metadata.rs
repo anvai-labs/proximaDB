@@ -1,4 +1,4 @@
-// Shared Header and Metadata Structures for the SST engine
+// Shared Header and Metadata Structures for the engines built on ProximaBlocks
 
 use anyhow::Result;
 use proximadb_kernel::uuid::Uuid;

@@ -289,6 +289,11 @@ impl StorageQueryContext {
                 proximadb_proto::proximadb_v1::StorageEngine::Tst => {
                     StorageFormatStrategy::TimeSeries
                 }
+                // SWIFT was removed (ADR-096 §3). The wire value is kept and the
+                // engine factory rejects it, so a record that holds it is never
+                // served; this answer is only the SST baseline for a caller that
+                // asks before the factory does.
+                proximadb_proto::proximadb_v1::StorageEngine::Swift => StorageFormatStrategy::Sst,
                 _ => StorageFormatStrategy::Sst,
             });
 

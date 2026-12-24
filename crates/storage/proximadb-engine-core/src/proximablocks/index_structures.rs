@@ -1,4 +1,4 @@
-// Shared Index Structures for the SST engine
+// Shared Index Structures for the engines built on ProximaBlocks
 // ID indexing, bloom filters, and hierarchical index management
 
 use anyhow::Result;

@@ -205,6 +205,9 @@ impl RLPlannerIntegration {
                 StorageEngine::Helix => StorageEngineType::HELIX,
                 StorageEngine::Nova => StorageEngineType::NOVA,
                 StorageEngine::Raptor => StorageEngineType::RAPTOR,
+                // SWIFT was removed (ADR-096 §3); the factory rejects the kept
+                // wire value before a query is planned, so this is the baseline.
+                StorageEngine::Swift => StorageEngineType::SST,
                 _ => StorageEngineType::SST,
             };
         }

@@ -33,7 +33,7 @@
 //! }
 //! ```
 //!
-//! **❌ ANTI-PATTERN: What SST currently do (manual reimplementation):**
+//! **❌ ANTI-PATTERN: What SST currently does (manual reimplementation):**
 //! ```rust,ignore
 //! // ❌ WRONG: Manual statistics calculation that duplicates Proxima work
 //! let mut metadata_min_values = HashMap::new();
