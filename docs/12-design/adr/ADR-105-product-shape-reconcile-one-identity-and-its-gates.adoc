@@ -419,6 +419,13 @@ here.
 | D3 carries the sentence; TD-SHAPE-1 S3 puts the test criterion in the merge script. #2755 is admitted by R4; its fixes also qualify here where a failing test shows the defect.
 |===
 
+Distribution, confirmed by the owner on 2026-12-24: Ballista is not used. Worker pools run on
+what Kubernetes already supplies, as
+link:ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103] D10 and
+D11 propose, and no distribution framework is adopted or built. The roadmap's "Later" item says
+so. ADR-103 stays Proposed for the rest, on the TD-DIST-1 receipts, and distribution stays after
+gate G4 (D3).
+
 Coordination that needed no ruling, as the sessions reported it: the SQL-read slice
 (TD-SQLCOLL-1 with TD-USUB-2, TD-USUB-3 and TD-XMODAL-4) has one owner, on branch
 `feat/sql-query-over-rest-collections`; exact vectorized ordering by distance in DataFusion, which

@@ -1,6 +1,6 @@
 = Release roadmap
 :toc:
-:last-updated: 2026-12-23
+:last-updated: 2026-12-24
 
 Release ordering and exit criteria live here. link:TRACKER.adoc[Tracker] owns delivery status
 and session ownership; the plans own implementation contracts. TDs retain issue-level detail.
@@ -249,9 +249,14 @@ transactions as Supported.
 
 == Later (ordered, after G4)
 
-. **Scale out**: reuse qualified local splits and operators in a Ballista submission trial.
-  Require equivalent results under worker loss and fenced retry before promoting a remote
-  route. TD-077 governs transport and failover verification, followed by replication and
+. **Scale out**: scale up on one node first, then fan out narrow work (scan, filter, project,
+  map, mergeable partial aggregates) over host-minted partitions, then add stage exchange through
+  object storage
+  (link:../12-design/adr/ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103],
+  Proposed; TD-DIST-1 sets the targets before the first run). Ballista is not used: the owner
+  confirmed on 2026-12-24 that worker pools run on what Kubernetes already supplies, and no
+  distribution framework is adopted or built. Require equivalent results under worker loss and
+  fenced retry before promoting a remote route. TD-077 governs transport and failover verification, followed by replication and
   multi-node failure injection, then elastic compute modes (TD-089).
 . **Agent memory**: write surface, framework adapters, branching, and the neutral fusion core
   (TD-101, TD-102, TD-117, TD-136, TD-137).
