@@ -123,6 +123,11 @@ shared core (`services::atomic_txn`, also used by COMMIT), so child and parent r
 together. The first S4a cut staged every autocommit statement; narrowing removed a tenant-wide
 catalog scan per INSERT and most of the defects below.
 
+**Superseded over pgwire (2026-12-23).** A lone statement is now an implicit unit of one: every
+pgwire INSERT, UPDATE, UPSERT and DELETE, cascading or not, stages and commits as one group frame,
+whatever the gate says. The direct path is left for what cannot stage: INSERT … SELECT, INSERT
+OVERWRITE, a table (or cascade child) with a vector profile, and the `oltp-integrity` key store.
+
 **Exceptions, all documented gaps:**
 
 * **INSERT … SELECT is not atomic** (fourth review, finding 1). The table-write executor writes
@@ -131,11 +136,10 @@ catalog scan per INSERT and most of the defects below.
   That is pre-existing; staging it needs a staging-aware executor. A store PK conflict on this
   path is also still untyped (not 23505).
 * **A cascading DELETE that cannot form an atomic unit runs non-atomically on the direct path.**
-  This happens when lock-set resolution fails, or when the unit is refused as unsupported (a
-  vector child, the `oltp-integrity` key store). The fallback is logged at `warn`.
-* **With the gate on, every DELETE pays the cascade-closure catalog scan twice**: once to decide
-  the route, once inside `execute_delete`. RESTRICT- and SET NULL-only children also route
-  atomically.
+  This happens with a vector child or the `oltp-integrity` key store.
+* **Every pgwire DELETE pays the cascade-closure catalog scan three times**: to decide the route,
+  to take its locks, and inside `execute_delete_rows`. RESTRICT- and SET NULL-only children also
+  route atomically.
 
 Third adversarial review (of `706dd630e` and `3467cf1ec`) — findings and resolution:
 
