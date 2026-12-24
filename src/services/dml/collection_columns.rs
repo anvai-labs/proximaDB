@@ -41,7 +41,8 @@ pub(super) fn read(
         return Some(ProximaValue::String(record.oid.clone()));
     }
     // The record's vector is the first vector column. Another one is a metadata field.
-    if schema.columns.iter().find(|column| is_vector(column)) == Some(column) {
+    let first_vector = schema.columns.iter().find(|column| is_vector(column));
+    if first_vector.is_some_and(|first| first.name == column.name) {
         let vector = record.embeddings.first();
         return Some(vector.map_or(ProximaValue::Null, |vector| {
             ProximaValue::DenseVector(vector.values.to_fp32_owned())
