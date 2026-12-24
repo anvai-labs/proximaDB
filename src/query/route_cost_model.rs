@@ -902,7 +902,6 @@ fn parse_backend_label(label: &str) -> Option<ComputeBackend> {
         "Native(Volcano)" => Some(ComputeBackend::Native),
         "DataFusionLocal" => Some(ComputeBackend::DataFusionLocal),
         "DataFusionDistributed" => Some(ComputeBackend::DataFusionDistributed),
-        "PolarsLocal" => Some(ComputeBackend::PolarsLocal),
         "DuckDbCompat" => Some(ComputeBackend::DuckDbCompat),
         _ => label
             .strip_prefix("ExternalDelegated(")

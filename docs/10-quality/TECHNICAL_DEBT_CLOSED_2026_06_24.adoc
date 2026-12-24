@@ -62,7 +62,7 @@ product-support contract and wins on any customer/release/marketing claim.
 | TD-004 | CDC connectors (Postgres/MySQL/MongoDB) | Mar 2026 | `src/cdc/connectors/*`; logical replication / binlog / change-stream.
 | TD-006 | mTLS support | Mar 2026 | `src/network/tls/*` + `unified_auth`. v0.2 tier: *Beta* (CRL/OCSP framework only).
 | TD-014 | Backup / restore | Mar 2026 | `src/operations/{backup,restore}/`; RPO<1m, RTO<10m, multi-cloud. (also TD-R20)
-| TD-015 | Published benchmarks | Mar 2026 | `src/bench/ann_benchmarks/`, vectordb-compare app, `PERFORMANCE.md`. (also TD-R24)
+| TD-015 | Published benchmarks | Mar 2026 | `src/bench/ann_benchmarks/`, vectordb-compare app, `PERFORMANCE.md`. (also TD-R24) _Note 2026-12-24:_ none of the three published a measurement. The compare app is removed, `PERFORMANCE.md` carries no results, and the ANN-benchmarks runner returned fixed statistics and now returns an error (TD-SHAPE-1 S9). Measured figures are in the evidence ledger.
 | TD-016 | Encryption at rest | Mar 2026 | `FileEncryptionLayer` (AES-256-GCM) + WAL encryption + key rotation.
 | TD-026 | gRPC alert endpoints unimplemented | Mar 2026 | `upsert/delete_alert_rule`, `list_alerts` wired to AlertEngine.
 | TD-071 | Distributed query response metrics | 2026-05-26 | `nodes_involved`/`cache_hits` from structured `ExecutionMetrics.extra`.

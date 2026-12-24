@@ -148,7 +148,6 @@ pub enum ComputeBackend {
     Native,
     DataFusionLocal,
     DataFusionDistributed,
-    PolarsLocal,
     DuckDbCompat,
     ExternalDelegated(String),
 }
@@ -827,7 +826,6 @@ impl TableWriteRouter {
                     2.0
                 }
             }
-            ComputeBackend::PolarsLocal => 1.4,
             ComputeBackend::DuckDbCompat => 2.5,
             ComputeBackend::ExternalDelegated(_) => {
                 if target_authority(context.target_schema).is_external_authoritative() {

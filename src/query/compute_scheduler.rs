@@ -589,7 +589,6 @@ pub(crate) fn backend_label(backend: &ComputeBackend) -> String {
         ComputeBackend::Native => "Native(Volcano)".to_string(),
         ComputeBackend::DataFusionLocal => "DataFusionLocal".to_string(),
         ComputeBackend::DataFusionDistributed => "DataFusionDistributed".to_string(),
-        ComputeBackend::PolarsLocal => "PolarsLocal".to_string(),
         ComputeBackend::DuckDbCompat => "DuckDbCompat".to_string(),
         ComputeBackend::ExternalDelegated(name) => format!("ExternalDelegated({name})"),
     }
@@ -602,9 +601,7 @@ fn authority_mode_for_backend(backend: &ComputeBackend) -> CatalogAuthorityMode 
             CatalogAuthorityMode::ProjectionPublication
         }
         ComputeBackend::ExternalDelegated(_) => CatalogAuthorityMode::FederatedRead,
-        ComputeBackend::PolarsLocal | ComputeBackend::DuckDbCompat => {
-            CatalogAuthorityMode::ProximaAuthoritative
-        }
+        ComputeBackend::DuckDbCompat => CatalogAuthorityMode::ProximaAuthoritative,
     }
 }
 
@@ -615,9 +612,7 @@ fn policy_boundary_for_backend(backend: &ComputeBackend) -> ReadPolicyBoundary {
             ReadPolicyBoundary::ConnectorEnforced
         }
         ComputeBackend::ExternalDelegated(_) => ReadPolicyBoundary::ExternalPolicy,
-        ComputeBackend::PolarsLocal | ComputeBackend::DuckDbCompat => {
-            ReadPolicyBoundary::EngineEnforced
-        }
+        ComputeBackend::DuckDbCompat => ReadPolicyBoundary::EngineEnforced,
     }
 }
 
@@ -630,7 +625,7 @@ fn freshness_for_backend(backend: &ComputeBackend) -> ReadFreshnessSla {
         ComputeBackend::ExternalDelegated(_) => {
             ReadFreshnessSla::CatalogValue("external-snapshot".to_string())
         }
-        ComputeBackend::PolarsLocal | ComputeBackend::DuckDbCompat => ReadFreshnessSla::Synchronous,
+        ComputeBackend::DuckDbCompat => ReadFreshnessSla::Synchronous,
     }
 }
 
@@ -639,7 +634,6 @@ fn access_method_for_backend(backend: &ComputeBackend) -> &'static str {
         ComputeBackend::Native => "canonical-record-scan",
         ComputeBackend::DataFusionLocal => "datafusion-local-scan",
         ComputeBackend::DataFusionDistributed => "ballista-distributed-scan",
-        ComputeBackend::PolarsLocal => "polars-local-scan",
         ComputeBackend::DuckDbCompat => "duckdb-compat-scan",
         ComputeBackend::ExternalDelegated(_) => "external-delegated-scan",
     }

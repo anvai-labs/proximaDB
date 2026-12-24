@@ -7,7 +7,6 @@
 //   cargo run --bin ann-benchmarks -- --dataset sift --algorithm hnsw
 
 use std::path::PathBuf;
-use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -171,38 +170,22 @@ impl ANNBenchmarksRunner {
         Self { config }
     }
 
-    /// Run the benchmark
+    /// Run the benchmark.
+    ///
+    /// Returns an error: this runner does not build an index or run a query.
+    /// Until 2026-12-24 it returned fixed statistics per algorithm, which read
+    /// as measurements (ADR-105 D9, TD-SHAPE-1 S9). The measured harness is the
+    /// `io-cost` command of the same binary.
     pub fn run(&self) -> Result<BenchmarkResults, String> {
-        // Step 1: Load dataset
         let metadata = self
             .load_dataset_metadata()
             .map_err(|e| format!("Failed to load dataset metadata: {}", e))?;
-
-        // Step 2: Build index
-        let build_start = Instant::now();
-        let index_size = self
-            .build_index(&metadata)
-            .map_err(|e| format!("Failed to build index: {}", e))?;
-        let build_time = build_start.elapsed();
-
-        // Step 3: Measure memory usage
-        let memory_usage = self.measure_memory_usage();
-
-        // Step 4: Run queries
-        let query_stats = self
-            .run_queries(&metadata, &self.config.search_params)
-            .map_err(|e| format!("Failed to run queries: {}", e))?;
-
-        Ok(BenchmarkResults {
-            dataset: self.config.dataset.clone(),
-            algorithm: self.config.algorithm.clone(),
-            build_params: self.config.build_params.clone(),
-            search_params: self.config.search_params.clone(),
-            build_time_secs: build_time.as_secs_f64(),
-            index_size_bytes: index_size,
-            memory_usage_bytes: memory_usage,
-            query_stats,
-        })
+        Err(format!(
+            "the ANN-benchmarks runner does not measure: it has no index build and no query \
+             run for algorithm '{}' on dataset '{}', so it reports nothing. Use \
+             `proximadb-ann-bench io-cost` for measured recall and I/O.",
+            self.config.algorithm, metadata.name
+        ))
     }
 
     /// Load dataset metadata
@@ -239,79 +222,6 @@ impl ANNBenchmarksRunner {
             }),
             _ => Err(format!("Unknown dataset: {}", self.config.dataset)),
         }
-    }
-
-    /// Build index based on algorithm
-    fn build_index(&self, _metadata: &DatasetMetadata) -> Result<u64, String> {
-        // In production, this would:
-        // 1. Load the actual dataset from self.config.dataset_path
-        // 2. Build the index using the specified algorithm
-        // 3. Return the index size in bytes
-
-        // For now, return a placeholder size
-        match self.config.algorithm.as_str() {
-            "hnsw" => Ok(1_000_000_000),  // ~1GB for HNSW on SIFT
-            "ivf" => Ok(800_000_000),     // ~800MB for IVF
-            "annoy" => Ok(1_200_000_000), // ~1.2GB for Annoy
-            "flat" => Ok(4_000_000_000),  // ~4GB for flat index
-            "lsh" => Ok(500_000_000),     // ~500MB for LSH
-            "pq" => Ok(300_000_000),      // ~300MB for PQ
-            "diskann" => Ok(900_000_000), // ~900MB for DiskANN
-            _ => Err(format!("Unknown algorithm: {}", self.config.algorithm)),
-        }
-    }
-
-    /// Measure memory usage
-    fn measure_memory_usage(&self) -> u64 {
-        // In production, this would use actual memory measurement
-        // For now, return an estimate based on algorithm
-        match self.config.algorithm.as_str() {
-            "hnsw" => 2_000_000_000, // ~2GB
-            "ivf" => 1_500_000_000,  // ~1.5GB
-            "flat" => 4_000_000_000, // ~4GB
-            _ => 1_000_000_000,      // ~1GB default
-        }
-    }
-
-    /// Run queries and collect statistics
-    fn run_queries(
-        &self,
-        _metadata: &DatasetMetadata,
-        _search_params: &AnnBenchSearchParams,
-    ) -> Result<AnnBenchQueryStats, String> {
-        // In production, this would:
-        // 1. Load test queries from the dataset
-        // 2. Run queries with the specified algorithm
-        // 3. Calculate recall by comparing against ground truth
-        // 4. Measure latency and QPS
-
-        // For now, return placeholder statistics
-        // These values should be representative of actual performance
-        let (avg_qps, recall) = match self.config.algorithm.as_str() {
-            "hnsw" => (5000.0, 0.95),    // HNSW: 5K QPS, 95% recall
-            "ivf" => (8000.0, 0.90),     // IVF: 8K QPS, 90% recall
-            "annoy" => (10000.0, 0.85),  // Annoy: 10K QPS, 85% recall
-            "flat" => (100.0, 1.0),      // Flat: 100 QPS, 100% recall (exact)
-            "lsh" => (15000.0, 0.70),    // LSH: 15K QPS, 70% recall
-            "pq" => (20000.0, 0.80),     // PQ: 20K QPS, 80% recall
-            "diskann" => (6000.0, 0.93), // DiskANN: 6K QPS, 93% recall
-            _ => (1000.0, 0.80),         // Default: 1K QPS, 80% recall
-        };
-
-        let avg_latency_ms = 1000.0 / avg_qps;
-
-        Ok(AnnBenchQueryStats {
-            num_queries: self.config.runs,
-            avg_qps,
-            median_qps: avg_qps * 1.1, // Median slightly better than average
-            p95_qps: avg_qps * 0.8,    // P95 slightly worse
-            p99_qps: avg_qps * 0.6,    // P99 significantly worse
-            recall_at_k: recall,
-            avg_latency_ms,
-            median_latency_ms: avg_latency_ms * 0.9,
-            p95_latency_ms: avg_latency_ms * 1.2,
-            p99_latency_ms: avg_latency_ms * 1.5,
-        })
     }
 
     /// Export results to CSV format
@@ -389,16 +299,8 @@ mod tests {
         assert_eq!(metadata.test_size, 10_000);
     }
 
-    #[test]
-    fn test_benchmark_results() {
-        // Skip test if dataset path doesn't exist (CI environments)
-        let dataset_path = PathBuf::from("/data/sift");
-        if !dataset_path.exists() {
-            println!("Skipping test_benchmark_results: dataset path not found");
-            return;
-        }
-
-        let runner = ANNBenchmarksRunner::new(ANNBenchmarkConfig {
+    fn hnsw_on_sift(dataset_path: PathBuf) -> ANNBenchmarksRunner {
+        ANNBenchmarksRunner::new(ANNBenchmarkConfig {
             dataset: "sift".to_string(),
             algorithm: "hnsw".to_string(),
             dataset_path,
@@ -406,37 +308,44 @@ mod tests {
             runs: 100,
             build_params: BuildParams::default(),
             search_params: AnnBenchSearchParams::default(),
-        });
+        })
+    }
 
-        let results = runner.run().unwrap();
-        assert_eq!(results.dataset, "sift");
-        assert_eq!(results.algorithm, "hnsw");
-        assert!(results.build_time_secs > 0.0);
-        assert!(results.index_size_bytes > 0);
-        assert!(results.query_stats.avg_qps > 0.0);
-        assert!(results.query_stats.recall_at_k > 0.0);
+    /// The runner has no index build and no query run, so it must say so and
+    /// report nothing; it used to return fixed statistics per algorithm.
+    #[test]
+    fn run_returns_an_error_and_no_statistics() {
+        let runner = hnsw_on_sift(PathBuf::from("/nonexistent"));
+        match runner.run() {
+            Ok(results) => panic!("the runner reported statistics: {results:?}"),
+            Err(e) => assert!(e.contains("does not measure"), "{e}"),
+        }
     }
 
     #[test]
     fn test_csv_export() {
-        // Skip test if dataset path doesn't exist (CI environments)
-        let dataset_path = PathBuf::from("/data/sift");
-        if !dataset_path.exists() {
-            println!("Skipping test_csv_export: dataset path not found");
-            return;
-        }
-
-        let runner = ANNBenchmarksRunner::new(ANNBenchmarkConfig {
+        let runner = hnsw_on_sift(PathBuf::from("/nonexistent"));
+        let results = BenchmarkResults {
             dataset: "sift".to_string(),
             algorithm: "hnsw".to_string(),
-            dataset_path,
-            k: 10,
-            runs: 100,
             build_params: BuildParams::default(),
             search_params: AnnBenchSearchParams::default(),
-        });
-
-        let results = runner.run().unwrap();
+            build_time_secs: 1.0,
+            index_size_bytes: 1,
+            memory_usage_bytes: 1,
+            query_stats: AnnBenchQueryStats {
+                num_queries: 1,
+                avg_qps: 1.0,
+                median_qps: 1.0,
+                p95_qps: 1.0,
+                p99_qps: 1.0,
+                recall_at_k: 1.0,
+                avg_latency_ms: 1.0,
+                median_latency_ms: 1.0,
+                p95_latency_ms: 1.0,
+                p99_latency_ms: 1.0,
+            },
+        };
         let csv = runner.export_csv(&results);
 
         assert!(csv.contains("dataset,algorithm"));

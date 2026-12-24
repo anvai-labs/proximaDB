@@ -202,7 +202,7 @@ flowchart TD
     classDef seam fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px
     class DF,NATIVE,ANN seam
 ```
-**ComputeBackend seam (ADR-052):** The engine owns selection. DataFusion's vectorized kernels do OLAP; the native investment is the PAX-native **SCAN** (TD-OLAP-1). Do **not** build native HashAgg/HashJoin/Sort. The seam keeps the backend swappable.
+**ComputeBackend seam (ADR-052):** The engine owns selection. DataFusion's vectorized kernels do OLAP; the native investment is the PAX-native **SCAN** (TD-OLAP-1). Native HashAgg/HashJoin/Sort are admitted only under ADR-054: as an optimizer-rule substitution inside a DataFusion plan (ADR-097 D1), default-off, promoted through the TD-OLAP-4 ledger gate, and only when the ledger shows a corridor or M1 query whose dominant cost term the operator moves (ADR-105 D8). The seam keeps the backend swappable.
 
 ---
 ## 3. Storage Engine Strategy
