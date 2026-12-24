@@ -4429,8 +4429,6 @@ impl DmlService {
         tree: &RelationalPredicateTree,
         tenant_context: Option<&TenantContext>,
     ) -> Result<(RelationalSelectAccessPath, Vec<ProximaRecord>)> {
-        let primary_key = table_schema.primary_key.first().map(String::as_str);
-
         // PK fast-path: only fires under a top-level conjunction (extract_pk_candidate_ids
         // returns empty under top-level OR, so `id = 5 OR status = 'x'` correctly scans).
         // Each candidate is re-checked against the FULL tree before counting as a match.
@@ -4471,7 +4469,7 @@ impl DmlService {
                     continue;
                 };
                 let record = Self::rich_result_to_record(rich);
-                if Self::eval_predicate_tree(&record, tree, primary_key) {
+                if Self::eval_predicate_tree(&record, tree, table_schema) {
                     records.push(record);
                 }
             }
@@ -4522,7 +4520,7 @@ impl DmlService {
                         continue;
                     };
                     let record = Self::rich_result_to_record(rich);
-                    if Self::eval_predicate_tree(&record, tree, primary_key) {
+                    if Self::eval_predicate_tree(&record, tree, table_schema) {
                         records.push(record);
                     }
                 }
@@ -4531,7 +4529,7 @@ impl DmlService {
         }
 
         // No usable PK predicate: push the full tree into the store scan + limit.
-        let pred = |record: &ProximaRecord| Self::eval_predicate_tree(record, tree, primary_key);
+        let pred = |record: &ProximaRecord| Self::eval_predicate_tree(record, tree, table_schema);
         let predicate: Option<&proximadb_records::RecordScanPredicate<'_>> = Some(&pred);
         let records = self
             .record_store
@@ -4657,13 +4655,12 @@ impl DmlService {
                     &ReadContext::system(SystemReadReason::Statistics, "dml [CLIENT-PLACEHOLDER]"),
                 )
                 .await?;
-            let primary_key = table_schema.primary_key.first().map(String::as_str);
             return Ok((
                 RelationalSelectAccessPath::PrimaryKeyLookup,
                 record
                     .map(Self::rich_result_to_record)
                     .filter(|record| {
-                        Self::record_matches_select_predicates(record, predicates, primary_key)
+                        Self::record_matches_select_predicates(record, predicates, table_schema)
                     })
                     .into_iter()
                     .take(limit.unwrap_or(usize::MAX))
@@ -4674,9 +4671,8 @@ impl DmlService {
         // Push the resolved `WHERE` predicate + limit INTO the scan so the store
         // filters during iteration and stops at the limit — instead of cloning
         // the whole table (embeddings included) and filtering in memory here.
-        let primary_key = table_schema.primary_key.first().map(String::as_str);
         let pred = |record: &ProximaRecord| {
-            Self::record_matches_select_predicates(record, predicates, primary_key)
+            Self::record_matches_select_predicates(record, predicates, table_schema)
         };
         let predicate: Option<&proximadb_records::RecordScanPredicate<'_>> =
             if predicates.is_empty() {
@@ -5301,9 +5297,10 @@ impl DmlService {
         predicates
             .iter()
             .map(|predicate| {
+                let column = Self::resolve_select_column(table_schema, &predicate.column_name)?;
+                collection_columns::check_condition(column, &predicate.condition, table_schema)?;
                 Ok(RelationalSelectPredicate {
-                    column: Self::resolve_select_column(table_schema, &predicate.column_name)?
-                        .clone(),
+                    column: column.clone(),
                     condition: predicate.condition.clone(),
                 })
             })
@@ -5440,10 +5437,9 @@ impl DmlService {
                 .collect(),
             embeddings,
             record_version: result.version.map(u64::from).unwrap_or_default(),
-            created_at_ns: result
-                .timestamp
-                .map(|timestamp_ms| timestamp_ms.saturating_mul(1_000_000))
-                .unwrap_or_default(),
+            tenant_id: result.tenant_id,
+            created_at_ns: result.created_at_ns,
+            updated_at_ns: result.updated_at_ns,
             origin: result.source,
             ..ProximaRecord::default()
         }
@@ -5508,11 +5504,11 @@ impl DmlService {
     pub fn record_matches_select_predicates(
         record: &ProximaRecord,
         predicates: &[RelationalSelectPredicate],
-        primary_key: Option<&str>,
+        table_schema: &CatalogTableSchema,
     ) -> bool {
         predicates
             .iter()
-            .all(|predicate| Self::eval_predicate_leaf(record, predicate, primary_key))
+            .all(|predicate| Self::eval_predicate_leaf(record, predicate, table_schema))
     }
 
     /// Evaluate a single catalog-resolved leaf predicate against a record
@@ -5521,11 +5517,12 @@ impl DmlService {
     fn eval_predicate_leaf(
         record: &ProximaRecord,
         predicate: &RelationalSelectPredicate,
-        primary_key: Option<&str>,
+        table_schema: &CatalogTableSchema,
     ) -> bool {
         // A NULL column value is `None`: unknown, which no comparison, IN or
         // LIKE answers true — negated or not — and which `IS NULL` names.
-        let value = Self::record_column_value_for_predicate(record, &predicate.column, primary_key);
+        let value =
+            Self::record_column_value_for_predicate(record, &predicate.column, table_schema);
         match &predicate.condition {
             RelationalSelectPredicateCondition::IsNull { negated } => {
                 let matches = value.is_none();
@@ -5572,18 +5569,18 @@ impl DmlService {
     fn eval_predicate_tree(
         record: &ProximaRecord,
         tree: &RelationalPredicateTree,
-        primary_key: Option<&str>,
+        table_schema: &CatalogTableSchema,
     ) -> bool {
         match tree {
             RelationalPredicateTree::Leaf(predicate) => {
-                Self::eval_predicate_leaf(record, predicate, primary_key)
+                Self::eval_predicate_leaf(record, predicate, table_schema)
             }
             RelationalPredicateTree::And(children) => children
                 .iter()
-                .all(|child| Self::eval_predicate_tree(record, child, primary_key)),
+                .all(|child| Self::eval_predicate_tree(record, child, table_schema)),
             RelationalPredicateTree::Or(children) => children
                 .iter()
-                .any(|child| Self::eval_predicate_tree(record, child, primary_key)),
+                .any(|child| Self::eval_predicate_tree(record, child, table_schema)),
         }
     }
 
@@ -5598,7 +5595,7 @@ impl DmlService {
         Ok(Self::record_matches_select_predicates(
             record,
             &predicates,
-            table_schema.primary_key.first().map(String::as_str),
+            table_schema,
         ))
     }
 
@@ -5614,8 +5611,12 @@ impl DmlService {
     fn record_column_value_for_predicate(
         record: &ProximaRecord,
         column: &proximadb_catalog::CatalogColumn,
-        primary_key: Option<&str>,
+        table_schema: &CatalogTableSchema,
     ) -> Option<String> {
+        if let Some(value) = collection_columns::read(record, column, table_schema) {
+            return (!matches!(value, ProximaValue::Null))
+                .then(|| Self::proxima_value_to_predicate_text(&value));
+        }
         if let Some(proximadb_records::ProximaTreeNode::Value(value)) =
             record.props.get(&column.name)
         {
@@ -5624,7 +5625,7 @@ impl DmlService {
                 value => Some(Self::proxima_value_to_predicate_text(value)),
             };
         }
-        if primary_key.is_some_and(|primary_key| column.name == primary_key) {
+        if table_schema.primary_key.first() == Some(&column.name) {
             return Some(record.oid.clone());
         }
         None
@@ -10112,7 +10113,6 @@ impl DmlService {
         tenant_context: Option<&TenantContext>,
     ) -> Result<Vec<String>> {
         let tree = self.where_clause_to_predicate_tree(where_clause, table_schema)?;
-        let primary_key = table_schema.primary_key.first().map(String::as_str);
 
         // PK fast-path: when the WHERE pins primary-key `=`/`IN` candidates (only
         // sound under a top-level conjunction — see `extract_pk_candidate_ids`),
@@ -10148,7 +10148,7 @@ impl DmlService {
                     continue;
                 };
                 let record = Self::rich_result_to_record(rich);
-                if Self::eval_predicate_tree(&record, &tree, primary_key) {
+                if Self::eval_predicate_tree(&record, &tree, table_schema) {
                     ids.push(record.oid);
                 }
             }
@@ -10158,7 +10158,7 @@ impl DmlService {
         }
 
         // No PK predicate: push the full predicate tree into the store scan.
-        let pred = |record: &ProximaRecord| Self::eval_predicate_tree(record, &tree, primary_key);
+        let pred = |record: &ProximaRecord| Self::eval_predicate_tree(record, &tree, table_schema);
         let predicate: Option<&proximadb_records::RecordScanPredicate<'_>> = Some(&pred);
         let records = self
             .record_store

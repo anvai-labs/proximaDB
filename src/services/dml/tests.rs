@@ -775,6 +775,9 @@ fn test_update_reconstructs_catalog_validated_row_shape() {
         version: Some(7),
         timestamp: None,
         source: None,
+        tenant_id: String::new(),
+        created_at_ns: 0,
+        updated_at_ns: 0,
     };
     let schema = update_test_schema();
     let mut row_values = DmlService::row_values_from_existing(&existing, &schema)

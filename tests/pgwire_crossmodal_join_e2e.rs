@@ -394,7 +394,11 @@ async fn compare_reads(
     failures: &mut Vec<String>,
 ) {
     for (sql, want) in statements {
-        let got = pg_server::pipe_rows(client, sql).await;
+        // A refused statement is a failure to list, not the end of the test.
+        let got = match client.simple_query(sql).await {
+            Ok(_) => pg_server::pipe_rows(client, sql).await,
+            Err(error) => vec![pg_server::db_err(&error)],
+        };
         if got != *want {
             failures.push(format!(
                 "{when}: {sql}\n    want {want:?}\n    got  {got:?}"
@@ -817,7 +821,7 @@ async fn sql_reads_and_writes_the_metadata_of_a_rest_collection() {
         ),
         (
             format!(
-                "SELECT count(*) FROM {docs} WHERE created_at_ns > '2026-01-01' AND updated_at_ns >= created_at_ns"
+                "SELECT count(*) FROM {docs} WHERE created_at_ns IS NOT NULL AND updated_at_ns >= created_at_ns"
             ),
             vec!["4"],
         ),
@@ -863,7 +867,9 @@ async fn sql_reads_and_writes_the_metadata_of_a_rest_collection() {
         .text()
         .await
         .expect("body");
-    if !over_rest.contains(r#""lang":"fr""#) || over_rest.contains(r#""props":{"props""#) {
+    if !over_rest.contains(r#""lang":{"type":"string","value":"fr"}"#)
+        || over_rest.contains(r#""props":{"props""#)
+    {
         failures.push(format!("REST reads SQL's metadata: {over_rest}"));
     }
     for (sql, state) in [
@@ -893,31 +899,67 @@ async fn sql_reads_and_writes_the_metadata_of_a_rest_collection() {
         }
     }
 
-    // The condition of an UPDATE or DELETE reads what SELECT reads.
-    for (sql, left) in [
+    // Every condition reads what SELECT shows, on a row found by its key too.
+    compare_reads(
+        &client,
+        "found by key",
+        &[
+            (
+                format!("SELECT oid, tenant_id FROM {docs} WHERE oid = 'b'"),
+                vec!["b|proximadb"],
+            ),
+            (
+                format!("SELECT oid FROM {docs} WHERE oid = 'b' AND updated_at_ns IS NOT NULL"),
+                vec!["b"],
+            ),
+            (
+                format!("SELECT id FROM {docs} WHERE tenant_id = '{tenant}' ORDER BY embedding <-> '[0,3]' LIMIT 1"),
+                vec!["d"],
+            ),
+            (
+                format!("SELECT id FROM {docs} WHERE tenant_id = 'other' ORDER BY embedding <-> '[0,3]' LIMIT 1"),
+                vec![],
+            ),
+            (
+                format!("SELECT count(*) FROM {docs} WHERE props IS NULL"),
+                vec!["0"],
+            ),
+        ],
+        &mut failures,
+    )
+    .await;
+    for (condition, state, left) in [
+        ("props IS NULL".to_string(), None, "a b c d s"),
+        ("created_at_ns IS NULL".to_string(), None, "a b c d s"),
+        ("tenant_id <> 'proximadb'".to_string(), None, "a b c d s"),
         (
-            format!("DELETE FROM {docs} WHERE tenant_id = 'nobody'"),
+            "created_at_ns < '2026-01-01'".to_string(),
+            Some("0A000"),
             "a b c d s",
         ),
+        ("props <> '{}'".to_string(), Some("0A000"), "a b c d s"),
         (
-            format!("DELETE FROM {docs} WHERE tenant_id = '{tenant}' AND oid = 'b'"),
+            format!("tenant_id = '{tenant}' AND oid = 'b'"),
+            None,
             "a c d s",
         ),
         (
-            format!("DELETE FROM {docs} WHERE created_at_ns > '2026-01-01' AND oid = 'c'"),
-            "a d s",
-        ),
-        (
-            format!("DELETE FROM {docs} WHERE props->>'lang' = 'fr'"),
-            "a d",
+            "updated_at_ns IS NOT NULL AND owner = 'u2'".to_string(),
+            None,
+            "c d s",
         ),
     ] {
+        let sql = format!("DELETE FROM {docs} WHERE {condition}");
         let answer = client.simple_query(&sql).await;
-        let error = answer.err().map(|e| pg_server::db_err(&e));
+        let got = answer
+            .err()
+            .and_then(|e| e.code().map(|c| c.code().to_string()));
         let rows =
             pg_server::pipe_rows(&client, &format!("SELECT oid FROM {docs} ORDER BY oid")).await;
-        if rows.join(" ") != left {
-            failures.push(format!("{sql}: want {left}, got {rows:?}, error {error:?}"));
+        if got.as_deref() != state || rows.join(" ") != left {
+            failures.push(format!(
+                "{sql}: want {state:?} and {left}, got {got:?} and {rows:?}"
+            ));
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));

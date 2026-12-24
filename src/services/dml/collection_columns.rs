@@ -15,6 +15,8 @@ use proximadb_records::conversions::json_to_proxima;
 use proximadb_records::{ProximaRecord, ProximaTree, ProximaTreeNode};
 use proximadb_search_types::sql_value_filter::proxima_tree_to_canonical_json;
 
+use super::RelationalSelectPredicateCondition;
+
 const PROPS: &str = "props";
 /// Set by the server on every write.
 const SERVER_SET: [&str; 3] = ["tenant_id", "created_at_ns", "updated_at_ns"];
@@ -65,6 +67,27 @@ fn is_copied_column(
         }
         _ => false,
     }
+}
+
+/// Refuses a condition the row filter would answer wrongly: it compares text, and neither
+/// a timestamp nor a JSON object orders as its text does. Whether they are NULL it can say.
+pub(super) fn check_condition(
+    column: &CatalogColumn,
+    condition: &RelationalSelectPredicateCondition,
+    schema: &CatalogTableSchema,
+) -> Result<()> {
+    let name = column.name.as_str();
+    if matches!(condition, RelationalSelectPredicateCondition::IsNull { .. })
+        || !matches!(name, PROPS | "created_at_ns" | "updated_at_ns")
+        || !is_collection(schema)
+    {
+        return Ok(());
+    }
+    Err(RelationalConstraintViolation::new(
+        RelationalConstraintKind::FeatureNotSupported,
+        format!("column \"{name}\" of a collection cannot be compared here"),
+    )
+    .into())
 }
 
 /// Lays `assigned` over the metadata of a collection's record. `props` replaces the whole

@@ -1769,6 +1769,9 @@ mod tests {
                     version: None,
                     timestamp: None,
                     source: None,
+                    tenant_id: String::new(),
+                    created_at_ns: 0,
+                    updated_at_ns: 0,
                 }
             }))
         }
