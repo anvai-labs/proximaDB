@@ -5,11 +5,19 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open** (filed 2026-10-17). Observed once; root cause not located.
-| Priority | **MEDIUM**: valid ANSI SQL is rejected (`XX000`) on a pgwire surface. Tautologies like `WHERE 1 = 1` are common in generated SQL (ORMs, query builders, BI tools).
+| Status | **Resolved (2026-12-24, PR #2761).** A literal on the left of a column (`'1' = id`, `3 > n`) is read as PostgreSQL reads it, on plain and vector-profile tables, and is never taken for a column. A condition that names no column (`1 = 1`) is another gap: link:TD-PGWIRE-LITPRED-2-condition-without-a-column-refused.adoc[TD-PGWIRE-LITPRED-2]. Filed 2026-10-17.
+| Priority | **MEDIUM**: valid ANSI SQL is rejected (`0A000`) on a pgwire surface. Tautologies like `WHERE 1 = 1` are common in generated SQL (ORMs, query builders, BI tools).
 | Component | pgwire SELECT predicate lowering for vector-profile tables (exact site not yet traced)
 | Relates to | link:archive/TD-PGWIRE-VECDEL-1-vector-table-delete-still-visible.adoc[TD-PGWIRE-VECDEL-1] (found while probing its read paths)
 |===
+
+== Resolution (PR #2761)
+
+The text reader described below is deleted. The parser's `WHERE` reader serves
+every single-table `SELECT`, `UPDATE` and `DELETE`. Run on PostgreSQL 19.0 and
+on that branch, over a plain and a vector-profile table: `'1' = id`,
+`'zz' <> id`, `3 > n` and `2 = n` find the same rows, and `2 = nope` is 42703 on
+both.
 
 == Observed (2026-10-17)
 

@@ -306,7 +306,7 @@ def test_v2_typed_value_more_kinds(client):
 
     tv = r.TypedValue()
     tv.uuid_value = bytes.fromhex("00112233445566778899aabbccddeeff")
-    assert client._v2_typed_value_to_python(tv) == "00112233445566778899aabbccddeeff"
+    assert client._v2_typed_value_to_python(tv) == "00112233-4455-6677-8899-aabbccddeeff"
 
     tv = r.TypedValue()
     tv.binary_value = b"\x01\x02"

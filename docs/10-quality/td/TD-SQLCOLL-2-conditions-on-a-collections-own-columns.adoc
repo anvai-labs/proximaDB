@@ -1,12 +1,12 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
-= TD-SQLCOLL-2: some conditions on a collection's metadata and timestamps are refused in SQL
+= TD-SQLCOLL-2: some conditions on a collection's metadata are refused in SQL
 
 [cols="1,3", options="header"]
 |===
 | Field | Value
 | Status | **Open** (filed 2026-12-24)
-| Priority | **MEDIUM** — each case is an error, not a wrong answer.
+| Priority | **HIGH** — an aggregate or a join over a DATE or TIMESTAMP field that REST wrote answers wrongly with a success code; the other cases are errors.
 | Component | the row filter of the DML service (`src/services/dml`) and the SQL front end
 | Relates to | TD-SQLCOLL-1, TD-PGWIRE-LITPRED-1; roadmap gate G2
 |===
@@ -16,14 +16,21 @@
 SQL reads and filters a REST collection's `props`, `tenant_id`, `created_at_ns` and
 `updated_at_ns` (TD-SQLCOLL-1). Observed over pgwire on 2026-12-24, these are still refused:
 
-* **Comparing a timestamp, the vector or the whole `props` object** in a condition the row filter
-  or a vector search evaluates, as in `WHERE created_at_ns > '2026-01-01'`: refused. The row filter
-  compares text and a vector search compares JSON values, and none of these orders that way, so
-  `src/services/dml/collection_columns.rs` refuses it. `IS NULL` and `IS NOT NULL` work in the row
-  filter.
+* **Comparing the vector or the whole `props` object** in a condition the row filter or a vector
+  search evaluates, as in `WHERE props <> '{}'`: `42883` for `props`, as PostgreSQL answers for
+  its JSON type, and `0A000` for the vector. `IS NULL` and `IS NOT NULL` work. The two
+  timestamps compare by value since PR #2761, which reads a condition by the column's type.
 * **A field inside `props` in an UPDATE or DELETE**, as in
   `DELETE FROM docs WHERE props->>'lang' = 'fr'`: `42601`, "Expected column name". The same condition
   works in a SELECT.
+
+Also observed: REST does not check a declared column's type, so a text field may hold a list. SQL
+shows it as `{1,x}`, and `WHERE tier = '{1,x}'` does not find it. A number or a boolean in a text
+field is found by the text shown in a SELECT, an UPDATE or a DELETE. An aggregate or a join over the
+collection refuses the statement (`42883` or `XX000`) when a cell is of another kind than its column.
+It counts wrongly over a DATE or TIMESTAMP field, which REST stores as the text it was given:
+`count(*) … WHERE at = '2026-01-05 10:00:00'` answered 0 where a SELECT finds two rows. Whether the
+code before PR #2761 did the same has not been run.
 
 Also observed: REST returns a row SQL inserted with its key and its vector among `props`, as
 well as in `id` and `vector`. SQL hides those copies. The primary-key check reads the key from
@@ -41,7 +48,5 @@ Found by review, by reading, not run:
 
 == Fix
 
-* Compare values by the column's type in the row filter (TD-PGWIRE-LITPRED-1 does this), then remove
-  the refusal for the two timestamps.
 * Let the condition of an UPDATE or DELETE take the expressions a SELECT takes.
 * Read the primary key of a collection's row from the record's id, then stop writing the copies.

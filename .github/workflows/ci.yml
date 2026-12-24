@@ -3869,6 +3869,18 @@ jobs:
         # locally 2/2 before being added.
         run: cargo nextest run -p proximadb-catalog --retries 0
 
+      - name: Run the relational query crates' tests
+        env:
+          CARGO_BUILD_JOBS: "2"
+        # The order of values (`order_of`, its golden values from outside the
+        # crate) and the relational engine's types, functions, lowering and
+        # executor. They ran in no gating lane before 2026-12-24.
+        run: >-
+          cargo nextest run --retries 0
+          -p proximadb-data-model -p proximadb-functions
+          -p proximadb-relational-types -p proximadb-relational-frontend
+          -p proximadb-relational-executor
+
       - name: Run proximadb-runtime crate tests
         env:
           CARGO_BUILD_JOBS: "2"

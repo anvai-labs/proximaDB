@@ -98,7 +98,7 @@ remain dependent designs until their failure/recovery proofs exist.
 
 | Read correctness
 | One total order for versions of a record on every read surface; standard literal predicates work.
-| TD-MEMTABLE-MVCC-1 (residuals b/c/e; core Resolved 2026-11-02), TD-PGWIRE-LITPRED-1
+| TD-MEMTABLE-MVCC-1 (residuals b/c/e; core Resolved 2026-11-02), TD-PGWIRE-LITPRED-2
 
 | Transactions and recovery
 | Group commit; REST/gRPC writes share the atomic path; writer epoch stamped into the WAL and manifests; reattach smoke in CI.

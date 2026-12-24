@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-12-11).** Each statement below was run on PR #2617's head and on PostgreSQL 14.25; both answers are recorded with it. Resource admission is tracked in section 6, with its verification on develop `21de88b51` (2026-12-16): no statement aborts the server; what that verification leaves is filed as TD-PGWIRE-PARITY-3. Section 1 has rows added 2026-12-19: the SELECT path's casts and a DATE predicate on the legacy reader, measured against PostgreSQL 19.0.
+| Status | **Open (filed 2026-12-11).** Each statement below was run on PR #2617's head and on PostgreSQL 14.25; both answers are recorded with it. Resource admission is tracked in section 6, with its verification on develop `21de88b51` (2026-12-16): no statement aborts the server; what that verification leaves is filed as TD-PGWIRE-PARITY-3. Section 1 has rows added 2026-12-19: the SELECT path's casts and a DATE predicate on the legacy reader, measured against PostgreSQL 19.0. The section after section 1 has rows added 2026-12-21: what the post-merge review of PR #2738 and the review of its fix left as it was, measured against PostgreSQL 19.0 on develop `f4f913660`.
 | Priority | **MEDIUM.** The first two are wrong answers in a success: a wrapped integer, and a column name that carries the statement's own text. The rest are errors where PostgreSQL answers, engine-internal text in a message, and one family of aborts (closed: section 6).
 | Component | `src/query/execution/datafusion_engine.rs` (`constant_select`), `src/network/postgres/protocol.rs`, `src/network/rest/v2/sql.rs`, `src/query/sql_frontend/admission.rs`
 | Relates to | link:TD-PGEXT-1-extended-protocol-select-describes-no-columns.adoc[TD-PGEXT-1] (the fix that evaluates a SELECT without FROM, with a remaining list of its own), link:TD-PGWIRE-PARITY-3-sql-admission-cost-and-coverage.adoc[TD-PGWIRE-PARITY-3] (what the admission of section 6 still costs and does not test), PR #2617, PR #2680
@@ -61,7 +61,7 @@ the PR, whose range checks are on the write path. Not re-run for this filing.
 | `SELECT 3000000000::int4` | 22003 `integer out of range` | 22P02 (the same answer as section 1's first table gives for `SELECT 3000000000::int`)
 | `SELECT '3000000000'::int4` | 22003 | 22P02
 | a value past a `NUMERIC(p, s)` column's scale, `999.995` into `DECIMAL(5,2)` | 22003 | XX000 `"999.995" is not a valid DECIMAL(5,2)`
-| `SELECT … WHERE dd >= '2020-01-04'` on the legacy single-table reader, `dd` a DATE | the rows whose date is on or after that day | more rows: it returns rows PostgreSQL excludes
+| `SELECT … WHERE dd >= '2020-01-04'` on the legacy single-table reader, `dd` a DATE | the rows whose date is on or after that day | more rows: it returned rows PostgreSQL excludes. **Fixed 2026-12-22**, with its cause (below)
 |===
 
 The first four are the SELECT path's cast, which does not pass through the
@@ -79,8 +79,57 @@ text, which this filing did not trace.
 
 Next action: the same SQLSTATE for every out-of-range cast, 22003, on the
 SELECT path as on the write path, with PostgreSQL's rounding for a fractional
-value into an integer; and the legacy reader's `WHERE` comparing a DATE by
-value as its `ORDER BY` does. The table is the fixture set.
+value into an integer. The table is the fixture set.
+
+The sixth row, traced and fixed 2026-12-22 (the fix of PR #2738's post-merge
+findings): the record reader compared the text of the literal with the text of
+the stored value, which for a DATE is `Date(20468)`. Letters sort after digits,
+so `>`, `>=` and `<>` were true of every row and `=`, `<`, `IN` and `BETWEEN`
+of none. It was not only a read: an UPDATE's and a DELETE's `WHERE` is
+evaluated there too, so `DELETE FROM t WHERE d > '2026-01-15'` deleted every
+row holding a date. TIMESTAMP, TIMESTAMPTZ and TIME columns were compared the
+same way. They, UUID and BOOLEAN are now compared by value, a literal the type
+does not read is 22007, 22008 or 22P02 before any row is read, and a type the
+reader cannot compare (json 42883; jsonb, bytea and vectors 0A000) is refused.
+A DATE compared with a timestamp is that day's midnight.
+
+The second review of that fix (2026-12-22) replaced the general date and UUID
+parsers with strict readers (`src/services/dml/input_text.rs`, and `parse_uuid_text` in
+`proximadb-data-model`), used by the
+writes and the `WHERE` alike. What they leave, each a refusal or a limit:
+
+* Spellings PostgreSQL reads and this server refuses with 0A000: `infinity`,
+  `today`, `now`, `epoch`, `20260115`, a year of other than four digits
+  (`1-1-1`), BC dates, a named zone (`… UTC`). PostgreSQL refuses `26-01-15`
+  with 22008 and `-2026-01-15` with 22009; here both are 0A000. A zone out of
+  range is 22008 here, 22009 there.
+* A TIMESTAMP, TIMESTAMPTZ or TIME column keeps milliseconds. A literal with
+  microseconds is stored cut to the millisecond, so `WHERE ts = '….123456'`
+  does not find the row that literal wrote; PostgreSQL does.
+* `TIMESTAMP(0) '…'` is not rounded to its precision.
+* A TIME of `24:00:00` (or `23:59:60`, which PostgreSQL reads as the same) is
+  refused with 0A000 in a write: an Arrow or Parquet time ends before 24:00.
+* PostgreSQL reads `0x10` in a REAL or DOUBLE PRECISION text, and `0xA` or `1_0`
+  in an integer text that a write assigns; here each is 22P02.
+* A UUID is stored in PostgreSQL's output form. A key written before this in
+  another spelling (capitals, no hyphens) is not found by `=`; rewrite the row.
+* The pipeline (a join, an aggregate) and `ON CONFLICT … DO UPDATE` hold a UUID
+  as a value, not as its text, and a quoted literal beside one is read as one:
+  in a comparison, `IN`, `BETWEEN`, `CASE`, `COALESCE`, `NULLIF`, `GREATEST` and
+  `LEAST`. What they do not unify is an error, never a comparison of texts. A
+  `SELECT` PostgreSQL refuses there with 22P02, 42804 or 42883 is 0A000.
+* `INSERT INTO t AS o …` is 42601: the parser reads no alias there.
+* `'0x1F'::numeric` and `'1_0'::numeric` are 22P02; PostgreSQL reads 31 and 10.
+* `CASE WHEN length('a') = 1 THEN 1 ELSE 9223372036854775807 + 1 END` is 22003;
+  PostgreSQL folds `length('a')` and answers 1. The engine's integers wrap, so
+  an overflow in an operand that may be reached is refused.
+
+`scripts/pgwire_drivers/predicate_corpus.py` records what PostgreSQL 19.0
+answers to 15,605 predicates, assigned values and expressions in
+`tests/fixtures/pgwire_predicate_corpus.tsv`;
+`tests/pgwire_sqlstate_e2e.rs` replays them in CI, in six parts. In 2,919 of them this
+server refuses, or refuses with another SQLSTATE, and the file names each one.
+An accepted answer that is not PostgreSQL's fails the test.
 
 Where the evaluation lives, 2026-12-19: the Component row above names
 `constant_select` in `src/query/execution/datafusion_engine.rs`. On develop
@@ -90,6 +139,101 @@ as it has been since PR #2617. A from-less SELECT is classified in
 `from_less_select` :858) and evaluated through `constant_select::execute`
 (:1153) and described through `constant_select::describe` (:1177). The row's
 pointer stands; the casts above are to be looked for in that module.
+
+=== Added 2026-12-21: what the post-merge review of PR #2738 left as it was
+
+Observed by the post-merge review of PR #2738 (merged as `de4edbe98`) and by
+the review of its fix, against PostgreSQL 19.0, on servers built from develop
+`f4f913660` and from that fix's head. Every row answers the same on the
+pre-merge `641affe07`: pre-existing, unchanged by either PR, filed here so
+it is not lost. Fixtures: `p (id INT PRIMARY KEY, b BIGINT)` holds
+`(1, 4611686018427387905), (2, 9007199254740993), (3, 2251799813685249)`;
+`w (id INT PRIMARY KEY, i INT, t TEXT)` five rows `1..5`;
+`d1 (id INT PRIMARY KEY, dt DATE)` two rows.
+
+[cols="3,3,3", options="header"]
+|===
+| Statement | PostgreSQL 19.0 | This server
+
+| `SELECT count(*) FROM p WHERE b = 4611686018427387904.5` | `0` | `1` — the pipeline evaluates a decimal literal as a double
+| `SELECT sum(b) FROM p` | `4622945017495814147` | `4622945017495814000`
+| `SELECT count(*) FROM p WHERE b > 9007199254740992.5` | `2` | `1`
+| `SELECT count(*) FROM p WHERE b = 2147483647 + 1` | 22003 `integer out of range` | `0` — the pipeline widens; only the record reader folds with widths
+| `SELECT count(*) FROM p WHERE id = 1 OR id = '1'` | `1` | `2` — the key lookup matches an integer, a float and a string spelling of one key by text
+| `SELECT count(*) FROM p WHERE id = -9223372036854775808` | `0` | `0` on this fixture. The review reported `0` where PostgreSQL answered `1`; with a row holding the bigint minimum, `WHERE b = -9223372036854775808` answers `1` on both here — not reproduced
+| `INSERT INTO p (id, b) VALUES (4, 7::text)`, and the same with `$1::text` for an int2-typed `7` | 42804 `column "b" is of type bigint but expression is of type text` | stores `7`
+| `SELECT (1e3)::text` | `1000` | `1000.0` — the float output function never exponentiates
+| `SELECT 1e100::text` | `1` followed by 100 zeros | `1e100`
+| `SELECT id FROM w ORDER BY id LIMIT ($1)`, `… LIMIT $1::int`, `… LIMIT CAST($1 AS int)` for an int4-typed `2` | rows 1, 2 | 0A000 `legacy single-table SELECT cannot serve this LIMIT expression`
+| `SELECT id FROM w ORDER BY id LIMIT -1` | 2201W `LIMIT must not be negative` | 0A000 `… cannot serve this LIMIT expression` (a negative *parameter* is 2201W since the fix)
+| `SELECT id FROM w ORDER BY id OFFSET 1`, `SELECT id FROM w ORDER BY id FETCH FIRST 2 ROWS ONLY` | rows 2..5, rows 1..2 | 0A000 `… cannot serve OFFSET or nonstandard LIMIT`, `… cannot serve this query modifier` — the reader has neither clause
+| `… ON CONFLICT (id) DO UPDATE SET t = $1 \|\| $1` with int2-typed parameters; `SELECT id FROM p WHERE t = $1` with a float8-typed `1e400` | 42883 `smallint \|\| smallint`, 42883 `text = double precision`, at Parse | the first: 22P02 / 22003 at Bind, the integer input reading the text before the operator is chosen; the second: 22003 `"1e400" is out of range for type double precision` at Bind — both refuse, the code differs (71 rows of the review's substitution battery, 2 rows of its ON CONFLICT battery): the server reads a parameter's value at Bind before it resolves the statement's operators, which PostgreSQL does at Parse
+| `SELECT $1::boolean` for an int2-typed `1` | 42846 `cannot cast type smallint to boolean` | `t`
+| `SELECT id FROM w WHERE abs($1) + 1 = id` for an int4-typed `-5`; arithmetic inside a `CASE` in a legacy WHERE | rows | 0A000 `… cannot serve this WHERE predicate` — the record reader folds constants only
+| `SELECT 2 ^ 63` | `9.223372036854776e+18` | `61` — `^` is read as the bitwise xor
+| `SELECT abs(-9223372036854775808)` | 22003 `bigint out of range` | 22000 `Int64Array overflow on abs(-9223372036854775808)`
+| `SELECT count(*) FROM d1 WHERE dt = '2026-01-01'` | `1` | 42883 `operator does not exist: date = text` — the pipeline does not coerce the literal to the column's type. The record reader (`SELECT id … WHERE dt = '2026-01-01'`) answers row 1 since 2026-12-22 (the 2026-12-19 section above)
+| `SELECT count(*) FROM p WHERE id = 'x'` | 22P02 `invalid input syntax for type integer: "x"` | 42883 `operator does not exist: integer = text` (before the fix's typed error channel: XX000, or `0`) — the pipeline compares an untyped literal as text and does not coerce it to the column's type; `id = '0'` is 42883 where PostgreSQL answers `1`
+| `SELECT count(*) FROM w WHERE i LIKE '1'`, `… WHERE i NOT LIKE NULL OR id = 1` | 42883 `operator does not exist: integer ~~ unknown`, 42883 `integer !~~ unknown` | XX000 `type mismatch: expected String, got Int32`, `1` — the pipeline does not check a LIKE operand's type; the record reader and the writes do since the fix (measured on develop `f4f913660` and on the fix, the same answers)
+| `SELECT id FROM w WHERE t ILIKE 'A'`, `… t LIKE ANY (ARRAY['a'])` | row 1, row 1 | XX000 `unsupported or malformed WHERE predicate`, 0A000 `… cannot serve this LIKE modifier` — the reader has neither operator
+| `DELETE FROM a USING b WHERE …`, `UPDATE a SET … FROM b WHERE …` | the rows the join finds | 0A000. Until 2026-12-23 the second table was ignored and the statement changed rows of `a` by the rest of its `WHERE`
+| `… WHERE n = 1.55::numeric(3,1)`, `… = '2026-01-15 10:00:00'::timestamp(0)` | the value rounded | 0A000: a WHERE takes no precision or scale in a cast, nor a cast of such a cast (`2.45::numeric(2,1)::int`)
+| `… WHERE t = 'a'::char(3)` on a TEXT or VARCHAR column | rows | 0A000. PostgreSQL ignores the trailing spaces of both sides against VARCHAR and those of the constant alone against TEXT; the catalog holds one type for the two. The relational engine (an aggregate, a join, an upsert, but not over a table that `MATERIALIZE` published) refuses every cast to CHAR since 2026-12-24, of a constant or a column, in a comparison, a `LIKE` or a result: it kept the text as written, which is right for `'a'::char(3)` beside a TEXT and wrong for `'a '::char(3)`
+| `… WHERE t NOT LIKE 'zz\'` | 22025 only for a row whose text the match follows to the last character | 22025 always
+| `SELECT count(*) … WHERE t LIKE '100\%'` (the relational engine) | the escaped character is taken as itself | `\` and `ESCAPE` are ignored; `count(*)` can differ from the rows a SELECT or a DELETE finds
+| `SET timezone`, then a TIMESTAMPTZ constant against a TIMESTAMP or DATE column | the constant is converted to the session's zone | read as UTC
+| a `bpchar`, `interval`, `timetz`, `money`, `oid`, `json`, `jsonb` or `bytea` parameter in a `WHERE` | compared, or 42883 | 0A000. `$1 <= t` with one of them deleted rows by their text until 2026-12-23
+| `SELECT 1e20` | `100000000000000000000` | `1e+20`: a FROM-less SELECT types a decimal token as a double, and a double prints as PostgreSQL's does since 2026-12-23. Develop `f4f913660` printed every double without an exponent, so this one looked right, `1e20::float8` did not, and `12345678901234567890.5` lost digits on both
+| a comparison chained in a SELECT's `WHERE`, `id = i = 1` | 42601 | 0A000 (a write's is 42601)
+| an array, `xml`, `inet` or any other parameter of a type this server has no value for, in a `WHERE` | compared, or 42883 | 0A000. `t = $1` compared it as text until 2026-12-23
+| NUMERIC arithmetic in a `WHERE` whose result needs more than 38 digits, `n = 1e30 * 1e20` | the value | 0A000
+| a second row with `'-Infinity'` in a REAL or DOUBLE PRECISION primary key beside `'Infinity'` or `'NaN'` | stored | 23505: the three have one key text
+| a numeric `NaN` or `Infinity` in a `WHERE` | above every number | 0A000, except against a REAL or DOUBLE PRECISION column
+| `INSERT` or `SET` of `2.45::numeric(2,1)`, `12345::numeric(3)` | 2.5, 22003 | 2.45, 12345: a write ignores the precision and scale of a cast
+| `N'…'` in a `WHERE`; `E'…'`, `$$…$$`, `U&'…'` in the `WHERE` of an aggregate, a join or an upsert | the text | refused
+| `count(*) … WHERE i = $1` or a join `ON a.s = $1`, the parameter a typed NULL or declared date | 42883 | answers: the relational engine drops the type of a NULL, and of a parameter in an `ON` unless it is a uuid (seen 2026-12-24)
+| `… ON CONFLICT (id) DO UPDATE SET j = '{…}'::text` on a JSONB column; `SET u = COALESCE($1, t.u)`, UUID column, a NULL parameter of another type; `SET u = COALESCE(t.u, $1)`, `$1` a boolean or a number, where `u` has a value | 42804 | stored; the UUID stays as it was
+| `… ON CONFLICT (id) DO UPDATE SET n = COALESCE(7.5, t.n)` or `CASE … THEN 7.5 …` on a NUMERIC column, a parameter too; `COALESCE($1, t.tm)` on a TIME column | the value | 42804; `COALESCE('7.5', t.n)` is stored
+| `… ON CONFLICT (id) DO UPDATE SET i = CASE WHEN $1 = '2026-07-07' THEN 5 ELSE 6 END`, `$1` declared DATE, TIME, TIMESTAMP or NUMERIC | the value | refused: the engine has no cast from text to those types. Until 2026-12-24 it compared the texts, which is right only for two of one spelling
+| A vector search `WHERE payload->>'n' = '1'` or `payload->>'b' = 'true'`, where the document holds a number or a boolean | the row | no row, and `<>` answers it: the path's reader compares the JSON value, not its text
+| The same with `payload->>'k' = 'pq'::varchar(1)`; `= NULL`; `= $1` declared int4, date or uuid; `other.payload->>'k'`; `PAYLOAD->>'k'` | the cut text; no row; 42883; 42P01; the rows | the cast is ignored; the rows whose key is a JSON null; answers; answers; no row
+| `… ON CONFLICT (id) DO UPDATE SET t = COALESCE($1, t.t)` or `CASE … THEN $1 …` on a TEXT or VARCHAR column, `$1` declared as a date, a time, an interval, JSONB or `bpchar` | 42804 | stores the text
+| `… SET d = CASE WHEN $1 IS NULL THEN t.d ELSE $1 END`, `$1` undeclared | 42P08: the test for NULL comes before anything types the parameter | stores the value, typed by the column
+| In a count, a join or an upsert: `t::varchar(1) = 'a'`, `max(t::varchar(2))`, `GROUP BY t::varchar(1)`; on a table `MATERIALIZE` published also `t::char(3) = 'abc'` | the cut text | the uncut text, as before 2026-12-24 (link:TD-RELCAST-1-the-relational-engine-casts-by-a-guessed-type.adoc[TD-RELCAST-1])
+| `… SET t = (CASE WHEN i = 1 THEN NULL ELSE i END)::uuid` in an upsert, on the row where it is NULL | 42846 | stores NULL
+| `SELECT id, u … UNION ALL SELECT DISTINCT id, NULL …`, `u` a UUID | 42804 | the rows
+| `… SET t = concat($1, 'z')` or `$1 \|\| 'z'` in an upsert, `$1` declared as a date, a time, a timestamp or a numeric, or as a float (XX000 or 42883, also for NaN and Infinity) | the value | 42846: such a parameter is read only as an assigned value or in a test for NULL
+| `… SET ts = COALESCE($1::text, 'zz')` in an upsert, `ts` of any type but UUID; `SET i = $1`, `$1` a NULL declared as another type | 42804 | the text is read as the column's type and stored; NULL is stored
+| `… SET i = CASE WHEN $1 IS NULL THEN 1 ELSE 2 END` in an upsert, `$1` a date `nope` | 22007 | 2
+| `… SET i = COALESCE($1, 1)` in an upsert, `$1` numeric 2.5 | 3 | 2
+| `ORDER BY x DESC` over a join | NULL first | NULL last
+| `… SET d = NULLIF($1, '2020-01-01')`, `GREATEST($1, t.d)`, `LEAST(EXCLUDED.d, $1)` or `CASE $1 WHEN t.d THEN …` in an upsert, or a DATE, TIME, TIMESTAMP or NUMERIC parameter compared in its `WHERE` (`d <> $1`, `$1 < $2`); `$1` declared or not | the value | 42846. Before PR #2761 the texts were compared, which is right when the spellings agree
+| `SELECT id FROM t WHERE t::char(3) = 'a'` through `POST /api/v2/sql` | the rows | HTTP 500
+| `max(COALESCE(r, f))`, `r` REAL and `f` DOUBLE PRECISION, where the REAL is the greatest | as a double: `16777216`, `0.10000000149011612` | as a REAL: `1.6777216e+07`, `0.1`; the number is the same
+| `count(*) … WHERE NOT (1 BETWEEN 2 AND i)`, `i` NULL (develop too) | counts the row, since `1 >= 2` decides | does not
+| a value the column's type cannot read, such as `''` in a UUID column or `'nope'` in a DATE one. SQL refuses to write such a value (22P02); versions before PR #2761 stored it, and REST still does | no such row | it matches no comparison, `<>` included. An aggregate, a join or an upsert reads one in a UUID column as NULL, so `count(*) … WHERE u IS NULL` counts it, while `SELECT … WHERE u IS NOT NULL` shows it. Before, the texts were compared
+| `payload->>'k' LIKE 'p%'`, `IN (…)`, `IS NULL` or `payload @> …` in a plain `SELECT … WHERE` (develop too) | the rows | no row; `count(*)` with the first three counts them
+| `count(*) … WHERE GREATEST(d, DATE '…') = d`, or `LEAST`, over dates, times or booleans | the count | XX000: the relational engine compares numbers, text and UUIDs there
+| `count(*) … WHERE tm IN ($1, '10:00')`, `tm` a TIME column | the count | 42883: the engine has no cast from text to TIME
+| `GREATEST(b, r) = b`, `LEAST(b, r) = b`, `b` BIGINT and `r` REAL of 16777217 | not equal | equal, as `b = 16777217` rounds to the REAL
+| `'a'::varchar(0)` | 22023 | the empty text
+| `concat(1, 2.50, true)` | `12.50t` | `12.5true`
+| `DELETE FROM t WHERE …` on a table keyed by a REAL, DOUBLE PRECISION, NUMERIC, TIMESTAMP or BOOLEAN | the rows | XX000, nothing deleted (as for a DATE key, below)
+| `DELETE FROM k WHERE v = 2`, `DELETE FROM k WHERE d = '2024-01-01'` on `k (d DATE PRIMARY KEY, v INT)`, a row matching each | `DELETE 1` | XX000 `Primary key column 'd' with type Date is not supported for DELETE key extraction`, no row deleted (seen 2026-12-22). On develop `f4f913660` the first is the same and the second is `DELETE 0`: there the date in the `WHERE` matched no row
+| `SELECT relname FROM pg_class WHERE relname = 'x'` | that relation | every relation: the view reads the filter only in the form joined to `pg_namespace` (seen 2026-12-22 on develop `f4f913660`)
+| `SELECT table_name FROM information_schema.tables` after a `CREATE TABLE` over pgwire on a default server | the table | no row, where `pg_class` lists it (seen 2026-12-22 on develop `f4f913660`; cause not traced)
+|===
+
+What the fix closes on its own ground is in its PR; the rows above stay open.
+Next action, in the order of the rows: the pipeline's constant decimal
+literal as a NUMERIC and its integer arithmetic with widths (the first four
+rows are one site); the key lookup's text matching of one key's spellings; a
+text value assigned to an integer column refused with 42804; the float output
+function's exponent form; `OFFSET`, `FETCH FIRST` and a parenthesised or cast
+row count on the record reader; Parse-time operator resolution before
+Bind-time input reading; the `^` operator; and the untyped literal coerced to the column's
+type on the pipeline. Each is a measured table here, to be the fixture set of
+its fix.
 
 == 2. Unaliased columns carry the engine's rendering
 

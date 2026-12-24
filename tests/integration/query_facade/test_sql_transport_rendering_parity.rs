@@ -255,13 +255,10 @@ async fn same_sql_renders_identically_across_rest_and_grpc() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uuid_cells_render_identically_across_transports() {
-    // UUID rendering pin. The #2485 exploration claimed an intentional
-    // asymmetry (REST dashes, gRPC carries raw bytes) — EMPIRICALLY REFUTED
-    // on this path: the gRPC TypedValue for a SQL-selected UUID is
-    // TextValue(<dashed string>), byte-identical to REST's v2_row_render
-    // output. This pin asserts the AGREEMENT; if either side changes
-    // (e.g. gRPC starts carrying UuidValue bytes), it fails and forces a
-    // conscious contract decision instead of silent drift.
+    // Decided in #2761: a SQL-selected UUID is one value on every surface.
+    // gRPC carries it as the contract's own type, UuidValue (it was a
+    // TextValue), and REST writes the text of the same sixteen bytes. A change
+    // of either side fails here.
     let (state, services, _temp) = build_stack().await;
 
     rest_sql(&state, "CREATE TABLE parity_uuid (uid UUID)").await;
@@ -288,11 +285,9 @@ async fn uuid_cells_render_identically_across_transports() {
         .get("uid")
         .expect("gRPC uid cell present");
     match &grpc_cell.value {
-        Some(TV::TextValue(text)) => {
-            assert_eq!(
-                text, expected,
-                "gRPC renders the SAME dashed string (the exploration's raw-bytes claim was refuted empirically)"
-            );
+        Some(TV::UuidValue(bytes)) => {
+            let value = uuid::Uuid::from_slice(bytes).expect("sixteen bytes");
+            assert_eq!(value.to_string(), rest_uid, "gRPC and REST name one UUID");
         }
         other => panic!(
             "gRPC UUID cell changed shape ({other:?}) — a renderer divergence: decide the contract consciously"
