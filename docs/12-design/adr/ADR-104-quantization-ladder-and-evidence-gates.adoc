@@ -95,7 +95,7 @@ ratchet ran on an isotropic corpus: its mean vector is next to zero, and there t
 production, the inner product of two residuals, is close to the metric's own (0.928
 against 0.932). On unit
 vectors that share a direction, as text embeddings do, it kept 0.673 of the neighbours in a
-shortlist of 100 in 3,000 where the metric's ranking keeps 0.827
+shortlist of 100 in 3,000 where the metric's ranking keeps 0.830
 (link:../../10-quality/td/TD-QTIER-9-stage-one-ranks-cosine-and-inner-product-by-the-metric.adoc[TD-QTIER-9]). A recall floor for cosine or for
 inner product therefore runs on a corpus that shares a direction as well as on an isotropic
 one, and the matrix states the length of a corpus's mean vector: 0.84 for InstructorXL embeddings

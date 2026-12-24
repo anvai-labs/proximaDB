@@ -45,10 +45,12 @@ abstracts the mean vector is 0.84 long, in Hacker News MiniLM 0.28.
    middle one is estimated against the rotated centroid as the first is against the rotated
    query. Cosine so reads a second table for every code and builds one per query and region.
 ** The squared norm is an estimate with an error of its own, which the code states:
-   `2·‖c‖·‖x − c‖·√((f² − 1) / (D − 1))`, `f` being the code's stored factor. It is held to at
-   least three of those. For a vector much shorter than the centroid the estimate is below its
-   error, and divided by it such a row scored above any cosine: with one row in twenty at a
-   tenth of the length, those rows filled the shortlist.
+   `2·‖c‖·‖x − c‖·√((f² − 1) / (D − 1))`, `f` being the code's stored factor. The norm used is
+   the estimate and three of those, added in quadrature. For a vector shorter than the
+   centroid the error is a large share of the estimate, and divided by the estimate alone the
+   rows whose error is negative score above any cosine and fill the shortlist. A floor of
+   three errors under the estimate was tried first: it holds at a tenth of the length and
+   fails at three tenths, just above the floor (0.511 in the guard below).
 * A query that is not of the codes' dimension ranks nothing, whatever the metric.
 * The scalar inner-product score and its ranker (`RaBitQCode::ip_rank_score`,
   `rank_candidates_ip`) are gone. Nothing called them once the metric chose the tables.
@@ -56,7 +58,8 @@ abstracts the mean vector is 0.84 long, in Hacker News MiniLM 0.28.
   one another. Two passes, one per table, made queries slower (under _Cost_).
 * The Euclidean path computes what it computed, in the same order. The SIFT ratchets pass with
   their floors unchanged: recall@10 0.9896 in both layouts (100,000 rows, 1,000 queries) and
-  0.996 filtered (10,000 rows, 100 queries).
+  0.996 filtered (10,000 rows, 100 queries; the filtered ones ran past the 180 s limit of a
+  test at the larger size, in a debug build).
 * The harness had a second copy of the stage-1 score for its in-memory probes. It keeps the
   squared-L2 prefix form, which the prefix probe needs; a whole-code score for cosine or
   inner product now comes from the engine's tables (`Coded::engine_scores`).
@@ -68,7 +71,7 @@ abstracts the mean vector is 0.84 long, in Hacker News MiniLM 0.28.
 
 Top-10, 100 held-out queries, warm, the survivor range cache disarmed. A cell is
 recall@10 / GETs per query / MB per query. "Before" is commit `9dfc31776`, this change's
-harness on `develop` `a531f789e`; "after" is commit `9c0c718f7`. The
+harness on `develop` `a531f789e`; "after" is commit `0e8ef160d`. The
 "before" binary was built from `9dfc31776` plus three unit tests. Both binaries were built and
 run the same way, two legs at a time with local files, on one machine that other work shares. Recall and counts are the claim. Latency is indicative.
 
@@ -80,21 +83,21 @@ Recall@10 and MB per query, before → after:
 |===
 | Corpus and layout | 1,000 survivors per segment (the default here) | 100 | 20
 
-| arXiv, 768-d, compacted | 0.965 → 0.972; 18.26 → 19.54 MB | 0.814 → 0.972; 8.27 → 8.66 MB | 0.501 → 0.900; 5.81 → 5.88 MB
-| arXiv, nine segments | 0.987 → 0.987; 176.16 → 180.87 MB | 0.977 → 0.987; 52.17 → 53.09 MB | 0.888 → 0.987; 13.67 → 13.76 MB
+| arXiv, 768-d, compacted | 0.965 → 0.972; 18.26 → 19.54 MB | 0.814 → 0.972; 8.27 → 8.68 MB | 0.501 → 0.898; 5.81 → 5.88 MB
+| arXiv, nine segments | 0.987 → 0.987; 176.16 → 180.91 MB | 0.977 → 0.987; 52.17 → 53.10 MB | 0.888 → 0.987; 13.67 → 13.75 MB
 | MiniLM, 384-d, compacted | 0.899 → 0.899; 14.59 → 14.36 MB | 0.882 → 0.895; 7.16 → 7.24 MB | 0.723 → 0.780; 4.75 → 4.76 MB
-| MiniLM, nine segments | 0.981 → 0.981; 108.23 → 107.20 MB | 0.981 → 0.981; 47.94 → 48.37 MB | 0.969 → 0.977; 14.47 → 14.47 MB
+| MiniLM, nine segments | 0.981 → 0.981; 108.23 → 107.20 MB | 0.981 → 0.981; 47.94 → 48.36 MB | 0.969 → 0.977; 14.47 → 14.47 MB
 |===
 
 Reading:
 
 * *arXiv, compacted: from 100 rows up the shortlist no longer decides the recall.* 100 rows keep
   0.972 where 5,000 do. Before, 100 rows kept 0.814. Those 100 rows read
-  8.66 MB in 40.5 GETs; the engine's default before this change read
+  8.68 MB in 40.4 GETs; the engine's default before this change read
   18.26 MB in 54.4 GETs for 0.965. At 200 rows recall goes from
   0.897 to 0.972.
 * *arXiv, nine segments:* at 20 survivors per segment recall goes from 0.888 to
-  0.987 for 13.76 MB; the default reads 176.16 MB.
+  0.987 for 13.75 MB; the default reads 176.16 MB.
 * *MiniLM, compacted: the cells are the limit.* Recall is 0.899 at the default, before
   and after, and now stays there down to 200 rows where it stayed down to 500. The neighbours are lost before the shortlist, in
   the cells the probe reads; a longer list does not find them either (5,000 rows: 0.899 both
@@ -109,11 +112,18 @@ With the engine's caches as they ship: at the default shortlist and nine segment
 
 == Cost
 
-Cosine ranks each code against two tables. The p50 at a shortlist of 1,000, as before this
-change, then with a pass per table, then with the one pass that ships: arXiv 4.7 → 7.1 → 4.9 ms
-and MiniLM 3.8 → 5.3 → 4.1 ms compacted; arXiv 58.4 → 84.9 → 60.9 ms and
-MiniLM 41.0 → 55.1 → 43.4 ms in nine segments. The second table is not free: the one pass
-read 4% to 9% above the single table it replaces in these runs.
+Cosine ranks each code against two tables, and that is not free. Both builds ran at the same
+time on the same corpus, three rounds; the median p50, before → after:
+
+* the default shortlist, compacted: arXiv 4.9 → 5.4 ms, MiniLM 3.8 → 4.2 ms;
+* the shortlist pinned at 1,000 (the same number of rows): arXiv 5.0 → 5.4 ms, MiniLM
+  4.0 → 4.0 ms;
+* nine segments, the caches as they ship, warm: arXiv 61.1 → 62.9 ms, MiniLM 41.6 → 45.6 ms.
+
+That is 2% to 12% at the default's thousand rows. Single rounds differ from one another by as
+much. Over the shorter and longer lists the medians run from no difference to 11%. A pass
+per table instead of the one pass read 7.1 and 5.3 ms compacted, and 84.9 and 55.1 ms in nine
+segments (arXiv, MiniLM; an earlier build, one run each).
 
 == Guards
 
@@ -125,40 +135,51 @@ failed at its recall assertion; the first carries that ranking as a control.
 |===
 | Guard, and what it covers | Before | After | Bar
 
-| `cosine_tables_keep_the_neighbours_of_a_corpus_that_shares_a_direction` (codec): the tables themselves, with the centred tables as the control | 0.673 (the control) | 0.830 | ≥ 0.76
-| `cosine_shortlist_keeps_the_neighbours_of_a_corpus_that_shares_a_direction` (block format): a region through `RaBitQRegion::rank` | 0.673 | 0.827 | ≥ 0.76
-| `rabitq_cold_recall_harness_cosine_shared_direction_n1000_recall_at_10` (block format): the block reader's cascade, codes then SQ8 | 0.820 | 0.918 | ≥ 0.90
+| `cosine_tables_keep_the_neighbours_of_a_corpus_that_shares_a_direction` (codec): the tables themselves, with the centred tables as the control | 0.673 (the control) | 0.827 | ≥ 0.76
+| `cosine_shortlist_keeps_the_neighbours_of_a_corpus_that_shares_a_direction` (block format): a region through `RaBitQRegion::rank` | 0.673 | 0.830 | ≥ 0.76
+| `rabitq_cold_recall_harness_cosine_shared_direction_n1000_recall_at_10` (block format): the block reader's cascade, codes then SQ8 | 0.820 | 0.916 | ≥ 0.90
 | `inner_product_shortlist_follows_the_inner_product` (block format): the same region, ranked by inner product, lengths from 0.5 to 2 | 0.367 | 0.733 | ≥ 0.55
-| `a_few_short_rows_do_not_displace_the_neighbours_of_the_others` (codec): one row in twenty at a tenth of the length, recall over the others. "Before" is without the floor on the norm; the ranking on `develop` keeps 0.678 | 0.500 | 0.848 | ≥ 0.72
-| `cosine_neighbours_survive_a_short_shortlist_when_the_corpus_shares_a_direction` (engine): the real dispatch on a collection that names ten survivors per neighbour | 0.833 | 0.917 | ≥ 0.88
+| `short_rows_do_not_displace_the_neighbours_of_the_others` (codec): recall over the rows of ordinary length, 768 dimensions, one row in five at three tenths of the length. "Before" is with a floor under the norm; the ranking on `develop` keeps 0.607 | 0.511 | 0.767 | ≥ 0.72
+| The same test, 128 dimensions, one row in twenty at a tenth. "Before" is without any error term; the ranking on `develop` keeps 0.667 | 0.470 | 0.826 | ≥ 0.72
+| `cosine_neighbours_survive_a_short_shortlist_when_the_corpus_shares_a_direction` (engine): the real dispatch on a collection that names ten survivors per neighbour | 0.833 | 0.913 | ≥ 0.88
 |===
 
 More hold the estimator's properties: `the_one_pass_pair_is_the_two_single_dots_for_every_code_length`, `cosine_tables_hold_when_vector_lengths_differ_fourfold`
-(0.630 with the cosine tables, 0.217 with the centred ones),
+(0.590 with the cosine tables, 0.217 with the centred ones),
 `inner_product_tables_follow_the_inner_product` (0.720 against 0.397), and
 `a_vector_of_no_length_never_ranks_as_a_neighbour`.
 
 == Not solved here
 
-* *Vectors that differ much in length.* The estimated norm costs recall there, though less than
-  the ranking before did. An in-memory model of the estimator (a random rotation, not the
-  engine), 60,000 rows, a shortlist of 200, the ranking before → this one → the code of the
-  unit vector instead:
+* *Vectors that differ much in length.* The estimated norm costs recall there. A model of the
+  estimator (`scripts/bench/rabitq_cosine_lengths_model.py`: a random rotation, one centroid,
+  no cells, not the engine), 40,000 rows, a shortlist of 200, the ranking before → this one;
+  the code of the unit vector instead. A pair is recall@10 over all rows / over the rows of
+  ordinary length:
 +
-[cols="3,2,2,2",options="header"]
+[cols="2,3,3,3",options="header"]
 |===
-| Lengths | arXiv, 768-d | MiniLM, 384-d | Synthetic, shared direction, 128-d
+| Lengths | arXiv, 768-d | MiniLM, 384-d | Synthetic, shared direction, 768-d
 
-| all 1 | 0.908 → 1.000 → 1.000 | 0.982 → 0.983 → 0.983 | 0.443 → 0.740 → 0.770
-| 5% at 0.1 | 0.887 → 0.943 → 1.000 | 0.962 → 0.980 → 0.983 | 0.445 → 0.688 → 0.770
-| 20% at 0.1 | 0.783 → 0.795 → 1.000 | 0.795 → 0.955 → 0.983 | 0.362 → 0.458 → 0.770
-| all, 0.5 to 2 | 0.553 → 0.997 → 1.000 | 0.543 → 0.982 → 0.983 | 0.268 → 0.520 → 0.770
+| all 1 | 0.938 / 0.938 → 1.000 / 1.000; 1.000 | 0.980 / 0.980 → 0.985 / 0.985; 0.982 | 0.492 / 0.492 → 0.772 / 0.772; 0.807
+| 5% at 0.1 | 0.913 / 0.952 → 0.955 / 1.000; 1.000 | 0.930 / 0.980 → 0.960 / 0.982; 0.982 | 0.488 / 0.497 → 0.747 / 0.762; 0.807
+| 20% at 0.1 | 0.833 / 0.972 → 0.853 / 1.000; 1.000 | 0.788 / 0.977 → 0.932 / 0.978; 0.982 | 0.413 / 0.507 → 0.585 / 0.685; 0.807
+| 5% at 0.25 | 0.918 / 0.955 → 0.962 / 1.000; 1.000 | 0.930 / 0.980 → 0.982 / 0.982; 0.982 | 0.477 / 0.507 → 0.722 / 0.768; 0.807
+| 20% at 0.25 | 0.792 / 0.968 → 0.805 / 1.000; 1.000 | 0.830 / 0.995 → 0.983 / 0.985; 0.982 | 0.418 / 0.515 → 0.615 / 0.728; 0.807
+| 5% at 0.3 | 0.912 / 0.947 → 0.953 / 1.000; 1.000 | 0.933 / 0.980 → 0.982 / 0.982; 0.982 | 0.493 / 0.510 → 0.747 / 0.768; 0.807
+| 20% at 0.3 | 0.792 / 0.982 → 0.837 / 1.000; 1.000 | 0.795 / 0.980 → 0.980 / 0.980; 0.982 | 0.445 / 0.578 → 0.642 / 0.685; 0.807
+| 20% at 0.4 | 0.807 / 0.962 → 0.970 / 0.998; 1.000 | 0.778 / 0.980 → 0.975 / 0.975; 0.982 | 0.433 / 0.502 → 0.663 / 0.710; 0.807
+| all, 0.5 to 2 | 0.700 / 0.700 → 0.993 / 0.993; 1.000 | 0.602 / 0.602 → 0.987 / 0.987; 0.982 | 0.220 / 0.220 → 0.632 / 0.632; 0.807
 |===
 +
-Short rows are themselves hard to find: their own neighbours are what is lost. Storing the unit
-vector's code in a cosine collection removes the question and the second table. It changes what
-such a segment holds, and a search may name another metric than its collection, so the ranking
-above is needed with or without it.
+Over the 112 cells run (the two corpora, and synthetic ones of 128, 384, 768 and 1,536
+dimensions, the last two with two seeds) recall over all rows is nowhere below the ranking
+before. Over the ordinary rows it is below it in three cells, by at most 0.017. What is lost
+is short rows that are themselves neighbours: on arXiv with 20% at 0.3 the floor kept 0.982 of
+all neighbours where this keeps 0.837, and paid for it on the synthetic corpora with the
+neighbours of everyone else. Storing the unit vector's code in a cosine collection removes the
+question and the second table. It changes what such a segment holds, and a search may name
+another metric than its collection, so the ranking above is needed with or without it.
 * *The cells a probe reads.* After compaction MiniLM keeps 0.899 and arXiv 0.972 however long
   the shortlist is. On MiniLM, one plane, before this change, reading 64 cells instead of
   the default 32 gave 0.959 and every cell 0.983. Those two were each measured on two segments

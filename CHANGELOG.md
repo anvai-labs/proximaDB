@@ -64,7 +64,8 @@ the inner product of two residuals; it now ranks by the metric. On InstructorXL
 embeddings of 300,000 arXiv abstracts (768 dimensions, cosine), after a full
 compaction, a shortlist of 100 rows keeps 97.2% of the nearest neighbours
 where it kept 81.4%, and the engine's default shortlist keeps 97.2%
-where it kept 96.5%. Stored segments are unchanged. Recall is still
+where it kept 96.5%. A cosine search took 2% to 12% longer at the default shortlist in
+our runs. Stored segments are unchanged. Recall is still
 lower in a cosine collection whose vectors differ much in length; store unit
 vectors there (TD-QTIER-9).
 
