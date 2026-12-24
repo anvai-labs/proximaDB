@@ -55,6 +55,16 @@ class Ratchet(unittest.TestCase):
             (td_dir / "TD-B-1-x.adoc").write_text("= TD-B-1: b\n| Status | **Partial.**\n")
             self.assertEqual(guard.check(len(guard.partial_tds(td_dir)), ceiling)[0], 1)
 
+    def test_the_baseline_is_written_and_lowered_but_never_raised(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ceiling_file = Path(tmp) / "ceiling.json"
+            self.assertEqual(guard.write_baseline(3, ceiling_file), 0)
+            self.assertEqual(guard.read_ceiling(ceiling_file), 3)
+            self.assertEqual(guard.write_baseline(4, ceiling_file), 1)
+            self.assertEqual(guard.read_ceiling(ceiling_file), 3)
+            self.assertEqual(guard.write_baseline(2, ceiling_file), 0)
+            self.assertEqual(guard.read_ceiling(ceiling_file), 2)
+
     def test_the_tree_is_not_above_the_committed_ceiling(self):
         self.assertLessEqual(len(guard.partial_tds()), guard.read_ceiling())
 

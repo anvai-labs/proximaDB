@@ -81,6 +81,20 @@ def check(count: int, ceiling: int) -> tuple[int, str]:
     return 0, f"Partial TD ceiling holds at {ceiling}"
 
 
+def write_baseline(count: int, ceiling_file: Path) -> int:
+    """Write the ceiling; refuse to raise an existing one."""
+    if ceiling_file.exists() and count > read_ceiling(ceiling_file):
+        print(
+            f"refusing to raise the Partial TD ceiling from {read_ceiling(ceiling_file)} to "
+            f"{count} (ADR-105 R5 grants no exception)",
+            file=sys.stderr,
+        )
+        return 1
+    ceiling_file.write_text(json.dumps({"ceiling": count}, indent=2) + "\n", encoding="utf-8")
+    print(f"Partial TD ceiling written: {count}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
@@ -94,18 +108,7 @@ def main() -> int:
         print(f"{len(found)} Partial TDs")
         return 0
     if args.mode == "baseline":
-        if CEILING_FILE.exists() and len(found) > read_ceiling():
-            print(
-                f"refusing to raise the Partial TD ceiling from {read_ceiling()} to "
-                f"{len(found)} (ADR-105 R5 grants no exception)",
-                file=sys.stderr,
-            )
-            return 1
-        CEILING_FILE.write_text(
-            json.dumps({"ceiling": len(found)}, indent=2) + "\n", encoding="utf-8"
-        )
-        print(f"Partial TD ceiling written: {len(found)}")
-        return 0
+        return write_baseline(len(found), CEILING_FILE)
     code, message = check(len(found), read_ceiling())
     print(message, file=sys.stderr if code else sys.stdout)
     return code

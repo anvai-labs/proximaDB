@@ -36,7 +36,7 @@ definition in `write_ahead_log/wal_operations.rs`, the document service, observa
 TST recovery — whose `TstWalWriter` wraps `UnifiedWALWriter` — and backup; the other mentions
 are comments and tests); and the canonical record WAL above. The call paths between them were
 not traced for this note. Two documents name different authorities: the agent rules (the storage-spine mandate: 18a in
-`CLAUDE.md.seed`, 31a in `GEMINI.md.seed`) name `UnifiedWALOperation`, ADR-097 S2 names `TableWalAppender`.
+`CLAUDE.md.seed`, 31a in `GEMINI.md.seed`) name `UnifiedWALOperation`, ADR-097 S2 names `TableWalAppender`. _Since 2026-12-24 the seeds name the three logs that run and the canonical record WAL as the one target (TD-SHAPE-1 S12)._
 link:../../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] D4
 was accepted on 2026-12-23 as the target: the canonical record WAL (`TableWalAppender`) is the one
 authority. No convergence code is written before two things exist here: a trace of the call paths
