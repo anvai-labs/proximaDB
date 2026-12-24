@@ -13,7 +13,7 @@
 //!                    ┌──────────────────┴───────────────────┐
 //!                    │         Storage Engines               │
 //!                    ├────────────────────────────────────────┤
-//!                    │ SST │ NOVA │ SWIFT │ RAPTOR │ HELIX │
+//!                    │ SST │ NOVA │ RAPTOR │ HELIX         │
 //!                    └────────────────────────────────────────┘
 //!                                       ↓
 //!                         Core Infrastructure (Shared)
@@ -34,7 +34,6 @@
 //! - **`impls/`**: Engine implementations with unique characteristics
 //!   - `sst/`: Hybrid columnar SSTable (ProximaBlocks) for OLTP workloads
 //!   - `nova/`: Hybrid quantized columnar engine
-//!   - `swift/`: High-speed hierarchical blocks
 //!   - `raptor/`: Matrix-optimized with adaptive PXK
 //!
 //! ## Engine Selection Guide
@@ -43,7 +42,6 @@
 //! |--------|----------|----------------|--------------|
 //! | **SST** | Real-time queries, frequent updates | Hybrid columnar (ProximaBlocks) | Three-stage filtering, bloom filters |
 //! | **NOVA** | Mixed workloads | Hybrid columnar | Quantized columns, progressive search |
-//! | **SWIFT** | High-throughput | Hierarchical blocks | Superblock caching, ID indexing |
 //! | **RAPTOR** | Matrix operations | Matrix-optimized | Adaptive PXK, boundary detection |
 //!
 //! ## Performance Characteristics

@@ -65,7 +65,6 @@ mod tests {
         //
         // let (sst_coll, _) = presets::sst_oltp().build();
         // let (nova_coll, _) = presets::nova_analytics().build();
-        // let (swift_coll, _) = presets::swift_low_latency().build();
         // let (helix_coll, _) = presets::helix_spatial().build();
 
         assert!(true, "See tests/common/collection_builder.rs for presets");

@@ -93,7 +93,7 @@ line below names the test that proves it.
 * **Foreign keys** — `ON DELETE RESTRICT | CASCADE | SET NULL` on single-column keys
   (`tests/pgwire_fk_referential_actions_e2e.rs`).
 * **Transactions** — `BEGIN` / `COMMIT` / `ROLLBACK` and read-only transactions (ADR-018 P2.D,
-  `tests/pgwire_transaction_e2e.rs`). *Unreleased (on `develop`, ships in v0.5):* with the opt-in
+  `tests/pgwire_transaction_e2e.rs`). *Since v0.5.0:* with the opt-in
   `[oltp] atomic_commit`, COMMIT is all-or-nothing and crash-atomic (ADR-095,
   `tests/pgwire_atomic_commit_e2e.rs`).
 * **Vectors (Beta)** — `ORDER BY embedding <-> '<literal>'::vector LIMIT k`, over a collection
@@ -201,7 +201,7 @@ These run, but the result can differ from what PostgreSQL would return:
 * **No snapshot isolation or row locks.** Concurrent readers can observe a committed transaction
   while it is being applied (TD-PGOLTP-4).
 * **COMMIT is not atomic.** A COMMIT that fails partway leaves its earlier statements durable. v0.4.x
-  has no opt-in; on `develop`, `[oltp] atomic_commit` (unreleased, ships in v0.5) makes it
+  has no opt-in; since v0.5.0, `[oltp] atomic_commit` makes it
   all-or-nothing (TD-PGOLTP-1).
 * **`INSERT … SELECT` is not one atomic unit** — it writes in 1,024-row batches (TD-PGOLTP-1).
 * **`RETURNING` is not implemented** — the clause is not applied to DML results; sequences are
@@ -210,7 +210,7 @@ These run, but the result can differ from what PostgreSQL would return:
 === Not available
 
 * **Reaching pgwire through a published container port** — in the published image pgwire listens
-  on `127.0.0.1` only until authenticated exposure lands (TD-PGWIRE-CONTAINER-1, roadmap v0.5).
+  on `127.0.0.1` only until authenticated exposure lands (TD-PGWIRE-CONTAINER-1, roadmap gate G1).
 * **Optimistic versioning / conditional writes** — see link:./rest.adoc[REST API Reference].
 
 == Cross-Protocol Contract

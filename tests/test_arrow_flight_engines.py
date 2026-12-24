@@ -3,7 +3,7 @@
 Arrow Flight TDD Tests for All ProximaDB Storage Engines
 
 This test file implements Test-Driven Development (TDD) for Arrow Flight API
-across all 6 ProximaDB storage engines using the embedded database.
+across the ProximaDB storage engines using the embedded database.
 
 Test Coverage:
 1. Arrow Format Conversion (vectors_to_arrow_table, arrow_table_to_vectors)
@@ -14,7 +14,6 @@ Engines Tested:
 - SST: Write-optimized, real-time ingestion (~5ms P99)
 - HELIX: Locality-optimized with Hilbert curve (~13ms)
 - NOVA: Columnar Parquet for analytics
-- SWIFT: Ultra-low latency for small datasets (~5ms)
 - NOVA: Progressive columnar for mixed workloads (~30ms)
 - RAPTOR: Adaptive row-group for dynamic workloads (~10ms)
 
@@ -500,38 +499,6 @@ class TestNOVAEngine(BaseEngineTest):
 
 
 @pytest.mark.skipif(not PROXIMADB_AVAILABLE, reason="ProximaDB embedded not available")
-class TestSWIFTEngine(BaseEngineTest):
-    """Tests for SWIFT engine (ultra-low latency for small datasets)."""
-    engine_name = "swift"
-
-    def test_swift_low_latency(self, db, sample_vectors):
-        """Test SWIFT's low-latency search on small dataset."""
-        collection_name = "test_swift_lowlat"
-        self.create_collection(db, collection_name, sample_vectors["dimension"])
-
-        # Insert small dataset (SWIFT is optimized for <5K vectors)
-        db.insert(
-            collection_name,
-            ids=sample_vectors["ids"][:50],
-            vectors=sample_vectors["vectors"][:50],
-        )
-        db.flush()
-
-        # Measure search latency
-        query_vector = sample_vectors["vectors"][0]
-
-        latencies = []
-        for _ in range(5):
-            start = time.perf_counter()
-            results = db.search(collection_name, query=query_vector, top_k=10)
-            latencies.append((time.perf_counter() - start) * 1000)
-            assert len(results) > 0
-
-        avg_latency = sum(latencies) / len(latencies)
-        print(f"\nSWIFT avg search latency: {avg_latency:.2f}ms")
-
-
-@pytest.mark.skipif(not PROXIMADB_AVAILABLE, reason="ProximaDB embedded not available")
 class TestNOVAEngine(BaseEngineTest):
     """Tests for NOVA engine (progressive columnar for mixed workloads)."""
     engine_name = "nova"
@@ -814,7 +781,7 @@ class TestArrowEmbeddedIntegration:
         db.flush()
         db.close()
 
-    @pytest.mark.parametrize("engine", ["sst", "helix", "nova", "swift", "nova", "raptor"])
+    @pytest.mark.parametrize("engine", ["sst", "helix", "nova", "nova", "raptor"])
     def test_arrow_to_embedded_roundtrip(self, db, sample_vectors, engine):
         """Test Arrow -> Python -> Embedded DB roundtrip for each engine."""
         collection_name = f"arrow_integration_{engine}"
@@ -850,7 +817,7 @@ class TestArrowEmbeddedIntegration:
 
     def test_all_engines_comparison(self, db, large_sample_vectors):
         """Compare all engines with Arrow-formatted data."""
-        engines = ["sst", "helix", "nova", "swift", "nova", "raptor"]
+        engines = ["sst", "helix", "nova", "nova", "raptor"]
         dimension = large_sample_vectors["dimension"]
         num_vectors = 500  # Use subset for speed
 

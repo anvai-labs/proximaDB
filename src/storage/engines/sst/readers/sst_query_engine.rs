@@ -4,7 +4,7 @@
 //! =============================================================================
 //!
 //! PURPOSE: High-level query execution and business logic for SST files
-//! USED BY: SST and SWIFT storage engines
+//! USED BY: the SST storage engine
 //!
 //! This module provides:
 //! - Vector similarity search with metadata filtering
@@ -2264,7 +2264,7 @@ impl SstDirectReader {
 
 impl UnifiedSstableReader {
     /// Search SSTable using SharedSstFormatReader for optimized I/O
-    /// Delegates to shared infrastructure like SWIFT does
+    /// Delegates to shared infrastructure
     pub async fn search_with_filter(
         &self,
         file_path: &str,

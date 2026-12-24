@@ -110,7 +110,7 @@ transactions over pgwire work today at Beta._
 
 | PostgreSQL wire (pgwire)
 | Beta
-| ANSI SQL for psql and other simple-query clients (extended-protocol drivers fail on many queries today: asyncpg on relational SELECTs, psycopg 3 on parameterized and repeated queries; JDBC untested; TD-PGEXT-1), SCRAM-SHA-256 auth; `ORDER BY embedding <-> '<literal>'::vector LIMIT k` over REST-created collections (Beta). Tables with a `VECTOR(n)` column are searched the same way, and the distance can be projected; `vector_search()` arrives in v0.6 (TD-XMODAL-4). `BEGIN` / `COMMIT` / `ROLLBACK` run per ADR-018 P2.D. With the opt-in `[oltp] atomic_commit`, COMMIT is all-or-nothing (one WAL group frame, ADR-095). Without it, a mid-COMMIT failure can leave earlier statements durable. In both modes, statements inside a transaction do not see its own writes until COMMIT. Savepoints and DDL inside a transaction return `0A000`. OLTP parity is planned in link:docs/12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095].
+| ANSI SQL for psql and other simple-query clients (extended-protocol drivers fail on many queries today: asyncpg on relational SELECTs, psycopg 3 on parameterized and repeated queries; JDBC untested; TD-PGEXT-1), SCRAM-SHA-256 auth; `ORDER BY embedding <-> '<literal>'::vector LIMIT k` over REST-created collections (Beta). Tables with a `VECTOR(n)` column are searched the same way, and the distance can be projected; `vector_search()` is roadmap gate G2 work (TD-XMODAL-4). `BEGIN` / `COMMIT` / `ROLLBACK` run per ADR-018 P2.D. With the opt-in `[oltp] atomic_commit`, COMMIT is all-or-nothing (one WAL group frame, ADR-095). Without it, a mid-COMMIT failure can leave earlier statements durable. In both modes, statements inside a transaction do not see its own writes until COMMIT. Savepoints and DDL inside a transaction return `0A000`. OLTP parity is planned in link:docs/12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095].
 
 | SQL analytics (DataFusion over Parquet / Iceberg)
 | Beta
@@ -195,17 +195,17 @@ flowchart LR
 [[roadmap]]
 == Roadmap
 
-One plan, by release (link:docs/current/ROADMAP.adoc[STRATEGIC_ROADMAP]); each
-release closes on executable exit criteria:
+One plan, by named gate (link:docs/current/ROADMAP.adoc[roadmap]); a gate closes on executable
+exit criteria and is not a version number (tags up to `v0.7.0` exist while G1 to G3 are open):
 
-* **v0.5 — Correct and durable.** One total order for record versions on every read surface; group
+* **G1 — Correct and durable.** One total order for record versions on every read surface; group
   commit and REST/gRPC writes on the atomic path; bounded memtable and WAL; tenant safety on every
   surface.
-* **v0.6 — Vectors and context inside SQL.** One vector-SQL plan, hybrid retrieval, documents and
+* **G2 — Context in SQL.** One vector-SQL plan, hybrid retrieval, documents and
   graph as projections, ORM compatibility; VIPER, SWIFT and RAPTOR removed.
-* **v0.7 — Evidence on real object stores.** Crash/restart and economic suites on a cloud store;
+* **G3 — Evidence on real object stores.** Crash/restart and economic suites on a cloud store;
   published, ledger-backed comparisons.
-* **v1.0 — SQL front door in the supported promise.** pgwire SQL and transactions become Supported.
+* **G4 — SQL in the supported promise.** pgwire SQL and transactions become Supported.
 
 [[oltp-roadmap]]
 === Postgres-Compatible OLTP on Object Storage

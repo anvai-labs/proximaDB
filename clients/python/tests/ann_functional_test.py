@@ -5,7 +5,7 @@ Tests all ANN (Approximate Nearest Neighbor) optimization options:
 1. Index Types: HNSW, IVF, PQ, FLAT, ANNOY, LSH
 2. Index Configurations: HNSW params, IVF params, PQ params, etc.
 3. Quantization: Binary, INT8, Product Quantization
-4. Storage Engines: SST, VIPER, NOVA, HELIX, SWIFT, RAPTOR
+4. Storage Engines: SST, VIPER, NOVA, HELIX, RAPTOR
 5. Distance Metrics: COSINE, EUCLIDEAN, DOT_PRODUCT, etc.
 6. Search Parameters: ef_search, n_probe, reranking
 
@@ -222,7 +222,7 @@ class ANNFunctionalTest:
         # ============================================================
         # 1. STORAGE ENGINE TESTS
         # ============================================================
-        engines = ["sst", "nova", "helix", "swift", "raptor"]
+        engines = ["sst", "nova", "helix", "raptor"]
         for engine in engines:
             configs.append(
                 TestConfig(

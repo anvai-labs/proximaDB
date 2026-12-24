@@ -194,16 +194,9 @@ def test_selector_recommend_all_goals():
         assert rec.engine in EngineSelector.ENGINE_PROFILES
 
 
-def test_selector_swift_skipped_for_large_datasets():
-    s = EngineSelector()
-    wc = WorkloadCharacteristics(vector_count=1_000_000)
-    rec = s.recommend(wc, OptimizationGoal.BALANCED)
-    assert rec.engine != "swift"
-
-
 def test_selector_never_recommends_deprecated_or_experimental():
     # TD-SDKENG-1: compare_engines must not hand back VIPER (deprecated,
-    # ADR-093) or SWIFT/RAPTOR (experimental) — following the documented
+    # ADR-093), SWIFT (removed) or RAPTOR (experimental) — following the documented
     # quickstart with such a rec would ask the server for an engine it
     # rejects.
     s = EngineSelector()
@@ -247,9 +240,10 @@ def test_selector_get_engine_recommendation_unknown():
     assert s._get_engine_recommendation("does_not_exist", wc) is None
 
 
-def test_selector_get_engine_recommendation_swift_constraint():
+def test_selector_has_no_profile_for_the_removed_swift_engine():
     s = EngineSelector()
     wc = WorkloadCharacteristics(vector_count=999999)
+    assert "swift" not in EngineSelector.ENGINE_PROFILES
     assert s._get_engine_recommendation("swift", wc) is None
 
 

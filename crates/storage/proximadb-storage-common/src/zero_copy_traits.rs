@@ -12,7 +12,7 @@ use proximadb_kernel::error::ProximaDBError;
 /// Each storage engine (SST, Parquet, etc.) implements this trait to provide
 /// optimized metadata serialization for zero-copy caching.
 pub trait MetadataSerializer: Send + Sync {
-    /// Engine identifier (e.g., "SST", "PARQUET", "SWIFT")
+    /// Engine identifier (e.g., "SST", "PARQUET")
     fn engine_id(&self) -> &'static str;
 
     /// Serialize file metadata to bytes using optimal format

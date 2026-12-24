@@ -123,11 +123,17 @@ impl ArrowFlightServer {
             .max_encoding_message_size(self.max_message_size)
             .max_decoding_message_size(self.max_message_size);
 
+        // Opt-in per-IP rate limiting parity with unified mode
+        // (`PROXIMADB_GRPC_RATE_LIMIT_RPM`; unset = no limiter overhead).
+        let rate_limit_layer = crate::network::grpc::edge::grpc_rate_limiter_from_env()
+            .map(crate::network::grpc::edge::GrpcRateLimitLayer::new);
+
         // Start Tonic server over TCP (server mode) or a Unix-domain socket
         // (portless embedded mode). Both run until error/cancellation.
         match self.bind_target {
             BindTarget::Tcp(addr) => {
                 Server::builder()
+                    .layer(tower::util::option_layer(rate_limit_layer))
                     .add_service(flight_server)
                     .serve(addr)
                     .await?;
@@ -139,6 +145,7 @@ impl ArrowFlightServer {
                 })?;
                 let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
                 Server::builder()
+                    .layer(tower::util::option_layer(rate_limit_layer))
                     .add_service(flight_server)
                     .serve_with_incoming(incoming)
                     .await?;

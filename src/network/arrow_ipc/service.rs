@@ -1422,10 +1422,22 @@ impl FlightService for ProximaFlightService {
 
     async fn handshake(
         &self,
-        _request: TonicRequest<TonicStreaming<HandshakeRequest>>,
+        request: TonicRequest<TonicStreaming<HandshakeRequest>>,
     ) -> TonicResult<Self::HandshakeStream> {
-        // No authentication for now (future enhancement)
-        Ok(TonicResponse::new(Box::pin(stream::empty())))
+        // Fail-closed auth parity with every other Flight RPC: reject missing or
+        // invalid credentials with UNAUTHENTICATED when security is enabled, and
+        // continue to pass in single-tenant open mode when security is disabled.
+        let _auth_context = self
+            .authenticated_flight_context(request.metadata(), request.peer_certs())
+            .await?;
+
+        let response = HandshakeResponse {
+            protocol_version: 0,
+            payload: Default::default(),
+        };
+        Ok(TonicResponse::new(Box::pin(stream::iter(std::iter::once(
+            Ok(response),
+        )))))
     }
 
     async fn list_flights(

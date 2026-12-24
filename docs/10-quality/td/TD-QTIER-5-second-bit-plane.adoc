@@ -7,6 +7,7 @@
 |===
 | Field | Value
 | Status | **Implemented (2026-12-23), opt-in, held.** A collection tagged `pax_rabitq_planes:2` stores two bit planes per row. Every other collection writes and reads the bytes it did. It is held until the shortlist is chosen per segment: that lowers the bytes of one plane, which is what this has to beat.
+| When the tag becomes the default or goes | Proposed 2026-12-24 (ADR-105 §3.2, ruling R3). After TD-RDSTRAT-15 is in, measure again against one plane at its calibrated shortlist, compacted, on SIFT, MiniLM and arXiv. It becomes the default if it reads fewer bytes at equal recall on both text corpora with no more requests. Otherwise the tag and its format are dropped before they are merged.
 | Component | `crates/horizontal/proximadb-codec/src/baseline/functions/{rabitq.rs, rotation.rs}`; `crates/storage/proximadb-block-format/src/{coalesced_rabitq.rs, writer.rs}`; `crates/storage/proximadb-storage-common/src/{pax_block.rs, spill_regions.rs}`; `src/storage/engines/sst/{flush/mod.rs, compaction.rs, segment_format.rs}`; `tests/quant_matrix_eval.rs`
 | Relates to | link:../../12-design/adr/ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104] (D3, D5); link:TD-QTIER-3-shortlist-policy.adoc[TD-QTIER-3]; link:TD-QTIER-4-rerank-precision-exact-polish-and-region-e.adoc[TD-QTIER-4]; link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[Quantization evidence matrix]
 |===

@@ -1,7 +1,7 @@
 //! AXIS Index Integration Edge Case Tests
 //!
 //! Tests edge cases and boundary conditions for AXIS index integration
-//! across the selectable storage engines: SST, HELIX, NOVA (plus SWIFT and
+//! across the selectable storage engines: SST, HELIX, NOVA (plus
 //! RAPTOR under `experimental-engines`). VIPER left the create matrix at
 //! ADR-093 S2.
 

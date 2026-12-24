@@ -1,7 +1,7 @@
 //! # File Split Abstraction for Parallel Reading
 //!
 //! Provides a unified split abstraction for parallel scanning across all
-//! ProximaDB storage engines (SST, HELIX, SWIFT, NOVA, NOVA, RAPTOR).
+//! ProximaDB storage engines (SST, HELIX, NOVA, NOVA, RAPTOR).
 //!
 //! FileSplits represent independent units of work that can be processed
 //! in parallel, enabling efficient distributed query execution.
@@ -90,7 +90,6 @@ pub enum SplitType {
         end_code: u64,
         hilbert_order: u8,
     },
-    /// SWIFT: SuperBlock (coarse) or DataBlock (fine)
     SuperBlock {
         superblock_id: u32,
         block_count: usize,
@@ -118,7 +117,7 @@ pub struct SplitStatistics {
     pub column_stats: HashMap<String, ColumnBounds>,
     /// Centroid for vector search pruning (if applicable)
     pub centroid: Option<Vec<f32>>,
-    /// Spatial bounds (for HELIX/SWIFT/RAPTOR)
+    /// Spatial bounds (for HELIX/RAPTOR)
     pub spatial_bounds: Option<SpatialBounds>,
     /// Bloom filter (serialized) for membership testing
     pub bloom_filter: Option<Vec<u8>>,
@@ -146,7 +145,7 @@ pub enum SpatialBounds {
         max_code: u64,
         order: u8,
     },
-    /// SWIFT: AdaCurve bounds
+    /// AdaCurve bounds (no live engine writes them; they were SWIFT's)
     AdaCurve { min_code: u64, max_code: u64 },
     /// RAPTOR: Z-order bounds
     ZOrder { min_code: u64, max_code: u64 },
@@ -329,7 +328,7 @@ impl FileSplit {
         }
     }
 
-    /// Create a new SuperBlock split (for SWIFT)
+    /// Create a new SuperBlock split
     pub fn new_superblock(
         file_path: String,
         superblock_id: u32,
@@ -803,8 +802,8 @@ mod tests {
         assert!((hilbert.split_cost().decode_complexity - 1.2).abs() < 0.01);
 
         let superblock =
-            FileSplit::new_superblock("/data/file.swift".to_string(), 7, vec![1, 2, 3], 64, 512);
-        assert_eq!(superblock.split_id, "/data/file.swift:superblock:7");
+            FileSplit::new_superblock("/data/file.helix".to_string(), 7, vec![1, 2, 3], 64, 512);
+        assert_eq!(superblock.split_id, "/data/file.helix:superblock:7");
         assert!(matches!(
             superblock.split_type,
             SplitType::SuperBlock { block_count: 3, .. }

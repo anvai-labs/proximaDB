@@ -34,7 +34,7 @@ flowchart LR
 ## What makes it different
 
 **SQL is the front door.** Point any Postgres client at port 5433 on a locally run server (the
-published Docker image keeps pgwire on its loopback until authenticated exposure lands in v0.5).
+published Docker image keeps pgwire on its loopback until authenticated exposure lands, roadmap gate G1).
 Vector search
 (`vector_search` and the pgvector `<->` operator) and JSON operators work inside
 SQL; transactions with Postgres semantics are being built behind default-off
@@ -70,10 +70,10 @@ coexist rather than competing.
 
 ## Where it is going
 
-One plan, by release: v0.5 makes the SQL front door correct and durable, v0.6
-brings vectors and context fully inside SQL, v0.7 measures cost and performance
-on real object stores, and v1.0 makes pgwire SQL and transactions part of the
-supported promise. See the
+One plan, by named gate, not by version number: G1 makes the SQL front door
+correct and durable, G2 brings vectors and context fully inside SQL, G3 measures
+cost and performance on real object stores, and G4 makes pgwire SQL and
+transactions part of the supported promise. See the
 [roadmap](https://github.com/anvai-labs/proximaDB/blob/main/docs/current/ROADMAP.adoc)
 and the
 [direction decision](https://github.com/anvai-labs/proximaDB/blob/main/docs/12-design/adr/ADR-096-product-direction-sql-first-context-engine.adoc).

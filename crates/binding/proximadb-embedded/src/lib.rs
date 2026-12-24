@@ -28,7 +28,7 @@
 //! │   - Node.js: NAPI-RS (feature = "nodejs")               │
 //! ├─────────────────────────────────────────────────────────────┤
 //! │         ProximaDB Core (Rust)                           │
-//! │   - Storage Engines (SST, NOVA, SWIFT, etc.)            │
+//! │   - Storage Engines (SST, NOVA, etc.)                   │
 //! │   - Multi-disk support via StorageLocation              │
 //! │   - WAL persistence                                     │
 //! │   - Compute (SIMD-accelerated)                          │

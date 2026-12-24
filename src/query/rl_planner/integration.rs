@@ -90,7 +90,6 @@ impl RLPlannerIntegration {
         match engine {
             StorageEngineType::SST => StorageEngine::Sst,
             StorageEngineType::HELIX => StorageEngine::Helix,
-            StorageEngineType::SWIFT => StorageEngine::Swift,
             StorageEngineType::NOVA => StorageEngine::Nova,
             StorageEngineType::RAPTOR => StorageEngine::Raptor,
             // TST (and any unmapped engine) maps to SST capabilities as the
@@ -120,7 +119,7 @@ impl RLPlannerIntegration {
                 SearchIndexType::LSH => Some(IndexType::LSH),
                 SearchIndexType::PQ => Some(IndexType::PQ),
                 // Engine-specific indexes map to closest equivalent
-                SearchIndexType::HilbertCurve | SearchIndexType::AdaCurve => None,
+                SearchIndexType::HilbertCurve => None,
                 SearchIndexType::ZoneMap | SearchIndexType::AdaptiveMatrix => None,
             };
             if let Some(idx_type) = mapped
@@ -204,9 +203,12 @@ impl RLPlannerIntegration {
             return match config.storage_engine() {
                 StorageEngine::Sst => StorageEngineType::SST,
                 StorageEngine::Helix => StorageEngineType::HELIX,
-                StorageEngine::Swift => StorageEngineType::SWIFT,
                 StorageEngine::Nova => StorageEngineType::NOVA,
                 StorageEngine::Raptor => StorageEngineType::RAPTOR,
+                // SWIFT was removed (ADR-096 §3); the engine factory rejects the
+                // kept wire value, so this is only the SST baseline for a caller
+                // that asks before the factory does.
+                StorageEngine::Swift => StorageEngineType::SST,
                 _ => StorageEngineType::SST,
             };
         }

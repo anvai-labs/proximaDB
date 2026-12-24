@@ -5,7 +5,7 @@ ProximaDB Consolidated Embedded Database Benchmark
 Comprehensive benchmark covering ProximaDB's three core capabilities with
 competitive comparison against industry-standard embedded databases:
 
-1. Vector Store (6 storage engines) vs ChromaDB, LanceDB, FAISS, Qdrant
+1. Vector Store (each storage engine) vs ChromaDB, LanceDB, FAISS, Qdrant
 2. Graph Store (ORION engine) vs NetworkX, igraph
 3. Semantic Knowledge Store (unified vector + graph workloads) - unique to ProximaDB
 
@@ -21,7 +21,6 @@ VECTOR ENGINES (ProximaDB):
 | SST    | Write-optimized, real-time| ~5.32ms (LZ4)             |
 | HELIX  | Locality-optimized        | ~13.2ms                   |
 | VIPER  | Columnar analytics        | ~89.5ms                   |
-| SWIFT  | Ultra-low latency (<5K)   | ~95ms                     |
 | NOVA   | Progressive columnar      | ~101.6ms                  |
 | RAPTOR | Adaptive row-group        | ~9.36ms                   |
 
@@ -1039,9 +1038,9 @@ def benchmark_vector_store(
 
     # Define engine configurations
     # Exact mode: Supported by all engines
-    engines_exact = ["sst", "helix", "nova", "swift", "raptor"]
+    engines_exact = ["sst", "helix", "nova", "raptor"]
     # Approximate (sqrt) mode: Supported by specific engines
-    engines_approx = ["sst", "helix", "swift"]
+    engines_approx = ["sst", "helix"]
 
     for num_vectors in config.vector_sizes:
         vectors = generate_vectors(num_vectors, config.vector_dimension)
@@ -2062,7 +2061,7 @@ def render_engine_comparison_table(results: list[BenchmarkResult]) -> None:
             table.add_column("Search (ms)", justify="right")
             table.add_column("p95 Search", justify="right")
 
-            engines = ["sst", "helix", "nova", "swift", "raptor"]
+            engines = ["sst", "helix", "nova", "raptor"]
             for engine in engines:
                 insert_result = next(
                     (
@@ -2225,7 +2224,7 @@ def write_consolidated_report(results: list[BenchmarkResult]) -> None:
     )
     lines.append("| --- | ---: | ---: | ---: | ---: |")
 
-    engines = ["sst", "helix", "nova", "swift", "raptor"]
+    engines = ["sst", "helix", "nova", "raptor"]
     for engine in engines:
         insert_result = next(
             (
@@ -2295,11 +2294,11 @@ def write_consolidated_report(results: list[BenchmarkResult]) -> None:
     lines.append("%%{init: {'theme': 'neutral'}}%%")
     lines.append("xychart-beta")
     lines.append('    title "Queries Per Second by Engine"')
-    lines.append("    x-axis [SST, HELIX, VIPER, NOVA, SWIFT, RAPTOR]")
+    lines.append("    x-axis [SST, HELIX, VIPER, NOVA, RAPTOR]")
 
     # Collect QPS values for search operations
     qps_values = []
-    for engine in ["sst", "helix", "nova", "swift", "raptor"]:
+    for engine in ["sst", "helix", "nova", "raptor"]:
         search_result = next(
             (
                 r
@@ -2325,11 +2324,11 @@ def write_consolidated_report(results: list[BenchmarkResult]) -> None:
     lines.append("%%{init: {'theme': 'neutral'}}%%")
     lines.append("xychart-beta")
     lines.append('    title "Insert Throughput by Engine"')
-    lines.append("    x-axis [SST, HELIX, VIPER, NOVA, SWIFT, RAPTOR]")
+    lines.append("    x-axis [SST, HELIX, VIPER, NOVA, RAPTOR]")
 
     # Collect ingestion throughput values
     ingest_values = []
-    for engine in ["sst", "helix", "nova", "swift", "raptor"]:
+    for engine in ["sst", "helix", "nova", "raptor"]:
         insert_result = next(
             (
                 r
@@ -2350,7 +2349,7 @@ def write_consolidated_report(results: list[BenchmarkResult]) -> None:
 
     # Recall Chart (if recall data available)
     recall_values = []
-    for engine in ["sst", "helix", "nova", "swift", "raptor"]:
+    for engine in ["sst", "helix", "nova", "raptor"]:
         search_result = next(
             (
                 r
@@ -2372,7 +2371,7 @@ def write_consolidated_report(results: list[BenchmarkResult]) -> None:
         lines.append("%%{init: {'theme': 'neutral'}}%%")
         lines.append("xychart-beta")
         lines.append('    title "Recall@10 by Engine"')
-        lines.append("    x-axis [SST, HELIX, VIPER, NOVA, SWIFT, RAPTOR]")
+        lines.append("    x-axis [SST, HELIX, VIPER, NOVA, RAPTOR]")
         lines.append('    y-axis "Recall %" 0 --> 105')
         formatted_recalls = [
             f"{v:.1f}" if v is not None else "0" for v in recall_values
@@ -2571,7 +2570,7 @@ def benchmark_sift_1m(
 
     # Parse engine filter
     # Available engines: chromadb, faiss, lancedb, qdrant, usearch, annoy, milvus (competitors)
-    #                    sst_approx, sst, helix, viper, nova, swift, raptor (ProximaDB)
+    #                    sst_approx, sst, helix, viper, nova, raptor (ProximaDB)
     # Special values: "all" = everything, "proximadb" = all ProximaDB engines only
     COMPETITOR_ENGINES = {
         "chromadb",
@@ -2587,7 +2586,6 @@ def benchmark_sift_1m(
         "sst",
         "helix",
         "nova",
-        "swift",
         "raptor",
     }
 
@@ -2602,7 +2600,7 @@ def benchmark_sift_1m(
     run_sst_approx = "sst_approx" in selected_engines
     run_raptor = "raptor" in selected_engines
     proximadb_engines_to_run = [
-        e for e in ["sst", "helix", "nova", "swift"] if e in selected_engines
+        e for e in ["sst", "helix", "nova"] if e in selected_engines
     ]
 
     # =========================================================================
@@ -3287,9 +3285,9 @@ def benchmark_sift_1m(
 
     # Define engine configurations
     # Exact mode: Supported by all engines
-    engines_exact = ["sst", "helix", "nova", "swift", "raptor"]
+    engines_exact = ["sst", "helix", "nova", "raptor"]
     # Approximate (sqrt) mode: Supported by specific engines
-    engines_approx = ["sst", "helix", "swift"]
+    engines_approx = ["sst", "helix"]
 
     # Filter engines based on user input
     selected_engines_exact = [e for e in engines_exact if e in selected_engines]
@@ -3326,7 +3324,7 @@ def benchmark_sift_1m(
             "\n  --- PROXIMADB ENGINES (Approximate mode with sqrt block pruning) ---"
         )
         print("  ")
-        print("  Block pruning: ENABLED for SST, SWIFT, HELIX (centroid-based blocks)")
+        print("  Block pruning: ENABLED for SST, HELIX (centroid-based blocks)")
         print("  ")
         print(
             "  SST:   256KB blocks → ~6,000 blocks → sqrt(6000)=77 scanned (98.7% pruned)"
@@ -3334,7 +3332,6 @@ def benchmark_sift_1m(
         print(
             "  HELIX: 64 vec/block, 32D PCA, 20-bit Hilbert → ~625 blocks → sqrt(625)=25 scanned (96% pruned)"
         )
-        print("  SWIFT: 512KB blocks → centroid-based pruning")
         print("  ")
 
         for engine in selected_engines_approx:
@@ -4217,7 +4214,6 @@ def _print_sift_summary_table(results: list[BenchmarkResult]):
         "sst",
         "helix",
         "nova",
-        "swift",
         "raptor",
     ]
     engines_in_results = sorted(
@@ -4421,7 +4417,7 @@ if __name__ == "__main__":
         type=str,
         default="all",
         help="Comma-separated list of engines to benchmark (e.g., raptor,sst) or 'all' for everything. "
-        "Available: sst,sst_approx,helix,viper,nova,swift,raptor. Use 'proximadb' for all ProximaDB engines only.",
+        "Available: sst,sst_approx,helix,viper,nova,raptor. Use 'proximadb' for all ProximaDB engines only.",
     )
 
     # Search mode control (NEW)

@@ -1,7 +1,7 @@
 //! Common Quantized Data Structure for All Storage Engines
 //!
 //! This module provides a unified quantized data structure that works across
-//! all storage engines (ProximaBlock-based: SST/SWIFT/HELIX and Parquet-based: NOVA).
+//! all storage engines (ProximaBlock-based: SST/HELIX and Parquet-based: NOVA).
 //!
 //! The design ensures:
 //! - File-level quantization for optimal performance
@@ -376,7 +376,7 @@ pub enum QuantizationTrigger {
 /// Engine-specific quantization configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EngineQuantizationConfig {
-    /// ProximaBlock configuration (SST, SWIFT, HELIX)
+    /// ProximaBlock configuration (SST, HELIX)
     ProximaBlock {
         /// Store quantization in same blocks or separate blocks
         storage_strategy: ProximaBlockQuantizationStorage,
@@ -753,7 +753,7 @@ impl Default for CommonQuantizationStats {
 
 /// Factory functions for engine-specific configurations
 impl EngineQuantizationConfig {
-    /// Create ProximaBlock configuration for SST/SWIFT/HELIX
+    /// Create ProximaBlock configuration for SST/HELIX
     pub fn proxima_block_inline() -> Self {
         Self::ProximaBlock {
             storage_strategy: ProximaBlockQuantizationStorage::Inline,

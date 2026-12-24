@@ -1,12 +1,21 @@
 = Release roadmap
 :toc:
-:last-updated: 2026-12-08
+:last-updated: 2026-12-23
 
 Release ordering and exit criteria live here. link:TRACKER.adoc[Tracker] owns delivery status
 and session ownership; the plans own implementation contracts. TDs retain issue-level detail.
 A release gate can remain open after its enabling code lands; the tables below are acceptance
 work, not a second list of every completed PR. Confirm remaining TD slices before pickup.
 link:../SUPPORTED_SURFACE.adoc[Support contract] alone decides supported claims.
+
+== Gates, not versions
+
+The milestones are **named gates** (link:../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] D9.1, accepted 2026-12-23):
+G1 correct and durable, G2 context in SQL, G3 evidence on real object stores, G4 SQL in the
+supported promise. A gate is not a version number. Tags `v0.5.0`, `v0.6.x` and `v0.7.0` exist
+while G1, G2 and G3 are open: a tag says what shipped, a gate says what is proven. Until
+2026-12-23 this page named the gates v0.5, v0.6, v0.7 and v1.0; a document that says
+"roadmap v0.6" means G2.
 
 == Close a release
 
@@ -16,20 +25,51 @@ requirements, support and diagrams. Explicitly move deferred gates here with a r
 Packaging code alone does not prove the published release image. SF1 load/publication memory
 proof is not SF1 query correctness or SF10 readiness.
 
+The written notes of a release (`docs/release-notes/vX.Y.Z.md`) carry one line that names the
+gates the release closed, or says "closes no gate"; the
+link:../04-operations/release/release-procedure.md[release procedure] makes that a step of the
+version PR, from the next release on. The GitHub release body that `release.yml` generates
+holds install instructions and does not carry the line.
+
+**Ratchets, not exit criteria** (ADR-105 D1). The PG-OLTP compatibility level and the TPC-H and
+TPC-DS pass counts only go up. A change that lowers a TPC count fails its suite. The PG-OLTP
+level is not declared yet (ADR-095 is Proposed) and no automated check holds it; PG-OLTP-1 is
+the only level planned (ADR-105 §3.1). Neither closes a gate until the SQL-read corridor of
+ADR-105 D2 is Supported; no gate table has a row for that event yet, it is TD-SHAPE-1 S1.
+Where a row below names them, read them that way.
+
 == Immediate milestone and dependencies
 
 M1: one governed TE-1-shaped query over vectors, customer rows and session logs, over pgwire,
 with pushed predicates and a coherent read token while publication/compaction race the query.
+This query, over a table that carries an embedding, is the release proof (ADR-105 D1); a TPC
+run over tables without vectors is not.
+
+Order of work (ADR-105 D2): the next surface to enter the corridor is read-only SQL, so these
+four rows come before the remaining OLTP rows, in this order. This list is the work order;
+the order of rows inside a gate's table is not, and a gate does not have to close before
+work on the next one starts.
+
+. Native table provider by default (G1; TD-USUB-2, TD-USUB-3).
+. Collections are SQL tables (G2; TD-SQLCOLL-1).
+. One vector-SQL plan (G2; TD-XMODAL-4).
+. pgwire reachable from the published image (G1; TD-PGWIRE-CONTAINER-1).
+
+D2 names "Collections are SQL tables" and "One vector-SQL plan" as moving ahead; the other two
+come from its order of work. D2 does not list the OLTP rows. This page reads them as the open
+slices of "Transactions and recovery" (G1), "ORM and driver compatibility" (G2) and "Declared
+Postgres compatibility" (G4); "Drivers work" (G1) serves reads and is not held back. pgwire
+writes and transactions stay Beta and keep their G4 conditions.
 
 ----
-v0.5 recovery + v3 read/write + provider parity
+G1 recovery + v3 read/write + provider parity
                   |                         SC0 E1 -> SC1/2 -> SC3/4
                   v                                      |
-v0.6 FilteredAnnExec -> observability M1                  v
-                  |                         v0.7 cost/scale proof
+G2 FilteredAnnExec -> observability M1                    v
+                  |                         G3 cost/scale proof
                   +----------------------+---------------+
                                          v
-                              v1.0 supported SQL promise
+                              G4 supported SQL promise
 ----
 
 Native differentiation is evaluated through link:LAKEHOUSE_PLAN.adoc#native-execution-research[NE-0..7]
@@ -46,7 +86,9 @@ TD-TIER-1, TD-PAXDIR-2 and TD-OBJSTORE-1 residuals; they do not create a paralle
 program. Broad headless modality support requires the existing TD-WAL-2 recovery gates.
 Dynamic disk placement, WAL-free bulk ingestion and durable cross-process completion receipts
 remain dependent designs until their failure/recovery proofs exist.
-== v0.5 — Correct and durable
+
+[[g1]]
+== G1 — Correct and durable
 
 *Theme:* the SQL front door is correct, durable and tenant-safe before anything is added to it.
 
@@ -95,7 +137,8 @@ remain dependent designs until their failure/recovery proofs exist.
 | TD-PGEXT-1
 |===
 
-== v0.6 — Vectors and context inside SQL
+[[g2]]
+== G2 — Context in SQL
 
 *Theme:* everything an application needs from context is expressible in standard SQL and reads
 the one canonical record.
@@ -137,7 +180,8 @@ the one canonical record.
 | TD-HELIX-1, TD-HELIX-2, TD-HELIX-3 (TD-VIPER-1 Resolved)
 |===
 
-== v0.7 — Evidence on real object stores
+[[g3]]
+== G3 — Evidence on real object stores
 
 *Theme:* the cost and performance claims are measured on the backends customers will use.
 
@@ -174,7 +218,8 @@ the one canonical record.
 | `BENCHMARK_EVIDENCE.toml`
 |===
 
-== v1.0 — SQL front door in the supported promise
+[[g4]]
+== G4 — SQL in the supported promise
 
 *Theme:* pgwire SQL and transactions become Supported, not just built.
 
@@ -182,12 +227,12 @@ the one canonical record.
 |===
 | Work | Exit criterion | TDs
 
-| pgwire enters the MVP corridor
+| pgwire writes and transactions enter the MVP corridor (read-only SQL enters earlier, ADR-105 D2)
 | Session identity, SCRAM and ABAC parity on pgwire; the corridor's suite runs over pgwire.
 | TD-ABAC-10, TD-PGWIRE-AUTH-1
 
 | Declared Postgres compatibility
-| ADR-095's compatibility level is declared and gated by pgbench, isolation, ORM and reattach ratchets; MVCC visibility and row locks; sequences and `RETURNING`.
+| ADR-095's compatibility level is declared at PG-OLTP-1 (ADR-105 D2) and held by pgbench, isolation, ORM and reattach ratchets; MVCC visibility and row locks; sequences and `RETURNING`. The level is a ratchet (see "Close a release").
 | TD-PGOLTP-4, TD-PGOLTP-5, TD-PGOLTP-1..10
 
 | Security operations
@@ -199,10 +244,10 @@ the one canonical record.
 | —
 |===
 
-The support contract is updated in the same release to list pgwire SQL and transactions as
-Supported.
+The support contract is updated in the release that closes G4 to list pgwire SQL and
+transactions as Supported.
 
-== Later (ordered, after v1.0)
+== Later (ordered, after G4)
 
 . **Scale out**: reuse qualified local splits and operators in a Ballista submission trial.
   Require equivalent results under worker loss and fenced retry before promoting a remote

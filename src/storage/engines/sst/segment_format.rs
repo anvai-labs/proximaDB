@@ -1,6 +1,6 @@
 //! Mixed-format vector-segment read primitives (P3 Phase A).
 //!
-//! ProximaDB's vector engines (SST/HELIX/SWIFT) historically persist segments as
+//! ProximaDB's vector engines (SST/HELIX) historically persist segments as
 //! row-based [`ProximaDataBlock`] (raw f32). The RaBitQ path (P3) stores vectors in
 //! the columnar PAX segment format, which carries quantized codes and enables ~30×
 //! ANN. To migrate additively — mixed-read-safe and default-OFF — a reader must

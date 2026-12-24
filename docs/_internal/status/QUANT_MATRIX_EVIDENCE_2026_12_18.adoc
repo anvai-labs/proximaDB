@@ -891,3 +891,42 @@ gives to one plane. The SIFT rows were run again and did not change. All rows ar
 On MiniLM recall is 0.981 before compaction and 0.899 after, for both codes and at every list
 of 200 and more: the neighbours are lost in the choice of cells, before the shortlist
 (TD-QTIER-9, "The cells a probe reads").
+
+== Cells read against shortlist, compacted (2026-12-24)
+
+What the number of cells, the number read and the shortlist each decide, one plane, one
+compacted segment, 299,900 rows (MiniLM, arXiv) or 300,000 (SIFT), top-10, 100 queries, warm,
+survivor range cache disarmed, the default projection width. Each setting is one clustering
+draw. A cell is the best recall@10 over every shortlist tried, then the smallest shortlist
+within 0.002 of it. Shortlists tried: 20, 50, 100, 200, 500, 1,000 and 5,000 rows, so 5,000 means more than 1,000, and possibly more than 5,000. Ledger entry
+`quant_probe_share_and_shortlist_sweep`; what follows from it is in TD-RDSTRAT-15.
+
+[cols="^1,^1,^1,^2,^2,^2",options="header"]
+|===
+| Cells | Read | Share | MiniLM 384-d | arXiv 768-d | SIFT 128-d
+| 64 | 4 | 6% | 0.738 / 200 | 0.884 / 100 | 0.910 / 1,000
+| 64 | 8 | 12% | 0.871 / 200 | 0.968 / 100 | 0.976 / 5,000
+| 64 | 16 | 25% | 0.943 / 200 | 0.982 / 100 | 0.983 / 5,000
+| 64 | 32 | 50% | 0.968 / 200 | 0.984 / 100 | 0.983 / 5,000
+| 128 | 8 | 6% | 0.786 / 200 | 0.932 / 100 | 0.943 / 1,000
+| 128 | 16 | 12% | 0.895 / 200 | 0.974 / 100 | 0.980 / 5,000
+| 128 | 32 | 25% | 0.946 / 200 | 0.982 / 100 | 0.982 / 5,000
+| 128 | 64 | 50% | 0.974 / 200 | 0.984 / 100 | 0.983 / 5,000
+| 256 | 16 | 6% | 0.813 / 200 | 0.944 / 100 | 0.971 / 5,000
+| 256 | 31 | 12% | 0.900 / 200 | 0.974 / 100 | 0.982 / 5,000
+| 256 | 64 | 25% | 0.954 / 200 | 0.984 / 100 | 0.983 / 5,000
+| 256 | 128 | 50% | 0.976 / 200 | 0.984 / 100 | 0.983 / 5,000
+| 512 | 31 | 6% | 0.830 / 200 | 0.949 / 100 | 0.977 / 5,000
+| 512 | 62 | 12% | 0.910 / 200 | 0.974 / 100 | 0.983 / 5,000
+| 512 | 128 | 25% | 0.953 / 200 | 0.984 / 100 | 0.983 / 5,000
+| 512 | 256 | 50% | 0.973 / 200 | 0.984 / 100 | 0.983 / 5,000
+| 1,024 | 62 | 6% | 0.866 / 200 | 0.957 / 100 | 0.981 / 5,000
+| 1,024 | 123 | 12% | 0.928 / 200 | 0.978 / 100 | 0.982 / 5,000
+| 1,024 | 256 | 25% | 0.963 / 200 | 0.982 / 100 | 0.983 / 5,000
+| 1,024 | 512 | 50% | 0.977 / 200 | 0.984 / 100 | 0.983 / 5,000
+|===
+
+Run from the binary of the held branch `feat/quant-bitplane-tier1` at `124fe837f`, one-plane
+arm. On compacted MiniLM with 200 rows that binary and the one merged with TD-QTIER-9 read the
+same: recall 0.899, 36.41 GETs, 9,152,021.85 bytes. The MiniLM and arXiv leg is on
+develop; the compacted SIFT leg is on that branch only.

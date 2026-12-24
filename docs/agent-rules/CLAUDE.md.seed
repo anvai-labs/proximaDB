@@ -154,7 +154,7 @@ engine behind the `ComputeBackend` seam (ADR-052, Accepted) — the seam keeps i
 native OLAP operators exist only under ADR-054 (default-OFF, ledger-gated via TD-OLAP-4), and
 the primary native investment is the PAX-native scan (TD-OLAP-1). Vector/ANN work runs on the specialized
 engines in `src/storage/engines/`: **SST** (Supported; the default since v0.5.0, TD-ENGSEL-1), **HELIX** and **NOVA** (Beta); **VIPER** was
-removed (ADR-093 stage 3 — wire value retained, rejected fail-closed); SWIFT was removed (#2764 — wire value retained, rejected), and RAPTOR is a gated experimental engine whose deletion is a v0.6 exit criterion; graph is **ORION**.
+removed (ADR-093 stage 3 — wire value retained, rejected fail-closed); SWIFT was removed (#2764 — wire value retained, rejected), and RAPTOR is a gated experimental engine whose deletion is a roadmap gate G2 exit criterion; graph is **ORION**.
 
 **Storage.** Write path: WAL (`src/storage/persistence/write_ahead_log/`) → memtable → flush
 (`flush_materializer.rs`) into the custom **PAX block format**

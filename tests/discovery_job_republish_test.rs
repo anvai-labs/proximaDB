@@ -328,37 +328,39 @@ async fn discovery_dedup_and_recluster_e2e() {
     );
 }
 
-/// ADR-093 S2 negative control: creating a NEW collection with
-/// engine="viper" must be refused at the v2 create endpoint with a 400 that
-/// names the deprecation — not a silent success that only fails later at
-/// first flush/read.
+/// ADR-093 S2 and ADR-096 §3 negative control: creating a NEW collection with
+/// a removed engine (`viper`, `swift`) must be refused at the v2 create
+/// endpoint with a 400 that names the decision, not a silent success that
+/// only fails later at first flush/read.
 #[tokio::test]
-async fn viper_create_is_rejected_with_deprecation_hint() {
+async fn removed_engine_create_is_rejected_with_deprecation_hint() {
     let server = TestPgServer::start().await.unwrap();
     let (http, base) = server.rest_client().unwrap();
 
-    let resp = http
-        .post(format!("{base}/api/v2/collections"))
-        .json(&json!({
-            "name": server.unique_name("disc_viper_reject"),
-            "dimension": 8,
-            "engine": "viper",
-            "distance_metric": "cosine",
-        }))
-        .send()
-        .await
-        .expect("v2 create (viper)");
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    assert_eq!(
-        status,
-        reqwest::StatusCode::BAD_REQUEST,
-        "viper create must be rejected with 400; got {status}: {body}"
-    );
-    assert!(
-        body.contains("ADR-093"),
-        "rejection must name the deprecation for operators; got: {body}"
-    );
+    for (engine, decision) in [("viper", "ADR-093"), ("swift", "ADR-096")] {
+        let resp = http
+            .post(format!("{base}/api/v2/collections"))
+            .json(&json!({
+                "name": server.unique_name("disc_removed_engine"),
+                "dimension": 8,
+                "engine": engine,
+                "distance_metric": "cosine",
+            }))
+            .send()
+            .await
+            .expect("v2 create (removed engine)");
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        assert_eq!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST,
+            "{engine} create must be rejected with 400; got {status}: {body}"
+        );
+        assert!(
+            body.contains(decision),
+            "the {engine} rejection must name {decision} for operators; got: {body}"
+        );
+    }
 }
 
 /// The two analysis-only passes (`quality_scan`, `trajectory_analysis`) must

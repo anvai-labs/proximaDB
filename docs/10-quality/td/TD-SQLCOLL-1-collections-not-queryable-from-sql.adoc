@@ -8,7 +8,7 @@
 | Status | **Open** (filed 2026-10-17). Rows are readable from SQL since 2026-12-22; the catalog listings below are not fixed.
 | Priority | **HIGH** — ADR-096 makes SQL the front door, but records written through REST or the SDK are invisible to it.
 | Component | pgwire relational front end and the collection catalog
-| Relates to | ADR-096, ADR-094 (one canonical record), TD-XMODAL-4 (vectors in SQL); roadmap v0.6
+| Relates to | ADR-096, ADR-094 (one canonical record), TD-XMODAL-4 (vectors in SQL); roadmap gate G2
 |===
 
 == Problem
@@ -40,7 +40,7 @@ operator form, was not checked.
 
 Resolve collections as relational tables in the pgwire front end (the canonical record's
 relational projection, ADR-094), with an end-to-end test that writes over REST and reads the same
-rows over pgwire. Part of "Vectors and context inside SQL" (v0.6).
+rows over pgwire. Part of roadmap gate G2, "Context in SQL".
 
 == What changed (2026-12-22)
 

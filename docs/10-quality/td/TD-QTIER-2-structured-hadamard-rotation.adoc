@@ -1,5 +1,5 @@
 = TD-QTIER-2: RaBitQ rotation — a structured Walsh–Hadamard transform replaces the dense matrix, behind a fail-closed seed base
-:status: Implemented — lands with this change; the end-to-end flush ledger entry is open
+:status: Implemented — merged as #2740; the end-to-end flush ledger entry is open
 :filed: 2026-12-18
 :priority: P2 (flush and compaction CPU, cold-start latency, and a format break that must be on record)
 

@@ -2021,3 +2021,21 @@ artifact = "docs/10-quality/td/TD-QTIER-7-int8-and-pq-placeholders.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2, arm64 (NEON kernels; shared development machine: recall and bytes are the claim, timings are not)"
 date = "2026-12-19"
 version = "feat/quant-pq-completion @ a9ad51f3e stacked on feat/quant-wave1-stack @ 408755e7b (develop base 2704b53ef), plus the probe's single-thread timing in the commit that adds this row; cargo test --release --features io-trace"
+
+[[claims]]
+id = "quant_probe_share_and_shortlist_sweep"
+claim = "Cells read against shortlist (TD-RDSTRAT-15), one-plane cascade, one compacted segment of 299,900 rows (MiniLM 384-d cosine, arXiv 768-d cosine) or 300,000 (SIFT 128-d Euclidean), top-10, 100 queries, warm, survivor range cache disarmed, 64 to 1,024 cells with 6% to 50% of them read, one clustering draw per setting. The smallest shortlist within 0.002 of the best recall of a setting: MiniLM 200 rows and arXiv 100 in all 20 settings, SIFT 5,000 (the largest tried) in 18 of 20 and 1,000 in 2; tried were 20, 50, 100, 200, 500, 1,000 and 5,000. Best recall@10 at a quarter of the cells: MiniLM 0.943 to 0.963, arXiv 0.982 to 0.984, SIFT 0.982 to 0.983. MiniLM with 256 cells: 0.900 reading 31, 0.954 reading 64, 0.976 reading 128."
+metric = "recall@10 by cells read and shortlist, compacted"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-RDSTRAT-15-calibrated-probe-and-shortlist-per-segment.adoc",
+  "docs/10-quality/td/TD-QTIER-10-compaction-lowers-recall-on-minilm.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_IVF_K=<cells> PROXIMADB_PAX_READ_COARSE_NPROBE=<read> PROXIMADB_QUANT_MATRIX_PARQUET=<corpus.parquet> PROXIMADB_QUANT_MATRIX_PARQUET_ROWS=300000 PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_parquet_shortlist_compacted_eval -- --ignored --exact --nocapture --test-threads=1"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall is the claim, latency is not)"
+date = "2026-12-24"
+version = "feat/quant-bitplane-tier1 @ 124fe837f, one-plane arm; cargo test --release --features io-trace"
+notes = "The command is the MiniLM and arXiv leg. The SIFT leg is quant_matrix_two_plane_compacted_eval on that branch only, with PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=300000 in place of the two Parquet variables."

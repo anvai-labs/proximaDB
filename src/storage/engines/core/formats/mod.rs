@@ -13,7 +13,7 @@ pub mod vector_serialization;
 #[cfg(test)]
 mod codebook_integration_test;
 
-// Proxima block-columnar formats are used by SST and SWIFT (vectors are columnar-encoded within blocks)
+// Proxima block-columnar formats are used by SST (vectors are columnar-encoded within blocks)
 // Pure columnar formats are used by NOVA (Parquet-based)
 
 pub use proximablocks::{ProximaBlockMetadata, ProximaDataBlock, SstIOLayer};

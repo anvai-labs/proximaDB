@@ -17,7 +17,6 @@
 //! |----------|--------|----------|--------|
 //! | Lsm | SST | OLTP, real-time | Hybrid columnar (ProximaBlocks) |
 //! | Hybrid | RAPTOR | Graph navigation | Matrix Trinity |
-//! | Swift | SWIFT | Fast traversal | Row-based optimized |
 //! | Nova | NOVA | Advanced analytics | Enhanced columnar |
 //! | Helix | HELIX | PCA+Hilbert | Dimension-reduced |
 //!
@@ -61,9 +60,6 @@
 //! ### Analytical Workloads:
 //! - **NOVA**: Best for advanced analytics with predicate pushdown, zone maps
 //!   (the DataFusion/Parquet path serves warehouse-shaped analytics)
-//!
-//! ### Point Lookup Workloads:
-//! - **SWIFT** (experimental-engines, deprecated): low-latency ID lookups (<5K vectors)
 //!
 //! ### High-Dimensional Data:
 //! - **HELIX**: Best for dimensions > 512, uses PCA reduction + Hilbert curves
@@ -301,7 +297,6 @@ impl StorageEngineFactory {
     /// ### Strategy Selection:
     /// - **Lsm**: Row-based for OLTP
     /// - **Hybrid**: RAPTOR for mixed workloads
-    /// - **Swift**: Optimized row-based for speed
     /// - **Nova**: Advanced columnar with zone maps
     /// - **Helix**: PCA+Hilbert for high dimensions
     pub fn create_from_strategy(
@@ -330,7 +325,6 @@ impl StorageEngineFactory {
                     )
                 }
             }
-            StorageEngineStrategy::Swift => Err(Self::retired_swift_error()),
             StorageEngineStrategy::Nova => {
                 info!("Creating NOVA engine");
                 Self::create_nova()

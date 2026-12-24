@@ -26,7 +26,6 @@
 //! - **SST**: Hybrid columnar (ProximaBlocks) for OLTP, real-time queries
 //! - **NOVA**: Columnar Parquet analytics (VIPER was removed by ADR-093)
 //! - **NOVA**: Hybrid quantized columnar
-//! - **SWIFT**: High-speed hierarchical blocks
 //! - **PRISM**: Tree-based with Proxima
 //! - **RAPTOR**: Matrix-optimized with adaptive PXK
 //!

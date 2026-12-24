@@ -9,7 +9,7 @@
 //! │                     FORMAT ABSTRACTION LAYER                                 │
 //! │  ┌───────────────────────────────────────┐  ┌─────────────────────────────┐ │
 //! │  │         INTERNAL FORMATS              │  │    OPEN TABLE FORMATS       │ │
-//! │  │  SST, Helix, Nova, Swift,            │  │  Delta Lake, Iceberg, Hudi, │ │
+//! │  │  SST, Helix, Nova,                   │  │  Delta Lake, Iceberg, Hudi, │ │
 //! │  │  Raptor, Orion                       │  │  LanceDB, DuckDB, Parquet   │ │
 //! │  └───────────────────────────────────────┘  └─────────────────────────────┘ │
 //! │                          │                              │                    │
@@ -190,7 +190,6 @@ mod tests {
         assert!(FormatRegistry::is_internal_format(FormatType::Sst));
         assert!(FormatRegistry::is_internal_format(FormatType::Helix));
         assert!(FormatRegistry::is_internal_format(FormatType::Nova));
-        assert!(FormatRegistry::is_internal_format(FormatType::Swift));
         assert!(FormatRegistry::is_internal_format(FormatType::Raptor));
         assert!(FormatRegistry::is_internal_format(FormatType::Orion));
 

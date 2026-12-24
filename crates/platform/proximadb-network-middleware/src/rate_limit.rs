@@ -100,7 +100,7 @@ impl RateLimitConfig {
             burst_size,
             by_ip: true,
             limit_health_endpoints: false,
-            global_requests_per_minute: Some(requests_per_minute * 10), // Global limit
+            global_requests_per_minute: Some(requests_per_minute.saturating_mul(10)), // Global limit
         }
     }
 
@@ -169,7 +169,7 @@ impl RateLimitBucket {
             self.window_start = now;
         }
 
-        self.count += 1;
+        self.count = self.count.saturating_add(1);
         true
     }
 
@@ -205,6 +205,11 @@ impl RateLimitState {
     /// Whether limiting is enabled (callers can skip the check cheaply).
     pub fn enabled(&self) -> bool {
         self.config.enabled
+    }
+
+    /// Whether health-check probes are also subject to rate limiting.
+    pub fn limit_health_endpoints(&self) -> bool {
+        self.config.limit_health_endpoints
     }
 
     /// Check-and-consume one request for rate-limit subject `key` (the client
@@ -340,8 +345,32 @@ pub fn get_client_ip(request: &Request) -> IpAddr {
     crate::client_addr::client_addr_from_request(request, trusted_proxies()).ip
 }
 
+/// Resolve the client IP from an observed transport peer and HTTP header map
+/// using the exact same trusted-proxy policy as [`get_client_ip`].
+///
+/// Surfaces that do not carry an axum `ConnectInfo` extension (such as Tonic
+/// gRPC, which exposes `TcpConnectInfo` / `TlsConnectInfo`) pass their
+/// observed peer here so every surface shares one trusted-proxy allowlist and
+/// one forwarded-header trust rule.
+pub fn resolve_client_ip_with_headers(
+    peer: Option<IpAddr>,
+    headers: &axum::http::HeaderMap,
+) -> IpAddr {
+    crate::client_addr::resolve_client_addr(
+        peer,
+        |name| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned)
+        },
+        trusted_proxies(),
+    )
+    .ip
+}
+
 /// Process-wide trusted-proxy allowlist, parsed once from the environment.
-fn trusted_proxies() -> &'static crate::client_addr::TrustedProxies {
+pub fn trusted_proxies() -> &'static crate::client_addr::TrustedProxies {
     static TRUSTED: std::sync::OnceLock<crate::client_addr::TrustedProxies> =
         std::sync::OnceLock::new();
     TRUSTED.get_or_init(crate::client_addr::TrustedProxies::from_env)

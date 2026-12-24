@@ -289,17 +289,6 @@ class EngineSelector:
             "recall": 0.99,
             "best_for": ["analytics", "batch", "columnar"],
         },
-        "swift": {
-            "latency_base": 5,
-            "latency_scale": 0.01,  # scales poorly with size
-            "throughput_base": 150000,
-            "memory_base": 120,
-            "read_score": 0.95,
-            "write_score": 0.7,
-            "recall": 1.0,
-            "best_for": ["small_datasets", "exact_search", "prototyping"],
-            "max_vectors": 10000,
-        },
         "nova": {
             "latency_base": 30,
             "latency_scale": 0.003,
@@ -350,9 +339,9 @@ class EngineSelector:
 
         for engine, profile in self.ENGINE_PROFILES.items():
             # TD-SDKENG-1: never RECOMMEND an engine the server rejects or
-            # gates — VIPER (ADR-093) and SWIFT (#2764) were removed, RAPTOR
-            # is experimental. Profiles stay for scoring history.
-            if engine in ("viper", "swift", "raptor"):
+            # gates — VIPER (ADR-093) was removed, RAPTOR is experimental.
+            # Their profiles stay for scoring history; SWIFT (#2764) has none.
+            if engine in ("viper", "raptor"):
                 continue
 
             score = self._calculate_score(engine, profile, characteristics, goal)
@@ -494,10 +483,6 @@ class EngineSelector:
             reasons.append("VIPER's columnar format is optimal for analytics")
             if characteristics.query_complexity > 0.5:
                 reasons.append("Complex queries benefit from columnar storage")
-
-        elif engine == "swift":
-            reasons.append("SWIFT provides exact search for small datasets")
-            reasons.append("In-memory storage enables ultra-low latency")
 
         elif engine == "nova":
             reasons.append("NOVA balances read and write performance")

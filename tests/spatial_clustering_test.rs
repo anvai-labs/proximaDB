@@ -1,7 +1,7 @@
 //! Integration tests for spatial clustering infrastructure
 //!
 //! Tests the complete pipeline: PCA → Spatial Encoding → Block Clustering → Pruning
-//! for SST (Z-order), HELIX (Hilbert), and SWIFT (AdaCurve) engines.
+//! for SST (Z-order), HELIX (Hilbert), and the AdaCurve option.
 
 use proximadb::proto::proximadb_v1::VectorRecord;
 use proximadb::storage::engines::core::formats::proximablocks::spatial_encoding::SpatialCode;

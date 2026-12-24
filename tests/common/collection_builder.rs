@@ -301,13 +301,6 @@ pub mod presets {
             .with_dimension(512)
     }
 
-    /// SWIFT collection for low-latency operations
-    pub fn swift_low_latency() -> TestCollectionBuilder {
-        TestCollectionBuilder::new()
-            .with_engine(StorageEngineType::Swift)
-            .with_dimension(128)
-    }
-
     /// HELIX collection for spatial data
     pub fn helix_spatial() -> TestCollectionBuilder {
         TestCollectionBuilder::new()

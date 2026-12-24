@@ -59,7 +59,6 @@
 //! - **SST**: Custom format with markers
 //! - **VIPER**: Parquet native compression
 //! - **NOVA**: Quantization + light compression
-//! - **SWIFT**: Block-level compression
 //!
 //! ## Compression Strategies
 //!
