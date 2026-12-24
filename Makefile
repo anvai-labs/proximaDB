@@ -356,7 +356,7 @@ collection-name-resolution-check:
 	python3 scripts/check_collection_name_resolution.py --self-test
 	python3 scripts/check_collection_name_resolution.py
 
-work-commit-check: fmt-check qa-gate-summary-check deterministic-commit-contract-check branch-promotion-policy-check docs-claim-check design-status-check doc-references-check status-asof-check capability-matrix-check mvp-contract-check mvp-smoke-test context-benchmark-check workspace-boundaries-check tenant-path-check tenant-ingress-check ownerless-create-check collection-name-resolution-check provider-store-factory-check catalog-seal-check panic-policy-module-guard panic-policy-workspace-no-regression silent-failure-no-regression capability-facade-no-regression type-name-ratchet-no-regression hygiene-check env-gate-check ci-lane-coverage-check dup-ratchet-check dup-new-clones-check release-build-features-check release-evidence-contract-check orphan-rust-files-check
+work-commit-check: fmt-check qa-gate-summary-check deterministic-commit-contract-check branch-promotion-policy-check docs-claim-check design-status-check doc-references-check status-asof-check capability-matrix-check mvp-contract-check mvp-smoke-test context-benchmark-check workspace-boundaries-check tenant-path-check tenant-ingress-check ownerless-create-check collection-name-resolution-check provider-store-factory-check catalog-seal-check panic-policy-module-guard panic-policy-workspace-no-regression silent-failure-no-regression capability-facade-no-regression type-name-ratchet-no-regression partial-td-ceiling-check hygiene-check env-gate-check ci-lane-coverage-check dup-ratchet-check dup-new-clones-check release-build-features-check release-evidence-contract-check orphan-rust-files-check
 	@echo "✅ work-commit-check: deterministic architecture and commit guardrails passed"
 
 validated-commit-check: work-commit-check
@@ -387,6 +387,11 @@ capability-facade-no-regression:
 
 capability-facade-baseline:
 	python3 scripts/count_capability_facades.py --mode baseline
+
+.PHONY: partial-td-ceiling-check
+partial-td-ceiling-check:
+	@echo "Enforcing the Partial-TD ceiling (ADR-105 R5, TD-SHAPE-1 S3)..."
+	python3 scripts/check_partial_td_ceiling.py
 
 type-name-ratchet-report:
 	python3 scripts/count_type_name_collisions.py --mode report
