@@ -6,7 +6,7 @@
 |===
 | Field | Value
 | Status | **In Progress** (filed 2026-10-17; updated 2026-12-22). The legacy federated execution path (`FederatedQueryContext::execute` / `execute_uncached`) is now isolated behind the registered named gate `PROXIMADB_LEGACY_FEDERATED_QUERY` (default-ON; setting `0`/`false`/`off`/`no` fails closed with `InvalidQueryInput` / HTTP 400 on REST, directing callers to pgwire or `POST /api/v2/sql`). Flipping the compiled default to OFF remains gated on parity tests covering all kept query shapes on the canonical pipeline.
-| Priority | **MEDIUM** — roadmap v0.6 ("one query path").
+| Priority | **MEDIUM** — roadmap gate G2 ("one query path").
 | Component | the federated SQL function path (`VECTOR_SEARCH`, `GRAPH_QUERY`, `DOCUMENT_QUERY`, `LOGS`, `METRICS` over `POST /api/v2/query`) alongside the canonical pgwire → `ComputeScheduler::route_select` pipeline
 | Relates to | ADR-052 and ADR-064 (one engine-selection seam), TD-XMODAL-4 (one canonical vector-SQL plan), ADR-096 D1
 |===

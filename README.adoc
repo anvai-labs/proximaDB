@@ -195,17 +195,17 @@ flowchart LR
 [[roadmap]]
 == Roadmap
 
-One plan, by release (link:docs/current/ROADMAP.adoc[STRATEGIC_ROADMAP]); each
-release closes on executable exit criteria:
+One plan, by named gate (link:docs/current/ROADMAP.adoc[roadmap]); a gate closes on executable
+exit criteria and is not a version number (tags up to `v0.7.0` exist while G1 to G3 are open):
 
-* **v0.5 — Correct and durable.** One total order for record versions on every read surface; group
+* **G1 — Correct and durable.** One total order for record versions on every read surface; group
   commit and REST/gRPC writes on the atomic path; bounded memtable and WAL; tenant safety on every
   surface.
-* **v0.6 — Vectors and context inside SQL.** One vector-SQL plan, hybrid retrieval, documents and
+* **G2 — Context in SQL.** One vector-SQL plan, hybrid retrieval, documents and
   graph as projections, ORM compatibility; VIPER, SWIFT and RAPTOR removed.
-* **v0.7 — Evidence on real object stores.** Crash/restart and economic suites on a cloud store;
+* **G3 — Evidence on real object stores.** Crash/restart and economic suites on a cloud store;
   published, ledger-backed comparisons.
-* **v1.0 — SQL front door in the supported promise.** pgwire SQL and transactions become Supported.
+* **G4 — SQL in the supported promise.** pgwire SQL and transactions become Supported.
 
 [[oltp-roadmap]]
 === Postgres-Compatible OLTP on Object Storage

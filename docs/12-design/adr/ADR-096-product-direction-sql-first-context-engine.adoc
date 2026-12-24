@@ -3,7 +3,7 @@
 = ADR-096: Product direction — a SQL-first context engine on object storage, one planning frame
 :toc: left
 :toclevels: 2
-:last-updated: 2026-10-18
+:last-updated: 2026-12-23
 
 [cols="1,3"]
 |===
@@ -92,6 +92,8 @@ No document may claim a model as a supported engine unless the support contract 
 
 `docs/current/ROADMAP.adoc` is the only release plan. It is organised by release (v0.5, v0.6, v0.7,
 v1.0, then "later"), each with a theme, exit criteria and the TDs that carry the work.
+
+_Amended 2026-12-23 by link:ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] D9.1: the roadmap is organised by named gates (G1 to G4), not by version numbers, because tags `v0.5.0` to `v0.7.0` exist while the milestones they were named after are open. The roadmap stays the only plan; "v0.5", "v0.6", "v0.7" and "v1.0" in this ADR mean G1, G2, G3 and G4._
 
 * `VISION.adoc` keeps the durable outcomes and non-goals, and no dated milestone lists.
 * `PRD.adoc` keeps positioning, personas and prioritised requirements, and no release table.

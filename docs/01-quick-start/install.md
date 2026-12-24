@@ -227,7 +227,7 @@ curl http://localhost:5678/health
 >
 > Serving it from the host needs pgwire SCRAM (`TD-PGWIRE-AUTH-1`) *before* `[api]
 > pg_port` — setting `pg_port` alone makes the server fail closed at boot. Making the published
-> image reachable over pgwire is roadmap v0.5 (`TD-PGWIRE-CONTAINER-1`). Details:
+> image reachable over pgwire is roadmap gate G1 (`TD-PGWIRE-CONTAINER-1`). Details:
 > `deploy/README.md`.
 
 ### Docker Compose

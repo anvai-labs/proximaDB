@@ -210,7 +210,7 @@ These run, but the result can differ from what PostgreSQL would return:
 === Not available
 
 * **Reaching pgwire through a published container port** — in the published image pgwire listens
-  on `127.0.0.1` only until authenticated exposure lands (TD-PGWIRE-CONTAINER-1, roadmap v0.5).
+  on `127.0.0.1` only until authenticated exposure lands (TD-PGWIRE-CONTAINER-1, roadmap gate G1).
 * **Optimistic versioning / conditional writes** — see link:./rest.adoc[REST API Reference].
 
 == Cross-Protocol Contract

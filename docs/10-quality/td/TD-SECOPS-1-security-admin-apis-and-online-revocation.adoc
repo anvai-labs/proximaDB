@@ -6,7 +6,7 @@
 |===
 | Field | Value
 | Status | **Open** (filed 2026-10-17). Carried from the removed best-in-class tracker ("Residual: security admin/status APIs + stronger online revocation (CRL/OCSP)"); TD-006 (mTLS) closed with this residual untracked.
-| Priority | **MEDIUM** — roadmap v1.0 ("security operations").
+| Priority | **MEDIUM** — roadmap gate G4 ("security operations").
 | Component | `src/network/middleware/tls.rs`, `src/network/auth/config.rs` (`crl_path`), `crates/horizontal/proximadb-tls`, the admin surface
 | Relates to | TD-006 (closed: mTLS), TD-SSO-2 (multi-provider OIDC)
 |===

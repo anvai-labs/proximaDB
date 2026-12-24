@@ -58,17 +58,14 @@ link:../11-usecases/USECASE_CATALOG.adoc[use-case catalog], not in this list (AD
 
 === Must have for v1.0
 
+Order and ratchets follow link:../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] D1 and D2 (accepted 2026-12-23): the SQL-read rows come first, and the
+PG-OLTP level and the TPC counts are ratchets that only go up, not exit criteria, until the
+SQL-read corridor is Supported. The roadmap names its milestones as gates; "v1.0" in this
+heading is roadmap gate G4.
+
 [cols="1,3,2", options="header"]
 |===
 | Requirement | Acceptance | Tracked by
-
-| Correct ANSI SQL over pgwire
-| TPC-H (22) and TPC-DS ratchets over pgwire only go up; standard Postgres clients and drivers work; errors carry a specific SQLSTATE.
-| `tests/tpch_pgwire_e2e.rs`, `tests/tpcds_pgwire_e2e.rs`, ADR-018
-
-| Transactions with Postgres semantics
-| COMMIT is all-or-nothing, survives a crash and a volume reattach, and a fenced writer cannot acknowledge; compatibility declared in levels.
-| ADR-095, TD-PGOLTP-1..10, `scripts/smoke_oltp_reattach_minio.sh`
 
 | Vectors inside SQL
 | `vector_search` table function and the pgvector `<->` operator reach one canonical vector-search plan; filtered ANN holds recall within tolerance of the f32 baseline.
@@ -77,6 +74,14 @@ link:../11-usecases/USECASE_CATALOG.adoc[use-case catalog], not in this list (AD
 | One canonical record, read correctly everywhere
 | A delete is never resurrected and a read after a write sees the write, on every read surface (SQL, REST, gRPC, Flight, `documents()`).
 | Read-after-write invariant (dead records filtered at every read boundary), TD-MEMTABLE-MVCC-1, TD-PGWIRE-VECDEL-1
+
+| Correct ANSI SQL over pgwire
+| Standard Postgres clients and drivers work; errors carry a specific SQLSTATE. *Ratchet, not an exit criterion:* the TPC-H (22) and TPC-DS pass counts over pgwire only go up.
+| `tests/tpch_pgwire_e2e.rs`, `tests/tpcds_pgwire_e2e.rs`, ADR-018
+
+| Transactions with Postgres semantics
+| COMMIT is all-or-nothing, survives a crash and a volume reattach, and a fenced writer cannot acknowledge. *Ratchet, not an exit criterion:* the declared compatibility level (PG-OLTP-1 first, ADR-105 D2) only goes up.
+| ADR-095, TD-PGOLTP-1..10, `scripts/smoke_oltp_reattach_minio.sh`
 
 | Object-storage durability and recovery
 | Crash/restart, bounded-memory and economic suites pass on each object store before it is claimed.
