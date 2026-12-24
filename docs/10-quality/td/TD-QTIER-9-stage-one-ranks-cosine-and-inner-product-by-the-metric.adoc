@@ -121,7 +121,9 @@ time on the same corpus, three rounds; the median p50, before → after:
 * nine segments, the caches as they ship, warm: arXiv 61.1 → 62.9 ms, MiniLM 41.6 → 45.6 ms.
 
 That is 2% to 12% at the default's thousand rows. Single rounds differ from one another by as
-much. Over the shorter and longer lists the medians run from no difference to 11%. A pass
+much. Over the shorter and longer lists the medians run from no difference to 11%. The
+nine-segment sweep of the evidence record reads 6% to 11% more, one run of each build, hours
+apart. A pass
 per table instead of the one pass read 7.1 and 5.3 ms compacted, and 84.9 and 55.1 ms in nine
 segments (arXiv, MiniLM; an earlier build, one run each).
 

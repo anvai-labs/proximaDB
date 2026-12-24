@@ -568,11 +568,14 @@ dimensions, cosine; the mean vector is 0.84 long) and Hacker News MiniLM (384 di
 cosine; 0.28). The last 100 rows of each are the queries. Legs:
 `quant_matrix_parquet_shortlist_compacted_eval` with `PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0`,
 and `quant_matrix_parquet_corpus_eval` for the shipped configuration. Recall and counts are
-the claim; latency is indicative (a shared development machine, local files). The p50 of the
-compacted and of the shipped legs is the median of three rounds in which both binaries ran at
-the same time on the same corpus; recall and MB were the same
-in every round and GETs per query within 0.1. The p50 of the
-nine-segment sweep is one run of each, hours apart.
+the claim; latency is indicative (a shared development machine, local files). Recall, GETs and
+MB are from one run of each binary, two corpora at a time. The p50 of the compacted and of the
+shipped legs is from three further rounds, in which both binaries ran at the same time on the
+same corpus: the median of the three. Recall and MB were the same in every round and GETs per
+query within 0.1. The p50 of the nine-segment sweep is from the first runs, one of each, hours
+apart. Commit d57bb5a4e computes the error of the norm in f64; every leg run again on it gave
+the same recall, and the same GETs and MB in 29 of 30 rows; the other, MiniLM warm as shipped,
+read 108.3 GETs per query against 108.2.
 
 Top-10, warm, survivor range cache disarmed, after the engine's full compaction into one
 segment. A cell is recall@10 / GETs per query / MB per query.
