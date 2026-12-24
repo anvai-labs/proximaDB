@@ -1801,7 +1801,7 @@ version = "source commit 27aa677e86173b49e257f135cc361e2f1e867b5a"
 
 [[claims]]
 id = "quant_matrix_two_plane_d5"
-claim = "RaBitQ with one against two bit planes per row, top-10, 100 queries, warm, survivor range cache disarmed; recall@10, GETs and MB per query. Compacted into one segment, one plane at its default shortlist against two planes at 200 survivors: SIFT 1M 0.980, 37.9 and 14.33 against 0.985, 33.3 and 10.46; MiniLM 299,900 (384-d, cosine) 0.899, 40.4 and 14.59 against 0.901, 40.7 and 10.37; SIFT 100K 0.988, 8.5 and 6.91 against 0.989, 9.9 and 7.37; arXiv 299,900 (768-d, cosine) 0.965, 54.4 and 18.26 against 0.913, 50.7 and 12.46, and with both at the default two planes read more, 20.07 at 0.966. Before compaction, SIFT 1M in nine segments: 0.987 and 67.13 MB against 0.987 and 36.64. Codes grow by dim/8 bytes per row."
+claim = "RaBitQ with one against two bit planes per row, top-10, 100 queries, warm, survivor range cache disarmed, compacted into one segment; recall@10, GETs and MB per query at the smallest measured shortlist that keeps the best recall of one plane, one plane against two: SIFT 1M 0.989, 40.4 and 18.16 against 0.989, 36.8 and 12.47; SIFT 100K 0.989, 8.5 and 6.91 against 0.989, 9.9 and 7.37; MiniLM 299,900 (384-d, cosine) 0.899, 36.4 and 9.15 against 0.899, 37.3 and 8.60; arXiv 299,900 (768-d, cosine) 0.972, 40.4 and 8.68 against 0.972, 40.7 and 9.19. Codes grow by dim/8 bytes per row."
 metric = "SST ANN recall@10, physical GETs and bytes per query, warmed"
 status = "measured"
 asserted_in = ["docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc", "docs/10-quality/td/TD-QTIER-5-second-bit-plane.adoc"]
@@ -1810,7 +1810,7 @@ bench_command = "PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 PROXIMADB_SIFT_DATASET_DIR
 artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2; local filesystem on a shared development machine"
 date = "2026-12-23"
-version = "8de2f76dd; cargo test --release --features io-trace"
+version = "ad9eae62c; cargo test --release --features io-trace"
 
 [[claims]]
 id = "sift_region_e_bake_qtier4"

@@ -185,26 +185,23 @@ its TD records the measurement. ADR-062's ordering is kept: the adaptive pool (D
 it. TurboQuant's encoder and rotation converge onto this plane; the in-memory `.tq` index
 path is retired only on ADR-021's P9 evidence.
 
-==== Amendment (2026-12-23): implemented and measured, opt-in
+==== Amendment (2026-12-23): implemented and measured, held
 
 link:../../10-quality/td/TD-QTIER-5-second-bit-plane.adoc[TD-QTIER-5] implements the plane
 behind the collection tag `pax_rabitq_planes:2`. The conditions above, as measured on
 compacted segments:
 
-* *Gain on bytes and recall together.* Met on SIFT 1M (200 survivors: 0.985 at 10.46 MB per
-  warm query, against 0.980 at 14.33 for one plane at its default) and on the 384-d corpus
-  (0.901 at 10.37 against 0.899 at 14.59). Not met on SIFT 100,000 (0.989 at 7.37 against 0.988
-  at 6.91) nor on the 768-d corpus (0.966 at 20.07 against 0.965 at 18.26).
-* *Recall within tolerance of the f32 baseline.* Not shown as written. What was tested is the
-  distance from one plane at the same shortlist: never below it in any cell. The distance from
-  exact search is the default's own, and on the compacted 384-d corpus that is already 0.899.
-  At 200 survivors the 768-d corpus reads 0.913, against 0.965 for one plane at its default.
+* *Gain on bytes and recall together.* Met on SIFT 1M (0.989 at 12.47 MB per warm query,
+  against 18.16 for one plane). Not met on SIFT 100,000, nor on the 768-d corpus (0.972 at 9.19
+  against 8.68). The 384-d corpus is level (0.899 at 8.60 MB and 37.3 GETs, against 9.15 and
+  36.4).
+* *Recall within tolerance of the f32 baseline.* What was tested is the distance from one plane
+  at the same shortlist: never below it in any cell. The distance from exact search is the
+  default's own, and on the compacted 384-d corpus that is already 0.899.
 
-Shipping it as an option therefore needs two readings of this decision that its text does not
-settle: that a gain on some corpora is enough for an opt-in, with the others named, and that
-the recall condition compares with the one-plane default. *Both await the owner's acceptance.*
-Under them the option is for large collections at 128 and 384 dimensions, is not recommended at
-768, and the default stays one plane. TurboQuant has not moved onto the plane.
+The plane is held, not shipped: a gain on one corpus of four does not carry a second kind of
+stored code yet. It is measured again when the shortlist is chosen per segment, since that
+lowers what one plane reads. TurboQuant has not moved onto the plane.
 
 === D6. A prefix of the code can be scanned
 

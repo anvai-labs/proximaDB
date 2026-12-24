@@ -26,11 +26,10 @@ logs, metrics and traces written over REST are not yet visible to SQL and AQL
 (TD-OBSSTORE-1). Upgrade multi-tenant deployments.
 
 **Added:** the collection tag `pax_rabitq_planes:2` stores a second bit plane in the
-vector codes of an SST collection. With `index_policy.shortlist_multiplier: 20`, a
-compacted collection of a million 128-d vectors kept the default's recall and read 27%
-fewer bytes per warm top-10 query; 300,000 384-d vectors read 29% fewer. Do not use it
-at 768 dimensions, where it read more for the same recall. Requests per query fell on
-the first and not on the second. The codes take
+vector codes of an SST collection. On a
+compacted collection of a million 128-d vectors searched by L2 it read 31% fewer bytes
+per warm top-10 query at equal recall. On text embeddings searched by cosine (384 and
+768 dimensions) it gave no clear gain. The codes take
 `dimension / 8` more bytes per row. Set the tag when the collection is created:
 segments written before keep one plane until they are compacted. Builds before this
 one refuse such segments (TD-QTIER-5).
