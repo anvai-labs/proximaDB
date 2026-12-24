@@ -587,10 +587,7 @@ impl SelectRouteDecision {
 pub(crate) fn backend_label(backend: &ComputeBackend) -> String {
     match backend {
         ComputeBackend::Native => "Native(Volcano)".to_string(),
-        ComputeBackend::DataFusionLocal => "DataFusionLocal".to_string(),
-        ComputeBackend::DataFusionDistributed => "DataFusionDistributed".to_string(),
-        ComputeBackend::DuckDbCompat => "DuckDbCompat".to_string(),
-        ComputeBackend::ExternalDelegated(name) => format!("ExternalDelegated({name})"),
+        other => crate::query::read_route::backend_name(other),
     }
 }
 
