@@ -2,9 +2,9 @@
 
 [cols="1,3"]
 |===
-|Status|Proposed
+|Status|Accepted (2026-12-23, by link:ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] D5). The decision is accepted; it is not implemented. Implementation: TD-LTAP-2 (Open).
 |Date|2026-06-30
-|Evidence refresh|2026-12-14. Still proposed. See the link:../CLOUD_DATA_SYSTEMS_2026_12_14.adoc#freshness[read semantics and workload gates].
+|Evidence refresh|2026-12-14, when it was still proposed. See the link:../CLOUD_DATA_SYSTEMS_2026_12_14.adoc#freshness[read semantics and workload gates].
 |Deciders|Vijaykumar Singh
 |Relates to|ADR-020 (WAL authority), ADR-033 (dual-path), ADR-039 (OLAP engine boundary), ADR-045 (durable core), ADR-010 (ANN freshness gap), ADR-035 (catalog cache)
 |Supersedes|—

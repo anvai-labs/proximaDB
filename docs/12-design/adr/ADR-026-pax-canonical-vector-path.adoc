@@ -71,7 +71,7 @@ PAX tier-1, gated behind its own validation.
 . **Staged prep** — mixed-read coexistence proof + rollout docs, no flip (done, PR #335).
 . **Default-on flip** — flip the write default to PAX+RaBitQ behind the green ratchet; ship default-off one release, then flip (TD-150).
 . **Folds** — Hilbert locality (TD-153), hierarchical zone maps (TD-154), range-coalescing + pruning (TD-151) into PAX; per-collection `VectorQuant` config (TD-155).
-. **Retire dead engines** — remove SWIFT + RAPTOR atomically (internal enum + proto variants) at v1.0 (TD-152).
+. **Retire dead engines** — remove SWIFT + RAPTOR atomically (internal enum + proto variants) at v1.0 (TD-152). _Timing superseded 2026-12-23 by ADR-105 §3.1 and D3: SWIFT is removed now (§3.1); RAPTOR's deletion is executed under D3, as a separate change._
 
 == PAX across modalities (the shared columnar substrate)
 

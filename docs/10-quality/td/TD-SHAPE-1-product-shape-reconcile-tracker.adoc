@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-12-22).** The owner accepted ADR-105 D1, D2 and D3 on 2026-12-23, so S1, S2, S3 and S13 can start, and S7 and S11 as far as those decisions reach. The other slices wait on theirs; S10 is drift cleanup and needs none. S10's first part is done (2026-12-23, see the slice); nothing else here is started.
+| Status | **Open (filed 2026-12-22).** The owner accepted ADR-105 D1 to D9 on 2026-12-23 (D1 to D3 first, then D4 to D9 and the items of its §3.1 as one set), so every slice can start. Done so far: S10's first part and S11's status lines (2026-12-23, see the slices). Nothing else here is started.
 | Priority | **HIGH for S1–S3, S7 and S13** (they decide what the next release contains and how work is admitted); MEDIUM for the rest.
 | Component | Build profiles (`Cargo.toml` features, CI lanes), `docs/current/ROADMAP.adoc`, the documentation guards under `scripts/`, `src/query/table_write_plan.rs`
 | Relates to | link:../../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] (the decisions), ADR-096 D5 (the audit this repeats), link:TD-ENVGATE-1-rename-backfill-prune-program.adoc[TD-ENVGATE-1], link:TD-WAL-2-multimodal-wal-convergence.adoc[TD-WAL-2], link:TD-HYBRID-1-cost-based-hybrid-filter-planner.adoc[TD-HYBRID-1], link:TD-CTXCORR-1-context-corridor-evidence-arc.adoc[TD-CTXCORR-1]
@@ -66,7 +66,7 @@ the filing convention, verify each premise against current source before startin
 | S9
 | D9.4
 | The ANN-benchmarks harness's query-statistics path returns fixed values per algorithm (`src/bench/ann_benchmarks/adapter.rs`, "For now, return placeholder statistics"); the result tables of `PERFORMANCE.md` matched its ratios and were removed with ADR-105. Make the harness measure, or retire it. `docs/10-quality/benchmarks/BENCHMARKS.adoc` still leads with "industry-leading" figures its own note calls unmeasured: delete them or back them from the ledger. The closed-ledger row TD-015 ("Published benchmarks") credits this harness and page.
-| The harness reports measured statistics or is gone; no figure in the benchmarks directory lacks a ledger entry.
+| The harness reports measured statistics or is gone; no figure in the benchmarks directory lacks a ledger entry. Decided 2026-12-23 (ADR-105 §3.1) as the first step: the harness returns an error where it returns fixed statistics, and `BENCHMARKS.adoc` keeps only figures that have a ledger entry; real measurement follows under the corridor benchmark (TD-CTXCORR-1).
 
 | S10
 | §6
@@ -74,13 +74,15 @@ the filing convention, verify each premise against current source before startin
 
 *Done (2026-12-23):* what a user reads or chooses from. The OpenAPI description of the `engine` field, corrected at its source (`src/network/rest/v2/collections.rs`) and regenerated into the spec and the Go, Node, Python and Rust REST clients; the hand-written SDK documentation and option lists (Go, Java-embedded, Node-embedded, Python, Python-embedded, Rust), where the `swift` constants stay as wire values marked removed, as the VIPER constants are; the Python CLI's `--engine` choices; the UI's engine list; `demo/MIGRATION_GUIDE.md`, whose integer codes now follow the wire enum; `clients/python/ENUM_CONSTANTS_REFERENCE.md`; the comments in `config/cloud-s3.toml`, `config/onprem-nvme.toml` and the root manifest; the READMEs under `src/`; the index list in `docs/12-design/SYSTEM_MAP_2026_05_30.adoc` (the index factory builds HNSW, IVF and EDR; DiskANN, Annoy and LSH are removed). Ledger row TD-024 is Resolved and TD-152 is Partial.
 
-*Remaining:* Rust sources, tests, benches and examples, Python test and benchmark files, `scripts/`, and `config/simd.toml` (whose `[engine_settings.swift]` table is read by a settings struct) — code written for SWIFT and the comments that go with it; TD-152 owns that and carries the measured counts. Three more places are read by users, and only the first of them is inside TD-152's counts: the crate documentation of the embedded binding (`crates/binding/proximadb-embedded/src/lib.rs`, `spark.rs`) lists SWIFT among the engines; the Python SDK's engine recommender (`clients/python/src/proximadb_sdk/automl.py`) keeps a `swift` profile and reason text, which its skip list keeps from being recommended; and `deploy/k8s/release-1/proximadb-enterprise-configmap.yaml` sets `swift_tenant_superblocks`, a key no Rust source reads. `src/index/axis/README.adoc` still documents LSH and Annoy as working indexes, although the index factory rejects both. Dated design and status snapshots (the dated pages under `docs/12-design`, `docs/06-internals`, `docs/_internal`, `roadmap/`) keep their text; the same pages often still list VIPER. A cover image under `assets/cover/` names "7 storage engines", SWIFT and PRISM among them, as production ready; no file refers to it. `MVP_TRUST_CORRIDOR.toml` lists two binary targets while the v0.7.0 notes add macOS Apple Silicon to the supported matrix (with S1).
-| TD-152's SWIFT half is closed, or the owner decides the remaining code stays until the v1.0 removal that TD-152 describes; and the cover image and the corridor file's target list each have a decision.
+*Remaining:* Rust sources, tests, benches and examples, Python test and benchmark files, `scripts/`, and `config/simd.toml` (whose `[engine_settings.swift]` table is read by a settings struct) — code written for SWIFT and the comments that go with it; TD-152 owns that and carries the measured counts. Three more places are read by users, and only the first of them is inside TD-152's counts: the crate documentation of the embedded binding (`crates/binding/proximadb-embedded/src/lib.rs`, `spark.rs`) lists SWIFT among the engines; the Python SDK's engine recommender (`clients/python/src/proximadb_sdk/automl.py`) keeps a `swift` profile and reason text, which its skip list keeps from being recommended; and `deploy/k8s/release-1/proximadb-enterprise-configmap.yaml` sets `swift_tenant_superblocks`, a key no Rust source reads. `src/index/axis/README.adoc` still documents LSH and Annoy as working indexes, although the index factory rejects both. Dated design and status snapshots (the dated pages under `docs/12-design`, `docs/06-internals`, `docs/_internal`, `roadmap/`) keep their text; the same pages often still list VIPER.
+
+*Decided 2026-12-23 (ADR-105 §3.1):* the remaining SWIFT code is removed now, in one change, not at v1.0 (TD-152 carries it). The two cover images under `assets/cover/` are deleted: `proximadb_enterprise_cover.svg` named "7 storage engines", SWIFT and PRISM among them, as production ready, and `proximadb_clean_cover.svg` said "7 Specialized Storage Engines" and "Enterprise Production Ready"; no file referred to either. `MVP_TRUST_CORRIDOR.toml` keeps its two binary targets, with a comment that macOS on Apple Silicon is shipped and outside the corridor until the release smoke runs on it; the v0.7.0 notes, which add it to the supported matrix, are not edited.
+| TD-152's SWIFT half is closed. (The cover images and the corridor file's target list were decided on 2026-12-23.)
 
 | S11
 | D9.2, D2
 | **Load-bearing Proposed ADRs get a decision**: ADR-095, ADR-069, ADR-046 and ADR-051 are each accepted, narrowed or withdrawn.
-| None of the four reads Proposed without a dated note saying why it stays.
+| None of the four reads Proposed without a dated note saying why it stays. *Status lines done 2026-12-23:* ADR-046 Accepted; ADR-051 D1 and D2 Accepted, D3 withdrawn; ADR-069 Accepted; ADR-095 Proposed with the note. *Remaining:* write the pgdatalake boundary (ADR-105 §3.1) into ADR-095, ADR-102 and ADR-103.
 
 | S12
 | D9.5, D4
@@ -95,5 +97,5 @@ the filing convention, verify each premise against current source before startin
 
 == Not in scope
 
-The decisions themselves (ADR-105), the pgdatalake boundary (ADR-105 §3), and any work a named
-TD already owns.
+The decisions themselves (ADR-105, which also decides the pgdatalake boundary in its §3.1), and
+any work a named TD already owns.

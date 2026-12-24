@@ -105,6 +105,8 @@ reason = "PostgreSQL transaction, constraint, procedural, and broad SQL parity a
 tracking = ["docs/12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc", "docs/10-quality/td/TD-PGOLTP-1-atomic-commit-record-group-commit.adoc", "docs/history/planning/TD_110_OLTP_OLAP_HTAP_STORAGE_AND_CONSTRAINTS_PLAN_2026_06_04.adoc"]
 
 [release]
+# macOS on Apple Silicon is shipped since v0.7.0 and is outside the corridor until the release
+# smoke runs on it (owner decision 2026-12-23, ADR-105 section 3.1).
 binary_targets = [
   "x86_64-unknown-linux-gnu",
   "x86_64-pc-windows-msvc",
