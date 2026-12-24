@@ -3716,8 +3716,8 @@ impl PostgresProtocol {
     }
 
     /// Run one DML statement that cannot stage: a table whose record store has
-    /// no atomic commit, INSERT … SELECT and INSERT OVERWRITE (the table-write
-    /// executor writes in 1024-row batches, TD-PGOLTP-1), or any write while the
+    /// no atomic commit, INSERT … SELECT (its executor makes one write of its
+    /// own, TD-INSSEL-1), INSERT OVERWRITE, or any write while the
     /// oltp-integrity key store keeps its claims in a second log (TD-PGOLTP-3).
     /// It takes its table locks first, under the staged path's bounded wait, and
     /// then writes at once: a cascading DELETE's child and parent rows are not

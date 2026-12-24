@@ -383,7 +383,6 @@ impl TableRecordStore for StagingTableRecordStore {
             Some(Some(record)) if !record.is_dead(now_ns()) => {
                 Ok(Some(proxima_record_to_get_response(
                     record,
-                    table_schema,
                     request.include_vector,
                     request.include_props,
                 )))

@@ -110,8 +110,9 @@ mod tests {
         ("src/services/ddl/mod.rs", 5, "unit tests"),
         (
             "src/services/dml/tests.rs",
-            26,
-            "unit tests; two resolve the statistics-cost table without a tenant",
+            28,
+            "unit tests; two resolve the statistics-cost table, and two the table their own \
+             tenant-less statement wrote (INSERT … SELECT, a table replaced before COMMIT)",
         ),
         (
             "src/services/external_collection/service.rs",

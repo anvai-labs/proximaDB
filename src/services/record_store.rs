@@ -28,6 +28,7 @@ use futures::StreamExt;
 #[cfg(feature = "abac-policy")]
 use proximadb_abac::SystemReadReason;
 use proximadb_block_format::{BlockCompression, BlockMode};
+use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
 use proximadb_catalog::{
     CatalogPhysicalFormat, CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile,
 };
@@ -427,6 +428,20 @@ impl TableRecordWriteResult {
             errors: vec![error.into()],
             error_code: Some(error_code.into()),
         }
+    }
+
+    /// The 23505 for a write the store refused because it holds a row under one
+    /// of the keys; `None` for a success or any other failure.
+    pub(crate) fn key_conflict(&self) -> Option<RelationalConstraintViolation> {
+        (!self.success && self.error_code.as_deref() == Some("INSERT_CONFLICT")).then(|| {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::Unique,
+                format!(
+                    "duplicate key value violates primary key: {}",
+                    self.errors.first().map_or("unknown error", String::as_str)
+                ),
+            )
+        })
     }
 
     fn from_batch_result(
@@ -1815,8 +1830,8 @@ pub(crate) fn build_unique_candidate_sets(
             };
             if !candidates.insert(tuple.clone()) {
                 // Typed (23505) like every other UNIQUE rejection (TD-DML-3).
-                return Err(proximadb_catalog::relational::RelationalConstraintViolation::new(
-                    proximadb_catalog::relational::RelationalConstraintKind::Unique,
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::Unique,
                     format!(
                         "duplicate key value violates unique constraint on ({}) for table '{}': ({}) appears more than once in this statement",
                         columns.join(", "),
@@ -2361,7 +2376,7 @@ impl TableRecordStore for RecordStorageTableRecordStore {
 
     async fn get_by_key(
         &self,
-        table_schema: &CatalogTableSchema,
+        _table_schema: &CatalogTableSchema,
         request: TableRecordGetRequest,
         _tenant_context: Option<&TenantContext>,
         #[cfg(feature = "abac-policy")] _read_context: &ReadContext,
@@ -2371,12 +2386,7 @@ impl TableRecordStore for RecordStorageTableRecordStore {
             .get_record(&RecordKey::new(request.key.clone()))
             .await?;
         Ok(record.map(|record| {
-            proxima_record_to_get_response(
-                record,
-                table_schema,
-                request.include_vector,
-                request.include_props,
-            )
+            proxima_record_to_get_response(record, request.include_vector, request.include_props)
         }))
     }
 
@@ -4098,8 +4108,8 @@ impl TableRecordStore for DirectWalTableRecordStore {
     /// group frame, then apply it in staged order.
     ///
     /// The staged statements were validated against base ∪ staged under the
-    /// tables' op-locks, but writers that do not take op-locks (INSERT…SELECT,
-    /// DDL, graph merge-back) can still change a key, and `RecordUpsert` has no
+    /// tables' op-locks, but writers that do not take op-locks (DDL, graph
+    /// merge-back) can still change a key, and `RecordUpsert` has no
     /// conflict semantics. So INSERT-absent / UPDATE-exists is re-checked here
     /// against current partitions, in staged order with a local overlay, BEFORE
     /// anything is durable; a mismatch aborts the whole commit (40001).
@@ -4747,18 +4757,46 @@ fn canonical_open_table_format(format: &CatalogPhysicalFormat) -> Option<Canonic
 }
 
 pub(crate) fn proxima_record_to_get_response(
-    mut record: ProximaRecord,
-    _table_schema: &CatalogTableSchema,
+    record: ProximaRecord,
     include_vector: bool,
     include_props: bool,
 ) -> RichSearchResult {
-    if !include_vector {
-        record.embeddings.clear();
+    let vector = if include_vector {
+        record
+            .embeddings
+            .first()
+            .map(|embedding| embedding.values.to_fp32_owned())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let props = if include_props {
+        record
+            .props
+            .into_iter()
+            .filter_map(|(key, node)| match node {
+                ProximaTreeNode::Value(value) => Some((key, value)),
+                ProximaTreeNode::Object(_) => None,
+            })
+            .collect()
+    } else {
+        Default::default()
+    };
+
+    RichSearchResult {
+        // The key the record is stored under, the empty string included: a
+        // DELETE or UPDATE writes the row this names.
+        id: record.oid,
+        score: 1.0,
+        similarity: None,
+        vector,
+        props,
+        version: (record.record_version != 0).then_some(record.record_version as u32),
+        timestamp: (record.created_at_ns != 0).then_some(record.created_at_ns / 1_000_000),
+        source: record.origin,
+        created_at_ns: record.created_at_ns,
+        updated_at_ns: record.updated_at_ns,
     }
-    if !include_props {
-        record.props.clear();
-    }
-    crate::services::operations::vectors::vector_record_to_rich_result(record)
 }
 
 #[cfg(test)]
@@ -8401,12 +8439,7 @@ impl TableRecordStore for ObjectStoreIcebergRecordStore {
         let records = self.read_all_records(table_schema, _tenant_context).await?;
         let found = records.into_iter().find(|record| record.oid == request.key);
         Ok(found.map(|record| {
-            proxima_record_to_get_response(
-                record,
-                table_schema,
-                request.include_vector,
-                request.include_props,
-            )
+            proxima_record_to_get_response(record, request.include_vector, request.include_props)
         }))
     }
 
@@ -8875,12 +8908,7 @@ impl TableRecordStore for ObjectStoreVectorRecordStore {
         let records = self.read_all_records(table_schema, _tenant_context).await?;
         let found = records.into_iter().find(|record| record.oid == request.key);
         Ok(found.map(|record| {
-            proxima_record_to_get_response(
-                record,
-                table_schema,
-                request.include_vector,
-                request.include_props,
-            )
+            proxima_record_to_get_response(record, request.include_vector, request.include_props)
         }))
     }
 

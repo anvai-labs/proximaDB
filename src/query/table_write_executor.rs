@@ -30,6 +30,7 @@ use crate::query::table_write_plan::{
     ComputeBackend, ExecutionGuard, ReadSource, RoutedExecutionPlan, WriteMode, primary_layout,
 };
 use crate::services::WriteLane;
+use crate::services::dml::insert_select::RowAssignment;
 use crate::services::record_store::{
     TableRecordMutation, TableRecordMutationKind, TableRecordScanRequest, TableRecordStore,
 };
@@ -50,6 +51,9 @@ pub struct TableWriteExecutionRequest<'a> {
     pub target_schema: &'a CatalogTableSchema,
     /// Resolved xCatalog source schema when the source is another catalog table.
     pub source_schema: Option<&'a CatalogTableSchema>,
+    /// The target columns the statement names, as the schema spells them; empty
+    /// for "the target's first columns".
+    pub target_columns: &'a [String],
     /// Routed plan selected by `DmlWritePlanner` / `TableWriteRouter`.
     pub routed_plan: RoutedExecutionPlan,
     /// Tenant context for execution, used for path isolation and billing attribution.
@@ -147,17 +151,15 @@ impl std::error::Error for TableRecordSourceError {}
 /// Canonical source reader used by native table-write execution.
 ///
 /// DataFusion, native table scans, Arrow Flight, and external file readers can
-/// all adapt into this trait by yielding catalog-validated `ProximaRecord`
-/// batches. The executor owns write semantics; source adapters only read.
+/// all adapt into this trait by yielding records OF THE TARGET: its identity,
+/// its columns and types, its defaults, checked against its row constraints.
+/// The executor owns the constraints between rows, and the commit.
 #[async_trait]
 pub trait TableRecordSourceReader: Send + Sync {
     /// Read the next source batch. `Ok(None)` means end-of-stream.
     async fn next_batch(
         &self,
-        source: &ReadSource,
-        source_schema: Option<&CatalogTableSchema>,
-        target_schema: &CatalogTableSchema,
-        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+        request: &TableWriteExecutionRequest<'_>,
         cursor: &mut TableRecordSourceCursor,
     ) -> Result<Option<Vec<ProximaRecord>>>;
 }
@@ -168,21 +170,13 @@ pub trait TableRecordSourceReader: Send + Sync {
 /// one `INSERT ... SELECT` execution from consuming state belonging to another.
 #[derive(Debug, Default)]
 pub struct TableRecordSourceCursor {
-    buffered_records: Option<Vec<ProximaRecord>>,
-    offset: usize,
+    remaining: Option<std::vec::IntoIter<ProximaRecord>>,
 }
 
 impl TableRecordSourceCursor {
     fn take_next(&mut self, batch_size: usize) -> Option<Vec<ProximaRecord>> {
-        let records = self.buffered_records.as_ref()?;
-        if self.offset >= records.len() {
-            return None;
-        }
-
-        let end = self.offset.saturating_add(batch_size).min(records.len());
-        let batch = records[self.offset..end].to_vec();
-        self.offset = end;
-        Some(batch)
+        let batch: Vec<_> = self.remaining.as_mut()?.take(batch_size).collect();
+        (!batch.is_empty()).then_some(batch)
     }
 }
 
@@ -191,6 +185,9 @@ impl TableRecordSourceCursor {
 /// This reader supports catalog-table sources. General `SELECT` queries with
 /// projection/filter/join/aggregate semantics should route through DataFusion
 /// or another compute adapter and yield canonical record batches from there.
+///
+/// The whole source is read and converted before the first batch is returned,
+/// so a value the target refuses fails the statement before any lane writes.
 pub struct TableRecordStoreSourceReader {
     record_store: Arc<dyn TableRecordStore>,
     batch_size: usize,
@@ -213,12 +210,10 @@ impl TableRecordStoreSourceReader {
 impl TableRecordSourceReader for TableRecordStoreSourceReader {
     async fn next_batch(
         &self,
-        source: &ReadSource,
-        source_schema: Option<&CatalogTableSchema>,
-        target_schema: &CatalogTableSchema,
-        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+        request: &TableWriteExecutionRequest<'_>,
         cursor: &mut TableRecordSourceCursor,
     ) -> Result<Option<Vec<ProximaRecord>>> {
+        let source = &request.routed_plan.plan.source;
         let ReadSource::CatalogTable { table, .. } = source else {
             return Err(TableRecordSourceError::new(
                 TableRecordSourceErrorClass::PermanentReadFailure,
@@ -229,7 +224,16 @@ impl TableRecordSourceReader for TableRecordStoreSourceReader {
             )
             .into());
         };
-        let scan_schema = source_schema.unwrap_or(target_schema);
+        let Some(scan_schema) = request.source_schema else {
+            return Err(TableRecordSourceError::new(
+                TableRecordSourceErrorClass::PermanentReadFailure,
+                format!(
+                    "Catalog-table source '{}' has no schema",
+                    table.qualified_name()
+                ),
+            )
+            .into());
+        };
         if scan_schema.name != table.name {
             return Err(TableRecordSourceError::new(
                 TableRecordSourceErrorClass::TypeViolation,
@@ -242,7 +246,9 @@ impl TableRecordSourceReader for TableRecordStoreSourceReader {
             .into());
         }
 
-        if cursor.buffered_records.is_none() {
+        if cursor.remaining.is_none() {
+            let assignment =
+                RowAssignment::new(scan_schema, request.target_schema, request.target_columns)?;
             let records = self
                 .record_store
                 .scan_records(
@@ -256,7 +262,7 @@ impl TableRecordSourceReader for TableRecordStoreSourceReader {
                     },
                     // TD-113 family: scope the SELECT-source scan to the tenant's
                     // record partition (was `None` → unscoped/cross-tenant read).
-                    tenant_context,
+                    request.tenant_context,
                     #[cfg(feature = "abac-policy")]
                     &ReadContext::system(
                         SystemReadReason::Statistics,
@@ -264,7 +270,11 @@ impl TableRecordSourceReader for TableRecordStoreSourceReader {
                     ),
                 )
                 .await?;
-            cursor.buffered_records = Some(records);
+            let rows = records
+                .into_iter()
+                .map(|record| assignment.assign(&record))
+                .collect::<Result<Vec<_>>>()?;
+            cursor.remaining = Some(rows.into_iter());
         }
 
         Ok(cursor.take_next(self.batch_size))
@@ -342,92 +352,21 @@ impl TableWriteExecutor for NativeTableWriteExecutor {
         validate_native_write_lane(request.target_schema, &request.routed_plan)?;
 
         let mutation_kind = mutation_kind_for_write_mode(&request.routed_plan.plan.write_mode)?;
-        let mut rows_written = 0;
+        let mut rows = Vec::new();
         let mut cursor = TableRecordSourceCursor::default();
 
-        while let Some(batch) = self
-            .source_reader
-            .next_batch(
-                &request.routed_plan.plan.source,
-                request.source_schema,
-                request.target_schema,
-                request.tenant_context,
-                &mut cursor,
-            )
-            .await?
-        {
-            if batch.is_empty() {
-                continue;
-            }
-            // TD-110: enforce non-PK UNIQUE on the INSERT-SELECT / native path.
-            // Within-batch dedup + cross-existing probe per unique set; cross-BATCH
-            // duplicates are caught because each prior batch is committed before the
-            // next batch's probe. (PK duplicates are rejected by write_mutations'
-            // Insert-conflict check.)
-            let primary_key =
-                crate::services::record_store::schema_oid_key_column(request.target_schema);
-            let candidate_sets = crate::services::record_store::build_unique_candidate_sets(
-                request.target_schema,
-                &batch,
-                primary_key.as_deref(),
-            )?;
-            if !candidate_sets.is_empty()
-                && let Some(conflict) = self
-                    .record_store
-                    .check_unique_conflict(
-                        request.target_schema,
-                        &request.target_schema.name,
-                        primary_key.as_deref(),
-                        &candidate_sets,
-                        &std::collections::HashSet::new(),
-                        // The rows land in the writing tenant's partition; probe it.
-                        request.tenant_context,
-                    )
-                    .await?
-            {
-                return Err(RelationalConstraintViolation::new(
-                    RelationalConstraintKind::Unique,
-                    format!(
-                        "duplicate key value violates unique constraint on ({}) for table '{}': ({}) already exists",
-                        conflict.columns.join(", "),
-                        request.target_schema.name,
-                        conflict.tuple.join(", ")
-                    ),
-                )
-                .into());
-            }
-            // TD-110: enforce FOREIGN KEY references on the INSERT-SELECT / native
-            // path. Requires a catalog lookup port to resolve parent tables; when
-            // unset (e.g. planned-only test wiring), FK is not checked here.
-            if let Some(resolver) = self.parent_table_resolver.as_ref() {
-                enforce_foreign_keys_for_batch(
-                    resolver,
-                    &self.record_store,
-                    request.target_schema,
-                    &batch,
-                    request.tenant_context,
-                )
-                .await?;
-            }
-            let mutations = batch
-                .into_iter()
-                .map(|record| TableRecordMutation::new(mutation_kind, record))
-                .collect::<Vec<_>>();
-            // TD-113 family: thread the tenant so the bulk-append lands in the
-            // tenant's record partition (was `None` → unscoped/cross-tenant write).
-            let result = self
-                .record_store
-                .write_mutations(request.target_schema, mutations, request.tenant_context)
-                .await?;
-            if !result.success {
-                return Err(anyhow!(
-                    "Native table write failed for '{}': {:?}",
-                    request.target_schema.name,
-                    result.errors
-                ));
-            }
-            rows_written += result.record_ids.len() as u64;
+        while let Some(batch) = self.source_reader.next_batch(&request, &mut cursor).await? {
+            rows.extend(batch);
         }
+        let rows_written = commit_rows(
+            &self.record_store,
+            self.parent_table_resolver.as_ref(),
+            &request,
+            mutation_kind,
+            rows,
+            "Native",
+        )
+        .await?;
 
         Ok(TableWriteExecutionResult {
             status: TableWriteExecutionStatus::Completed,
@@ -439,6 +378,96 @@ impl TableWriteExecutor for NativeTableWriteExecutor {
             guards: request.routed_plan.required_guards,
         })
     }
+}
+
+/// Commit a statement's rows through the record store: the constraints between
+/// rows first (PRIMARY KEY, UNIQUE, FOREIGN KEY), then ONE write, which the
+/// store logs as one unit. The statement leaves all its rows or none.
+async fn commit_rows(
+    record_store: &Arc<dyn TableRecordStore>,
+    parent_table_resolver: Option<&Arc<dyn ParentTableResolver>>,
+    request: &TableWriteExecutionRequest<'_>,
+    mutation_kind: TableRecordMutationKind,
+    rows: Vec<ProximaRecord>,
+    executor: &str,
+) -> Result<u64> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let schema = request.target_schema;
+    // The store checks a key against the rows it holds, not against the write's
+    // other rows.
+    if mutation_kind == TableRecordMutationKind::Insert {
+        let mut keys = std::collections::HashSet::with_capacity(rows.len());
+        if let Some(repeated) = rows.iter().find(|row| !keys.insert(row.oid.as_str())) {
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::Unique,
+                format!(
+                    "duplicate key value violates primary key for table '{}': '{}' appears more than once in this statement",
+                    schema.name, repeated.oid
+                ),
+            )
+            .into());
+        }
+    }
+    let primary_key = crate::services::record_store::schema_oid_key_column(schema);
+    let candidate_sets = crate::services::record_store::build_unique_candidate_sets(
+        schema,
+        &rows,
+        primary_key.as_deref(),
+    )?;
+    if !candidate_sets.is_empty()
+        && let Some(conflict) = record_store
+            .check_unique_conflict(
+                schema,
+                &schema.name,
+                primary_key.as_deref(),
+                &candidate_sets,
+                &std::collections::HashSet::new(),
+                // The rows land in the writing tenant's partition; probe it.
+                request.tenant_context,
+            )
+            .await?
+    {
+        return Err(RelationalConstraintViolation::new(
+            RelationalConstraintKind::Unique,
+            format!(
+                "duplicate key value violates unique constraint on ({}) for table '{}': ({}) already exists",
+                conflict.columns.join(", "),
+                schema.name,
+                conflict.tuple.join(", ")
+            ),
+        )
+        .into());
+    }
+    if let Some(resolver) = parent_table_resolver {
+        enforce_foreign_keys_for_batch(
+            resolver,
+            record_store,
+            schema,
+            &rows,
+            request.tenant_context,
+        )
+        .await?;
+    }
+    let mutations = rows
+        .into_iter()
+        .map(|record| TableRecordMutation::new(mutation_kind, record))
+        .collect();
+    let result = record_store
+        .write_mutations(schema, mutations, request.tenant_context)
+        .await?;
+    if let Some(conflict) = result.key_conflict() {
+        return Err(conflict.into());
+    }
+    if !result.success {
+        return Err(anyhow!(
+            "{executor} table write failed for '{}': {:?}",
+            schema.name,
+            result.errors
+        ));
+    }
+    Ok(result.record_ids.len() as u64)
 }
 
 /// Planned-only executor used until concrete DataFusion/native/open-table paths exist.
@@ -846,19 +875,10 @@ impl TableWriteExecutor for DataFusionTableWriteExecutor {
             request.routed_plan.write_lane_decision.lane == WriteLane::BulkAppendCommit;
         let mut batch_index = 0;
         let mut wrote_any_parquet = false;
+        let mut rows = Vec::new();
         let mut part_keys: Vec<Path> = Vec::new();
 
-        while let Some(batch) = self
-            .source_reader
-            .next_batch(
-                &request.routed_plan.plan.source,
-                request.source_schema,
-                request.target_schema,
-                request.tenant_context,
-                &mut cursor,
-            )
-            .await?
-        {
+        while let Some(batch) = self.source_reader.next_batch(&request, &mut cursor).await? {
             if batch.is_empty() {
                 continue;
             }
@@ -896,24 +916,20 @@ impl TableWriteExecutor for DataFusionTableWriteExecutor {
                 continue;
             }
 
-            let mutations = batch
-                .into_iter()
-                .map(|record| TableRecordMutation::new(mutation_kind, record))
-                .collect::<Vec<_>>();
-            // TD-113 family: thread the tenant so the non-bulk-append DataFusion
-            // route writes into the tenant's record partition (was `None`).
-            let result = self
-                .record_store
-                .write_mutations(request.target_schema, mutations, request.tenant_context)
-                .await?;
-            if !result.success {
-                return Err(anyhow!(
-                    "DataFusion table write failed for '{}': {:?}",
-                    request.target_schema.name,
-                    result.errors
-                ));
-            }
-            rows_written += result.record_ids.len() as u64;
+            rows.extend(batch);
+        }
+        if !is_bulk_append {
+            // No resolver: this executor has no catalog, so FOREIGN KEYs are
+            // the native lane's (TD-INSSEL-1).
+            rows_written = commit_rows(
+                &self.record_store,
+                None,
+                &request,
+                mutation_kind,
+                rows,
+                "DataFusion",
+            )
+            .await?;
         }
 
         if is_bulk_append && wrote_any_parquet {
@@ -1166,10 +1182,7 @@ mod tests {
     impl TableRecordSourceReader for VecSourceReader {
         async fn next_batch(
             &self,
-            _source: &ReadSource,
-            _source_schema: Option<&CatalogTableSchema>,
-            _target_schema: &CatalogTableSchema,
-            _tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+            _request: &TableWriteExecutionRequest<'_>,
             _cursor: &mut TableRecordSourceCursor,
         ) -> Result<Option<Vec<ProximaRecord>>> {
             Ok(self.batches.lock().unwrap().pop())
@@ -1512,6 +1525,53 @@ mod tests {
         }
     }
 
+    /// A copy into `target_schema`, planned by `routed_plan`, with nothing else
+    /// stated.
+    fn request(
+        target_schema: &CatalogTableSchema,
+        routed_plan: RoutedExecutionPlan,
+    ) -> TableWriteExecutionRequest<'_> {
+        TableWriteExecutionRequest {
+            target_schema,
+            source_schema: None,
+            target_columns: &[],
+            routed_plan,
+            tenant_context: None,
+            warehouse_prefix: None,
+        }
+    }
+
+    /// The route of a copy into `target_schema`.
+    fn route(
+        target_schema: &CatalogTableSchema,
+        plan: &CopyIntoPlan,
+        write_intent_overrides: Option<&WriteIntentOverrides>,
+    ) -> RoutedExecutionPlan {
+        TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
+            target_schema,
+            target_stats: None,
+            source_schema: None,
+            source_stats: None,
+            write_intent_overrides,
+            plan,
+        })
+    }
+
+    /// A request as a source reader sees it.
+    fn read_request<'a>(
+        source: ReadSource,
+        source_schema: Option<&'a CatalogTableSchema>,
+        target_schema: &'a CatalogTableSchema,
+    ) -> TableWriteExecutionRequest<'a> {
+        let mut plan =
+            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
+        plan.source = source;
+        TableWriteExecutionRequest {
+            source_schema,
+            ..request(target_schema, route(target_schema, &plan, None))
+        }
+    }
+
     fn test_record(id: &str) -> ProximaRecord {
         let mut record = ProximaRecord {
             oid: id.to_string(),
@@ -1533,23 +1593,10 @@ mod tests {
             .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
         let plan =
             CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: None,
-            plan: &plan,
-        });
+        let routed = route(&schema, &plan, None);
 
         let result = PlannedOnlyTableWriteExecutor::new()
-            .execute(TableWriteExecutionRequest {
-                target_schema: &schema,
-                source_schema: None,
-                routed_plan: routed,
-                warehouse_prefix: None,
-                tenant_context: None,
-            })
+            .execute(request(&schema, routed))
             .await
             .unwrap();
 
@@ -1584,6 +1631,7 @@ mod tests {
             .execute(TableWriteExecutionRequest {
                 target_schema: &schema,
                 source_schema: None,
+                target_columns: &[],
                 routed_plan: RoutedExecutionPlan {
                     backend: ComputeBackend::Native,
                     estimated_cost: CostEstimate {
@@ -1613,10 +1661,11 @@ mod tests {
 
         let err = reader
             .next_batch(
-                &ReadSource::QuerySql("SELECT * FROM staging".to_string()),
-                None,
-                &schema,
-                None,
+                &read_request(
+                    ReadSource::QuerySql("SELECT * FROM staging".to_string()),
+                    None,
+                    &schema,
+                ),
                 &mut cursor,
             )
             .await
@@ -1637,13 +1686,14 @@ mod tests {
 
         let err = reader
             .next_batch(
-                &ReadSource::CatalogTable {
-                    table: LogicalTableRef::new("orders"),
-                    snapshot: Default::default(),
-                },
-                Some(&source_schema),
-                &target_schema,
-                None,
+                &read_request(
+                    ReadSource::CatalogTable {
+                        table: LogicalTableRef::new("orders"),
+                        snapshot: Default::default(),
+                    },
+                    Some(&source_schema),
+                    &target_schema,
+                ),
                 &mut cursor,
             )
             .await
@@ -1659,14 +1709,7 @@ mod tests {
             .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
         let plan =
             CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: None,
-            plan: &plan,
-        });
+        let routed = route(&schema, &plan, None);
         assert_eq!(routed.backend, ComputeBackend::Native);
 
         let source = Arc::new(VecSourceReader::new(vec![
@@ -1678,13 +1721,7 @@ mod tests {
         });
 
         let result = NativeTableWriteExecutor::new(source, store.clone())
-            .execute(TableWriteExecutionRequest {
-                target_schema: &schema,
-                source_schema: None,
-                routed_plan: routed,
-                warehouse_prefix: None,
-                tenant_context: None,
-            })
+            .execute(request(&schema, routed))
             .await
             .unwrap();
 
@@ -1803,14 +1840,7 @@ mod tests {
     fn fk_routed_plan(schema: &CatalogTableSchema) -> RoutedExecutionPlan {
         let plan =
             CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: None,
-            plan: &plan,
-        });
+        let routed = route(schema, &plan, None);
         assert_eq!(routed.backend, ComputeBackend::Native);
         routed
     }
@@ -1839,13 +1869,7 @@ mod tests {
         ]]));
         let result = NativeTableWriteExecutor::new(source, store.clone())
             .with_parent_table_resolver(resolver.clone())
-            .execute(TableWriteExecutionRequest {
-                target_schema: &schema,
-                source_schema: None,
-                routed_plan: fk_routed_plan(&schema),
-                tenant_context: None,
-                warehouse_prefix: None,
-            })
+            .execute(request(&schema, fk_routed_plan(&schema)))
             .await
             .unwrap();
         assert_eq!(result.rows_written, 2);
@@ -1861,13 +1885,7 @@ mod tests {
         )]]));
         let err = NativeTableWriteExecutor::new(source, store.clone())
             .with_parent_table_resolver(resolver)
-            .execute(TableWriteExecutionRequest {
-                target_schema: &schema,
-                source_schema: None,
-                routed_plan: fk_routed_plan(&schema),
-                tenant_context: None,
-                warehouse_prefix: None,
-            })
+            .execute(request(&schema, fk_routed_plan(&schema)))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("violates reference"), "{err}");
@@ -1887,13 +1905,7 @@ mod tests {
             "o1", "c99",
         )]]));
         let result = NativeTableWriteExecutor::new(source, store.clone())
-            .execute(TableWriteExecutionRequest {
-                target_schema: &schema,
-                source_schema: None,
-                routed_plan: fk_routed_plan(&schema),
-                tenant_context: None,
-                warehouse_prefix: None,
-            })
+            .execute(request(&schema, fk_routed_plan(&schema)))
             .await
             .unwrap();
         assert_eq!(result.rows_written, 1);
@@ -1929,14 +1941,7 @@ mod tests {
             });
         let plan =
             CopyIntoPlan::insert_select(LogicalTableRef::new("members"), "SELECT * FROM staging");
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: None,
-            plan: &plan,
-        });
+        let routed = route(&schema, &plan, None);
         assert_eq!(routed.backend, ComputeBackend::Native);
 
         let with_email = |id: &str, email: &str| {
@@ -1956,13 +1961,7 @@ mod tests {
         });
 
         let err = NativeTableWriteExecutor::new(source, store.clone())
-            .execute(TableWriteExecutionRequest {
-                target_schema: &schema,
-                source_schema: None,
-                routed_plan: routed,
-                warehouse_prefix: None,
-                tenant_context: None,
-            })
+            .execute(request(&schema, routed))
             .await
             .unwrap_err();
         assert!(
@@ -1991,42 +1990,13 @@ mod tests {
         };
         let mut cursor = TableRecordSourceCursor::default();
 
-        let first = reader
-            .next_batch(
-                &read_source,
-                Some(&source_schema),
-                &target_schema,
-                None,
-                &mut cursor,
-            )
-            .await
-            .unwrap()
-            .expect("first batch");
-        let second = reader
-            .next_batch(
-                &read_source,
-                Some(&source_schema),
-                &target_schema,
-                None,
-                &mut cursor,
-            )
-            .await
-            .unwrap()
-            .expect("second batch");
-        let done = reader
-            .next_batch(
-                &read_source,
-                Some(&source_schema),
-                &target_schema,
-                None,
-                &mut cursor,
-            )
-            .await
-            .unwrap();
+        let request = read_request(read_source, Some(&source_schema), &target_schema);
+        let mut batches = Vec::new();
+        while let Some(batch) = reader.next_batch(&request, &mut cursor).await.unwrap() {
+            batches.push(batch.len());
+        }
 
-        assert_eq!(first.len(), 2);
-        assert_eq!(second.len(), 1);
-        assert!(done.is_none());
+        assert_eq!(batches, [2, 1]);
     }
 
     #[tokio::test]
@@ -2036,14 +2006,7 @@ mod tests {
         let mut plan =
             CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
         plan.write_mode = WriteMode::Merge;
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: None,
-            plan: &plan,
-        });
+        let routed = route(&schema, &plan, None);
 
         let err = NativeTableWriteExecutor::new(
             Arc::new(VecSourceReader::new(vec![vec![test_record("r1")]])),
@@ -2051,13 +2014,7 @@ mod tests {
                 writes: Mutex::new(Vec::new()),
             }),
         )
-        .execute(TableWriteExecutionRequest {
-            target_schema: &schema,
-            source_schema: None,
-            routed_plan: routed,
-            tenant_context: None,
-            warehouse_prefix: None,
-        })
+        .execute(request(&schema, routed))
         .await
         .unwrap_err();
 
@@ -2104,14 +2061,7 @@ mod tests {
             .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
         let plan =
             CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: None,
-            plan: &plan,
-        });
+        let routed = route(&schema, &plan, None);
 
         let result = NativeTableWriteExecutor::new(
             Arc::new(VecSourceReader::new(vec![])),
@@ -2119,13 +2069,7 @@ mod tests {
                 writes: Mutex::new(Vec::new()),
             }),
         )
-        .execute(TableWriteExecutionRequest {
-            target_schema: &schema,
-            source_schema: None,
-            routed_plan: routed,
-            tenant_context: None,
-            warehouse_prefix: None,
-        })
+        .execute(request(&schema, routed))
         .await
         .unwrap();
 
@@ -2139,26 +2083,13 @@ mod tests {
             .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
         let plan =
             CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: None,
-            plan: &plan,
-        });
+        let routed = route(&schema, &plan, None);
 
         let err = NativeTableWriteExecutor::new(
             Arc::new(VecSourceReader::new(vec![vec![test_record("r1")]])),
             Arc::new(FailingRecordStore),
         )
-        .execute(TableWriteExecutionRequest {
-            target_schema: &schema,
-            source_schema: None,
-            routed_plan: routed,
-            tenant_context: None,
-            warehouse_prefix: None,
-        })
+        .execute(request(&schema, routed))
         .await
         .unwrap_err();
 
@@ -2178,14 +2109,7 @@ mod tests {
             batch_local_constraints_sufficient: Some(true),
             ..Default::default()
         };
-        let mut routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: Some(&overrides),
-            plan: &plan,
-        });
+        let mut routed = route(&schema, &plan, Some(&overrides));
         assert_eq!(routed.write_lane_decision.lane, WriteLane::BulkAppendCommit);
         routed.backend = ComputeBackend::Native;
 
@@ -2195,13 +2119,7 @@ mod tests {
                 writes: Mutex::new(Vec::new()),
             }),
         )
-        .execute(TableWriteExecutionRequest {
-            target_schema: &schema,
-            source_schema: None,
-            routed_plan: routed,
-            tenant_context: None,
-            warehouse_prefix: None,
-        })
+        .execute(request(&schema, routed))
         .await
         .unwrap_err();
 
@@ -2215,14 +2133,7 @@ mod tests {
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
         let plan =
             CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: None,
-            plan: &plan,
-        });
+        let routed = route(&schema, &plan, None);
         assert_eq!(routed.backend, ComputeBackend::DataFusionLocal);
 
         let source = Arc::new(VecSourceReader::new(vec![
@@ -2234,13 +2145,7 @@ mod tests {
         });
 
         let result = DataFusionTableWriteExecutor::new(source, store.clone())
-            .execute(TableWriteExecutionRequest {
-                target_schema: &schema,
-                source_schema: None,
-                routed_plan: routed,
-                warehouse_prefix: None,
-                tenant_context: None,
-            })
+            .execute(request(&schema, routed))
             .await
             .unwrap();
 
@@ -2248,6 +2153,51 @@ mod tests {
         assert_eq!(result.rows_written, 3);
         assert!(result.route_summary.contains("DataFusionLocal"));
         assert_eq!(store.writes.lock().unwrap().len(), 3);
+    }
+
+    /// A key two batches share refuses the whole statement on either executor:
+    /// the first batch is not written either.
+    #[tokio::test]
+    async fn a_key_repeated_in_a_later_batch_leaves_no_row() {
+        for (specialization, backend) in [
+            (
+                CatalogStorageSpecialization::PaxOltp,
+                ComputeBackend::Native,
+            ),
+            (
+                CatalogStorageSpecialization::ColumnarAnalytics,
+                ComputeBackend::DataFusionLocal,
+            ),
+        ] {
+            let mut schema =
+                CatalogTableSchema::new("facts").with_storage_specialization(specialization);
+            if backend == ComputeBackend::DataFusionLocal {
+                schema = schema.with_workload_profile(CatalogWorkloadProfile::Olap);
+            }
+            let plan =
+                CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+            let routed = route(&schema, &plan, None);
+            assert_eq!(routed.backend, backend);
+            let source = Arc::new(VecSourceReader::new(vec![
+                vec![test_record("r1"), test_record("r2")],
+                vec![test_record("r1")],
+            ]));
+            let store = Arc::new(CapturingRecordStore {
+                writes: Mutex::new(Vec::new()),
+            });
+            let executor: Box<dyn TableWriteExecutor> = if backend == ComputeBackend::Native {
+                Box::new(NativeTableWriteExecutor::new(source, store.clone()))
+            } else {
+                Box::new(DataFusionTableWriteExecutor::new(source, store.clone()))
+            };
+            let error = executor
+                .execute(request(&schema, routed))
+                .await
+                .unwrap_err();
+            let violation = error.downcast_ref::<RelationalConstraintViolation>();
+            assert_eq!(violation.map(|v| v.sqlstate()), Some("23505"), "{error}");
+            assert_eq!(store.writes.lock().unwrap().len(), 0, "{backend:?}");
+        }
     }
 
     #[tokio::test]
@@ -2268,14 +2218,7 @@ mod tests {
             batch_local_constraints_sufficient: Some(true),
             ..Default::default()
         };
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: Some(&overrides),
-            plan: &plan,
-        });
+        let routed = route(&schema, &plan, Some(&overrides));
         assert_eq!(routed.backend, ComputeBackend::DataFusionLocal);
         assert_eq!(routed.write_lane_decision.lane, WriteLane::BulkAppendCommit);
 
@@ -2288,13 +2231,7 @@ mod tests {
             store.clone(),
         )
         .with_object_store_bridge(bridge.clone())
-        .execute(TableWriteExecutionRequest {
-            target_schema: &schema,
-            source_schema: None,
-            routed_plan: routed,
-            tenant_context: None,
-            warehouse_prefix: None,
-        })
+        .execute(request(&schema, routed))
         .await
         .unwrap();
 
@@ -2326,14 +2263,7 @@ mod tests {
             batch_local_constraints_sufficient: Some(true),
             ..Default::default()
         };
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: Some(&overrides),
-            plan: &plan,
-        });
+        let routed = route(&schema, &plan, Some(&overrides));
         assert_eq!(routed.write_lane_decision.lane, WriteLane::BulkAppendCommit);
 
         let err = DataFusionTableWriteExecutor::new(
@@ -2342,13 +2272,7 @@ mod tests {
                 writes: Mutex::new(Vec::new()),
             }),
         )
-        .execute(TableWriteExecutionRequest {
-            target_schema: &schema,
-            source_schema: None,
-            routed_plan: routed,
-            tenant_context: None,
-            warehouse_prefix: None,
-        })
+        .execute(request(&schema, routed))
         .await
         .unwrap_err();
 
@@ -2372,14 +2296,7 @@ mod tests {
             batch_local_constraints_sufficient: Some(true),
             ..Default::default()
         };
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: Some(&overrides),
-            plan: &plan,
-        });
+        let routed = route(&schema, &plan, Some(&overrides));
 
         // Two source batches
         let source = Arc::new(VecSourceReader::new(vec![
@@ -2394,13 +2311,7 @@ mod tests {
             }),
         )
         .with_object_store_bridge(bridge.clone())
-        .execute(TableWriteExecutionRequest {
-            target_schema: &schema,
-            source_schema: None,
-            routed_plan: routed,
-            tenant_context: None,
-            warehouse_prefix: None,
-        })
+        .execute(request(&schema, routed))
         .await
         .unwrap();
 
@@ -2445,14 +2356,7 @@ mod tests {
             batch_local_constraints_sufficient: Some(true),
             ..Default::default()
         };
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: Some(&overrides),
-            plan: &plan,
-        });
+        let routed = route(&schema, &plan, Some(&overrides));
 
         let source = Arc::new(VecSourceReader::new(vec![vec![test_record("r1")]]));
         // Bridge that never lets the writer win the CAS — the commit loop must give
@@ -2465,13 +2369,7 @@ mod tests {
             }),
         )
         .with_object_store_bridge(bridge.clone())
-        .execute(TableWriteExecutionRequest {
-            target_schema: &schema,
-            source_schema: None,
-            routed_plan: routed,
-            tenant_context: None,
-            warehouse_prefix: None,
-        })
+        .execute(request(&schema, routed))
         .await
         .unwrap_err();
 
@@ -2518,14 +2416,7 @@ mod tests {
             batch_local_constraints_sufficient: Some(true),
             ..Default::default()
         };
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: Some(&overrides),
-            plan: &plan,
-        });
+        let routed = route(&schema, &plan, Some(&overrides));
         DataFusionTableWriteExecutor::new(
             Arc::new(VecSourceReader::new(vec![batch])),
             Arc::new(CapturingRecordStore {
@@ -2534,11 +2425,8 @@ mod tests {
         )
         .with_object_store_bridge(bridge)
         .execute(TableWriteExecutionRequest {
-            target_schema: &schema,
-            source_schema: None,
-            routed_plan: routed,
-            tenant_context: None,
             warehouse_prefix,
+            ..request(&schema, routed)
         })
         .await
     }
@@ -2755,14 +2643,7 @@ mod tests {
             batch_local_constraints_sufficient: Some(true),
             ..Default::default()
         };
-        let routed = TableWriteRouter.route(crate::query::table_write_plan::RoutingContext {
-            target_schema: &schema,
-            target_stats: None,
-            source_schema: None,
-            source_stats: None,
-            write_intent_overrides: Some(&overrides),
-            plan: &plan,
-        });
+        let routed = route(&schema, &plan, Some(&overrides));
         let bridge = Arc::new(CapturingObjectStoreBridge::new());
         DataFusionTableWriteExecutor::new(
             Arc::new(VecSourceReader::new(vec![vec![test_record("r1")]])),
@@ -2771,13 +2652,7 @@ mod tests {
             }),
         )
         .with_object_store_bridge(bridge.clone())
-        .execute(TableWriteExecutionRequest {
-            target_schema: &schema,
-            source_schema: None,
-            routed_plan: routed,
-            tenant_context: None,
-            warehouse_prefix: None,
-        })
+        .execute(request(&schema, routed))
         .await
         .unwrap();
 

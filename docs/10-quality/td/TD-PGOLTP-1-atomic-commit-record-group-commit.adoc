@@ -130,11 +130,10 @@ OVERWRITE, a table (or cascade child) with a vector profile, and the `oltp-integ
 
 **Exceptions, all documented gaps:**
 
-* **INSERT … SELECT is not atomic** (fourth review, finding 1). The table-write executor writes
-  1024-row batches, one `write_mutations` call per batch, and checks UNIQUE/FK per batch. A large
-  INSERT … SELECT can therefore leave a partial insert on a crash or a mid-statement conflict.
-  That is pre-existing; staging it needs a staging-aware executor. A store PK conflict on this
-  path is also still untyped (not 23505).
+* **INSERT … SELECT is one unit, but cannot stage.** It wrote 1024-row batches, one
+  `write_mutations` call each, until 2026-12-24; it now makes one call for the statement, and a
+  key conflict is 23505. Joining an explicit transaction needs a staging-aware executor
+  (TD-INSSEL-1).
 * **A cascading DELETE that cannot form an atomic unit runs non-atomically on the direct path.**
   This happens with a vector child or the `oltp-integrity` key store.
 * **Every pgwire DELETE pays the cascade-closure catalog scan three times**: to decide the route,
@@ -205,7 +204,7 @@ The REST `/api/v2/sql` and gRPC `ExecuteQuery` DML paths still call `DmlService`
   This is TD-PGWIRE-COPY-1. The vector-route test uses `VECTOR(1)`.
 
 **Known gaps.**
-* UNIQUE races with writers that take no op-locks (INSERT…SELECT, DDL, graph merge-back)
+* UNIQUE races with writers that take no op-locks (DDL, graph merge-back)
   pre-date this work and remain.
 
 == Acceptance (evidence)
