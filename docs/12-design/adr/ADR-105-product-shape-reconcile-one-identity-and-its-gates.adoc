@@ -7,7 +7,7 @@
 
 [cols="1,3"]
 |===
-| Status | **Accepted (owner, 2026-12-23): D1 to D9, each as annotated below.** D1, D2 and D3 were accepted first; D4 to D9 and the three items of §3.1 were accepted the same day as one set, when the owner directed "continue as recommended" on a written recommendation for each. D4 is accepted as a target with a measurement before any code, and D8 carries one added ruling. Filed from the conflict audit that link:ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096] D5.6 requires at each release cut. Accepting this ADR changes no default, setting, supported surface or dependency; the work items of §5 do that, each in its own change.
+| Status | **Accepted (owner, 2026-12-23): D1 to D9, each as annotated below. Refined by the rulings of 2026-12-24 (§3.2).** D1, D2 and D3 were accepted first; D4 to D9 and the three items of §3.1 were accepted the same day as one set, when the owner directed "continue as recommended" on a written recommendation for each. D4 is accepted as a target with a measurement before any code, and D8 carries one added ruling. Filed from the conflict audit that link:ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096] D5.6 requires at each release cut. Accepting this ADR changes no default, setting, supported surface or dependency; the work items of §5 do that, each in its own change.
 | Date | 2026-12-22
 | Deciders | Vijaykumar Singh
 | Amends (decided 2026-12-23. Written 2026-12-23, TD-SHAPE-1 S7: the named gates, the ratchets and the order, into the roadmap, the PRD and ADR-096 D4. Not yet written: the ADR-054 amendment and the rule seeds, TD-SHAPE-1 S6 and S12; the ADR-096 D1 and ADR-097 D4 text on the release proof, which no slice names yet — the roadmap states the proof meanwhile) | ADR-096 D1 (what the release proof is) and D4 (roadmap milestones are named gates, not version numbers); link:ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097] D4 (the proof is the M1 query on a context table); ADR-054 (one added admission condition, D8); the exit criteria of the PRD and the roadmap (the TPC and PG-OLTP counts become ratchets); the roadmap's order (the SQL-read slice moves ahead of the remaining OLTP items); the agent-rule seeds (the storage-format migration mandate's pre-GA carve-out, the storage-spine mandate's WAL name, the OLAP executor sentence). Mandate numbers in this ADR are those of `CLAUDE.md.seed` (8 and 18a); `GEMINI.md.seed` numbers the same two rules 22 and 31a.
@@ -203,8 +203,9 @@ _Accepted 2026-12-23, with the freeze list as proposed below._
   A new ADR names the corridor gate it advances or says it is frozen work.
 * **Stop rule.** An open P0/P1 defect on a Supported surface blocks merges that do not touch the
   corridor. This widens the scorecard's list to availability failures such as TD-SST-1 (I1), and
-  it requires every such TD to carry a P-level. _Ruled 2026-12-24 (§3.2 R6): a fix for wrong
-  results or lost rows is never blocked by this rule, on any surface._
+  it requires every such TD to carry a P-level. _Ruled 2026-12-24 (§3.2 R6): a fix for a wrong
+  result, a lost row or a broken transaction invariant, shown by a test that fails without it, is
+  never blocked by this rule, on any surface._
 
 === D4 — One WAL authority
 
@@ -314,7 +315,8 @@ _Accepted 2026-12-23, all five items. The dispositions of item 2 are recorded be
   `docs/10-quality/benchmarks` and `docs/06-internals`, which it excludes today.
 . **The storage-format migration mandate (8) gains the pre-GA carve-out** the owner decided on 2026-11-20, and every default-OFF
   gate gets an expiry: promote or delete (TD-ENVGATE-1). _Ruled 2026-12-24 (§3.2 R3): a per-collection
-  tag that selects an on-disk format carries the same condition as a line in its owning TD._
+  tag that selects an on-disk format records, in its owning TD, the condition at which it becomes the
+  default or is retired._
 
 Dispositions under item 2 (2026-12-23):
 
@@ -356,52 +358,64 @@ Dispositions under item 2 (2026-12-23):
 === 3.2 Rulings of 2026-12-24 (owner)
 
 On 2026-12-24 the sessions working in parallel compared their merged and open work with D1 to D9
-and reported what they found. None reported a contradiction with an accepted decision. Six
-questions needed a ruling. The owner accepted the recommendation on each ("continue as
-recommended"), with the instruction that each be grounded in the two tests of
-link:../../current/VISION.adoc[the vision] ("How a decision is tested"): working backwards from a
-customer outcome, and a first principle. The figures and pull-request states below are as the
-sessions reported them; this record did not re-measure them.
+and reported to one coordinating session. As reported, none found a contradiction with an
+accepted decision; six questions needed a ruling. The owner accepted the recommendation on
+each, and asked that each be grounded by working backwards from the customer and from first
+principles. **Five are in force (R1 to R3, R5, R6). R4 is not:** the review of this record found
+that it contradicts text the owner had not been shown, so it is back with the owner (below).
+
+How each ruling was tested. _Working backwards_ is adapted from Amazon's practice of starting
+from the customer and from its leadership principles, used here as questions: who is the
+customer and what do they see change (customer obsession); does the bar only go up (insist on
+the highest standards); was the trace read before the explanation (dive deep); is there one
+path where there were two (invent and simplify); is the decision reversible, in which case it is
+made now and said to be reversible (bias for action). _First principles_ names the engineering
+rule the ruling rests on, in the vision's own terms where it has them ("Correctness before
+breadth", "Measure, don't assert", "Standard interfaces outside, freedom inside"). This is how
+these six were argued. Whether every future decision record must do the same is not decided
+here.
 
 [cols="2,3,3,2", options="header"]
 |===
 | Ruling | Working backwards from | First principle | Written where, and who acts
 
-| **R1. The recall gap of SST on real embeddings is a P1.** After compaction at default settings the quantization session measured recall@10 of 0.899 on MiniLM embeddings (300k vectors, 384 dimensions, 100 queries); the support contract's SST row quotes only SIFT (0.987).
-| The builder who follows the quick start with their own embeddings and reads "Supported" on SST (durable outcome 1). D1 makes the recall target the contract; a figure that holds only on SIFT is a claim that customer cannot reproduce.
-| Measure, don't assert: a contract figure names the data it holds for. A quality regression on the one Supported engine outranks new scope.
-| The quantization session files the TD with its ledger entry at P1 and adds the MiniLM figure beside the SIFT one. The tier wording does not change.
+| **R1. The recall lost when SST compacts a text-embedding collection is a P1.** On the Hacker News MiniLM corpus (299,900 rows, 384 dimensions, cosine, 100 queries, top-10, local disk) the default cascade reads recall@10 0.981 as nine uncompacted segments (ledger `quant_matrix_hn_minilm_384d_cosine`) and 0.899 compacted into one segment (ledger `quant_matrix_cosine_stage1_hn_minilm_384d`). Compaction is armed by default for a collection without a profile tag. link:../../10-quality/td/TD-QTIER-9-stage-one-ranks-cosine-and-inner-product-by-the-metric.adoc[TD-QTIER-9] found that the neighbours are lost in the cells the probe reads, not in the shortlist. Object-store defaults use fewer, larger cells and are not measured. The support contract's SST row quotes one figure, SIFT1M as nine uncompacted segments (0.987).
+| The builder who loads their own text embeddings into the Supported engine and lets it run: recall falls after the engine compacts, with no action on their side. D1 makes the recall target the contract.
+| Measure, don't assert: a contract figure names the data and the layout it holds for, and the layout a collection reaches by default is the one that counts. A quality loss on the one Supported engine outranks new scope.
+| The quantization session: a TD for the loss at P1 (filed as TD-QTIER-10 in #2783, as reported), and the compacted and uncompacted MiniLM figures beside the SIFT one in the support contract's row, each with its ledger id. The tier wording does not change. "P1" has no written definition yet; TD-SHAPE-1 S3 adds the P-level field to the filing convention.
 
-| **R2. `shortlist_multiplier` and `nprobe` stay in the API as expert overrides.** `recall_target` drives the default choice.
-| The same builder, who should state a recall target and get it, and the operator who must diagnose a miss before the calibrated choice exists.
-| A public parameter is a promise: removing a shipped one is a break with no customer gain. D1 decides what is promised (the recall target), not what is exposed.
-| D1 carries the sentence. No request parameter is added or removed. The calibrated per-segment choice is the quantization session's next TD.
+| **R2. `shortlist_multiplier` and `nprobe` stay in the API as expert overrides.** A recall target is to drive the default choice. That is not built: today an omitted `shortlist_multiplier` is a fixed formula and an omitted `nprobe` is cost-derived (OpenAPI spec), and the `recall_target:` collection tag feeds only the HNSW parameter advisor.
+| The operator who must diagnose a recall miss today. TD-QTIER-9 shows the miss on compacted MiniLM is in the cells probed, which is `nprobe`; without the parameter there is no way to confirm or work around it. And the builder, who should one day state a recall target and nothing else.
+| D1 decides what is promised (the recall target), not what is exposed. An override that is the only diagnostic for an open P1 is not removed before its replacement exists.
+| D1 carries the sentence. No request parameter is added or removed. The calibrated choice is the quantization session's TD (filed as TD-RDSTRAT-15 in #2783, as reported).
 
-| **R3. A per-collection tag that selects an on-disk format carries a promote-or-retire condition** in the TD that owns it (`pax_rabitq_planes`, the exact-polish tag, `pax_f32_tier`). It gets no row in the env-gate registry.
-| The operator who opens a collection two releases later and must still be able to read it (the vision's "storage changes are mixed-read-safe and version-marked").
-| A format on disk outlives the code that wrote it. Every opt-in format is a reader someone must keep, so each one has a date or a condition at which it becomes the default or is retired with a migration.
-| D9 item 5 carries the sentence. Each owning TD gains the line when it is next edited; the quantization session's three first.
+| **R3. A per-collection tag that selects an on-disk format has a recorded condition at which it becomes the default or is retired**, as one line in the TD that owns it. It gets no row in the env-gate registry, which catalogs `PROXIMADB_*` environment variables. On develop the tags of this kind are `pax_vector_format:`, `pax_rg_layout:`, `pax_vector_quant` and `pax_f32_tier` (the last is an override of a format that is already the default, so its line is the retire condition). `pax_rabitq_planes` exists only on the unmerged branch `feat/quant-bitplane-tier1` and gets its line there. `pax_rerank_polish:` selects a read path, not a format, and is not covered.
+| The operator who has collections written under an opt-in format and needs to know whether that format will be kept, become the default, or need a rewrite.
+| Every opt-in format is a reader someone must keep. Before GA a format may be dropped with a documented break (owner rule of 2026-11-20, which D9 item 5 adopts); the line says which outcome is intended and when, so the break is planned and not discovered.
+| D9 item 5 carries the sentence; TD-SHAPE-1 S12 owns it. Each owning TD gains the line when it is next edited. No guard checks this yet.
 
-| **R4. Implicit transactions on pgwire may be activated without a gate (#2755)**, on one condition: the pull request says, for each of connection-owned staging, lease lifetime, read visibility and durable outcomes, how it is met and which test shows it, or which TD holds the rest. An unmet condition stays in the tracker row.
+| **R4. Not in force.** As accepted on 2026-12-24: implicit transactions on pgwire may be activated without a gate (#2755) if the pull request accounts for connection-owned staging, lease lifetime, read visibility and durable outcomes.
 | The developer who points a Postgres client at the server and expects `COMMIT` to be all-or-nothing (durable outcome 1). Without the opt-in `[oltp] atomic_commit` setting, a `COMMIT` that fails partway leaves its earlier statements durable (`docs/03-api-reference/postgres.adoc`).
-| A committed transaction is all-or-nothing: the correct behaviour is the default, and an opt-in for atomicity makes the incorrect behaviour the product. The change is reversible, pgwire stays Beta and ADR-095 stays Proposed, so no promise widens.
-| The pgwire session, in #2755, with the two tracker rows.
+| A committed transaction is all-or-nothing.
+| **Back with the owner.** The ruling contradicts text it did not name: ADR-095's status line ("ships default-OFF until its gate passes"), its D3 ("Preserve the opt-in atomic WAL configuration while those paths and same-unit reads are qualified") and D9 ("behind a default-OFF flag"); the vision's non-goal ("behind default-off gates"); and the tracker's second row, which adds a fifth condition (staged batch identity kept separate from implicit activation). It also did not say what #2755 changes about `atomic_commit`. #2755 does not merge on this ruling.
 
-| **R5. A TD does not move from Open to Partial to record a fix.** The fixed part is resolved, and what remains is filed as its own Open TD.
+| **R5. A fix does not move a TD from Open to Partial.** The fixed part is resolved, and what remains is filed as its own Open TD.
 | The owner and any reader of the ledger, who must be able to tell finished from started.
-| One status means one thing. A count that can rise by honest progress stops being a ratchet; splitting keeps the Partial count falling without an exception and hides nothing.
-| D3 carries the sentence; TD-SHAPE-1 S3 builds the guard to it. The pgwire session applies it to TD-PGWIRE-LITPRED-1 in #2761.
+| One status means one thing. A count that rises with honest progress is not a ratchet; splitting keeps the Partial count falling without an exception. The cost is one more TD file per split.
+| D3 carries the sentence. TDs that are Partial today are not re-labelled; the count only has to fall. A tracker TD that lists slices (Open, with what is done so far) is not covered. TD-SHAPE-1 S3 writes the rule into the filing guide and builds the guard. Applied first to TD-PGWIRE-LITPRED-1 in #2761 (as reported).
 
-| **R6. The stop rule does not block a fix for wrong results or lost rows, on any surface.**
+| **R6. The stop rule does not block a fix for a wrong result, a lost row or a broken transaction invariant, on any surface.** The fix qualifies by a test that fails without it and shows the defect. Work in D2's SQL-read slice counts as touching the corridor.
 | Every user of any surface: a wrong answer or a lost row is worse than a missing feature.
-| Correctness before breadth. The stop rule exists to hold back new scope while a Supported promise is broken; a correctness fix is not new scope. Without this, R1's P1 would hold back #2761 and #2755, which fix wrong rows.
-| D3 carries the sentence; TD-SHAPE-1 S3 puts it in the merge script.
+| Correctness before breadth. The stop rule holds back new scope while a Supported promise is broken; a correctness fix is not new scope. With R1 open, the rule would otherwise hold #2761, which is reported to fix wrong rows.
+| D3 carries the sentence; TD-SHAPE-1 S3 puts the test criterion in the merge script. Whether #2755 qualifies, in whole or in part, is decided with R4.
 |===
 
-Coordination that needed no ruling: the SQL-read slice (TD-SQLCOLL-1 with TD-USUB-2, TD-USUB-3 and
-TD-XMODAL-4) has one owner; exact vectorized ordering by distance in DataFusion waits while that
-branch is open; #2761 lands before #2755; and the open rows of TD-PGOLTP-4 and TD-PGOLTP-9 are to
-be marked as inside or beyond PG-OLTP-1 (§3.1), not deleted.
+Coordination that needed no ruling, as the sessions reported it: the SQL-read slice
+(TD-SQLCOLL-1 with TD-USUB-2, TD-USUB-3 and TD-XMODAL-4) has one owner, on branch
+`feat/sql-query-over-rest-collections`; exact vectorized ordering by distance in DataFusion, which
+is part of TD-XMODAL-4's plan and has no branch, waits while that branch is open; #2761 lands
+before #2755; and the open rows of TD-PGOLTP-4 and TD-PGOLTP-9 are to be marked as inside or
+beyond PG-OLTP-1 (§3.1), not deleted.
 
 == 4. Related work
 

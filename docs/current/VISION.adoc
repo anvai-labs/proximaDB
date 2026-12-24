@@ -147,28 +147,6 @@ link:PLATFORM_PLAN.adoc#embedded-cloud-lifecycle[platform plan].
 * **Not a message queue or a distributed ledger.** It consumes events through CDC and keeps
   immutable logs for audit, not for pub/sub fan-out or consensus.
 
-=== How a decision is tested
-
-A decision about scope, a default or a public parameter passes two tests before it is recorded,
-and its record names both.
-
-* **Working backwards.** It starts from one of the durable outcomes below, each of which is a
-  sentence a customer could say, and from the customer who would say it. The lenses are those of
-  Amazon's working-backwards practice and leadership principles, used here as questions: who is
-  the customer and what do they see change (customer obsession); is every claim we make to them
-  backed by a recorded run (earn trust; this is "Measure, don't assert"); does the bar only go up
-  (highest standards; the ratchets); did we read the trace before explaining (dive deep); is there
-  one path where there were two (invent and simplify); does it move the dominant cost term
-  (frugality); and is the decision reversible, in which case it is made now and stated as
-  reversible (bias for action).
-* **First principles.** It names the engineering rule it rests on, not a precedent: an invariant
-  (a committed transaction is all-or-nothing; a read after a write sees the write; isolation is
-  structural), a contract rule (a public parameter is a promise; a format on disk outlives the
-  code that wrote it), or a cost rule (for a database on object storage the dominant terms are
-  request round trips, egress and stored bytes, not CPU).
-
-A decision that passes neither test is a preference, and is recorded as one.
-
 == Durable outcomes (targets, not current support claims)
 
 The roadmap sequences these by named gate; this list does not carry dates.

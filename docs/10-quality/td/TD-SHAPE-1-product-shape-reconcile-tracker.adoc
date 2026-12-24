@@ -35,8 +35,8 @@ the filing convention, verify each premise against current source before startin
 
 | S3
 | D3
-| A **work-in-progress ratchet**: the count of Partial TDs only goes down. A **stop rule**: an open P0/P1 defect on a Supported surface blocks merges that do not touch the corridor. Ruled 2026-12-24 (ADR-105 §3.2): a fix does not move a TD from Open to Partial — the fixed part is resolved and the remainder is filed as its own Open TD (R5); a fix for wrong results or lost rows is never blocked by the stop rule (R6); a per-collection tag that selects an on-disk format carries a promote-or-retire line in its owning TD (R3, checked with this slice's filing fields). Every TD on a Supported surface carries a P-level, and a new ADR names the corridor gate it advances or says it is frozen work; the filing convention gains both fields.
-| A guard counts Partial TDs against a committed ceiling and fails on a rise; a negative control shows it red. The stop rule is checked by the merge script, which lets a correctness fix through by a stated marker, not by default.
+| A **work-in-progress ratchet**: the count of Partial TDs only goes down. A **stop rule**: an open P0/P1 defect on a Supported surface blocks merges that do not touch the corridor. Ruled 2026-12-24 (ADR-105 §3.2): a fix does not move a TD from Open to Partial — the fixed part is resolved and the remainder is filed as its own Open TD (R5); a fix for a wrong result, a lost row or a broken transaction invariant, shown by a test that fails without it, is never blocked by the stop rule, and work in D2's SQL-read slice counts as touching the corridor (R6). TDs that are Partial today are not re-labelled, and a tracker TD that lists slices is not covered. The filing guide gains R5 with the two fields. Every TD on a Supported surface carries a P-level, and a new ADR names the corridor gate it advances or says it is frozen work; the filing convention gains both fields.
+| A guard counts Partial TDs against a committed ceiling and fails on a rise; a negative control shows it red. The stop rule is checked by the merge script, which lets a correctness fix through only when the pull request names the test that fails without it.
 
 | S4
 | D5
@@ -86,7 +86,7 @@ the filing convention, verify each premise against current source before startin
 
 | S12
 | D9.5, D4
-| **The storage-format migration mandate gains the pre-GA carve-out** (owner decision 2026-11-20, cited in ADR-099) in every rule seed that states the migration rule (mandate 8 in `CLAUDE.md.seed`, mandate 22 in `GEMINI.md.seed`, an unnumbered bullet in `AGENT.md.seed`; `AGENTS.md.seed` does not state it), and each default-OFF gate gets a promote-or-delete date in the env-gate registry (with TD-ENVGATE-1). The storage-spine mandate (18a in `CLAUDE.md.seed`, 31a in `GEMINI.md.seed`) names the WAL authority that D4 decides.
+| **The storage-format migration mandate gains the pre-GA carve-out** (owner decision 2026-11-20, cited in ADR-099) in every rule seed that states the migration rule (mandate 8 in `CLAUDE.md.seed`, mandate 22 in `GEMINI.md.seed`, an unnumbered bullet in `AGENT.md.seed`; `AGENTS.md.seed` does not state it), and each default-OFF gate gets a promote-or-delete date in the env-gate registry (with TD-ENVGATE-1). The storage-spine mandate (18a in `CLAUDE.md.seed`, 31a in `GEMINI.md.seed`) names the WAL authority that D4 decides. Ruled 2026-12-24 (ADR-105 §3.2 R3): a per-collection tag that selects an on-disk format (`pax_vector_format:`, `pax_rg_layout:`, `pax_vector_quant`, `pax_f32_tier`; `pax_rabitq_planes` on its unmerged branch) records in its owning TD the condition at which it becomes the default or is retired; no registry row, and no guard checks it yet.
 | The seeds state one migration rule; the registry has no default-OFF row without a date; the storage-spine mandate and ADR-097 S2 name the same WAL authority.
 
 | S13
