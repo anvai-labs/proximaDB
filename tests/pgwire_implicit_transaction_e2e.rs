@@ -1618,8 +1618,7 @@ fn truncate_ddl_and_explain_analyze_follow_the_writes_before_them() {
 /// INSERT … SELECT cannot stage either: outside an explicit transaction it runs,
 /// over the extended protocol and in a multi-statement message, where it reads
 /// the rows written before it. (`SELECT *` from one table is the only source the
-/// server's writer reads. The rows are read back by key: a scan of the target
-/// does not show them yet, before this change too.)
+/// server's writer reads; tests/pgwire_insert_select_e2e.rs covers the copy.)
 #[test]
 fn insert_select_runs_outside_an_explicit_transaction() {
     run(async {
@@ -1645,10 +1644,12 @@ fn insert_select_runs_outside_an_explicit_transaction() {
             let copied = if extended { "INSERT 0 1" } else { "INSERT 0 2" };
             assert_eq!(error(&messages), None, "extended {extended}: {messages:?}");
             assert_eq!(command_tags(&messages), ["INSERT 0 1", copied]);
-            let messages = a
-                .simple(&format!("SELECT id FROM {target} WHERE id = 2"))
-                .await;
-            assert_eq!(data_rows(&messages), [[Some("2".into())]], "{messages:?}");
+            let messages = a.simple(&format!("SELECT id FROM {target}")).await;
+            assert_eq!(
+                data_rows(&messages).len(),
+                if extended { 1 } else { 2 },
+                "{messages:?}"
+            );
 
             let messages = a.simple(&format!("BEGIN; {copy}")).await;
             assert_eq!(

@@ -3562,6 +3562,7 @@ jobs:
             pgwire_keyless_id_predicate_e2e \
             pgwire_transaction_e2e \
             pgwire_implicit_transaction_e2e \
+            pgwire_insert_select_e2e \
             pgwire_fk_referential_actions_e2e \
             pgwire_relational_engine_e2e \
             pgwire_olap_delta_merge_e2e \
