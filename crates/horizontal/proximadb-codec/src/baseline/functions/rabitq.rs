@@ -1334,19 +1334,19 @@ mod tests {
     #[test]
     fn two_planes_score_the_cosine_by_its_definition() {
         for dim in [64usize, 100, 768] {
-            let rows: Vec<Vec<f32>> = (0..40).map(|s| wave(s, dim)).collect();
-            let refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
-            let seed = RaBitQPlanes::Two.mark_seed(RABITQ_SEED_BASE_V2 ^ 20);
-            let params = fit_params(&refs, dim, seed);
-            let rotation = build_rotation(dim, seed).unwrap();
-            let query = wave(99, dim);
-            let lut = QueryLut::build_cosine(&query, &params, &rotation).unwrap();
+            // Every other row is short: there the error is a large share of the norm.
+            let corpus = SharedDirection::new(dim, 41, 1, |row| [1.0, 0.2][row % 2]);
+            let (rows, query) = (&corpus.base, &corpus.queries[0]);
+            let mut params = corpus.params.clone();
+            params.seed = RaBitQPlanes::Two.mark_seed(params.seed);
+            let rotation = &corpus.rotation;
+            let lut = QueryLut::build_cosine(query, &params, rotation).unwrap();
             let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
-            let rotated_query = rotation.apply(&query).unwrap();
+            let rotated_query = rotation.apply(query).unwrap();
             let rotated_centroid = rotation.apply(&params.centroid).unwrap();
             let centroid_squared = dot(&params.centroid, &params.centroid);
             let scale = 1.0 / (dim as f32).sqrt();
-            for row in &rows {
+            for row in rows {
                 let residual: Vec<f32> = row
                     .iter()
                     .zip(&params.centroid)
@@ -1369,8 +1369,8 @@ mod tests {
                 let error = 6.0 * r * (centroid_squared * (1.0 / cos_squared - 1.0)).sqrt()
                     / ((dim - 1) as f32).sqrt();
                 let norm = norm_squared.max(0.0).hypot(error).sqrt();
-                let expected = -(dot(&params.centroid, &query) + along(&rotated_query)) / norm;
-                let score = lut.ip_rank_score(&encode(row, &params, &rotation));
+                let expected = -(dot(&params.centroid, query) + along(&rotated_query)) / norm;
+                let score = lut.ip_rank_score(&encode(row, &params, rotation));
                 assert!(
                     (score - expected).abs() < 1e-3 * (1.0 + expected.abs()),
                     "dim {dim}: {score}, by definition {expected}"
