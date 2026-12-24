@@ -1,6 +1,6 @@
 //! Engine Safety Tests
 //!
-//! Verifies that experimental engines (SWIFT, RAPTOR) are blocked by default
+//! Verifies that the experimental engine RAPTOR is blocked by default, that the removed SWIFT value is rejected,
 //! and that production-ready engines (SST, HELIX, NOVA) remain available.
 //!
 //! These tests run WITHOUT the `experimental-engines` feature flag to confirm

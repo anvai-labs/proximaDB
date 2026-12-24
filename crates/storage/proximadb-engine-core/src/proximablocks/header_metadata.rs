@@ -1,4 +1,4 @@
-// Shared Header and Metadata Structures for SST and SWIFT engines
+// Shared Header and Metadata Structures for the engines built on ProximaBlocks
 
 use anyhow::Result;
 use proximadb_kernel::uuid::Uuid;
@@ -513,26 +513,6 @@ impl RowBasedHeader {
         }
     }
 
-    /// Create a new header for SWIFT engine
-    pub fn new_swift(collection_id: String, dimension: usize) -> Self {
-        Self {
-            magic: *b"PROXSWF\0",
-            version: 1,
-            format_version: "1.0.0".to_string(),
-            file_id: Uuid::new_v4(),
-            timestamp: chrono::Utc::now().timestamp(),
-            created_by: "SWIFT Engine".to_string(),
-            engine_metadata: EngineMetadata::new_swift(),
-            collection_metadata: ProximaBlockCollectionMetadata::new(collection_id, dimension),
-            layout_metadata: LayoutMetadata::default(),
-            index_metadata: BlockIndexMetadata::default(),
-            compression_metadata: BlockCompressionMetadata::default(),
-            version_info: VersionInfo::default(),
-            checksum_config: ChecksumConfig::default(),
-            extensions: HashMap::new(),
-        }
-    }
-
     /// Validate header integrity
     pub fn validate(&self) -> Result<()> {
         // Check magic bytes
@@ -581,31 +561,6 @@ impl EngineMetadata {
                 optimize_for_writes: true,
                 memory_usage_hint: MemoryUsageHint::Medium,
                 io_pattern_hint: IOPatternHint::Sequential,
-            },
-        }
-    }
-
-    pub fn new_swift() -> Self {
-        Self {
-            engine_name: "SWIFT".to_string(),
-            engine_version: "1.0.0".to_string(),
-            engine_build: env!("CARGO_PKG_VERSION").to_string(),
-            supported_features: vec![
-                "dual_mode".to_string(),
-                "progressive_search".to_string(),
-                "hierarchical_blocks".to_string(),
-                "zero_overhead".to_string(),
-                "quantization".to_string(),
-                "compression".to_string(),
-            ],
-            compatibility_level: 1,
-            optimization_hints: OptimizationHints {
-                prefer_sequential_access: false,
-                prefer_random_access: true,
-                optimize_for_reads: true,
-                optimize_for_writes: false,
-                memory_usage_hint: MemoryUsageHint::High,
-                io_pattern_hint: IOPatternHint::Mixed,
             },
         }
     }
@@ -787,16 +742,6 @@ mod tests {
     }
 
     #[test]
-    fn test_swift_header_creation() {
-        let header = RowBasedHeader::new_swift("test_collection".to_string(), 384);
-
-        assert_eq!(&header.magic, b"PROXSWF\0");
-        assert_eq!(header.engine_metadata.engine_name, "SWIFT");
-        assert_eq!(header.collection_metadata.collection_id, "test_collection");
-        assert_eq!(header.collection_metadata.dimension, 384);
-    }
-
-    #[test]
     fn test_header_validation() {
         let header = RowBasedHeader::new_sst("test".to_string(), 768);
         assert!(header.validate().is_ok());
@@ -819,13 +764,5 @@ mod tests {
                 .contains(&"bloom_filters".to_string())
         );
         assert!(sst_meta.optimization_hints.prefer_sequential_access);
-
-        let swift_meta = EngineMetadata::new_swift();
-        assert!(
-            swift_meta
-                .supported_features
-                .contains(&"dual_mode".to_string())
-        );
-        assert!(swift_meta.optimization_hints.prefer_random_access);
     }
 }

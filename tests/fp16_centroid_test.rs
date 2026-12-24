@@ -1,6 +1,6 @@
 //! FP16 Centroid Quantization Tests
 //!
-//! Validates FP16 centroid quantization implementation across SST, SWIFT, and HELIX engines.
+//! Validates FP16 centroid quantization implementation across SST and HELIX engines.
 //!
 //! Tests cover:
 //! - FP32 ↔ FP16 conversion accuracy

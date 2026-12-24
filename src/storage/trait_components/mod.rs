@@ -49,7 +49,7 @@ mod writer;
 // Re-export all sub-traits
 pub use capabilities::{
     CapabilityFactory, CompactionHeuristics, EngineBundle, EngineCapabilities, FlushThresholds,
-    HelixCapabilities, NovaCapabilities, RaptorCapabilities, SstCapabilities, SwiftCapabilities,
+    HelixCapabilities, NovaCapabilities, RaptorCapabilities, SstCapabilities,
 };
 pub use compactor::StorageCompactor;
 pub use extractor::{

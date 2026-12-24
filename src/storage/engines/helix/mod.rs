@@ -79,7 +79,7 @@
 //!
 //! ## ❌ WHEN TO AVOID HELIX
 //!
-//! - **Random Access Patterns**: Use SST or SWIFT instead
+//! - **Random Access Patterns**: Use SST instead
 //! - **Heavy Write Workloads**: SST handles writes better
 //! - **Small Collections**: Overhead not justified for <10K vectors
 //! - **Frequent Schema Changes**: Static PCA model becomes outdated

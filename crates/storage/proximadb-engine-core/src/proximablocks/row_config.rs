@@ -43,7 +43,7 @@ pub struct RowBasedConfig {
 /// Backwards-compat alias for [`BlockIndexConfiguration`].
 pub type IndexConfiguration = BlockIndexConfiguration;
 
-/// Index configuration shared between SST and SWIFT
+/// Index configuration shared by the engines built on ProximaBlocks
 #[derive(Debug, Clone)]
 pub struct BlockIndexConfiguration {
     /// Bloom filter settings
@@ -172,7 +172,7 @@ pub struct OperationStats {
     pub quantization_savings: f32,
 }
 
-/// Engine capabilities shared between SST and SWIFT
+/// Engine capabilities shared by the engines built on ProximaBlocks
 pub trait RowBasedEngineCapabilities {
     /// Get engine configuration
     fn get_config(&self) -> &RowBasedConfig;

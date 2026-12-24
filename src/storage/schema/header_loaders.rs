@@ -6,7 +6,7 @@
 //! ## Reuse Strategy
 //!
 //! - **Parquet Engines (NOVA/RAPTOR)**: Uses SharedParquetFormatReader for footer caching
-//! - **ProximaBlocks Engines (SST/HELIX/SWIFT)**: Uses RowBasedHeader parsing
+//! - **ProximaBlocks Engines (SST/HELIX)**: Uses RowBasedHeader parsing
 //!
 //! ## Integration Points
 //!
@@ -239,10 +239,10 @@ impl HeaderLoader for ParquetHeaderLoader {
 }
 
 // ============================================================================
-// ProximaBlocks Header Loader (SST, HELIX, SWIFT)
+// ProximaBlocks Header Loader (SST, HELIX)
 // ============================================================================
 
-/// Header loader for ProximaBlocks-based engines (SST, HELIX, SWIFT).
+/// Header loader for ProximaBlocks-based engines (SST, HELIX).
 /// Reuses RowBasedHeader parsing infrastructure.
 pub struct ProximaBlocksHeaderLoader {
     /// Filesystem for I/O operations
@@ -268,11 +268,6 @@ impl ProximaBlocksHeaderLoader {
     /// Create loader for HELIX engine.
     pub fn helix(filesystem: Arc<dyn FileSystem>) -> Self {
         Self::new(filesystem, "helix")
-    }
-
-    /// Create loader for SWIFT engine.
-    pub fn swift(filesystem: Arc<dyn FileSystem>) -> Self {
-        Self::new(filesystem, "swift")
     }
 
     /// Parse ProximaBlocks header from raw bytes.
@@ -347,26 +342,6 @@ impl ProximaBlocksHeaderLoader {
                             .and_then(|o| o.as_u64())
                             .unwrap_or(16) as u8;
                         Some(SpatialRange::Hilbert { min, max, order })
-                    }
-                    "swift" => {
-                        // SWIFT uses AdaCurve learned codes
-                        let min = block
-                            .get("adacurve_min")
-                            .and_then(|a| a.as_u64())
-                            .unwrap_or(0);
-                        let max = block
-                            .get("adacurve_max")
-                            .and_then(|a| a.as_u64())
-                            .unwrap_or(u64::MAX);
-                        let model_version = block
-                            .get("adacurve_version")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0) as u32;
-                        Some(SpatialRange::AdaCurve {
-                            min,
-                            max,
-                            model_version,
-                        })
                     }
                     "sst" => {
                         // SST uses block ranges
@@ -562,7 +537,7 @@ impl HeaderLoader for ProximaBlocksHeaderLoader {
     fn supports_format(&self, format_type: &str) -> bool {
         matches!(
             format_type.to_lowercase().as_str(),
-            "sst" | "helix" | "swift" | "proximablocks"
+            "sst" | "helix" | "proximablocks"
         )
     }
 }
@@ -595,10 +570,7 @@ impl HeaderLoaderRegistry {
 
         // ProximaBlocks-based loaders
         registry.register(Arc::new(ProximaBlocksHeaderLoader::sst(filesystem.clone())));
-        registry.register(Arc::new(ProximaBlocksHeaderLoader::helix(
-            filesystem.clone(),
-        )));
-        registry.register(Arc::new(ProximaBlocksHeaderLoader::swift(filesystem)));
+        registry.register(Arc::new(ProximaBlocksHeaderLoader::helix(filesystem)));
 
         registry
     }
@@ -656,8 +628,6 @@ impl HeaderLoaderRegistry {
             "sst".to_string()
         } else if path.ends_with(".helix") {
             "helix".to_string()
-        } else if path.ends_with(".swift") {
-            "swift".to_string()
         } else if path.ends_with(".nova") {
             "nova".to_string()
         } else if path.ends_with(".raptor") {
@@ -695,10 +665,6 @@ mod tests {
         assert_eq!(
             HeaderLoaderRegistry::detect_format_from_path("/data/test.helix"),
             "helix"
-        );
-        assert_eq!(
-            HeaderLoaderRegistry::detect_format_from_path("/data/test.swift"),
-            "swift"
         );
     }
 

@@ -1,14 +1,14 @@
 //! ✅ Unified Proxima Block Reader with Strategy Pattern
 //!
 //! This module provides a centralized block reading implementation that all storage engines
-//! (SST, SWIFT, HELIX, etc.) can delegate to. It leverages Proxima automatic capabilities
+//! (SST, HELIX, etc.) can delegate to. It leverages Proxima automatic capabilities
 //! and provides different reading strategies optimized for various access patterns.
 //!
 //! ## Key Benefits
 //! - **Unified Implementation**: Single source of truth for block reading logic
 //! - **Strategy Pattern**: Different strategies for different access patterns
 //! - **Proxima Integration**: Leverages all automatic capabilities (bloom filters, metadata stats, etc.)
-//! - **Engine Delegation**: SST, SWIFT, and other engines delegate here instead of reimplementing
+//! - **Engine Delegation**: SST and other engines delegate here instead of reimplementing
 
 use anyhow::Result;
 use std::sync::Arc;
@@ -573,47 +573,6 @@ impl SstBlockReader {
             use_metadata_stats: true, // Use Proxima metadata stats
             enable_cache: true,       // Cache for repeated queries
             filter_expression: filter,
-        };
-        self.inner.read_blocks(file_path, &strategy).await
-    }
-}
-
-/// ✅ SWIFT-specific reader that delegates to ProximaBlockReader
-pub struct SwiftBlockReader {
-    inner: ProximaBlockReader,
-}
-
-impl SwiftBlockReader {
-    pub fn new(filesystem: Arc<dyn FileSystem>, collection_id: String) -> Self {
-        Self {
-            inner: ProximaBlockReader::new(filesystem, collection_id),
-        }
-    }
-
-    /// SWIFT hierarchical read - uses RangeRead for SuperBlocks
-    pub async fn read_superblock_range(
-        &self,
-        file_path: &str,
-        start_superblock: u32,
-        end_superblock: u32,
-    ) -> Result<Vec<ProximaDataBlock>> {
-        // Convert SuperBlock range to block range
-        let blocks_per_superblock = 64;
-        let strategy = ProximaReadStrategy::RangeRead {
-            start_block: start_superblock * blocks_per_superblock,
-            end_block: end_superblock * blocks_per_superblock,
-            use_bloom_filters: true,
-            check_overlaps: true,
-        };
-        self.inner.read_blocks(file_path, &strategy).await
-    }
-
-    /// SWIFT billion-scale read - uses StreamingRead
-    pub async fn read_for_analytics(&self, file_path: &str) -> Result<Vec<ProximaDataBlock>> {
-        let strategy = ProximaReadStrategy::StreamingRead {
-            batch_size: 1000,       // Process 1000 blocks per batch
-            parallel_streams: 4,    // 4 parallel streams
-            memory_budget_mb: 1024, // 1GB memory budget
         };
         self.inner.read_blocks(file_path, &strategy).await
     }

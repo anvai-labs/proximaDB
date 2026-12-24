@@ -20,7 +20,7 @@
 //! │                                      ▼                                       │
 //! │  ┌───────────────────────────────────────────────────────────────────────┐  │
 //! │  │                      ENGINE IMPLEMENTATIONS                            │  │
-//! │  │  SST │ HELIX │ SWIFT │ NOVA │ RAPTOR                                 │  │
+//! │  │  SST │ HELIX │ NOVA │ RAPTOR                                         │  │
 //! │  └───────────────────────────────────────────────────────────────────────┘  │
 //! └─────────────────────────────────────────────────────────────────────────────┘
 //! ```
@@ -62,8 +62,6 @@ pub enum EngineType {
     Sst,
     /// HELIX: Hilbert curve locality-optimized storage
     Helix,
-    /// SWIFT: Ultra-low latency with hierarchical superblocks
-    Swift,
     /// NOVA: Progressive columnar with zone maps (the columnar-Parquet label;
     /// VIPER was removed by ADR-093)
     Nova,
@@ -80,7 +78,6 @@ impl TryFrom<StorageFormatStrategy> for EngineType {
         Ok(match strategy {
             StorageFormatStrategy::Sst => EngineType::Sst,
             StorageFormatStrategy::Helix => EngineType::Helix,
-            StorageFormatStrategy::Swift => EngineType::Swift,
             StorageFormatStrategy::Nova => EngineType::Nova,
             StorageFormatStrategy::Raptor => EngineType::Raptor,
             StorageFormatStrategy::Hybrid => EngineType::Nova, // columnar default for hybrid
@@ -107,7 +104,6 @@ impl From<EngineType> for StorageFormatStrategy {
         match engine {
             EngineType::Sst => StorageFormatStrategy::Sst,
             EngineType::Helix => StorageFormatStrategy::Helix,
-            EngineType::Swift => StorageFormatStrategy::Swift,
             EngineType::Nova => StorageFormatStrategy::Nova,
             EngineType::Raptor => StorageFormatStrategy::Raptor,
         }
@@ -119,7 +115,6 @@ impl std::fmt::Display for EngineType {
         match self {
             EngineType::Sst => write!(f, "SST"),
             EngineType::Helix => write!(f, "HELIX"),
-            EngineType::Swift => write!(f, "SWIFT"),
             EngineType::Nova => write!(f, "NOVA"),
             EngineType::Raptor => write!(f, "RAPTOR"),
         }

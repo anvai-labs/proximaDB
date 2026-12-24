@@ -106,7 +106,6 @@ impl<E: UnifiedStorageFormat> InternalFormatAdapter<E> {
             StorageFormatStrategy::Sst => FormatType::Sst,
             StorageFormatStrategy::Helix => FormatType::Helix,
             StorageFormatStrategy::Nova => FormatType::Nova,
-            StorageFormatStrategy::Swift => FormatType::Swift,
             StorageFormatStrategy::Raptor => FormatType::Raptor,
             StorageFormatStrategy::Hybrid => FormatType::Sst,
             StorageFormatStrategy::TimeSeries => FormatType::Sst,
@@ -203,10 +202,7 @@ impl<E: UnifiedStorageFormat + 'static> StorageFormat for InternalFormatAdapter<
             "metadata_filtering" => true,
             "compression" => true,
             "quantization" => self.engine.supports_feature("quantization"),
-            "bloom_filters" => matches!(
-                self.engine.strategy(),
-                StorageFormatStrategy::Sst | StorageFormatStrategy::Swift
-            ),
+            "bloom_filters" => matches!(self.engine.strategy(), StorageFormatStrategy::Sst),
             "columnar_storage" => matches!(self.engine.strategy(), StorageFormatStrategy::Nova),
             "progressive_search" => matches!(
                 self.engine.strategy(),
@@ -485,9 +481,9 @@ impl<E: UnifiedStorageFormat + 'static> InternalFormat for InternalFormatAdapter
         );
 
         // Bloom filters are engine-specific
-        // SST and SWIFT engines have bloom filter support
+        // The SST engine has bloom filter support
         match self.engine.strategy() {
-            StorageFormatStrategy::Sst | StorageFormatStrategy::Swift => {
+            StorageFormatStrategy::Sst => {
                 // These engines support bloom filters, but we need engine-specific access
                 // For now, return None - real implementation would access engine internals
                 Ok(None)

@@ -642,8 +642,8 @@ mod tests {
         use crate::datafusion::proxima_scan_exec::NullSplitReader;
 
         let schema = test_schema();
-        let info = CollectionInfo::new("test".to_string(), 128, EngineType::Swift);
-        let reader = Arc::new(NullSplitReader::new(schema.clone(), EngineType::Swift));
+        let info = CollectionInfo::new("test".to_string(), 128, EngineType::Helix);
+        let reader = Arc::new(NullSplitReader::new(schema.clone(), EngineType::Helix));
 
         let splits = vec![FileSplit::new_block(
             "/data/file.sst".to_string(),

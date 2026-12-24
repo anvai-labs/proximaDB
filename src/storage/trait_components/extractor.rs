@@ -5,7 +5,7 @@
 //!
 //! ## Design Goals
 //!
-//! 1. **Engine-Agnostic**: Same interface for SST, HELIX, NOVA, SWIFT, RAPTOR
+//! 1. **Engine-Agnostic**: Same interface for SST, HELIX, NOVA, RAPTOR
 //! 2. **Flexible Extraction**: Support full, incremental, and selective extraction
 //! 3. **Format Awareness**: Handle FP32, INT8, Binary, and PQ vectors
 //! 4. **Cost Estimation**: Enable query planning with extraction cost estimates
@@ -61,7 +61,7 @@ pub trait VectorExtractor: Send + Sync {
 
 /// Build the O(1) selective-extraction id filter (TD-DSEFF-1 pattern): a set
 /// built once per extraction so the per-record membership check is O(1).
-/// Previously each engine hand-rolled this — sst/nova/swift used the set,
+/// Previously each engine hand-rolled this — sst/nova used the set,
 /// helix/raptor did a linear `ids.contains` per record, and tst
 /// ignored `vector_ids` entirely (redundancy pass 3 harmonization).
 ///
@@ -535,11 +535,6 @@ impl ExtractionFactory {
     ) -> Arc<dyn VectorExtractor> {
         match engine_type {
             StorageEngineType::SST => Arc::new(
-                crate::storage::engines::sst::extraction::SstExtractor::new(filesystem),
-            ),
-            // SWIFT was retired per ADR-096 §3; keep the match exhaustive by
-            // falling back to the SST extractor.
-            StorageEngineType::SWIFT => Arc::new(
                 crate::storage::engines::sst::extraction::SstExtractor::new(filesystem),
             ),
             StorageEngineType::HELIX => Arc::new(

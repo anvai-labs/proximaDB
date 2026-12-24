@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Per-Engine Search Operation Tests
-Tests each storage engine (SST, VIPER, NOVA, SWIFT, RAPTOR, HELIX) with and without metadata
+Tests each storage engine (SST, VIPER, NOVA, RAPTOR, HELIX) with and without metadata
 """
 
 import time
@@ -16,7 +16,6 @@ ENGINES_TO_TEST = [
     StorageEngine.SST,
     StorageEngine.NOVA,
     StorageEngine.NOVA,
-    StorageEngine.SWIFT,
     StorageEngine.RAPTOR,
     StorageEngine.HELIX,
 ]

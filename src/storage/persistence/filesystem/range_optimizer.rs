@@ -136,17 +136,6 @@ impl RangeOptimizer {
 
                 self.merge_ranges(ranges)
             }
-            "swift" => {
-                // SWIFT uses Proxima encoding with superblocks
-                // Need header and potentially specific superblocks
-                ranges.push(OptimizedRange {
-                    start: 0,
-                    end: std::cmp::min(8192, file_size), // Superblock header
-                });
-
-                // Add ranges for requested superblocks if specified
-                self.merge_ranges(ranges)
-            }
             "raptor" => {
                 // RAPTOR uses adaptive row groups
                 // Similar to Parquet but with different chunking

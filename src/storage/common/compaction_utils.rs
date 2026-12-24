@@ -21,7 +21,7 @@ use crate::storage::persistence::filesystem::FilesystemFactory;
 
 /// Canonical storage engine type (re-exported from `proximadb-storage-common` via
 /// `core::types`). The previous local 7-variant copy was consolidated into the
-/// single source of truth — variant sets were identical (SST/NOVA/SWIFT/
+/// single source of truth — variant sets were identical (SST/NOVA/
 /// HELIX/RAPTOR/TST). The dead `from_proto`/`from_str_uppercase`/`file_extension`
 /// helpers had no external callers and were dropped (proto bridging lives on the
 /// canonical type and the proto-bridge impls in `background_flush_context`).

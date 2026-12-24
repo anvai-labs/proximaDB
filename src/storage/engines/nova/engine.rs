@@ -70,7 +70,6 @@ use proximadb_hardware_caps::HardwareCapabilities;
 ///
 /// ### Key Differentiators:
 /// - **vs SST**: Pure columnar (Parquet) vs hybrid columnar (ProximaBlocks), 10x better compression
-/// - **vs SWIFT**: Higher compression vs lower latency
 ///
 /// ### Performance Characteristics:
 /// - **Write Latency**: ~10-20ms (batched quantization + compression)

@@ -2,7 +2,7 @@
 //!
 //! **🚀 HIGH-PERFORMANCE SHARED STORAGE ENGINE INFRASTRUCTURE 🚀**
 //!
-//! This module provides the **unified Proxima block architecture** used by SST, SWIFT, and HELIX engines,
+//! This module provides the **unified Proxima block architecture** used by SST and HELIX engines,
 //! eliminating code duplication and providing **automatic optimization capabilities** that storage engines
 //! should leverage instead of implementing manually.
 //!
@@ -33,7 +33,7 @@
 //! }
 //! ```
 //!
-//! **❌ ANTI-PATTERN: What SST/SWIFT currently do (manual reimplementation):**
+//! **❌ ANTI-PATTERN: What SST currently does (manual reimplementation):**
 //! ```rust,ignore
 //! // ❌ WRONG: Manual statistics calculation that duplicates Proxima work
 //! let mut metadata_min_values = HashMap::new();
@@ -85,7 +85,7 @@
 //!
 //! ### 1. Block Structure Management
 //! - **RowBasedDataBlock**: Core data block structure with compression and quantization
-//! - **SuperBlock**: Hierarchical block organization for SWIFT's multi-level architecture
+//! - **SuperBlock**: Hierarchical block organization (written by the removed SWIFT engine; no live engine uses it)
 //! - **BlockMetadata**: Metadata tracking for efficient block navigation
 //! - **BlockLayout**: Configurable block organization strategies
 //! - **Block Compression**: Per-block compression with multiple algorithms
@@ -94,7 +94,7 @@
 //! - **RowBasedIdIndex**: B+ tree based ID index for O(log n) lookups
 //! - **HierarchicalIndex**: Multi-level index for superblock navigation
 //! - **BloomFilterConfig**: Bloom filters per block for existence checks
-//! - **MultiLevelIndex**: Support for both flat (SST) and hierarchical (SWIFT) structures
+//! - **MultiLevelIndex**: Support for flat (SST) and hierarchical structures
 //! - **Index Compression**: Compressed index storage for memory efficiency
 //!
 //! ### 3. Compression Infrastructure
@@ -133,15 +133,8 @@
 //! - Optimized for sequential writes
 //! - Simple bloom filter per file
 //!
-//! ### SWIFT (Hierarchical Structure)  
-//! - SuperBlock → DataBlock hierarchy
-//! - Multi-level indexing
-//! - Optimized for mixed workloads
-//! - Bloom filters at multiple levels
-//!
 //! ## Performance Benefits
-//! - **Code Reuse**: 70% code sharing between SST and SWIFT
-//! - **Consistent Optimization**: Same optimizations apply to both engines
+//! - **Consistent Optimization**: The same optimizations apply to every engine that uses these blocks
 //! - **Memory Efficiency**: Shared memory pools and caches
 //! - **Maintenance**: Single codebase for core functionality
 //! - **Testing**: Unified test suite for common components
@@ -224,7 +217,6 @@
 //! | SST | `block_index`, `bloom_filter`, `sst_level` | LSM-tree |
 //! | HELIX | `hilbert_config`, `pca_model` | Spatial locality |
 //! | NOVA | `hierarchical_stats`, `zone_maps` | Progressive columnar |
-//! | SWIFT | `composite_indexes` | Ultra-low latency |
 //! | RAPTOR | `centroid_matrix` | Adaptive clustering |
 
 pub use proximadb_engine_core::proximablocks::arrow_reader; // extracted TD-DECOMP-79
@@ -307,7 +299,7 @@ pub mod utils {
     };
     use proximadb_compression::CompressionAlgorithm;
 
-    /// Recommend a block size for SST/Swift/Helix based on vector dimension and metadata overhead.
+    /// Recommend a block size for SST/Helix based on vector dimension and metadata overhead.
     ///
     /// Mirrors the existing SST defaults (target ~3MB, clamp 2–4MB) while centralizing the logic.
     /// This keeps behavior stable but avoids duplicating the calculation per engine.

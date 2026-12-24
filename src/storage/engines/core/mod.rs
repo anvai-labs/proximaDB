@@ -15,7 +15,6 @@ pub mod matrix_trinity_serializer; // Matrix Trinity (RAPTOR) metadata serialize
 pub mod metadata_serializer; // Shared metadata serializer helpers (DRY across engines)
 pub mod ops; // Common operations: compression, encoding, optimization
 pub mod pca; // PCA model management for spatial clustering
-pub mod proximablocks_compact_serializer; // ProximaBlocks compact (SWIFT) metadata serializer
 pub mod proximablocks_format_serializer; // ProximaBlocks format (HELIX) metadata serializer
 pub mod read_strategy; // Unified read access strategy for all engines
 pub mod search; // Search infrastructure: progressive search, filtering

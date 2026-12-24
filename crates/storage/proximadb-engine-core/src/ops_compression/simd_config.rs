@@ -65,9 +65,6 @@ pub struct EngineSettings {
 
     /// SST engine settings
     pub sst: SSTSettings,
-
-    /// SWIFT engine settings
-    pub swift: SwiftSettings,
 }
 
 /// HELIX engine SIMD settings
@@ -97,22 +94,6 @@ pub struct SSTSettings {
 
     /// Enable multi-pass optimization
     pub multi_pass: bool,
-
-    /// Preferred encoding layout
-    pub preferred_layout: String,
-}
-
-/// SWIFT engine SIMD settings
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SwiftSettings {
-    /// Enable hierarchical optimization
-    pub hierarchical_optimization: bool,
-
-    /// Group size for dimension grouping
-    pub dimension_group_size: usize,
-
-    /// Enable low-latency mode
-    pub low_latency_mode: bool,
 
     /// Preferred encoding layout
     pub preferred_layout: String,
@@ -215,17 +196,6 @@ impl Default for SSTSettings {
     }
 }
 
-impl Default for SwiftSettings {
-    fn default() -> Self {
-        Self {
-            hierarchical_optimization: true,
-            dimension_group_size: 32,
-            low_latency_mode: true,
-            preferred_layout: "GroupedFieldEncodedAndCompressedVector".to_string(),
-        }
-    }
-}
-
 impl Default for EncodingPreferences {
     fn default() -> Self {
         Self {
@@ -295,7 +265,6 @@ impl SIMDConfiguration {
         match engine {
             "helix" => self.engine_settings.helix.preferred_layout.clone(),
             "sst" => self.engine_settings.sst.preferred_layout.clone(),
-            "swift" => self.engine_settings.swift.preferred_layout.clone(),
             _ => "TransposeFieldEncodedAndCompressedVector".to_string(),
         }
     }
@@ -358,11 +327,6 @@ mod tests {
         assert_eq!(
             config.get_engine_layout("helix"),
             "TransposeFieldEncodedAndCompressedVector"
-        );
-
-        assert_eq!(
-            config.get_engine_layout("swift"),
-            "GroupedFieldEncodedAndCompressedVector"
         );
     }
 }

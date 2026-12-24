@@ -1,7 +1,7 @@
 //! Spatial Pruning Infrastructure for Block Selection
 //!
 //! This module provides unified block-level pruning for all storage engines
-//! (SST, HELIX, SWIFT) using spatial codes from space-filling curves.
+//! (SST, HELIX) using spatial codes from space-filling curves.
 //!
 //! # Pruning Modes
 //!
@@ -216,7 +216,7 @@ pub struct SpatialPruningResult {
 /// Unified spatial pruner for block selection
 ///
 /// Works with any SpatialCurveEncoder implementation to provide
-/// consistent pruning across SST, HELIX, and SWIFT engines.
+/// consistent pruning across SST and HELIX engines.
 pub struct SpatialPruner {
     /// Configuration
     config: PruningConfig,

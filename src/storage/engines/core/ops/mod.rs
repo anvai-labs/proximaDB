@@ -1,7 +1,7 @@
 //! Common operations for all storage engines
 //!
 //! This module provides shared infrastructure and utilities used across all
-//! storage engine implementations (SST, SWIFT, NOVA, RAPTOR, HELIX).
+//! storage engine implementations (SST, NOVA, RAPTOR, HELIX).
 //!
 //! ## Module Organization
 //!
@@ -24,7 +24,7 @@
 //! the new `ProximaCodec` API. See `proximacodec` module for details.
 
 // Common Storage Engine Infrastructure
-// Shared capabilities and abstractions for all storage engines (SST, SWIFT, NOVA)
+// Shared capabilities and abstractions for all storage engines (SST, NOVA)
 
 // Core operations modules
 // NOTE: search modules moved to core/search
@@ -265,7 +265,7 @@ pub struct UniversalEngineConfig {
 /// Engine type classification
 #[derive(Debug, Clone)]
 pub enum EngineType {
-    /// Row-based storage (SST, SWIFT)
+    /// Row-based storage (SST)
     RowBased,
     /// Columnar storage (NOVA)
     Columnar,

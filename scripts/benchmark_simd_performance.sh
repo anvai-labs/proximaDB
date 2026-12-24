@@ -67,7 +67,7 @@ echo -e "${BLUE}=== Phase 2: SIMD Layout Comparison ===${NC}"
 run_benchmark "proxima_simd_layouts" "Different SIMD encoding layouts"
 
 echo -e "${BLUE}=== Phase 3: Engine Profile Performance ===${NC}"
-run_benchmark "engine_profiles" "Engine-specific optimizations (HELIX/SST/SWIFT)"
+run_benchmark "engine_profiles" "Engine-specific optimizations (HELIX/SST)"
 
 echo -e "${BLUE}=== Phase 4: Data Pattern Analysis ===${NC}"
 run_benchmark "simd_data_patterns" "Performance on different data patterns"
@@ -105,7 +105,7 @@ $(grep -h "time:" "$RESULTS_DIR/proxima_baseline.txt" | head -5)
 $(grep -h "ratio" "$RESULTS_DIR/compression_ratios.txt" | head -5)
 
 ### Engine-Specific Performance
-$(grep -h "helix\|sst\|swift" "$RESULTS_DIR/engine_profiles.txt" | head -10)
+$(grep -h "helix\|sst" "$RESULTS_DIR/engine_profiles.txt" | head -10)
 
 ## Performance Improvements
 

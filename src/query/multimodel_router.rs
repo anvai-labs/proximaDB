@@ -336,12 +336,12 @@ mod tests {
         assert_eq!(helix.engine.as_deref(), Some("HELIX"));
         assert!(helix.is_record_or_hybrid());
 
-        let swift = detect_storage_options_from_create(
-            "COMMENT ON TABLE agent_store IS 'xcatalog.namespace=agentic.demo;engine=SWIFT;layout=hybrid'",
+        let from_comment = detect_storage_options_from_create(
+            "COMMENT ON TABLE agent_store IS 'xcatalog.namespace=agentic.demo;engine=NOVA;layout=hybrid'",
         );
-        assert_eq!(swift.engine.as_deref(), Some("SWIFT"));
-        assert_eq!(swift.layout.as_deref(), Some("hybrid"));
-        assert!(swift.is_record_or_hybrid());
+        assert_eq!(from_comment.engine.as_deref(), Some("NOVA"));
+        assert_eq!(from_comment.layout.as_deref(), Some("hybrid"));
+        assert!(from_comment.is_record_or_hybrid());
     }
 
     #[test]

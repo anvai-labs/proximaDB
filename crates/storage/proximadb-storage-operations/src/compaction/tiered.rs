@@ -314,10 +314,7 @@ impl CompactionStrategy for TieredCompactionStrategy {
     }
 
     fn applies_to_engine(&self, engine_name: &str) -> bool {
-        matches!(
-            engine_name.to_lowercase().as_str(),
-            "helix" | "swift" | "parquet"
-        )
+        matches!(engine_name.to_lowercase().as_str(), "helix" | "parquet")
     }
 
     fn optimization_hints(&self) -> Vec<String> {
@@ -411,7 +408,7 @@ mod tests {
 
         assert!(!strategy.applies_to_engine("viper"));
         assert!(strategy.applies_to_engine("helix"));
-        assert!(strategy.applies_to_engine("swift"));
+        assert!(!strategy.applies_to_engine("swift"));
         assert!(!strategy.applies_to_engine("sst"));
     }
 

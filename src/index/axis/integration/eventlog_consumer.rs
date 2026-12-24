@@ -641,7 +641,7 @@ impl AxisEventLogConsumer {
     /// Read vectors from data files using the unified VectorExtractor protocol.
     ///
     /// This method uses the ExtractionFactory to create engine-specific extractors,
-    /// providing a consistent interface across all storage engines (SST, SWIFT, HELIX,
+    /// providing a consistent interface across all storage engines (SST, HELIX,
     /// NOVA, RAPTOR).
     async fn read_vectors_from_files(
         &self,

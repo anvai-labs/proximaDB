@@ -7,7 +7,6 @@
 //! 1. **Unified Search Interface**: All storage engines implement `search_vectors_unified`
 //!    - NOVA: Extends Parquet with additional statistics for aggressive I/O pruning
 //!    - SST: Uses hybrid columnar format (ProximaBlocks) with bloom filters and hierarchical blocks
-//!    - SWIFT: Zero-overhead storage with progressive quantization
 //!
 //! 2. **Shared Infrastructure**:
 //!    - `columnar/parquet_reader.rs`: Shared Parquet reader for the columnar engines

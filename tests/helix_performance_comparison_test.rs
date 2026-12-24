@@ -274,7 +274,6 @@ mod performance_comparison_tests {
                 "sst" => proximadb::storage::traits::StorageEngineStrategy::Sst,
                 "raptor" => proximadb::storage::traits::StorageEngineStrategy::Raptor,
                 "nova" => proximadb::storage::traits::StorageEngineStrategy::Nova,
-                "swift" => proximadb::storage::traits::StorageEngineStrategy::Swift,
                 _ => proximadb::storage::traits::StorageEngineStrategy::Sst,
             };
 

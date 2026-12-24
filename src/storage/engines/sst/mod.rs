@@ -121,7 +121,6 @@
 //! ## ❌ **NOT OPTIMAL FOR:**
 //!
 //! - **Large Analytical Queries**: NOVA better for complex analytics
-//! - **Hierarchical Data**: SWIFT better for organized hierarchical storage
 //! - **Batch-Heavy Workloads**: NOVA more efficient for large batch processing
 //! - **Memory-Constrained Systems**: Row-based format uses more memory than columnar
 //!
@@ -166,7 +165,6 @@
 //! ## Integration with Common Infrastructure
 //!
 //! ### Row-Based Format Module (`core/formats/proximablocks/`)
-//! - Shared block structures with SWIFT engine
 //! - Common compression configuration
 //! - Unified batch operations
 //!
@@ -384,7 +382,7 @@ use self::error::{Result, SstError};
 
 // Import search optimization components
 
-// Import Proxima common structures (shared with SWIFT)
+// Import Proxima common structures (shared block format)
 use crate::storage::engines::core::formats::proximablocks::block_structures::{
     BlockCompressionConfig, BlockStatistics, ProximaBlockMetadata, ProximaDataBlock,
 };

@@ -101,17 +101,14 @@ impl EngineCapabilities {
                 CompressionAlgorithm::CompressionBrotli
             }
 
-            // HELIX and SWIFT engine recommendations (SST-based, use LZ4 for speed)
-            (StorageEngine::Helix, CompressionPriority::Speed)
-            | (StorageEngine::Swift, CompressionPriority::Speed) => {
+            // HELIX engine recommendations (SST-based, use LZ4 for speed)
+            (StorageEngine::Helix, CompressionPriority::Speed) => {
                 CompressionAlgorithm::CompressionLz4
             }
-            (StorageEngine::Helix, CompressionPriority::Balanced)
-            | (StorageEngine::Swift, CompressionPriority::Balanced) => {
+            (StorageEngine::Helix, CompressionPriority::Balanced) => {
                 CompressionAlgorithm::CompressionZstd
             }
-            (StorageEngine::Helix, CompressionPriority::Ratio)
-            | (StorageEngine::Swift, CompressionPriority::Ratio) => {
+            (StorageEngine::Helix, CompressionPriority::Ratio) => {
                 CompressionAlgorithm::CompressionBrotli
             }
 
@@ -210,7 +207,7 @@ impl EngineCapabilities {
             StorageEngine::Viper => "VIPER (removed, ADR-093)",
             StorageEngine::Helix => "HELIX",
             StorageEngine::Nova => "NOVA",
-            StorageEngine::Swift => "SWIFT",
+            StorageEngine::Swift => "SWIFT (removed, ADR-096 §3)",
             StorageEngine::Raptor => "RAPTOR",
             StorageEngine::Tst => "TST",
             _ => "Unknown",
@@ -239,11 +236,6 @@ impl EngineCapabilities {
                 SearchIndexType::HNSW,
                 SearchIndexType::IVF,
                 SearchIndexType::HilbertCurve, // Specialized for HELIX
-            ],
-            StorageEngine::Swift => vec![
-                SearchIndexType::Flat,
-                SearchIndexType::HNSW,
-                SearchIndexType::AdaCurve, // Learned space-filling curve (uses Hilbert internally)
             ],
             StorageEngine::Nova => vec![
                 SearchIndexType::Flat,
@@ -275,13 +267,6 @@ impl EngineCapabilities {
                 SearchQuantizationLevel::Binary,
                 SearchQuantizationLevel::PQ8,
             ],
-            StorageEngine::Swift => vec![
-                SearchQuantizationLevel::FP32,
-                SearchQuantizationLevel::INT8,
-                SearchQuantizationLevel::Binary,
-                SearchQuantizationLevel::PQ4,
-                SearchQuantizationLevel::PQ8,
-            ],
             StorageEngine::Nova => vec![
                 SearchQuantizationLevel::FP32,
                 SearchQuantizationLevel::INT8,
@@ -307,12 +292,6 @@ impl EngineCapabilities {
                 SearchPruningStrategy::HilbertRange,
                 SearchPruningStrategy::ZoneMap,
                 SearchPruningStrategy::BlockCentroid,
-            ],
-            StorageEngine::Swift => vec![
-                SearchPruningStrategy::None,
-                SearchPruningStrategy::AdaCurvePruning, // Learned curve-based pruning
-                SearchPruningStrategy::BlockCentroid,
-                SearchPruningStrategy::SuperblockSignature,
             ],
             StorageEngine::Nova => vec![
                 SearchPruningStrategy::None,
@@ -363,7 +342,6 @@ impl EngineCapabilities {
         let pruning = match engine {
             StorageEngine::Sst if collection_size > 10000 => SearchPruningStrategy::BloomFilter,
             StorageEngine::Helix => SearchPruningStrategy::HilbertRange,
-            StorageEngine::Swift => SearchPruningStrategy::AdaCurvePruning, // Learned curve pruning
             StorageEngine::Nova => SearchPruningStrategy::ZoneMap,
             _ => SearchPruningStrategy::None,
         };
@@ -400,8 +378,6 @@ pub enum SearchIndexType {
     PQ,
     /// HELIX-specific Hilbert curve ordering
     HilbertCurve,
-    /// SWIFT AdaCurve - learned space-filling curve (uses Hilbert internally)
-    AdaCurve,
     /// Zone map based pruning (NOVA)
     ZoneMap,
     /// Adaptive matrix structure (RAPTOR)
@@ -434,14 +410,10 @@ pub enum SearchPruningStrategy {
     BlockCentroid,
     /// Hilbert range pruning (HELIX)
     HilbertRange,
-    /// AdaCurve (learned curve) pruning (SWIFT) - uses Hilbert internally
-    AdaCurvePruning,
     /// Zone map pruning (NOVA)
     ZoneMap,
     /// Column statistics pruning (NOVA)
     ColumnStats,
-    /// Superblock signature pruning (SWIFT)
-    SuperblockSignature,
     /// Adaptive tier pruning (RAPTOR)
     AdaptiveTier,
 }

@@ -1,7 +1,7 @@
 //! Quantized Schema Builder for Both ProximaBlocks and Parquet
 //!
 //! This module provides unified schema building for quantized vector storage
-//! across both ProximaBlock-based engines (SST, SWIFT, HELIX) and Parquet-based
+//! across both ProximaBlock-based engines (SST, HELIX) and Parquet-based
 //! engines (NOVA).
 //!
 //! Key Design:
