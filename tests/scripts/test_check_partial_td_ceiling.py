@@ -23,6 +23,12 @@ class StatusParsing(unittest.TestCase):
         self.assertTrue(guard.is_partial("= TD-X-1: t\n:status: Partial\n"))
         self.assertTrue(guard.is_partial("= TD-X-1: t\n**Status:** Partially resolved\n"))
 
+    def test_a_status_cell_on_the_next_line_and_decorated_values_are_read(self):
+        self.assertTrue(guard.is_partial("= TD-X-1: t\n| Status\n| **Partial: #1 shipped**\n"))
+        self.assertTrue(guard.is_partial("= TD-X-1: t\n| Status | *Partial*\n"))
+        self.assertTrue(guard.is_partial("= TD-X-1: t\n| Status | \U0001F7E1 Partial\n"))
+        self.assertTrue(guard.is_partial("= TD-X-1: t\n|Status|**Partial**\n"))
+
     def test_other_statuses_are_not_partial(self):
         for status in ("Open", "In progress — partial implementation", "Resolved", "Impartial"):
             self.assertFalse(guard.is_partial(f"= TD-X-1: t\n| Status | {status}\n"), status)
@@ -37,7 +43,7 @@ class Ratchet(unittest.TestCase):
         self.assertEqual(guard.check(3, 2)[0], 1)
         self.assertEqual(guard.check(2, 2)[0], 0)
         self.assertEqual(guard.check(1, 2)[0], 0)
-        self.assertIn("Lower the ceiling", guard.check(1, 2)[1])
+        self.assertIn("below the ceiling", guard.check(1, 2)[1])
 
     def test_one_more_partial_td_turns_the_count_red(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -49,8 +55,8 @@ class Ratchet(unittest.TestCase):
             (td_dir / "TD-B-1-x.adoc").write_text("= TD-B-1: b\n| Status | **Partial.**\n")
             self.assertEqual(guard.check(len(guard.partial_tds(td_dir)), ceiling)[0], 1)
 
-    def test_the_committed_ceiling_matches_the_tree(self):
-        self.assertEqual(len(guard.partial_tds()), guard.read_ceiling())
+    def test_the_tree_is_not_above_the_committed_ceiling(self):
+        self.assertLessEqual(len(guard.partial_tds()), guard.read_ceiling())
 
 
 if __name__ == "__main__":

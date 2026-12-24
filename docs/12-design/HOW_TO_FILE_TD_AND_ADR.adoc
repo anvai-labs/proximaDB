@@ -71,23 +71,30 @@ textual merge conflict. The convention below removes both failure modes.
    link:adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] §3.2 R5).
    Mark the fixed part resolved and file what remains as its own Open TD, so every
    open item has one owner and one status.
-   * "In progress" means a branch is open on the TD; it does not mean a part is done.
    * TDs that were Partial before the ruling keep their status. A tracker TD that
-     lists slices is not covered.
-   * `scripts/check_partial_td_ceiling.py` holds the count of Partial TDs at a
-     committed ceiling (`docs/10-quality/PARTIAL_TD_CEILING.json`) and fails on a
-     rise. When the count falls, lower the ceiling in the same change
-     (`--mode baseline`).
+     lists slices is not covered: it stays Open and says what is done so far.
+   * `scripts/check_partial_td_ceiling.py` fails when the number of Partial TDs in
+     `docs/10-quality/td/` is above the ceiling in
+     `docs/10-quality/PARTIAL_TD_CEILING.json`. It counts Partial only (owner,
+     2026-12-24), so it does not see "In Progress", and it does not read the legacy
+     table in `TECHNICAL_DEBT.adoc` or the archive. A change that raises the number
+     in the ceiling file is refused in review; no exception is granted.
 
 9. **Two fields say where the work stands against the product** (ADR-105 D3).
-   * A TD on a Supported surface carries a **priority** (`P0` to `P3`) in its header
-     (`:priority:` or a `Priority` row). An open P0 or P1 there is what the stop rule
-     reads; a fix for wrong results, lost rows or a broken transaction invariant, shown
-     by a test that fails without it, is never blocked by that rule (R6).
-   * A new ADR names the **roadmap gate** it advances (G1 to G4, see
-     link:../current/ROADMAP.adoc[the roadmap]) in a `Gate` row of its header, or says
-     `frozen work` when it advances none. Frozen work is recorded, not scheduled.
-   No guard checks these two fields yet; review does.
+   * A TD for a defect on a Supported surface carries a **P-level**, `P0` to `P3`
+     for a new TD, in its header (`:priority:` or a `Priority` row). An open P0 or P1
+     there is what the stop rule reads; a fix for wrong results, lost rows or a broken
+     transaction invariant, shown by a test that fails without it, is never blocked
+     by that rule (R6). Existing TDs that say HIGH, MEDIUM or LOW keep their value
+     until they are next edited.
+   * A new ADR names **the corridor gate it advances**, or says `frozen work`, in a
+     `Gate` row of its header. This guide reads "corridor gate" as one of the
+     roadmap's named gates (G1 to G4,
+     link:../current/ROADMAP.adoc[the roadmap]); that reading is the author's and is
+     not yet ruled. Frozen work is recorded, not scheduled.
+
++
+No guard checks these two fields yet; review does.
 
 == Premise verification (required before implementing a TD or ADR)
 

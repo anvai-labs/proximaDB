@@ -46,8 +46,8 @@ Required flow:
   component-only microbenchmarks.
 - Storage/wire/on-disk format changes must be mixed-read-safe, default-off until
   baked, and gated by round-trip plus quality/recall tests. Before GA (owner
-  decision 2026-11-20) a format break is documented, not gated: state it first in
-  the pull request and changelog; the round-trip and recall tests still apply.
+  decision 2026-11-20; ADR-099, ADR-105 D9) a break is documented, not gated. The
+  tests this rule names still apply, and the rule applies in full from GA.
 - SDK REST transport is generated from `docs/openapi/proximadb-openapi.yaml`
   behind thin ergonomic facades; do not hand-roll REST route/payload parsing.
 - Keep PRs coherent and meaty enough to amortize CI, but still reviewable.

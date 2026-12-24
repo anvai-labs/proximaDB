@@ -63,7 +63,7 @@ link:TECHNICAL_DEBT_CLOSED_2026_06_24.adoc[closed archive]. Changes made:
 | Status | Meaning
 | `Open` | Not started, or only design/scoping exists.
 | `In Progress` | Actively being built; partial code landed this cycle.
-| `Partial` | A foundation/slice has landed and is durable; a named residual remains. (Status line states the residual.)
+| `Partial` | A foundation/slice has landed and is durable; a named residual remains. (Status line states the residual.) Since 2026-12-24 a fix does not move a TD from `Open` to this status: the fixed part is resolved and the remainder is filed as its own `Open` TD (filing guide, rule 8).
 | `Resolved` | Code path complete in the working tree. Moves to the closed archive.
 | `Won't Do` | Explicitly descoped (record the why).
 |===

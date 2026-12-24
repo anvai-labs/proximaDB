@@ -388,12 +388,13 @@ capability-facade-no-regression:
 capability-facade-baseline:
 	python3 scripts/count_capability_facades.py --mode baseline
 
-type-name-ratchet-report:
-	python3 scripts/count_type_name_collisions.py --mode report
-
+.PHONY: partial-td-ceiling-check
 partial-td-ceiling-check:
 	@echo "Enforcing the Partial-TD ceiling (ADR-105 R5, TD-SHAPE-1 S3)..."
 	python3 scripts/check_partial_td_ceiling.py
+
+type-name-ratchet-report:
+	python3 scripts/count_type_name_collisions.py --mode report
 
 type-name-ratchet-no-regression:
 	@echo "Enforcing the public type-name collision ratchet (TD-NAMING-1)..."
