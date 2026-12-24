@@ -399,7 +399,7 @@ collection_affinity = true
 #                                            # a representative recall gate.
 # nprobe_min = 3
 # nprobe_max = 0                             # 0 = unlimited (capped at ncells)
-# ncomp_floor = 0                            # 0 = legacy coarse-PCA width formula (TD-IVF-3)
+# ncomp_floor = 64                           # 0 = the coarse-PCA width formula alone (TD-IVF-3)
 
 # [cache]
 # total_memory_mb = 512

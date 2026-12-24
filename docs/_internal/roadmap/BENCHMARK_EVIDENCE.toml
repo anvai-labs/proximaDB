@@ -2026,3 +2026,22 @@ hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall 
 date = "2026-12-24"
 version = "feat/quant-bitplane-tier1 @ 124fe837f, one-plane arm; cargo test --release --features io-trace"
 notes = "The command is the MiniLM and arXiv leg. The SIFT leg is quant_matrix_two_plane_compacted_eval on that branch only, with PROXIMADB_SIFT_DATASET_DIR=$HOME/sift1m PROXIMADB_SIFT_N=300000 in place of the two Parquet variables."
+
+[[claims]]
+id = "quant_cell_ranking_width_64_default"
+claim = "Cells of a compacted SST segment ranked in 64 principal components instead of the rule's 10 to 14, about 300,000 rows in one segment on local disk, top-10, 1,000 held-out queries, two clustering draws, default shortlist and cells read, survivor range cache disarmed. Recall@10 by id: Hacker News MiniLM (384-d, cosine) 0.870/0.872 to 0.917/0.921, arXiv abstracts (768-d, cosine) 0.964/0.964 to 0.974/0.973, SIFT (128-d, L2) 0.977/0.977 to 0.978/0.978. By distance (a row no farther than the k-th neighbour counts): MiniLM 0.906/0.908 to 0.952/0.957, arXiv 0.964/0.964 to 0.974/0.973. GETs per query: MiniLM 40.4/40.6 to 39.3/39.3, arXiv 56.1/55.7 to 54.4/53.8, SIFT 20.2/21.6 to 21.7/21.1. MiniLM uncompacted (9 segments): 0.954 by id, 0.990 by distance."
+metric = "recall@10, GETs/query, compacted, by width of the cell ranking"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-IVF-3-coarse-pca-projection-width-miscalibrated.adoc",
+  "docs/10-quality/td/TD-QTIER-10-compaction-lowers-recall-on-minilm.adoc",
+  "docs/12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc",
+  "docs/SUPPORTED_SURFACE.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_IVF_NCOMP_FLOOR=<0|64> PROXIMADB_IVF_KMEANS_SEED=<unset|11> PROXIMADB_QUANT_MATRIX_PARQUET=<corpus.parquet> PROXIMADB_QUANT_MATRIX_PARQUET_ROWS=300000 PROXIMADB_SIFT_QUERIES=1000 PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_parquet_shortlist_compacted_eval -- --ignored --exact --nocapture --test-threads=1"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
+date = "2026-12-24"
+version = "feat/quant-calibrated-probe; cargo test --release --features io-trace"

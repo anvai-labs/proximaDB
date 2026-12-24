@@ -1871,9 +1871,10 @@ pub struct CoarseProbeConfig {
     /// 768-d), and wider widths are markedly more robust to poor cell geometry
     /// (degrading `k_c` 90→30 costs +21% at width 32 but only +2.6% at 64) —
     /// which matters because production `k_c` is derived from corpus size and
-    /// varies over orders of magnitude. Ships at 0 pending the seed-sensitivity
-    /// and PCA-conditioning bake. Env: `PROXIMADB_IVF_NCOMP_FLOOR`.
-    #[serde(default)]
+    /// varies over orders of magnitude. Default 64 since 2026-12-24 (owner
+    /// decision, TD-IVF-3): it ranks the cells of text embeddings better at the
+    /// same number of cells read. Env: `PROXIMADB_IVF_NCOMP_FLOOR`.
+    #[serde(default = "default_ncomp_floor")]
     pub ncomp_floor: usize,
     /// TD-RDSTRAT-14: the probe-band ALGORITHM (see
     /// `proximadb-storage-common::probe_policy`). One of sqrt|cbrt|
@@ -1948,6 +1949,9 @@ fn default_nprobe_multiplier() -> f32 {
 fn default_nprobe_min() -> usize {
     3
 }
+fn default_ncomp_floor() -> usize {
+    64
+}
 
 impl Default for CoarseProbeConfig {
     fn default() -> Self {
@@ -1957,7 +1961,7 @@ impl Default for CoarseProbeConfig {
             nprobe_multiplier: default_nprobe_multiplier(),
             nprobe_min: default_nprobe_min(),
             nprobe_max: 0,
-            ncomp_floor: 0, // TD-IVF-3: disabled until the bake clears it
+            ncomp_floor: default_ncomp_floor(),
             algorithm: default_probe_algorithm(),
             base_mb: default_probe_base_mb(),
             cap_mb: default_probe_cap_mb(),
@@ -2305,7 +2309,20 @@ impl SstConfig {
 
 #[cfg(test)]
 mod sst_config_validation_tests {
-    use super::{CompactionConfig, SstConfig, StorageConfig};
+    use super::{CoarseProbeConfig, CompactionConfig, SstConfig, StorageConfig};
+
+    /// TD-IVF-3: a `[coarse_probe]` section that leaves the width floor out gets
+    /// the default, not 0. An explicit 0 still means the formula alone.
+    #[test]
+    fn a_partial_coarse_probe_section_keeps_the_default_width_floor() -> Result<(), toml::de::Error>
+    {
+        let partial: CoarseProbeConfig = toml::from_str("nprobe_min = 4")?;
+        assert_eq!(partial.ncomp_floor, 64);
+        assert_eq!(CoarseProbeConfig::default().ncomp_floor, 64);
+        let off: CoarseProbeConfig = toml::from_str("ncomp_floor = 0")?;
+        assert_eq!(off.ncomp_floor, 0);
+        Ok(())
+    }
 
     #[test]
     fn compaction_multiplier_guard_is_soft_but_invalid_values_fail() {

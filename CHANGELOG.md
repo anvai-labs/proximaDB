@@ -27,6 +27,14 @@ collection's owner and can match every row. Read the field in a SELECT with
 **Changed:** the `metadata` column of the SQL function `vector_search()` is plain
 JSON, `{"lang":"en"}`, and not `{"lang":{"String":"en"}}`.
 
+**Changed (recall, SST):** compaction ranks the cells of a segment in 64
+dimensions, where it used 10 to 14. Searches over compacted text embeddings
+find more of the true neighbours at the same number of cells read; on a 384-d
+corpus recall@10 went from 0.87 to 0.92. Choosing the cells takes 2 to 2.6 times
+as long as it would at the old width, and the clustering step before it is
+faster than it was. `ncomp_floor = 0` under
+`[storage.sst_config.coarse_probe]` restores the old width (TD-IVF-3).
+
 **Fixed (lost rows, SQL):** `COPY table FROM STDIN` stores the rows of a SQL
 table. It reported success and stored nothing. Text and CSV are read, with a
 column list and the usual options, from `psql \copy` and from drivers; a row

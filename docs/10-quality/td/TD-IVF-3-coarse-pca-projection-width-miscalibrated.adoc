@@ -8,7 +8,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Blocked on measurement — flip precondition 1 (seed sensitivity) has been RUN and FAILED.** The 768-d 32-vs-64 ordering does not reproduce across clustering draws, and a width-14 control at the second draw puts the best saving at 6.1%/5.0% via width **32**, with width 64 at parity-or-worse with the shipping default (<<seed-replication>>). The width floor stays plumbed and DISABLED (`ncomp_floor = 0`); the per-width optimum table and the 20–21% magnitude are withdrawn. Widening still helps — but only at **width 32**, and by single digits at top-20.
+| Status | **Default flipped to 64 on 2026-12-24 (owner decision), for recall and not for GETs** (<<default-64-2026-12-24>>). Open: the cloud cell sizes and several segments. Before the flip: flip precondition 1 (seed sensitivity) was RUN and FAILED for the GET saving. The 768-d 32-vs-64 ordering does not reproduce across clustering draws, and a width-14 control at the second draw puts the best saving at 6.1%/5.0% via width **32**, with width 64 at parity-or-worse with the shipping default (<<seed-replication>>). The width floor stayed plumbed and disabled (`ncomp_floor = 0`) until 2026-12-24; the per-width optimum table and the 20–21% magnitude are withdrawn. Widening still helps — but only at **width 32**, and by single digits at top-20.
 | Priority | **P1 — read-side cost.** Object-store round-trips are the dominant cost term under the co-design mandate. Originally measured as a 20–21% GET/query reduction at the 0.98 recall SLA (+9…15% one-time write cost); that magnitude is **withdrawn** after seed replication (see Status). Note the repo-wide recall floor is now 0.975 (TD-IOBUDGET-2, 2026-09-03).
 | Component | `src/storage/engines/sst/block_cluster.rs` — `ivf_projection_dims()` :294, call sites :390 and :598. Env gates `PROXIMADB_IVF_NCOMP`, `_A`, `_B` (ENV_GATE_REGISTRY :131–133, TD-WLP-4b).
 | Relates to | link:TD-IVF-5-pca-deflation-returns-duplicate-components-at-depth.adoc[TD-IVF-5] (bounds how wide the projection can go); link:TD-SEARCH-3-per-operation-read-coalescing.adoc[TD-SEARCH-3] (where the GET cost actually is); link:archive/TD-WLP-4-appendbulk-clustering-at-compaction.adoc[TD-WLP-4] (TD-WLP-4b env gates)
@@ -429,7 +429,7 @@ narrow end is fragile exactly where the geometry is least controlled.
 
 So the resolution is a **floor**, not a formula:
 
-. **`ncomp_floor` is plumbed and ships at 0** (legacy formula, bit-identical).
+. **`ncomp_floor` is plumbed and shipped at 0** (legacy formula, bit-identical) until 2026-12-24; it is 64 since.
   Precedence: env `PROXIMADB_IVF_NCOMP_FLOOR` → TOML
   `[storage.sst_config.coarse_probe] ncomp_floor` → compiled-in default.
   `PROXIMADB_IVF_NCOMP` remains an absolute eval override so bench sweeps can still
@@ -667,3 +667,22 @@ the range over the draws, GETs and MB per query are means.
   about GETs at 768-d stands.
 * 64 does not bring MiniLM to 0.975. The rest is TD-RDSTRAT-15's part.
 * Not measured: other row counts, cloud cell sizes, the write cost on a quiet machine, several segments.
+
+[[default-64-2026-12-24]]
+== The default is 64 (2026-12-24)
+
+At 64 the 384-d corpus reads recall@10 0.917 and 0.921 over two clustering draws, against 0.870 and
+0.872 by the rule; the 768-d corpus 0.974 and 0.973 against 0.964; SIFT is level. The table, the
+conditions and the count by distance are in
+link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence record], section
+"The width that ranks the cells" (ledger entry `quant_cell_ranking_width_64_default`).
+
+* The reason is recall at the same number of cells read. The withdrawn claim about GETs stays
+  withdrawn: GETs fall by 3% on the text corpora and rise by about 2% on SIFT.
+* The cost is at compaction: choosing the cells takes about twice as long on arXiv and 2.6 times as
+  long on MiniLM as with the rule. The k-means++ change of the same pull request cut both.
+* The two preconditions about size and conditioning hold at 64 by the guards named above
+  (`a0_size_budget_tests`, `deep_component_conditioning_tests`).
+* `ncomp_floor = 0` or `PROXIMADB_IVF_NCOMP_FLOOR=0` gives the rule back. A segment already written
+  keeps its width until it is compacted again.
+* Not measured: cloud cell sizes, several segments, other row counts.

@@ -802,3 +802,25 @@ Run from the binary of the held branch `feat/quant-bitplane-tier1` at `124fe837f
 arm. On compacted MiniLM with 200 rows that binary and the one merged with TD-QTIER-9 read the
 same: recall 0.899, 36.41 GETs, 9,152,021.85 bytes. The MiniLM and arXiv leg is on
 develop; the compacted SIFT leg is on that branch only.
+
+== The width that ranks the cells, 1,000 queries (2026-12-24)
+
+About 300,000 rows, one compacted segment on local disk, k = 10, 1,000 held-out queries, the
+default shortlist and number of cells, survivor range cache disarmed. Two clustering draws, the
+compiled-in seed and 11, shown as first / second.
+
+[cols="2,1,1,1,1,1",options="header"]
+|===
+| Corpus | Width | Recall@10 by id | Recall@10 by distance | GETs | Time choosing cells
+| MiniLM 384-d, cosine | rule (12) | 0.870 / 0.872 | 0.906 / 0.908 | 40.4 / 40.6 | 5.3 s
+| | 64 | 0.917 / 0.921 | 0.952 / 0.957 | 39.3 / 39.3 | 13.6 s
+| arXiv 768-d, cosine | rule | 0.964 / 0.964 | 0.964 / 0.964 | 56.1 / 55.7 | 17.7 s
+| | 64 | 0.974 / 0.973 | 0.974 / 0.973 | 54.4 / 53.8 | 36 to 37 s
+| SIFT 128-d, L2 | rule | 0.977 / 0.977 | not measured | 20.2 / 21.6 | not measured
+| | 64 | 0.978 / 0.978 | not measured | 21.7 / 21.1 | not measured
+|===
+
+"By distance" counts a returned row that is no farther than the k-th neighbour, within 1e-6. The
+time is the engine's own trace (`PROXIMADB_TRACE_IVF_FLUSH=1`), with the k-means++ change, on a shared machine. The
+uncompacted layouts read 0.954 by id and 0.990 by distance with 119.7 GETs on MiniLM, and 0.985 by
+either count with 242.7 GETs on arXiv. Ledger entry `quant_cell_ranking_width_64_default`; reading: TD-IVF-3 and TD-QTIER-10.

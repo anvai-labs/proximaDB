@@ -298,15 +298,6 @@ fn default_train_sample(k: usize) -> usize {
         .min(IVF_TRAIN_SAMPLE_CAP)
 }
 
-/// Compiled-in default for the coarse-PCA projection-width floor. **`0` =
-/// disabled**, i.e. the legacy formula below is used unchanged.
-///
-/// TD-IVF-3 measured the GET/query optimum at 32 (128-d) and 64 (384-d, 768-d)
-/// against a formula that yields 10–14, so this constant is the seam that will
-/// carry the widened default once the bake completes. It ships at `0` so the
-/// plumbing lands bit-identical and the flip is a one-line, revertible change.
-const IVF_NCOMP_FLOOR_DEFAULT: usize = 0;
-
 /// Ceiling applied to the *floor* (never to the legacy value, and never to the
 /// explicit `PROXIMADB_IVF_NCOMP` eval override).
 ///
@@ -363,8 +354,7 @@ fn ivf_projection_dims(dim: usize, k: usize) -> usize {
 /// edition 2024 precisely because they race across threads).
 ///
 /// The ceiling binds only `floor`, never the legacy term — so `floor == 0`
-/// reproduces the pre-TD-IVF-3 value exactly and this function is bit-identical
-/// until the default is flipped.
+/// reproduces the pre-TD-IVF-3 value exactly.
 fn projection_dims_with_floor(dim: usize, k: usize, a: f64, b: f64, floor: usize) -> usize {
     let dim_term = a * (dim as f64).log2();
     let k_term = b * (k.max(2) as f64).log2();
@@ -373,10 +363,10 @@ fn projection_dims_with_floor(dim: usize, k: usize, a: f64, b: f64, floor: usize
 }
 
 /// Resolved projection-width floor. Precedence: env `PROXIMADB_IVF_NCOMP_FLOOR`
-/// → TOML `[storage.sst_config.coarse_probe] ncomp_floor` → compiled-in
-/// [`IVF_NCOMP_FLOOR_DEFAULT`], mirroring [`ivf_probe_enabled`]. A malformed env
+/// → TOML `[storage.sst_config.coarse_probe] ncomp_floor` → the default of
+/// `CoarseProbeConfig` (64), mirroring [`ivf_probe_enabled`]. A malformed env
 /// value falls through to config rather than being read as `0`, so a typo cannot
-/// silently disable the widened default once it ships.
+/// silently disable the widened default.
 fn ivf_ncomp_floor() -> usize {
     std::env::var("PROXIMADB_IVF_NCOMP_FLOOR")
         .ok()
@@ -2107,8 +2097,8 @@ mod ncomp_floor_tests {
         }
     }
 
-    /// A malformed value must fall through to config, NOT read as 0. Once the
-    /// default ships widened, parsing a typo as 0 would silently restore the
+    /// A malformed value must fall through to config, NOT read as 0:
+    /// parsing a typo as 0 would silently restore the
     /// under-projecting formula on every segment written — the exact regression
     /// this floor exists to remove, with no error anywhere.
     #[test]
