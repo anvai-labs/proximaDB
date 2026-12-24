@@ -1764,6 +1764,40 @@ fn every_write_that_waits_ends_at_the_timeouts_and_is_not_applied() {
     });
 }
 
+/// COPY into a table another transaction holds waits as INSERT does, ends at
+/// the same timeouts with nothing stored, and stores its rows once the table is
+/// free.
+#[test]
+fn a_copy_waits_for_the_table_and_ends_at_the_timeouts() {
+    async fn copy(wire: &mut Wire, table: &str, row: &str) -> Vec<Msg> {
+        wire.send(b'Q', &cstr(&format!("COPY {table} FROM STDIN")))
+            .await;
+        wire.until(b'G').await;
+        wire.send(b'd', row.as_bytes()).await;
+        wire.send(b'c', b"").await;
+        tokio::time::timeout(WAIT * 10, wire.until_ready())
+            .await
+            .expect("COPY still waits")
+    }
+    run(async {
+        let (_server, mut a, mut b, t) = two_connections("lock_copy").await;
+        let held = format!("BEGIN; INSERT INTO {t} (id, label) VALUES (1, 'a')");
+        exec(&mut a, &held).await;
+        for (setting, code) in [("lock_timeout", "55P03"), ("statement_timeout", "57014")] {
+            exec(&mut b, &format!("SET {setting} = '300ms'")).await;
+            let messages = copy(&mut b, &t, "2\tb\n").await;
+            expect_error(&messages, code, setting);
+            exec(&mut b, &format!("RESET {setting}")).await;
+        }
+        exec(&mut a, "COMMIT").await;
+        tokio::time::sleep(WAIT).await;
+        assert_eq!(labeled_ids(&mut b, &t).await, ["1|a"]);
+        let messages = copy(&mut b, &t, "3\tc\n").await;
+        assert_eq!(command_tags(&messages), ["COPY 1"], "{messages:?}");
+        assert_eq!(labeled_ids(&mut b, &t).await, ["1|a", "3|c"]);
+    });
+}
+
 /// A client that goes away while its statement waits for a lock: the statement
 /// is not applied when the lock comes.
 #[test]
