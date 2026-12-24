@@ -7,7 +7,7 @@
 
 [cols="1,3"]
 |===
-| Status | **Accepted (owner, 2026-12-23): D1 to D9, each as annotated below. Refined by the rulings of 2026-12-24 (§3.2), of which R4 is not in force.** D1, D2 and D3 were accepted first; D4 to D9 and the three items of §3.1 were accepted the same day as one set, when the owner directed "continue as recommended" on a written recommendation for each. D4 is accepted as a target with a measurement before any code, and D8 carries one added ruling. Filed from the conflict audit that link:ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096] D5.6 requires at each release cut. Accepting this ADR changes no default, setting, supported surface or dependency; the work items of §5 do that, each in its own change.
+| Status | **Accepted (owner, 2026-12-23): D1 to D9, each as annotated below. Refined by the rulings of 2026-12-24 (§3.2).** D1, D2 and D3 were accepted first; D4 to D9 and the three items of §3.1 were accepted the same day as one set, when the owner directed "continue as recommended" on a written recommendation for each. D4 is accepted as a target with a measurement before any code, and D8 carries one added ruling. Filed from the conflict audit that link:ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096] D5.6 requires at each release cut. Accepting this ADR changes no default, setting, supported surface or dependency; the work items of §5 do that, each in its own change.
 | Date | 2026-12-22
 | Deciders | Vijaykumar Singh
 | Amends (decided 2026-12-23. Written 2026-12-23, TD-SHAPE-1 S7: the named gates, the ratchets and the order, into the roadmap, the PRD and ADR-096 D4. Not yet written: the ADR-054 amendment and the rule seeds, TD-SHAPE-1 S6 and S12; the ADR-096 D1 and ADR-097 D4 text on the release proof, which no slice names yet — the roadmap states the proof meanwhile) | ADR-096 D1 (what the release proof is) and D4 (roadmap milestones are named gates, not version numbers); link:ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097] D4 (the proof is the M1 query on a context table); ADR-054 (one added admission condition, D8); the exit criteria of the PRD and the roadmap (the TPC and PG-OLTP counts become ratchets); the roadmap's order (the SQL-read slice moves ahead of the remaining OLTP items); the agent-rule seeds (the storage-format migration mandate's pre-GA carve-out, the storage-spine mandate's WAL name, the OLAP executor sentence). Mandate numbers in this ADR are those of `CLAUDE.md.seed` (8 and 18a); `GEMINI.md.seed` numbers the same two rules 22 and 31a.
@@ -204,8 +204,9 @@ _Accepted 2026-12-23, with the freeze list as proposed below._
 * **Stop rule.** An open P0/P1 defect on a Supported surface blocks merges that do not touch the
   corridor. This widens the scorecard's list to availability failures such as TD-SST-1 (I1), and
   it requires every such TD to carry a P-level. _Ruled 2026-12-24 (§3.2 R6): a fix for wrong
-  results or lost rows, shown by a test that fails without it, is never blocked by this rule, on
-  any surface._
+  results, lost rows or a broken transaction invariant, shown by a test that fails without it, is
+  never blocked by this rule, on any surface; work in D2's SQL-read slice counts as touching the
+  corridor._
 
 === D4 — One WAL authority
 
@@ -285,7 +286,9 @@ _Accepted 2026-12-23, with the ruling on the native published path at the end of
   either grows is decided with its modality's corridor gate (S6 records all of this). ADR-097
   leaves open "Whether `MultiModelPlan` and UQL are lowered or deleted; each is decided in its P3
   slice", and no TD holds that decision today: S6 brings it to one, with the legacy federated
-  path under TD-FEDPATH-1.
+  path under TD-FEDPATH-1. _Ruled 2026-12-24: both are lowered into the one logical plan, not
+  deleted. UQL is served today by the REST query port at Beta, and a surface is not removed for
+  having no known users. The freeze above still holds: lowering adds no feature._
 * Routing is decided by the trace-driven cost model already in the tree (D-e; TD-115) before any
   learned planner is considered. The RL planner is frozen (D3).
 * **Ruling on the native published path (2026-12-23).** `src/datafusion/native_tiles` is not an
@@ -364,10 +367,11 @@ On 2026-12-24 the sessions working in parallel compared their merged and open wo
 and reported to one coordinating session. As reported, none found a contradiction with an
 accepted decision; six questions needed a ruling. The owner accepted the recommendation on
 each, and asked that each be grounded by working backwards from the customer and from first
-principles. **Five are in force (R1 to R3, R5, R6). R4 is not:** the review of this record found
-that it contradicts text the owner had not been shown, so the recording session suspended it on
-2026-12-24 and put it back to the owner (below). Two passages, one in R5 and one in R6, were added by
-that review and are not yet ruled; each is marked.
+principles. **All six are in force.** The review of this record found that R4, as first
+accepted, contradicted text the owner had not been shown, so the recording session suspended it
+and put it back to the owner with that text and with what #2755 changes. The owner ruled on it
+again the same day, with three conditions (below), and ruled on three points that review had
+added to R5 and R6; each is marked "second ruling".
 
 How each ruling was tested. _Working backwards_ is adapted from Amazon's practice of starting
 from the customer and from its leadership principles, used here as questions: who is the
@@ -399,20 +403,20 @@ here.
 | Every opt-in format is a reader someone must keep. Before GA a format may be dropped with a documented break (owner rule of 2026-11-20, which D9 item 5 adopts); the line says which outcome is intended and when, so the break is planned and not discovered.
 | D9 item 5 carries the sentence; TD-SHAPE-1 S12 owns it. Each owning TD gains the line when it is next edited. No guard checks this yet.
 
-| **R4. Not in force.** As accepted on 2026-12-24: implicit transactions on pgwire may be activated without a gate (#2755) if the pull request accounts for connection-owned staging, lease lifetime, read visibility and durable outcomes.
-| The developer who points a Postgres client at the server and expects `COMMIT` to be all-or-nothing (durable outcome 1). Without the opt-in `[oltp] atomic_commit` setting, a `COMMIT` that fails partway leaves its earlier statements durable (`docs/03-api-reference/postgres.adoc`).
-| A committed transaction is all-or-nothing.
-| **Back with the owner.** The ruling contradicts text it did not name: ADR-095's status line ("ships default-OFF until its gate passes"), its D3 ("Preserve the opt-in atomic WAL configuration while those paths and same-unit reads are qualified") and D9 ("behind a default-OFF flag"); the vision's non-goal ("behind default-off gates"); the tracker's row that says "Keep implicit transaction wiring gated on" the four conditions; and the tracker's next row, which adds a fifth condition (staged batch identity kept separate from implicit activation). It also did not say what #2755 changes about `atomic_commit`. #2755 does not merge on this ruling.
+| **R4. Implicit transactions on pgwire are on by default, as a documented pre-GA break (#2755), on three conditions.** As its author reports it, #2755 makes every pgwire write that can be staged durable as one unit at `COMMIT` or at the end of the message, with no setting that restores the old behaviour; `[oltp] atomic_commit` stays default false and no longer selects how pgwire commits. _Second ruling, 2026-12-24; it replaces the first, which set no conditions on the default._
+| The developer who points a Postgres client at the server and expects `COMMIT` to be all-or-nothing (durable outcome 1). On develop today, without the opt-in `[oltp] atomic_commit` setting, a `COMMIT` that fails partway leaves its earlier statements durable (`docs/03-api-reference/postgres.adoc`); the author reports further defects that the new write path fixes (a lost update between connections, a transaction that does not see its own writes).
+| A committed transaction is all-or-nothing. A default that returns wrong results is not kept for the sake of a switch: keeping it would mean maintaining the wrong write path beside the right one. Before GA a break is documented, not gated (owner rule of 2026-11-20).
+| #2755 merges only when all three hold, beside its own review and CI. (1) It supersedes by name, each with a dated sentence, the text it contradicts: ADR-095's status line ("ships default-OFF until its gate passes"), its D3 ("Preserve the opt-in atomic WAL configuration while those paths and same-unit reads are qualified") and D9 ("behind a default-OFF flag"); the vision's non-goal ("behind default-off gates"); the `atomic_commit` comment in `src/core/config.rs`; and the two tracker rows ("Keep implicit transaction wiring gated on" the four conditions; staged batch identity kept separate from implicit activation), and any other sentence that states the same default. (2) Every condition it does not meet stays listed as open in the tracker row and in a TD; as reported these are read visibility between connections, the outcome of a commit whose result is unknown, lease lifetime, staged batch identity, and a message that mixes staged writes with DDL or `COPY`. (3) Its body and the changelog state first that a unit with more than one operation writes a group frame even with `atomic_commit` false, so a binary from before group frames cannot read that WAL. pgwire stays Beta and ADR-095 stays Proposed.
 
 | **R5. A fix does not move a TD from Open to Partial.** The fixed part is resolved, and what remains is filed as its own Open TD.
 | The owner and any reader of the ledger, who must be able to tell finished from started.
 | One status means one thing. A count that rises with honest progress is not a ratchet; splitting keeps the Partial count falling without an exception. The cost is one more TD file per split.
-| D3 carries the sentence. _Added by the review of this record, not yet ruled:_ TDs that are Partial today are not re-labelled, and a tracker TD that lists slices (Open, with what is done so far) is not covered. TD-SHAPE-1 S3 writes the rule into the filing guide and builds the guard. Applied first to TD-PGWIRE-LITPRED-1 in #2761 (as reported).
+| D3 carries the sentence. _Second ruling, 2026-12-24:_ TDs that are Partial today are not re-labelled, and a tracker TD that lists slices (Open, with what is done so far) is not covered; the rule applies to a status move made from now on. TD-SHAPE-1 S3 writes the rule into the filing guide and builds the guard. Applied first to TD-PGWIRE-LITPRED-1 in #2761 (as reported).
 
-| **R6. The stop rule does not block a fix for wrong results or lost rows, on any surface.** The fix qualifies by a test that fails without it and shows the defect. _Added by the review of this record, not yet ruled:_ whether a broken transaction invariant is a third such case, and whether work in D2's SQL-read slice counts as touching the corridor while R1's P1 is open.
+| **R6. The stop rule does not block a fix for wrong results, lost rows or a broken transaction invariant, on any surface.** The fix qualifies by a test that fails without it and shows the defect. Work in D2's SQL-read slice counts as touching the corridor, so R1's P1 does not hold it. _The transaction-invariant case and the SQL-read sentence are from the second ruling, 2026-12-24._
 | Every user of any surface: a wrong answer or a lost row is worse than a missing feature.
 | Correctness before breadth. The stop rule holds back new scope while a Supported promise is broken; a correctness fix is not new scope. With R1 open, the rule would otherwise hold #2761, which is reported to fix wrong rows.
-| D3 carries the sentence; TD-SHAPE-1 S3 puts the test criterion in the merge script. Whether #2755 qualifies, in whole or in part, is decided with R4.
+| D3 carries the sentence; TD-SHAPE-1 S3 puts the test criterion in the merge script. #2755 is admitted by R4; its fixes also qualify here where a failing test shows the defect.
 |===
 
 Coordination that needed no ruling, as the sessions reported it: the SQL-read slice
