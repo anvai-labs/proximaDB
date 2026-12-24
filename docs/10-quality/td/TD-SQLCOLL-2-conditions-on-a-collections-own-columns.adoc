@@ -1,0 +1,36 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SQLCOLL-2: some conditions on a collection's metadata and timestamps are refused in SQL
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-24)
+| Priority | **MEDIUM** — each case is an error, not a wrong answer.
+| Component | the row filter of the DML service (`src/services/dml`) and the SQL front end
+| Relates to | TD-SQLCOLL-1, TD-PGWIRE-LITPRED-1; roadmap gate G2
+|===
+
+== Problem
+
+SQL reads and filters a REST collection's `props`, `tenant_id`, `created_at_ns` and
+`updated_at_ns` (TD-SQLCOLL-1). Observed over pgwire on 2026-12-24, these are still refused:
+
+* **Comparing a timestamp or the whole `props` object** in a condition the row filter evaluates, as
+  in `WHERE created_at_ns > '2026-01-01'`: `0A000`. That filter compares text, and neither type
+  orders as its text does, so `collection_columns::check_condition` refuses it. `IS NULL` and
+  `IS NOT NULL` work.
+* **A field inside `props` in an UPDATE or DELETE**, as in
+  `DELETE FROM docs WHERE props->>'lang' = 'fr'`: `42601`, "Expected column name". The same condition
+  works in a SELECT.
+
+Also observed: REST returns a row SQL inserted with its key and its vector among `props`, as
+well as in `id` and `vector`. SQL hides those copies. The primary-key check reads the key from
+`props`, so the copy cannot simply be left out.
+
+== Fix
+
+* Compare values by the column's type in the row filter (TD-PGWIRE-LITPRED-1 does this), then remove
+  the refusal for the two timestamps.
+* Let the condition of an UPDATE or DELETE take the expressions a SELECT takes.
+* Read the primary key of a collection's row from the record's id, then stop writing the copies.

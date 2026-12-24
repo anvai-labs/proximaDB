@@ -4,6 +4,14 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (lost rows and wrong results, SQL on REST collections):** `props`,
+`tenant_id`, `created_at_ns` and `updated_at_ns` of a collection written through
+REST read as NULL in SQL. `WHERE props->>'lang' = 'en'` found nothing, and
+`DELETE ... WHERE props IS NULL` removed every row. They now have their values
+in SELECT, UPDATE and DELETE. SQL can write `props` as a JSON object, which
+replaces the whole metadata; the server sets the other three. Comparing a
+timestamp or the whole `props` object can be refused (TD-SQLCOLL-2).
+
 **Fixed (lost rows, SQL):** `COPY table FROM STDIN` stores the rows of a SQL
 table. It reported success and stored nothing. Text and CSV are read, with a
 column list and the usual options, from `psql \copy` and from drivers; a row

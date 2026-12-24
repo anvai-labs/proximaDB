@@ -75,9 +75,19 @@ Open, observed over pgwire on a REST collection:
 
 * `SHOW TABLES` returns one empty row, and `SELECT table_name FROM information_schema.tables`, with
   or without a filter, returns none; `SELECT *` lists the collection.
-* `SELECT *` returns NULL for `tenant_id`, `created_at_ns`, `updated_at_ns` and `props`.
 * A search or a scan reads the whole collection into memory, and so do an UPDATE or DELETE that does
   not name the key, a UNIQUE check and `LIMIT n`. Sending the search to the vector engine is not done.
+
+== What changed (2026-12-24)
+
+`props`, `tenant_id`, `created_at_ns` and `updated_at_ns` of a collection were looked up among the
+metadata fields and read as NULL. Observed over pgwire: `WHERE props->>'lang' = 'en'` returned no
+rows, and `DELETE FROM <collection> WHERE props IS NULL` removed every row, metadata or not. SELECT,
+UPDATE and DELETE now read them through `src/services/dml/collection_columns.rs`: the tenant is the
+collection's owner, the rest comes from the record.
+SQL can write `props`; the server sets the other three, and an attempt to assign them is refused.
+Test: `sql_reads_and_writes_the_metadata_of_a_rest_collection`. What is still refused is
+TD-SQLCOLL-2.
 
 Tables in the vector store have no change feed (found by review, 2026-12-22):
 
