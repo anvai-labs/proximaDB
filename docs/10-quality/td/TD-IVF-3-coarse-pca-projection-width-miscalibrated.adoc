@@ -693,9 +693,15 @@ link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence r
   whatever the row count, so the floor applies only as far as the directory stays within 1/32 of the
   segment's SQ8 bytes. The full 64 needs about 8,200 rows. The share is a choice, not a measured
   optimum.
-* *Collections compacted before this reach the new width at their next compaction.* A compaction
-  reuses the collection's cell model, so a model narrower than the floor is now a reason to train
-  again, like drift. A model wider than the floor is kept.
+* *A collection compacted before this reaches the new width when a compaction rewrites most of it.* A
+  compaction reuses the collection's cell model, so a model narrower than the floor is now a reason to
+  train again, but only for an output that covers more rows than any cell space left beside it.
+  Smaller compactions keep the narrow model: training there would give each of them a cell space of
+  its own and leave the collection's model as it was. A large segment that no compaction rewrites
+  therefore keeps the collection at the old width. A model wider than the floor is kept, and so is a
+  narrow one when training does not fit the spill's working memory.
+* A collection under about 8,200 rows can train again as it grows, because the width it can carry
+  rises with the output.
 * `ncomp_floor = 0` or `PROXIMADB_IVF_NCOMP_FLOOR=0` gives the rule back for models trained from then
   on. A collection already at 64 keeps its model until it is trained again for another reason.
 * Not measured: cloud cell sizes, several segments, other row counts.

@@ -785,6 +785,10 @@ pub struct ProbePlan {
 pub struct SharedCellSpace {
     pub model: CoarseModel,
     pub covered_rows: u64,
+    /// Rows of the largest cell space once the compaction's inputs are retired.
+    /// An output with more rows than this becomes the collection's model; one
+    /// with fewer leaves the present kind of model in place.
+    pub rows_after_retiring: u64,
 }
 
 /// The parsed collection directory.
@@ -1359,11 +1363,22 @@ impl PaxCentroidDirectory {
     /// outliers cannot ratchet the drift test open. `None` when nothing is
     /// covered or the template's cells are incomplete.
     pub fn collection_model(&self) -> Option<SharedCellSpace> {
+        self.collection_model_for_compaction(&[])
+    }
+
+    /// [`Self::collection_model`] for a compaction that retires the segments
+    /// named `retiring` (as in [`DirectorySegment::name`]).
+    pub fn collection_model_for_compaction(&self, retiring: &[&str]) -> Option<SharedCellSpace> {
         let spaces = self.cell_spaces();
         let mut rows_by_space: HashMap<u64, u64> = HashMap::new();
+        let mut rows_left_by_space: HashMap<u64, u64> = HashMap::new();
         for (idx, segment) in self.covered_segments() {
             *rows_by_space.entry(spaces[idx]).or_default() += segment.rows_covered;
+            if !retiring.contains(&segment.name.as_str()) {
+                *rows_left_by_space.entry(spaces[idx]).or_default() += segment.rows_covered;
+            }
         }
+        let rows_after_retiring = rows_left_by_space.into_values().max().unwrap_or(0);
         let (space, covered_rows) = rows_by_space
             .into_iter()
             .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))?;
@@ -1375,6 +1390,7 @@ impl PaxCentroidDirectory {
         Some(SharedCellSpace {
             model,
             covered_rows,
+            rows_after_retiring,
         })
     }
 
@@ -2394,6 +2410,16 @@ mod tests {
             shared_space.covered_rows, 55,
             "s1 + s2 share one cell space"
         );
+        assert_eq!(shared_space.rows_after_retiring, 55, "nothing retires");
+        for (retiring, left) in [
+            (&["s1.pax"][..], 30),
+            (&["s2.pax", "l0.pax"], 49),
+            (&["s1.pax", "s2.pax", "other.pax"], 0),
+        ] {
+            let space = dir.collection_model_for_compaction(retiring).unwrap();
+            assert_eq!(space.rows_after_retiring, left, "{retiring:?}");
+            assert_eq!(space.covered_rows, 55, "the model is still today's");
+        }
         let model = shared_space.model;
         assert_eq!(model.k_c(), 3);
         assert_eq!(model.pca_mean, big.model.pca_mean);

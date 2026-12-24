@@ -1277,6 +1277,7 @@ pub(crate) fn cluster_external_mvcc(
         dim,
         usable_rows,
         destination_url,
+        estimated_training_peak_bytes <= max_working_memory_bytes,
     )? {
         Some(shared) => shared,
         None => {
@@ -1365,7 +1366,9 @@ pub(crate) fn cluster_external_mvcc(
 }
 
 /// TD-PAXDIR-1 D3: the collection's shared model as a spill classifier, or
-/// `None` when none is set for this write or a retrain trigger fires.
+/// `None` when none is set for this write or a retrain trigger fires. A model
+/// that is only too narrow is kept when training does not fit the working set
+/// (`can_train`): a wider ranking is a gain, not a reason to fail.
 /// Returns the classifier, the space's trained radii (squared) for the
 /// output to keep, and 0 rows trained. The
 /// dimension and cell-count checks run before any pass over the rows; drift
@@ -1376,6 +1379,7 @@ fn shared_spill_classifier(
     dim: usize,
     usable_rows: usize,
     destination_url: Option<&str>,
+    can_train: bool,
 ) -> Result<
     Option<(
         crate::storage::engines::sst::block_cluster::IvfProbeClassifier,
@@ -1399,7 +1403,12 @@ fn shared_spill_classifier(
         );
     };
     let verdict = shared_model_precheck(&space, usable_rows, dim, destination_url);
-    if verdict != SharedModelVerdict::Accept {
+    let keep = match verdict {
+        SharedModelVerdict::Accept => true,
+        SharedModelVerdict::Narrow(_) => !can_train,
+        _ => false,
+    };
+    if !keep {
         retrain(verdict);
         return Ok(None);
     }
@@ -2254,6 +2263,7 @@ mod tests {
         let shared = std::sync::Arc::new(
             proximadb_storage_common::centroid_directory::SharedCellSpace {
                 covered_rows: model.rows_covered(),
+                rows_after_retiring: 0,
                 model,
             },
         );
@@ -2307,23 +2317,28 @@ mod tests {
         let shared = std::sync::Arc::new(
             proximadb_storage_common::centroid_directory::SharedCellSpace {
                 covered_rows: narrow.rows_covered(),
+                rows_after_retiring: 0,
                 model: narrow,
             },
         );
-        let root = tempfile::tempdir().expect("test root");
-        let winners = resolve_external_mvcc(
-            root.path(),
-            spill(records()).into_iter().map(Ok),
-            64 * 1024,
-            8,
-            10_000,
-        )
-        .expect("MVCC winners");
-        let _scope = CollectionModelScope::enter(Some(shared));
-        let output =
-            cluster_external_mvcc(winners, root.path(), 64 * 1024, 8, 64 * 1024 * 1024, None)
-                .expect("cluster");
-        assert_eq!(output.model().n_comp, 8, "trained again at the full 8-d");
+        let width_with = |working_memory: u64| {
+            let root = tempfile::tempdir().expect("test root");
+            let winners = resolve_external_mvcc(
+                root.path(),
+                spill(records()).into_iter().map(Ok),
+                64 * 1024,
+                8,
+                10_000,
+            )
+            .expect("MVCC winners");
+            let _scope = CollectionModelScope::enter(Some(std::sync::Arc::clone(&shared)));
+            cluster_external_mvcc(winners, root.path(), 64 * 1024, 8, working_memory, None)
+                .expect("cluster")
+                .model()
+                .n_comp
+        };
+        assert_eq!(width_with(64 * 1024 * 1024), 8, "trained at the full 8-d");
+        assert_eq!(width_with(1024), 2, "training does not fit: model kept");
     }
 
     #[test]

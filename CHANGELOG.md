@@ -32,8 +32,8 @@ dimensions, where it used 10 to 14. Searches over compacted text embeddings
 find more of the true neighbours at the same number of cells read; on a 384-d
 corpus recall@10 went from 0.87 to 0.92. Choosing the cells takes 2 to 2.6 times
 as long as it would at the old width, and the clustering step before it is
-faster than it was. A collection compacted before gets the new width at its next
-compaction; small segments keep a narrow one. `ncomp_floor = 0` under
+faster than it was. A collection compacted before gets the new width when a
+compaction rewrites most of its rows; small segments keep a narrow one. `ncomp_floor = 0` under
 `[storage.sst_config.coarse_probe]` turns this off for models trained from then
 on (TD-IVF-3).
 

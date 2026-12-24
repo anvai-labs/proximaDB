@@ -815,12 +815,16 @@ pub(crate) enum SharedModelVerdict {
     Narrow(usize),
 }
 
-/// The checks that need no classification: dimension, the width that ranks the
-/// cells (TD-IVF-3: a collection trained before the floor rose has to reach it),
-/// and whether the model's cell count still suits the collection. Cells are sized on the
-/// collection's rows (the rows the space covers, or the output if larger),
-/// not on one output — a minor compaction classifying into collection-sized
-/// cells is intended: the directory plans over distinct cells.
+/// The checks that need no classification: dimension, whether the model's cell
+/// count still suits the collection, and the width that ranks the cells. Cells
+/// are sized on the collection's rows (the rows the space covers, or the output
+/// if larger), not on one output — a minor compaction classifying into
+/// collection-sized cells is intended: the directory plans over distinct cells.
+///
+/// The width is a reason to retrain only for an output that becomes the
+/// collection's model (TD-IVF-3), and is sized on that output. A smaller output
+/// would train a cell space of its own, the next compaction would find the same
+/// narrow model, and every compaction would train again.
 pub(crate) fn shared_model_precheck(
     space: &proximadb_storage_common::centroid_directory::SharedCellSpace,
     output_rows: usize,
@@ -842,9 +846,11 @@ pub(crate) fn shared_model_precheck(
     if needed.saturating_mul(SHARED_MODEL_MAX_GROWTH) < k {
         return SharedModelVerdict::Oversized(needed);
     }
-    let width = shared_model_min_width(dim, output_rows, destination);
-    if (model.n_comp as usize) < width {
-        return SharedModelVerdict::Narrow(width);
+    if output_rows as u64 > space.rows_after_retiring {
+        let width = shared_model_min_width(dim, output_rows, destination);
+        if (model.n_comp as usize) < width {
+            return SharedModelVerdict::Narrow(width);
+        }
     }
     SharedModelVerdict::Accept
 }
@@ -2261,6 +2267,8 @@ mod shared_model_tests {
         Arc::new(SharedCellSpace {
             model,
             covered_rows,
+            // The compaction rewrites every segment of the collection.
+            rows_after_retiring: 0,
         })
     }
 
@@ -2307,6 +2315,20 @@ mod shared_model_tests {
         assert_eq!(narrow.model.n_comp, 6);
         assert_eq!(
             shared_model_precheck(&narrow, ROWS, 16, None),
+            SharedModelVerdict::Narrow(16)
+        );
+        // An output that leaves a larger narrow space behind would not become
+        // the collection's model, so it does not train one.
+        let beside = |rows_after_retiring: usize| SharedCellSpace {
+            rows_after_retiring: rows_after_retiring as u64,
+            ..(*narrow).clone()
+        };
+        assert_eq!(
+            shared_model_precheck(&beside(ROWS), ROWS, 16, None),
+            SharedModelVerdict::Accept
+        );
+        assert_eq!(
+            shared_model_precheck(&beside(ROWS - 1), ROWS, 16, None),
             SharedModelVerdict::Narrow(16)
         );
         // An output too small to carry the wider directory keeps the model.
@@ -2358,6 +2380,7 @@ mod shared_model_tests {
         let grown = Arc::new(SharedCellSpace {
             model: shared.model.clone(),
             covered_rows: rows_needing(3 * k) as u64,
+            rows_after_retiring: 0,
         });
         assert!(matches!(
             shared_model_precheck(&grown, 400, 16, None),
