@@ -3,11 +3,13 @@
 //! The time of a write, given by the server when the write enters the log (TD-MVCCRES-4).
 //!
 //! Reads and compaction order the copies of a row by `updated_at_ns`, so it must not come from a
-//! client. Each record gets a later time than every record stamped before it in this process, so
-//! two copies written by it never tie, not even within one batch or one tick of the clock.
+//! client. Each record gets a later time than every record stamped before it in this process, also
+//! within one batch or one tick of the clock. An engine that stores a coarser time can still make
+//! two copies equal (TD-MVCCRES-7).
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use proximadb_kernel::time::now_unix_ns;
 use proximadb_records::ProximaRecord;
 
 static LAST_NS: AtomicI64 = AtomicI64::new(0);
@@ -25,8 +27,7 @@ pub(super) fn stamp(records: &mut [ProximaRecord]) {
     if records.is_empty() {
         return;
     }
-    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-    let first = reserve(&LAST_NS, now_ns, records.len() as i64);
+    let first = reserve(&LAST_NS, now_unix_ns(), records.len() as i64);
     for (record, time) in records.iter_mut().zip(first..) {
         record.updated_at_ns = time;
     }
@@ -47,7 +48,7 @@ mod tests {
 
     #[test]
     fn a_client_time_is_replaced() {
-        let before = chrono::Utc::now().timestamp_nanos_opt().expect("now");
+        let before = now_unix_ns();
         let mut records = vec![ProximaRecord::default(); 3];
         records[0].updated_at_ns = 0;
         records[1].updated_at_ns = i64::MAX;

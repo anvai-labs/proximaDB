@@ -5317,16 +5317,21 @@ impl VectorOperationsService {
         let collection_id = self.resolve_insert_target(collection_id, &vectors).await?;
 
         let start = std::time::Instant::now();
-        let _batch_result = self
-            .wal_manager
-            .write_vector_batch_native_arc(&collection_id, vectors.clone())
+        let (record_count, bytes_written) = (vectors.len(), inserted_bytes_estimate(&vectors));
+
+        // The log stamps the rows, so a handle kept here makes it copy them.
+        #[cfg(feature = "axis")]
+        let to_index = {
+            let collection = self.get_or_load_collection(&collection_id).await?;
+            collection_uses_axis_indexes(self.axis_runtime_enabled, &collection)
+                .then(|| vectors.clone())
+        };
+        self.wal_manager
+            .write_vector_batch_native_arc(&collection_id, vectors)
             .await?;
 
         #[cfg(feature = "axis")]
-        let collection = self.get_or_load_collection(&collection_id).await?;
-        #[cfg(feature = "axis")]
-        let axis_duration = if collection_uses_axis_indexes(self.axis_runtime_enabled, &collection)
-        {
+        let axis_duration = if let Some(vectors) = to_index {
             let axis_start = std::time::Instant::now();
             for record in vectors.iter() {
                 if let Err(e) = self
@@ -5353,7 +5358,7 @@ impl VectorOperationsService {
         } else {
             tracing::debug!(
                 collection_id,
-                records = vectors.len(),
+                records = record_count,
                 "ADR-081: skipping AXIS insert feed because collection has no index_configs"
             );
             std::time::Duration::ZERO
@@ -5364,20 +5369,16 @@ impl VectorOperationsService {
         let axis_duration = std::time::Duration::ZERO;
 
         let duration_micros = start.elapsed().as_micros() as i64;
-        let bytes_written = inserted_bytes_estimate(&vectors);
 
         debug!(
             "✅ Direct insert: wrote {} records to WAL for collection {} in {}μs (AXIS: {:?})",
-            vectors.len(),
-            collection_id,
-            duration_micros,
-            axis_duration
+            record_count, collection_id, duration_micros, axis_duration
         );
         self.invalidate_query_cache(&collection_id).await;
         self.publish_content_revision(&collection_id, None).await;
 
         Ok(crate::storage::engines::InsertResult {
-            entries_written: vectors.len() as i64,
+            entries_written: record_count as i64,
             duration_micros,
             bytes_written,
         })

@@ -2081,15 +2081,6 @@ impl WriteAheadLogManager {
         Ok(0)
     }
 
-    /// Get all vectors for a collection (modern batch approach)
-    pub async fn get_collection_entries(
-        &self,
-        collection_id: &str,
-    ) -> Result<Vec<proximadb_records::ProximaRecord>> {
-        let wal_behavior = self.default_wal_behavior();
-        wal_behavior.get_collection_vectors(collection_id).await
-    }
-
     /// Get WAL statistics
     pub async fn stats(&self) -> Result<WALStats> {
         tracing::debug!(
@@ -3658,6 +3649,46 @@ mod wal_manager_infra_tests {
             after, expected,
             "working-set bytes must reflect the unflushed batch total_size_bytes"
         );
+    }
+
+    /// Every way into the log dates the write itself: the last one wins, whatever time it carries.
+    #[tokio::test]
+    async fn the_last_write_wins_through_every_entry_point() {
+        let mut config = WALConfig::default();
+        config.performance.sync_mode = config::SyncMode::MemoryOnly;
+        let name = "write_time_entry_points".to_string();
+        let manager = WriteAheadLogManager::new_for_collection(config, name.clone())
+            .await
+            .expect("manager");
+        // Each write carries an older time than the one before it.
+        let row = |entry_point: &str, updated_at_ns: i64| ProximaRecord {
+            oid: "a".to_string(),
+            origin: Some(entry_point.to_string()),
+            updated_at_ns,
+            ..Default::default()
+        };
+        let id = "a".to_string();
+        let last_write = || async {
+            let found = manager.search_record(&name, &id).await.expect("read");
+            found.and_then(|record| record.origin)
+        };
+
+        let first = row("batch", i64::MAX);
+        manager
+            .write_vector_batch_native_arc(&name, Arc::new(vec![first]))
+            .await
+            .expect("batch");
+        assert_eq!(last_write().await.as_deref(), Some("batch"));
+        manager
+            .insert_vectors(name.clone(), vec![row("vectors", 2)])
+            .await
+            .expect("vectors");
+        assert_eq!(last_write().await.as_deref(), Some("vectors"));
+        manager
+            .insert_record(name.clone(), id.clone(), row("record", 1))
+            .await
+            .expect("record");
+        assert_eq!(last_write().await.as_deref(), Some("record"));
     }
 
     #[tokio::test]

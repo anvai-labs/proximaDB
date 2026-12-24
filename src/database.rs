@@ -1013,18 +1013,6 @@ impl ProximaDB {
             "✅ ProximaDB::start - Assignment recovery completed (or skipped if no service)"
         );
 
-        // Step 4: Recover vectors from write buffer (in-memory data)
-        tracing::info!("🔄 ProximaDB::start - Step 4: Recovering vectors from write buffer...");
-        if let Some(ref multi_server) = self.multi_server {
-            crate::observability::io_trace::in_boot_scope(
-                multi_server
-                    .shared_services
-                    .recover_vectors_from_write_buffer(&self.storage),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to recover vectors from write buffer: {}", e))?;
-        }
-
         // TD-CACHE-1 S2: background restart warming — replay per-tenant
         // warm-set manifests (demand-proven hot ranges from the previous
         // instance) + control-invariants prefill for the referenced segments.
@@ -2283,7 +2271,7 @@ mod boot_scope_tests {
     /// only thing keeping that request off the operator's `boot` line was
     /// `tokio::spawn` dropping task-locals. Now `ProximaDB::new` wraps its
     /// shared services (the catalog load, recovery) in the boot scope,
-    /// `start()` wraps its I/O steps (1, 2, 4) individually, and nothing wraps
+    /// `start()` wraps its I/O steps (1, 2) individually, and nothing wraps
     /// `db.start()` as a whole or the multi-server start. Built so this file
     /// does not match itself: the needles are joined at run time and only the
     /// production part of `database.rs` (before its first `cfg(test)`) is read.
@@ -2309,8 +2297,8 @@ mod boot_scope_tests {
             .collect();
         assert_eq!(
             wrapped.len(),
-            4,
-            "ProximaDB::new's shared services and steps 1, 2 and 4 of start() are wrapped \
+            3,
+            "ProximaDB::new's shared services and steps 1 and 2 of start() are wrapped \
              individually: {wrapped:?}"
         );
         for call in &wrapped {
@@ -2318,13 +2306,9 @@ mod boot_scope_tests {
             let is_shared_services = argument.contains("SharedServices::new(");
             let is_storage_start = argument.contains("storage.start()");
             let is_graph_recovery = argument.contains("recover_all_graphs()");
-            let is_write_buffer_recovery = argument.contains("recover_vectors_from_write_buffer(");
             assert!(
-                is_shared_services
-                    || is_storage_start
-                    || is_graph_recovery
-                    || is_write_buffer_recovery,
-                "an in_boot_scope call that is not one of the four boot I/O steps: {argument}"
+                is_shared_services || is_storage_start || is_graph_recovery,
+                "an in_boot_scope call that is not one of the three boot I/O steps: {argument}"
             );
         }
         let bind = format!(

@@ -15,7 +15,8 @@
 
 The server gives every write a later time than the ones before it, but it remembers the last time only
 in memory. After a restart it starts from the clock. If a stored row has a later time than the clock,
-an update of that row is older than the stored copy, and reads return the stored one. By reading, not reproduced.
+an update of that row is older than the stored copy, and reads return the stored one. The same can happen when another machine with a slower clock takes over
+the storage. By reading, not reproduced.
 
 == Fix
 
