@@ -39,21 +39,8 @@ impl SessionManager {
         let process_id = self.next_process_id.fetch_add(1, Ordering::SeqCst);
         let session_num = self.session_counter.fetch_add(1, Ordering::SeqCst);
 
-        let session = Session {
-            id: format!("pg-{}-{}", process_id, session_num),
-            process_id,
-            secret_key: rand::random(),
-            cancellation_flag: Arc::new(AtomicBool::new(false)),
-            user: String::new(),
-            database: String::new(),
-            client_addr: addr,
-            state: SessionState::Startup,
-            transaction_state: TransactionState::Idle,
-            parameters: HashMap::new(),
-            identity: None,
-            created_at: std::time::Instant::now(),
-            last_activity: std::time::Instant::now(),
-        };
+        let id = format!("pg-{}-{}", process_id, session_num);
+        let session = Session::new(id, process_id, rand::random(), addr);
 
         // Store session
         let session_arc = Arc::new(RwLock::new(session.clone()));
@@ -130,6 +117,14 @@ impl Default for SessionManager {
     }
 }
 
+/// The session's default access mode, `on` or `off`. `SET SESSION
+/// CHARACTERISTICS AS TRANSACTION READ ONLY` is another spelling of setting it.
+pub const DEFAULT_TRANSACTION_READ_ONLY: &str = "default_transaction_read_only";
+
+/// The parameters a client can change whose new value the server reports with a
+/// ParameterStatus.
+pub const REPORTED_PARAMETERS: [&str; 2] = ["application_name", DEFAULT_TRANSACTION_READ_ONLY];
+
 /// PostgreSQL session
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -154,6 +149,15 @@ pub struct Session {
     pub transaction_state: TransactionState,
     /// Session parameters
     pub parameters: HashMap<String, String>,
+    /// The parameters the startup packet set: what `RESET` restores.
+    startup_parameters: HashMap<String, String>,
+    /// `parameters` as they were before the first `SET` or `RESET` of the open
+    /// transaction or implicit unit, which takes its changes back when it does
+    /// not commit. `None` while it has changed none.
+    parameters_before_unit: Option<HashMap<String, String>>,
+    /// The names `SET LOCAL` set in the open transaction or implicit unit, each
+    /// with the session's own value (`None`: unset), which comes back at commit.
+    local_parameters: HashMap<String, Option<String>>,
     /// TD-ABAC-10 (ADR-087): the ONE caller identity for this connection,
     /// constructed at startup after the tenant/subject trust gates pass —
     /// tenant = the resolved startup tenant, subject = the accepted `user`
@@ -168,14 +172,119 @@ pub struct Session {
 }
 
 impl Session {
+    fn new(id: String, process_id: u32, secret_key: u32, client_addr: SocketAddr) -> Self {
+        Self {
+            id,
+            process_id,
+            secret_key,
+            cancellation_flag: Arc::new(AtomicBool::new(false)),
+            user: String::new(),
+            database: String::new(),
+            client_addr,
+            state: SessionState::Startup,
+            transaction_state: TransactionState::Idle,
+            parameters: HashMap::new(),
+            startup_parameters: HashMap::new(),
+            parameters_before_unit: None,
+            local_parameters: HashMap::new(),
+            identity: None,
+            created_at: std::time::Instant::now(),
+            last_activity: std::time::Instant::now(),
+        }
+    }
+
     /// Update last activity time
     pub fn touch(&mut self) {
         self.last_activity = std::time::Instant::now();
     }
 
+    /// The parameters, to be changed by the open transaction or implicit unit:
+    /// [`Self::keep_parameters`] at its commit, else [`Self::revert_parameters`].
+    fn changing_parameters(&mut self) -> &mut HashMap<String, String> {
+        if self.parameters_before_unit.is_none() {
+            self.parameters_before_unit = Some(self.parameters.clone());
+        }
+        &mut self.parameters
+    }
+
     /// Set a session parameter
     pub fn set_parameter(&mut self, name: &str, value: &str) {
+        self.local_parameters.remove(name);
+        self.changing_parameters()
+            .insert(name.to_string(), value.to_string());
+    }
+
+    /// `SET LOCAL`: the value until the open transaction or implicit unit ends.
+    pub fn set_local_parameter(&mut self, name: &str, value: &str) {
+        let session_value = match self.local_parameters.remove(name) {
+            Some(earlier) => earlier,
+            None => self.parameters.get(name).cloned(),
+        };
+        self.changing_parameters()
+            .insert(name.to_string(), value.to_string());
+        self.local_parameters
+            .insert(name.to_string(), session_value);
+    }
+
+    /// A parameter of the startup packet: the session starts with it, and
+    /// `RESET` restores it.
+    pub fn start_with_parameter(&mut self, name: &str, value: &str) {
+        self.startup_parameters
+            .insert(name.to_string(), value.to_string());
         self.parameters.insert(name.to_string(), value.to_string());
+    }
+
+    /// `RESET name` / `SET name TO DEFAULT`.
+    pub fn reset_parameter(&mut self, name: &str) {
+        match self.startup_parameters.get(name).cloned() {
+            Some(value) => self.set_parameter(name, &value),
+            None => {
+                self.local_parameters.remove(name);
+                self.changing_parameters().remove(name);
+            }
+        }
+    }
+
+    /// `RESET ALL` (and the parameters' part of `DISCARD ALL`).
+    pub fn reset_all_parameters(&mut self) {
+        self.local_parameters.clear();
+        *self.changing_parameters() = self.startup_parameters.clone();
+    }
+
+    /// The transaction or implicit unit committed: its parameter changes stay,
+    /// but for the `SET LOCAL` ones.
+    pub fn keep_parameters(&mut self) {
+        self.parameters_before_unit = None;
+        for (name, session_value) in std::mem::take(&mut self.local_parameters) {
+            match session_value {
+                Some(value) => self.parameters.insert(name, value),
+                None => self.parameters.remove(&name),
+            };
+        }
+    }
+
+    /// The transaction or implicit unit failed or was rolled back: its
+    /// parameter changes are undone.
+    pub fn revert_parameters(&mut self) {
+        self.local_parameters.clear();
+        if let Some(before) = self.parameters_before_unit.take() {
+            self.parameters = before;
+        }
+    }
+
+    /// Whether a transaction that names no access mode is read-only.
+    pub fn default_transaction_read_only(&self) -> bool {
+        self.reported(DEFAULT_TRANSACTION_READ_ONLY) == "on"
+    }
+
+    /// The value the client is told for one of [`REPORTED_PARAMETERS`].
+    pub fn reported(&self, name: &str) -> &str {
+        let unset = if name == DEFAULT_TRANSACTION_READ_ONLY {
+            "off"
+        } else {
+            ""
+        };
+        self.parameters.get(name).map_or(unset, String::as_str)
     }
 
     /// Get a session parameter
@@ -289,21 +398,7 @@ mod tests {
 
     #[test]
     fn test_transaction_state() {
-        let mut session = Session {
-            id: "test".to_string(),
-            process_id: 1,
-            secret_key: 123,
-            cancellation_flag: Arc::new(AtomicBool::new(false)),
-            user: String::new(),
-            database: String::new(),
-            client_addr: "127.0.0.1:5432".parse().unwrap(),
-            state: SessionState::Ready,
-            transaction_state: TransactionState::Idle,
-            parameters: HashMap::new(),
-            identity: None,
-            created_at: std::time::Instant::now(),
-            last_activity: std::time::Instant::now(),
-        };
+        let mut session = blank_session();
 
         assert_eq!(session.transaction_state.status_byte(), 'I');
 
@@ -320,21 +415,43 @@ mod tests {
     }
 
     fn blank_session() -> Session {
-        Session {
-            id: "test".to_string(),
-            process_id: 1,
-            secret_key: 123,
-            cancellation_flag: Arc::new(AtomicBool::new(false)),
-            user: String::new(),
-            database: String::new(),
-            client_addr: "127.0.0.1:5432".parse().unwrap(),
-            state: SessionState::Ready,
-            transaction_state: TransactionState::Idle,
-            parameters: HashMap::new(),
-            identity: None,
-            created_at: std::time::Instant::now(),
-            last_activity: std::time::Instant::now(),
-        }
+        let client_addr = "127.0.0.1:5432".parse().unwrap();
+        Session::new("test".to_string(), 1, 123, client_addr)
+    }
+
+    /// A transaction's `SET`s and `RESET`s are undone with it and kept with
+    /// its commit; `RESET` restores what the startup packet set.
+    #[test]
+    fn parameters_follow_their_transaction_and_reset_to_startup() {
+        let mut session = blank_session();
+        session.start_with_parameter("application_name", "pool");
+        session.set_parameter(DEFAULT_TRANSACTION_READ_ONLY, "on");
+        session.keep_parameters();
+        assert!(session.default_transaction_read_only());
+
+        session.reset_all_parameters();
+        session.set_parameter("application_name", "other");
+        assert!(!session.default_transaction_read_only());
+        session.revert_parameters();
+        assert!(session.default_transaction_read_only());
+        assert_eq!(session.reported("application_name"), "pool");
+
+        session.set_parameter("application_name", "other");
+        session.reset_parameter("application_name");
+        session.reset_parameter(DEFAULT_TRANSACTION_READ_ONLY);
+        session.keep_parameters();
+        session.revert_parameters();
+        assert_eq!(session.reported("application_name"), "pool");
+        assert_eq!(session.reported(DEFAULT_TRANSACTION_READ_ONLY), "off");
+
+        // SET LOCAL ends with its transaction; a later SET is the session's.
+        session.set_local_parameter(DEFAULT_TRANSACTION_READ_ONLY, "on");
+        session.set_local_parameter("application_name", "local");
+        session.set_parameter("application_name", "kept");
+        assert!(session.default_transaction_read_only());
+        session.keep_parameters();
+        assert!(!session.default_transaction_read_only());
+        assert_eq!(session.reported("application_name"), "kept");
     }
 
     #[tokio::test]

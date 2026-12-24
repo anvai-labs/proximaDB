@@ -19,8 +19,11 @@
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
+#[path = "common/pg_wire.rs"]
+mod pg_wire;
 
 use pg_server::TestPgServer;
+use pg_wire::run_test as run;
 
 const GATE: &str = "PROXIMADB_OLTP_ATOMIC_COMMIT";
 /// The tenant every session of this file acts as: `TestPgServer` connects
@@ -33,26 +36,23 @@ const FAULT: &str = "PROXIMADB_TEST_TXN_COMMIT_FAULT";
 struct Server(TestPgServer);
 
 impl Server {
-    async fn start_with_fault(fault: &str) -> anyhow::Result<Self> {
-        Self::start_inner(Some(fault)).await
-    }
-
     async fn start() -> anyhow::Result<Self> {
-        Self::start_inner(None).await
-    }
-
-    async fn start_inner(fault: Option<&str>) -> anyhow::Result<Self> {
         // The integration lane runs each fixture in its own nextest process.
-        // Arm the fault before the server starts. Clear it on the ordinary path
-        // so an individually selected test also works with cargo test.
-        match fault {
-            Some(f) => unsafe { std::env::set_var(FAULT, f) },
-            None => unsafe { std::env::remove_var(FAULT) },
-        }
+        // Clear the fault so an individually selected test also works with
+        // cargo test.
+        unsafe { std::env::remove_var(FAULT) };
         if std::env::var(GATE).is_err() {
             unsafe { std::env::set_var(GATE, "1") };
         }
         TestPgServer::start().await.map(Self)
+    }
+
+    /// Every commit from now on meets `fault`, a lone statement's too, so the
+    /// test writes its rows first.
+    fn arm_fault(&self, fault: &str) {
+        // SAFETY: the server's threads read the environment through `std::env`,
+        // which serializes them with this write.
+        unsafe { std::env::set_var(FAULT, fault) };
     }
 
     /// Force the WAL to storage flush for one table's collection.
@@ -121,14 +121,12 @@ async fn batch_sqlstate(client: &tokio_postgres::Client, sql: &str) -> Option<St
     }
 }
 
-fn run(test: impl std::future::Future<Output = ()>) {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_stack_size(8 * 1024 * 1024)
-        .enable_all()
-        .build()
-        .expect("runtime")
-        .block_on(test);
+/// A fresh `(id BIGINT PRIMARY KEY, label VARCHAR)` table.
+async fn labels_table(client: &tokio_postgres::Client, prefix: &str) -> String {
+    let table = unique(prefix);
+    let columns = "id BIGINT PRIMARY KEY, label VARCHAR";
+    exec(client, &format!("CREATE TABLE {table} ({columns})")).await;
+    table
 }
 
 #[test]
@@ -136,12 +134,7 @@ fn atomic_commit_is_all_or_nothing_on_a_mid_commit_failure() {
     run(async {
         let server = Server::start().await.expect("server");
         let client = server.connect().await;
-        let t = unique("acct");
-        exec(
-            &client,
-            &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, label VARCHAR)"),
-        )
-        .await;
+        let t = labels_table(&client, "acct").await;
         exec(
             &client,
             &format!("INSERT INTO {t} (id, label) VALUES (3, 'pre-existing')"),
@@ -292,18 +285,25 @@ fn atomic_commit_fault_before_append_and_insert_select_refusal() {
         return;
     }
     run(async {
-        let server = Server::start_with_fault("fail_before_append")
-            .await
-            .expect("server");
+        let server = Server::start().await.expect("server");
         let client = server.connect().await;
-        let t = unique("acct");
-        // DDL and single-statement autocommit writes take the direct path, so
-        // the armed fault does not touch them.
+        let t = labels_table(&client, "acct").await;
+        let src = labels_table(&client, "src").await;
         exec(
             &client,
-            &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, label VARCHAR)"),
+            &format!("INSERT INTO {src} (id, label) VALUES (5, 'e')"),
         )
         .await;
+        server.arm_fault("fail_before_append");
+        // A lone statement whose commit fails is answered by the error alone:
+        // its tag would have promised the row.
+        let mut wire = pg_wire::Wire::connect(&server.0, None).await;
+        let messages = wire
+            .simple(&format!("INSERT INTO {t} (id, label) VALUES (3, 'c')"))
+            .await;
+        assert!(pg_wire::error(&messages).is_some(), "{messages:?}");
+        assert!(pg_wire::command_tags(&messages).is_empty(), "{messages:?}");
+        assert_eq!(pg_wire::ready_status(&messages), "I");
         let state = batch_sqlstate(
             &client,
             &format!(
@@ -323,17 +323,6 @@ fn atomic_commit_fault_before_append_and_insert_select_refusal() {
                 .is_empty()
         );
 
-        let src = unique("src");
-        exec(
-            &client,
-            &format!("CREATE TABLE {src} (id BIGINT PRIMARY KEY, label VARCHAR)"),
-        )
-        .await;
-        exec(
-            &client,
-            &format!("INSERT INTO {src} (id, label) VALUES (5, 'e')"),
-        )
-        .await;
         let state = batch_sqlstate(
             &client,
             &format!("BEGIN; INSERT INTO {t} SELECT id, label FROM {src}; COMMIT"),
@@ -360,11 +349,10 @@ fn autocommit_cascade_delete_failure_leaves_parent_and_children() {
         return;
     }
     run(async {
-        let server = Server::start_with_fault("fail_before_append")
-            .await
-            .expect("server");
+        let server = Server::start().await.expect("server");
         let client = server.connect().await;
         let (parent, child) = cascade_fixture(&client).await;
+        server.arm_fault("fail_before_append");
         let state = batch_sqlstate(&client, &format!("DELETE FROM {parent} WHERE id = 'p1'")).await;
         assert!(
             state.is_some(),
@@ -422,9 +410,10 @@ fn autocommit_outcome_unknown_is_fatal_and_closes_the_connection() {
         return;
     }
     run(async {
-        let server = Server::start_with_fault("fail_sync").await.expect("server");
+        let server = Server::start().await.expect("server");
         let client = server.connect().await;
         let (parent, _child) = cascade_fixture(&client).await;
+        server.arm_fault("fail_sync");
         let err = client
             .simple_query(&format!("DELETE FROM {parent} WHERE id = 'p1'"))
             .await
@@ -439,6 +428,58 @@ fn autocommit_outcome_unknown_is_fatal_and_closes_the_connection() {
     });
 }
 
+/// The same for an implicit unit of several statements, on both protocols: the
+/// message group ends with FATAL 08007 and end of stream, with no
+/// ReadyForQuery. A simple message's last tag follows the commit, so it is
+/// never sent.
+fn implicit_unit_outcome_unknown_closes_the_connection(extended: bool) {
+    if !fault_seam_available() {
+        return;
+    }
+    run(async move {
+        let server = Server::start().await.expect("server");
+        let client = server.connect().await;
+        let t = labels_table(&client, "acct").await;
+        server.arm_fault("fail_sync");
+        let mut wire = pg_wire::Wire::connect(&server.0, None).await;
+        let inserts = [1, 2].map(|id| format!("INSERT INTO {t} (id, label) VALUES ({id}, 'a')"));
+        if extended {
+            for sql in &inserts {
+                for (tag, body) in [
+                    pg_wire::parse(sql, &[]),
+                    pg_wire::bind(&[], 0),
+                    pg_wire::execute(),
+                ] {
+                    wire.send(tag, &body).await;
+                }
+            }
+            let (tag, body) = pg_wire::sync();
+            wire.send(tag, &body).await;
+        } else {
+            wire.send(b'Q', &pg_wire::cstr(&inserts.join("; "))).await;
+        }
+        let messages = wire.until(b'E').await;
+        let last = messages.last().expect("the server answered");
+        assert_eq!(last.severity(), "FATAL");
+        assert_eq!(last.sqlstate(), "08007");
+        assert!(!pg_wire::tags(&messages).contains(&b'Z'), "{messages:?}");
+        assert!(wire.at_end().await, "nothing follows the FATAL error");
+        if !extended {
+            assert_eq!(pg_wire::command_tags(&messages), ["INSERT 0 1"]);
+        }
+    });
+}
+
+#[test]
+fn implicit_unit_outcome_unknown_simple() {
+    implicit_unit_outcome_unknown_closes_the_connection(false);
+}
+
+#[test]
+fn implicit_unit_outcome_unknown_extended() {
+    implicit_unit_outcome_unknown_closes_the_connection(true);
+}
+
 /// Autocommit keeps the wire contract: command tags report affected rows and a
 /// duplicate key reports 23505 (review S4a F10: assert the code, not just "some
 /// error").
@@ -447,12 +488,7 @@ fn autocommit_statements_keep_their_tags_and_sqlstates() {
     run(async {
         let server = Server::start().await.expect("server");
         let client = server.connect().await;
-        let t = unique("acct");
-        exec(
-            &client,
-            &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, label VARCHAR)"),
-        )
-        .await;
+        let t = labels_table(&client, "acct").await;
         let inserted = client
             .execute(&format!("INSERT INTO {t} (id, label) VALUES (1, 'a')"), &[])
             .await

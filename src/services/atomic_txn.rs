@@ -2,19 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Execute DML statements as ONE atomic unit (ADR-095 D3, TD-PGOLTP-1).
 //!
-//! The single implementation behind both an explicit pgwire `COMMIT` (the
-//! session's buffered statements) and, with `[oltp] atomic_commit` on, every
-//! autocommit statement (a one-statement transaction — so a cascading DELETE's
-//! child and parent rows land in the same WAL group frame):
+//! The single implementation behind every pgwire transaction: an explicit one,
+//! and the implicit unit of a simple Query message or a Sync group — a lone
+//! statement is a unit of one, so a cascading DELETE's child and parent rows
+//! land in the same WAL group frame:
 //!
-//! 1. hold the op-locks of every table the statements touch (+ cascade closure);
+//! 1. each statement first takes the op-locks of every table it touches (+
+//!    cascade closure) under a bounded wait ([`LockWait`]), then reads;
 //! 2. run the statements through the unchanged [`DmlService`], forked onto a
 //!    [`StagingTableRecordStore`] — writes are captured, reads see them;
 //! 3. make the captured writes durable with one [`TableRecordStore::commit_atomic`]
 //!    in its own task (cancellation cannot split the append from the apply);
 //! 4. apply the statistics the statements queued, only if step 3 succeeded.
 //!
-//! Any failure before step 3 leaves nothing durable. Errors are typed so each
+//! Any failure before step 3 leaves nothing durable. A write that cannot stage
+//! takes the same locks under the same wait and then runs on the real store
+//! ([`LockedDirectWrite`]). Errors are typed so each
 //! wire surface maps them to its own status codes.
 
 use std::collections::HashSet;
@@ -23,11 +26,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
+use futures::future::BoxFuture;
 
 use crate::query::cache::invalidation_coordinator::CacheInvalidationCoordinator;
 use crate::query::cache::olap::{enabled_olap_cache_coordinator, invalidate_olap_dependency};
 use crate::services::canonical_wal::{WalAppendIndeterminate, WalAppenderPoisoned};
-use crate::services::dml::{DmlResult, DmlService, DmlStatement, TxnLockScope};
+use crate::services::dml::{
+    DmlResult, DmlService, DmlStatement, LockedTableDefinition, ReturningItem, TxnLockScope,
+};
 use crate::services::txn_staging::{
     AtomicCommitUnsupported, CommitOutcomeUnknown, StagingTableRecordStore,
     TxnSerializationConflict,
@@ -41,6 +47,31 @@ pub struct AtomicStatement {
     pub tenant: Option<TenantContext>,
     /// The table the statement writes (resolved in `tenant`'s scope).
     pub table: String,
+    /// The statement's `RETURNING` list (empty when it has none). When set,
+    /// the statement's [`DmlResult`] carries the rows the clause describes
+    /// ([`DmlResult::returned_records`]).
+    pub returning: Vec<ReturningItem>,
+}
+
+impl AtomicStatement {
+    pub fn new(
+        statement: DmlStatement,
+        tenant: Option<TenantContext>,
+        table: impl Into<String>,
+    ) -> Self {
+        Self {
+            statement,
+            tenant,
+            table: table.into(),
+            returning: Vec::new(),
+        }
+    }
+
+    /// The same statement with a `RETURNING` list.
+    pub fn with_returning(mut self, returning: Vec<ReturningItem>) -> Self {
+        self.returning = returning;
+        self
+    }
 }
 
 /// Why an atomic unit did not commit. Only [`AtomicTxnError::OutcomeUnknown`]
@@ -50,8 +81,19 @@ pub enum AtomicTxnError {
     /// The `oltp-integrity` key store keeps claims in a second log, so the unit
     /// cannot be atomic yet (TD-PGOLTP-3). Nothing was committed.
     Unsupported(String),
+    /// The unit's staged writes would exceed the in-memory bound. Nothing was
+    /// committed. SQLSTATE 54000.
+    LimitExceeded(String),
     /// Resolving tables or taking locks failed. Nothing was committed.
     Setup(anyhow::Error),
+    /// A statement of a connection-driven unit names a table whose lock the
+    /// unit did not hold, and it did not become available within the bounded
+    /// wait (two units growing into each other would otherwise wait forever).
+    /// Nothing was committed. SQLSTATE 55P03, as a `lock_timeout` in PostgreSQL.
+    LockNotAvailable { tables: Vec<String> },
+    /// The client closed its connection while the statement waited for a table
+    /// lock. Nothing was committed.
+    ClientGone,
     /// Statement `index` (0-based) failed while staging. Nothing was committed.
     /// The error is the statement's own (constraint violations keep their type).
     Statement { index: usize, error: anyhow::Error },
@@ -93,12 +135,15 @@ impl AtomicTxnError {
         let statement_fallback = fallback;
         match self {
             Self::Unsupported(_) => "0A000",
+            Self::LimitExceeded(_) => "54000",
             // Refused before anything was durable, and retryable.
             Self::Commit(error)
                 if caused_by::<crate::services::record_spill::SpillBacklogFull>(error) =>
             {
                 "53000"
             }
+            Self::LockNotAvailable { .. } => "55P03",
+            Self::ClientGone => "08006",
             Self::Setup(_) | Self::Commit(_) => fallback,
             Self::Statement { error, .. } => {
                 proximadb_catalog::relational::find_relational_constraint_violation(error)
@@ -114,8 +159,20 @@ impl AtomicTxnError {
     /// Client-facing message.
     pub fn message(&self) -> String {
         match self {
-            Self::Unsupported(reason) => format!("{reason}; nothing was committed"),
+            Self::Unsupported(reason) | Self::LimitExceeded(reason) => {
+                format!("{reason}; nothing was committed")
+            }
             Self::Setup(error) => format!("{error:#}; nothing was committed"),
+            Self::LockNotAvailable { tables } => format!(
+                "lock not available on {}: a transaction that has written it is still open \
+                 (canceling statement due to lock timeout); nothing was committed",
+                tables.join(", ")
+            ),
+            Self::ClientGone => {
+                "the client closed the connection while the statement waited for a lock; \
+                 nothing was committed"
+                    .to_string()
+            }
             Self::Statement { index, error } => {
                 format!(
                     "statement {} failed: {error:#}; nothing was committed",
@@ -163,14 +220,6 @@ fn classify_commit_error(error: anyhow::Error, written_tables: &[String]) -> Ato
     }
 }
 
-/// A committed unit: each statement's [`DmlResult`] in order, plus every table
-/// the unit wrote (cascade children included) for cache invalidation.
-#[derive(Debug)]
-pub struct AtomicOutcome {
-    pub results: Vec<DmlResult>,
-    pub written_tables: Vec<String>,
-}
-
 /// The op-lock set `statements` need: each target, plus the ON DELETE cascade
 /// closure for DELETEs and the referencing children for an UPDATE / UPSERT
 /// that writes a UNIQUE column (TD-RELIDEQ-2).
@@ -181,103 +230,228 @@ pub async fn lock_set_for(
     let tables: Vec<(String, Option<TenantContext>, TxnLockScope)> = statements
         .iter()
         .map(|s| {
-            let scope = match &s.statement {
-                DmlStatement::Delete { .. } => TxnLockScope::DeleteCascade,
-                DmlStatement::Update { assignments, .. } => TxnLockScope::UpdateColumns(
-                    assignments
-                        .iter()
-                        .map(|(column, _)| column.clone())
-                        .collect(),
-                ),
-                // An UPSERT replaces the whole row: every column is written.
-                DmlStatement::Upsert { .. } => TxnLockScope::UpdateColumns(Vec::new()),
-                _ => TxnLockScope::Target,
-            };
-            (s.table.clone(), s.tenant.clone(), scope)
+            (
+                s.table.clone(),
+                s.tenant.clone(),
+                TxnLockScope::for_statement(&s.statement),
+            )
         })
         .collect();
     dml.transaction_op_lock_set(&tables).await
 }
 
 /// Run `statements` as one atomic unit.
-pub async fn execute_atomically(
+#[cfg(test)]
+pub(crate) async fn execute_atomically(
     dml: &Arc<DmlService>,
     statements: &[AtomicStatement],
-    statement_timeout: Option<Duration>,
-) -> Result<AtomicOutcome, AtomicTxnError> {
-    let lock_set = lock_set_for(dml, statements)
-        .await
-        .map_err(AtomicTxnError::Setup)?;
-    execute_atomically_with_lock_set(dml, statements, statement_timeout, lock_set).await
+) -> Result<(), AtomicTxnError> {
+    let mut txn = StagedDmlTransaction::begin_lazy(dml)?;
+    for statement in statements {
+        txn = txn.execute(statement, LockWait::default()).await?.0;
+    }
+    txn.commit().await.map(drop)
 }
 
-/// [`execute_atomically`] with a lock set the caller already resolved (the
-/// autocommit path resolves it to decide whether a unit is needed at all).
-pub async fn execute_atomically_with_lock_set(
-    dml: &Arc<DmlService>,
-    statements: &[AtomicStatement],
-    statement_timeout: Option<Duration>,
-    lock_set: std::collections::HashSet<crate::catalog::TableIdentifier>,
-) -> Result<AtomicOutcome, AtomicTxnError> {
-    let mut txn = StagedDmlTransaction::begin(dml, lock_set).await?;
-    let mut results = Vec::with_capacity(statements.len());
-    for statement in statements {
-        let (staged, result) = txn.execute(statement, statement_timeout).await?;
-        txn = staged;
-        results.push(result);
+/// How long a statement waits for its table locks unless the session sets a
+/// `lock_timeout` (ms) above zero: two units that grow into each other's tables
+/// can wait on each other forever (a cycle PostgreSQL's detector breaks with
+/// 40P01), so the wait is bounded and its expiry is 55P03, as a `lock_timeout`.
+pub const CONNECTION_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// One statement's wait for its table locks, and what ends it: the lock
+/// timeout (55P03), a shorter statement timeout (57014), or the client closing
+/// its connection — a statement nobody can be answered about must not be
+/// applied once the lock comes.
+pub struct LockWait<'a> {
+    pub lock_timeout: Duration,
+    /// Covers the wait and then the staged statement's run.
+    pub statement_timeout: Option<Duration>,
+    /// Completes when the client has closed its connection.
+    pub client_gone: BoxFuture<'a, ()>,
+}
+
+impl Default for LockWait<'_> {
+    fn default() -> Self {
+        Self {
+            lock_timeout: CONNECTION_LOCK_WAIT,
+            statement_timeout: None,
+            client_gone: futures::future::pending().boxed(),
+        }
     }
-    Ok(AtomicOutcome {
-        written_tables: txn.commit().await?,
-        results,
-    })
+}
+
+impl LockWait<'_> {
+    /// Acquire the locks of `tables`, in the registry's sorted order. A lock
+    /// that is free is taken whatever the timeouts say. `index` is the
+    /// statement's place in its unit.
+    pub async fn acquire(
+        self,
+        dml: &DmlService,
+        tables: &HashSet<crate::catalog::TableIdentifier>,
+        index: usize,
+    ) -> Result<Vec<tokio::sync::OwnedSemaphorePermit>, AtomicTxnError> {
+        let statement_ends_it = self
+            .statement_timeout
+            .filter(|timeout| *timeout <= self.lock_timeout);
+        tokio::select! {
+            biased;
+            permits = dml.acquire_transaction_op_locks(tables) => {
+                permits.map_err(AtomicTxnError::Setup)
+            }
+            () = self.client_gone => Err(AtomicTxnError::ClientGone),
+            () = tokio::time::sleep(statement_ends_it.unwrap_or(self.lock_timeout)) => {
+                if statement_ends_it.is_some() {
+                    return Err(AtomicTxnError::Timeout { index });
+                }
+                let mut names: Vec<String> =
+                    tables.iter().map(|table| table.name.clone()).collect();
+                names.sort();
+                Err(AtomicTxnError::LockNotAvailable { tables: names })
+            }
+        }
+    }
+}
+
+/// A write that cannot stage (TRUNCATE, `EXPLAIN ANALYZE` of a write, INSERT …
+/// SELECT, a table whose record store has no atomic commit): it holds its table
+/// locks before it reads anything, under the same bounded wait as a staged
+/// statement, and then runs on the real store. Once it runs it is not cancelled:
+/// part of it may be durable.
+pub struct LockedDirectWrite {
+    service: Arc<DmlService>,
+    _permits: Vec<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl LockedDirectWrite {
+    pub async fn begin(
+        dml: &Arc<DmlService>,
+        tables: HashSet<crate::catalog::TableIdentifier>,
+        wait: LockWait<'_>,
+    ) -> Result<Self, AtomicTxnError> {
+        let permits = wait.acquire(dml, &tables, 0).await?;
+        Ok(Self {
+            service: Arc::new(dml.holding_op_locks(tables)),
+            _permits: permits,
+        })
+    }
+
+    /// The service the write runs through while the locks are held.
+    pub fn service(&self) -> &Arc<DmlService> {
+        &self.service
+    }
 }
 
 /// Owns the DML transaction's private record overlay, deferred effects and
 /// table locks. Only committing this value can make its writes durable.
-struct StagedDmlTransaction {
+///
+/// A connection drives its statements one at a time: each [`Self::execute`]
+/// acquires the locks its statement needs and the unit does not hold yet
+/// ([`LockWait`] bounds that wait). Reads inside the unit go through
+/// [`Self::read_service`].
+pub struct StagedDmlTransaction {
     dml: Arc<DmlService>,
-    fork: DmlService,
+    fork: Arc<DmlService>,
     staging: Arc<StagingTableRecordStore>,
     permits: Vec<tokio::sync::OwnedSemaphorePermit>,
+    /// The tables `permits` cover.
+    held: std::collections::HashSet<crate::catalog::TableIdentifier>,
+    /// The definition each lazily locked table had when its lock was taken:
+    /// [`Self::commit`] refuses when one was dropped, recreated or altered.
+    definitions: Vec<LockedTableDefinition>,
     cache: Option<Arc<CacheInvalidationCoordinator>>,
     cache_targets: HashSet<(String, String)>,
     executed: usize,
 }
 
 impl StagedDmlTransaction {
-    async fn begin(
-        dml: &Arc<DmlService>,
-        lock_set: std::collections::HashSet<crate::catalog::TableIdentifier>,
-    ) -> Result<Self, AtomicTxnError> {
+    /// Open a unit holding no table lock yet: it learns its tables one
+    /// statement at a time.
+    pub fn begin_lazy(dml: &Arc<DmlService>) -> Result<Self, AtomicTxnError> {
         if dml.has_conditional_key_store() {
             return Err(AtomicTxnError::Unsupported(
                 "atomic commit is not supported with the oltp-integrity key store yet (TD-PGOLTP-3)"
                     .to_string(),
             ));
         }
-        let permits = dml
-            .acquire_transaction_op_locks(&lock_set)
-            .await
-            .map_err(AtomicTxnError::Setup)?;
         let staging = Arc::new(StagingTableRecordStore::new(dml.record_store()));
-        let fork = dml.fork_for_transaction(staging.clone(), lock_set);
+        let fork = Arc::new(dml.fork_for_transaction(staging.clone(), Default::default()));
         Ok(Self {
             dml: dml.clone(),
             fork,
             staging,
-            permits,
+            permits: Vec::new(),
+            held: Default::default(),
+            definitions: Vec::new(),
             cache: enabled_olap_cache_coordinator(),
             cache_targets: HashSet::new(),
             executed: 0,
         })
     }
 
-    /// A failed or cancelled statement consumes the transaction, so none of
-    /// its previously staged changes can reach the durable commit.
-    async fn execute(
+    /// The service a read inside this unit goes through: the base service's
+    /// catalog and policies over the staged view, so the unit's own writes
+    /// are visible to it and to nothing else.
+    pub fn read_service(&self) -> Arc<DmlService> {
+        self.fork.clone()
+    }
+
+    /// The memory the unit's staged writes hold
+    /// ([`StagingTableRecordStore::staged_bytes`]).
+    pub fn staged_bytes(&self) -> usize {
+        self.staging.staged_bytes()
+    }
+
+    /// Discard the unit: nothing was durable, and dropping it releases the
+    /// table locks and the DML lease guards its statements retained.
+    pub fn abort(self) {
+        drop(self);
+    }
+
+    /// Acquire the locks `statement` needs that the unit does not hold yet,
+    /// and re-fork over the grown set. The new subset is taken in the
+    /// registry's sorted order; a unit already holding other tables' locks
+    /// can still cycle with another, hence the bound.
+    async fn acquire_missing_locks(
+        &mut self,
+        statement: &AtomicStatement,
+        wait: LockWait<'_>,
+    ) -> Result<(), AtomicTxnError> {
+        let needed = lock_set_for(&self.dml, std::slice::from_ref(statement))
+            .await
+            .map_err(AtomicTxnError::Setup)?;
+        let missing: std::collections::HashSet<crate::catalog::TableIdentifier> = needed
+            .iter()
+            .filter(|table| !self.held.contains(*table))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let permits = wait.acquire(&self.dml, &missing, self.executed).await?;
+        self.definitions.extend(
+            self.dml
+                .locked_table_definitions(&statement.table, statement.tenant.as_ref(), &missing)
+                .await
+                .map_err(|error| AtomicTxnError::Statement {
+                    index: self.executed,
+                    error,
+                })?,
+        );
+        self.permits.extend(permits);
+        self.held.extend(missing);
+        let fork = Arc::new(self.fork.refork_with_held_op_locks(self.held.clone()));
+        self.fork = fork;
+        Ok(())
+    }
+
+    /// Stage one statement. A failed or cancelled statement consumes the
+    /// transaction, so none of its previously staged changes can reach the
+    /// durable commit.
+    pub async fn execute(
         mut self,
         statement: &AtomicStatement,
-        statement_timeout: Option<Duration>,
+        wait: LockWait<'_>,
     ) -> Result<(Self, DmlResult), AtomicTxnError> {
         match &statement.statement {
             DmlStatement::Insert { .. }
@@ -291,10 +465,22 @@ impl StagedDmlTransaction {
                 ));
             }
         }
+        let started = tokio::time::Instant::now();
+        let statement_timeout = wait.statement_timeout;
+        self.acquire_missing_locks(statement, wait).await?;
+        let statement_timeout =
+            statement_timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
         let index = self.executed;
-        let run = self
-            .fork
-            .execute_scoped(statement.statement.clone(), statement.tenant.as_ref());
+        let tenant = statement.tenant.clone();
+        let run = if statement.returning.is_empty() {
+            self.fork
+                .execute_scoped(statement.statement.clone(), tenant.as_ref())
+                .boxed()
+        } else {
+            self.fork
+                .execute_scoped_returning(statement.statement.clone(), tenant.as_ref())
+                .boxed()
+        };
         let result = match statement_timeout {
             Some(limit) => tokio::time::timeout(limit, run)
                 .await
@@ -310,16 +496,24 @@ impl StagedDmlTransaction {
         Ok((self, result))
     }
 
-    async fn commit(self) -> Result<Vec<String>, AtomicTxnError> {
+    /// Make the staged writes durable as one unit and release the locks.
+    pub async fn commit(self) -> Result<Vec<String>, AtomicTxnError> {
         let Self {
             dml,
             fork,
             staging,
             permits,
+            definitions,
             cache,
             mut cache_targets,
             ..
         } = self;
+        for definition in &definitions {
+            definition
+                .ensure_unchanged()
+                .await
+                .map_err(AtomicTxnError::SerializationConflict)?;
+        }
         let deferred_stats = fork.take_deferred_stats();
         let retained_guards = fork.take_retained_dml_guards();
         drop(fork);
@@ -524,9 +718,7 @@ mod tests {
                 Arc::new(crate::catalog::CatalogManager::new()),
                 store,
             ));
-            let mut txn = StagedDmlTransaction::begin(&dml, HashSet::new())
-                .await
-                .expect("begin transaction");
+            let mut txn = StagedDmlTransaction::begin_lazy(&dml).expect("begin transaction");
             txn.cache = Some(Arc::new(
                 CacheInvalidationCoordinator::empty().with_result_cache(cache.clone()),
             ));

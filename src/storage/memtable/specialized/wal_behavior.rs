@@ -84,9 +84,9 @@ impl WALVectorBatch {
     ///
     /// Embedding payload bytes are exact and precision-aware
     /// (`EmbeddingCell::values_byte_size`: 4B/elem fp32, 2B fp16/bf16, …);
-    /// props/identity use the same overhead model as
-    /// `BulkWriteRouter::estimate_record_batch_size` (96B/prop + 256B/record +
-    /// oid + 64B). An estimate is sufficient: the consumers are watermark
+    /// a property is its fixed overhead plus the text, binary or nested data it
+    /// holds (96B/prop + payload; a flat 96B counted a row of long text as
+    /// nothing), and a record adds 256B + oid + 64B. An estimate is sufficient: the consumers are watermark
     /// fractions, backpressure sums, and gauges — not exact accounting.
     ///
     /// Two consumers depend on a non-zero value: the wal_behavior
@@ -104,7 +104,12 @@ impl WALVectorBatch {
             .map(|record| {
                 let embedding_bytes: usize =
                     record.embeddings.iter().map(|e| e.values_byte_size()).sum();
-                let props_bytes = record.props.len() * PROP_BYTES + PROPERTY_OVERHEAD_PER_RECORD;
+                let props_bytes = PROPERTY_OVERHEAD_PER_RECORD
+                    + record
+                        .props
+                        .values()
+                        .map(|node| PROP_BYTES + node.payload_bytes())
+                        .sum::<usize>();
                 let id_bytes = record.oid.len() + ID_OVERHEAD_PER_RECORD;
                 embedding_bytes + props_bytes + id_bytes
             })
@@ -1688,6 +1693,36 @@ mod tests {
             total_size_bytes: 1024,
             is_flushed: false,
             metadata_bloom_filter: None,
+        }
+    }
+
+    /// A property is charged for the data it holds, wherever it is nested.
+    #[test]
+    fn the_size_estimate_counts_text_binary_and_nested_payload() {
+        use proximadb_data_model::ProximaValue as V;
+        use proximadb_records::ProximaTreeNode as Node;
+
+        let size = |node: Node| {
+            let mut record = test_vector_record("r", vec![]);
+            record.props.insert("p".to_string(), node);
+            WALVectorBatch::estimate_records_size(&[record])
+        };
+        let flat = size(Node::Value(V::Int64(1)));
+        let text = || V::String("x".repeat(40_000));
+        assert_eq!(size(Node::Value(text())), flat + 40_000);
+        assert_eq!(size(Node::Value(V::Binary(vec![0; 40_000]))), flat + 40_000);
+        let json = serde_json::json!({ "k": ["x".repeat(40_000)] });
+        for nested in [
+            Node::Value(V::Array(vec![text()])),
+            Node::Value(V::Json(json)),
+            Node::Object(
+                [("k".to_string(), Node::Value(text()))]
+                    .into_iter()
+                    .collect(),
+            ),
+        ] {
+            let bytes = size(nested);
+            assert!((flat + 40_000..flat + 41_000).contains(&bytes), "{bytes}");
         }
     }
 
