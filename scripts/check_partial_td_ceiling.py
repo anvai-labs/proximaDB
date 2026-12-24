@@ -17,9 +17,9 @@ WHAT IT DOES NOT DO:
 * It does not count "In Progress" (owner, 2026-12-24: Partial only).
 * It cannot tell which TD rose: a count that stays level while one TD closes
   and another becomes Partial passes.
-* It cannot see a raised ceiling. `--mode baseline` writes whatever the count
-  is, so a change to `PARTIAL_TD_CEILING.json` that raises the number is for
-  the reviewer to refuse; ADR-105 grants no exception.
+* It cannot see a ceiling file edited by hand. `--mode baseline` refuses to
+  raise the number, but a change to `PARTIAL_TD_CEILING.json` that raises it
+  is for the reviewer to refuse; ADR-105 grants no exception.
 
 A count below the ceiling passes and prints a note. The ceiling is lowered by
 whoever next runs `--mode baseline`; it is deliberately not required in the
@@ -94,6 +94,13 @@ def main() -> int:
         print(f"{len(found)} Partial TDs")
         return 0
     if args.mode == "baseline":
+        if CEILING_FILE.exists() and len(found) > read_ceiling():
+            print(
+                f"refusing to raise the Partial TD ceiling from {read_ceiling()} to "
+                f"{len(found)} (ADR-105 R5 grants no exception)",
+                file=sys.stderr,
+            )
+            return 1
         CEILING_FILE.write_text(
             json.dumps({"ceiling": len(found)}, indent=2) + "\n", encoding="utf-8"
         )

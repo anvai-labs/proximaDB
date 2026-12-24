@@ -166,8 +166,8 @@ is a separate, batched, post-merge effort — not something to do incidentally.
 | File an ADR | scan `docs/12-design/adr/` for the highest `ADR-NNN`, use +1; `ADR-NNN-<slug>.adoc`, heading `= ADR-NNN: …`; add a row to `adr/README.adoc`
 | Check before pushing | `python3 scripts/check_td_adr_unique.py` (exit 0 = unique)
 | Finish part of a TD | resolve that part, file the remainder as its own Open TD (rule 8); do not set `Partial`
-| File a TD on a Supported surface | add its priority, `P0` to `P3` (rule 9)
-| File an ADR | add a `Gate` row: G1 to G4, or `frozen work` (rule 9)
+| File a TD for a defect on a Supported surface | add its P-level, `P0` to `P3` (rule 9)
+| File an ADR | add a `Gate` row: the gate it advances, or `frozen work` (rule 9; the G1 to G4 reading is not yet ruled)
 | **Implement an existing TD/ADR** | **verify its load-bearing premises against current source FIRST; grep whether the thing it says to build already exists and count callers; correct the document in the same PR when a premise is wrong** (see "Premise verification")
 |===
 
