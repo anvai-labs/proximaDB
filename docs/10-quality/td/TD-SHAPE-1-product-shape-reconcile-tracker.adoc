@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-12-22).** Every slice but S10 waits on the owner's decision on the matching ADR-105 item; S10 is drift cleanup and needs none. S10's first part is done (2026-12-23, see the slice); nothing else here is started.
+| Status | **Open (filed 2026-12-22).** The owner accepted ADR-105 D1, D2 and D3 on 2026-12-23, so S1, S2, S3 and S13 can start, and S7 and S11 as far as those decisions reach. The other slices wait on theirs; S10 is drift cleanup and needs none. S10's first part is done (2026-12-23, see the slice); nothing else here is started.
 | Priority | **HIGH for S1–S3, S7 and S13** (they decide what the next release contains and how work is admitted); MEDIUM for the rest.
 | Component | Build profiles (`Cargo.toml` features, CI lanes), `docs/current/ROADMAP.adoc`, the documentation guards under `scripts/`, `src/query/table_write_plan.rs`
 | Relates to | link:../../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] (the decisions), ADR-096 D5 (the audit this repeats), link:TD-ENVGATE-1-rename-backfill-prune-program.adoc[TD-ENVGATE-1], link:TD-WAL-2-multimodal-wal-convergence.adoc[TD-WAL-2], link:TD-HYBRID-1-cost-based-hybrid-filter-planner.adoc[TD-HYBRID-1], link:TD-CTXCORR-1-context-corridor-evidence-arc.adoc[TD-CTXCORR-1]

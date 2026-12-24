@@ -86,7 +86,8 @@ line below names the test that proves it.
 * **Writes** — single- and multi-row `INSERT … VALUES` (`tests/pgwire_fk_referential_actions_e2e.rs`);
   `UPDATE` and `DELETE` (`tests/pgwire_relational_native_read_after_write_e2e.rs`); `INSERT … SELECT`
   (implemented, but no end-to-end pgwire test yet); `INSERT … ON CONFLICT … DO UPDATE` with UNIQUE and
-  foreign-key enforcement (`tests/pgwire_upsert_constraints_e2e.rs`); `COPY … FROM STDIN`
+  foreign-key enforcement (`tests/pgwire_upsert_constraints_e2e.rs`); `COPY … FROM STDIN` in text and
+  CSV, at most 1,000,000 rows and 256 MiB each
   (`tests/pgwire_td064_write_tenant_isolation_e2e.rs`). Typed values land in `ProximaRecord.props`
   (`tests/pgwire_insert_props_e2e.rs`).
 * **Foreign keys** — `ON DELETE RESTRICT | CASCADE | SET NULL` on single-column keys

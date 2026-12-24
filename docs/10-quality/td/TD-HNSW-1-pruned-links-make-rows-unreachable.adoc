@@ -1,0 +1,49 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-HNSW-1: The in-memory HNSW graph misses rows, likely because it drops the links to them
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (filed 2026-12-23).**
+| Priority | MEDIUM. A search misses rows, the nearest one included, and if the cause below is right, no search effort finds a row that no link leads to. Only a server that turns the in-memory index on (`storage.optimization.enable_axis_indexes`, off by default) uses this graph.
+| Component | `src/index/axis/indexes/hnsw_index.rs` (`shrink_connections`, `select_neighbors`, `add`)
+| Relates to | link:TD-SEARCH-5-service-skips-storage-on-a-partial-axis-index.adoc[TD-SEARCH-5] (found while testing its fix), link:TD-AXIS-2-enable-axis-indexes-flag-not-wired-to-boot.adoc[TD-AXIS-2]
+|===
+
+== What was observed
+
+In a unit test of the SST engine (2026-12-23, cosine, 16 dimensions, default graph settings), 240
+rows on a narrow curve and one row far from all of them were indexed. The query was equal to the
+far row.
+
+* Reading the segments returned the far row first, with score 1.0, and then four rows with 0.568 or
+  0.567.
+* The index covered every segment and did not return the far row. Of the three rows with 0.568 it
+  returned one; the rest of its answer scored 0.490.
+
+A second run, with the changed row close to other rows, missed that row too.
+
+== Likely cause (read in the code, not confirmed)
+
+The default effort (`ef` 50) over 240 rows could also end the search before it reaches the far row.
+Counting the links that lead to the row would settle it.
+
+* A node that has more than its share of links keeps only the nearest (`shrink_connections`), and
+  the link back is not removed or replaced. In data with tight groups, a group's nodes end up
+  linked only to each other, and a far row, which is nobody's nearest, loses every link to it.
+  `select_neighbors` also takes the nearest candidates only. The selection rule of the HNSW paper
+  (its algorithm 4) keeps a candidate only if it is nearer to the new node than to a neighbour
+  already kept, which is what holds separate groups together.
+* For the dot product, `shrink_connections` sorts the raw value of `distance_batch`, where higher is
+  nearer, in ascending order, so it keeps the farthest links. Searches go through
+  `metric_aware_distance`, which turns the sign. Not reproduced.
+
+== Acceptance criteria
+
+1. The cause is confirmed: the links that lead to the missed row are counted.
+2. The rows above are found by the index at the default search effort: a test with one far row, and
+   one with tight groups. Both are observed failing first.
+3. A dot-product graph keeps its nearest links.
+4. Recall against an exact search is measured before and after on a real data set, for each metric,
+   with the build time.

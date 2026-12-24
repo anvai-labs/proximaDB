@@ -4683,7 +4683,7 @@ impl VectorOperationsService {
         // OPTIMIZED: Sequential search with early termination
         // Stage 1: WAL/memtable (unflushed vectors) - always run
         // Stage 2: AXIS HNSW index (O(log N)) - PRIMARY search for flushed vectors
-        // Stage 3: Storage engine - ONLY if AXIS returns insufficient results
+        // Stage 3: Storage engine - always run; it knows whether its index is complete
 
         // Stage 1: WAL/memtable search (unflushed vectors)
         debug!(
@@ -4829,50 +4829,16 @@ impl VectorOperationsService {
             crate::core::search::results::OptimizedSearchRecord,
         > = Vec::new();
 
-        // Stage 3: Storage engine search - ONLY if we need more results.
-        // Skip when WAL + AXIS already cover the candidate pool -- but that's only true
-        // when the collection USES AXIS (AXIS indexes the flushed vectors). For co-design
-        // collections (no index_configs) the flushed data lives ONLY in storage segments,
-        // so WAL alone is insufficient and storage must always be searched; otherwise the
-        // entire flushed set is never seen and recall collapses to the tiny WAL window.
-        // Count only hits GUARANTEED to survive reconciliation towards skipping
-        // the storage stage: live WAL hits, and AXIS hits whose OID has no
-        // unflushed version (an unflushed version — e.g. a delete, or an update
-        // out of the predicate — supersedes the AXIS copy). Counting droppable
-        // hits could return a short top-k with storage never consulted.
-        let skip_now_ns = proximadb_kernel::time::now_unix_ns();
-        let total_indexed_results = wal_optimized_results
-            .iter()
-            .filter(|r| !r.is_dead(skip_now_ns))
-            .count()
-            + axis_optimized_results
-                .iter()
-                .filter(|r| {
-                    crate::storage::persistence::write_ahead_log::WriteAheadLogManager::unflushed_oid_state(
-                        &wal_snapshot,
-                        &wal_index,
-                        &r.id,
-                        skip_now_ns,
-                    )
-                    .is_none()
-                })
-                .count();
-        let storage_results = if collection_has_axis_indexes && total_indexed_results >= candidates
-        {
-            debug!(
-                "Stage 3: Skipping storage search (have {} results from WAL+AXIS)",
-                total_indexed_results
-            );
-            Vec::new()
-        } else {
-            debug!(
-                "Stage 3: Searching storage engine ({}) for {} (need {} more results)",
-                engine.format_name(),
-                collection_id,
-                candidates.saturating_sub(total_indexed_results)
-            );
-            engine.search_vectors_unified(&search_context).await?
-        };
+        // Stage 3: the storage engine, on every query. How many hits the first two
+        // stages found does not say that they saw the flushed rows: unflushed rows
+        // alone fill the pool, and the index is empty after a restart until the
+        // engine rebuilds it (TD-SEARCH-5).
+        debug!(
+            "Stage 3: Searching storage engine ({}) for {}",
+            engine.format_name(),
+            collection_id
+        );
+        let storage_results = engine.search_vectors_unified(&search_context).await?;
 
         // MVCC Deduplication: WAL results override storage results for same ID
         // This is critical for delete/update operations where WAL contains tombstones

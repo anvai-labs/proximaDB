@@ -4,6 +4,18 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (lost rows, SQL):** `COPY table FROM STDIN` stores the rows of a SQL
+table. It reported success and stored nothing. Text and CSV are read, with a
+column list and the usual options, from `psql \copy` and from drivers; a row
+that cannot be stored refuses the whole COPY, as in INSERT. BYTEA and TIME
+columns cannot be loaded yet. One COPY takes at most 1,000,000 rows and 256 MiB.
+COPY into a collection now refuses a row it cannot read, a blank line included,
+instead of leaving it out (TD-PGWIRE-COPY-2).
+
+**Fixed (missing results, SST):** with the in-memory index turned on
+(`enable_axis_indexes`, off by default), a search after a restart could miss
+stored rows once enough new ones had arrived (TD-SEARCH-5).
+
 **Fixed (tenant isolation):** the SQL table functions `DOCUMENT_QUERY`,
 `GRAPH_QUERY`, `LOGS`, `METRICS`, `TRACES` and `documents`, the AQL
 `observability` source and a gRPC graph query without a `graph_id` now read only
