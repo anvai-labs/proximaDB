@@ -99,6 +99,7 @@ fn query_allows_axis(
 use proximadb_vector_query::{VectorQueryRequest, VectorQueryService, VectorSearchResult};
 
 use crate::services::operations::{BatchOperationResult, BulkWriteRouter, OperationMetrics};
+use crate::services::record_store::proxima_record_to_get_response;
 use crate::storage::cache::specialized::query_cache::{QueryCache, QueryKey};
 use crate::storage::engines::sst::SstEngine;
 
@@ -444,51 +445,6 @@ pub(crate) fn corroborate_tenant_label(
         Some(SqlVal::StringValue(_)) => TenantLabelVerdict::Keep,
         Some(_) => TenantLabelVerdict::KeepUncorroborated,
         None => TenantLabelVerdict::Keep,
-    }
-}
-
-pub(crate) fn vector_record_to_rich_result(record: ProximaRecord) -> RichSearchResult {
-    // INT-2.5b: RichSearchResult holds Vec<f32>; promote non-Fp32 variants.
-    let vector: Vec<f32> = record
-        .embeddings
-        .into_iter()
-        .next()
-        .map(|e| e.values.to_fp32_owned())
-        .unwrap_or_default();
-    let props = record
-        .props
-        .into_iter()
-        .filter_map(|(k, node)| {
-            if let proximadb_records::ProximaTreeNode::Value(v) = node {
-                Some((k, v))
-            } else {
-                None
-            }
-        })
-        .collect();
-    RichSearchResult {
-        id: if record.oid.is_empty() {
-            "unknown".to_string()
-        } else {
-            record.oid
-        },
-        score: 1.0,
-        similarity: None,
-        vector,
-        props,
-        version: if record.record_version == 0 {
-            None
-        } else {
-            Some(record.record_version as u32)
-        },
-        timestamp: if record.created_at_ns == 0 {
-            None
-        } else {
-            Some(record.created_at_ns / 1_000_000)
-        },
-        source: record.origin,
-        created_at_ns: record.created_at_ns,
-        updated_at_ns: record.updated_at_ns,
     }
 }
 
@@ -1293,7 +1249,7 @@ impl VectorOperationsService {
                 let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
                 record
                     .filter(|r| r.is_visible_at(now_ns))
-                    .map(vector_record_to_rich_result)
+                    .map(|record| proxima_record_to_get_response(record, true, true))
             })?;
 
         #[cfg(feature = "abac-policy")]
@@ -6067,14 +6023,14 @@ mod tenant_tests {
     }
 
     #[test]
-    fn vector_record_to_rich_result_preserves_get_record_shape() {
+    fn get_response_preserves_record_shape() {
         let mut props = proximadb_records::ProximaTree::new();
         props.insert(
             "category".to_string(),
             proximadb_records::ProximaTreeNode::Value(ProximaValue::String("books".to_string())),
         );
 
-        let rich = vector_record_to_rich_result(ProximaRecord {
+        let record = ProximaRecord {
             oid: "doc_2".to_string(),
             embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
                 "default",
@@ -6088,7 +6044,8 @@ mod tenant_tests {
             record_version: 8,
             origin: Some("catalog".to_string()),
             ..Default::default()
-        });
+        };
+        let rich = proxima_record_to_get_response(record, true, true);
 
         assert_eq!(rich.id, "doc_2");
         assert_eq!(rich.vector, vec![0.3, 0.4]);

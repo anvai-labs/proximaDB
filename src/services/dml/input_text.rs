@@ -335,18 +335,29 @@ pub(crate) fn canonical_text(
     ) {
         return Ok(None);
     }
-    let Some(micros) = temporal_microseconds(data_type, text).transpose()? else {
-        return Ok(None);
+    temporal_microseconds(data_type, text)
+        .transpose()?
+        .map(|micros| temporal_output(data_type, micros))
+        .transpose()
+}
+
+/// The text PostgreSQL prints a DATE, TIME, TIMESTAMP or TIMESTAMPTZ (in UTC)
+/// as, from its microseconds since 1970-01-01 or, for a TIME, midnight.
+pub(super) fn temporal_output(data_type: &ProximaType, micros: i64) -> anyhow::Result<String> {
+    let format = match data_type {
+        ProximaType::Date => return calendar_text(micros, "%Y-%m-%d"),
+        ProximaType::Time(_) => "%H:%M:%S",
+        _ => "%Y-%m-%d %H:%M:%S",
     };
-    let mut canonical = calendar_text(micros, "%Y-%m-%d %H:%M:%S")?;
+    let mut output = calendar_text(micros, format)?;
     let fraction = micros.rem_euclid(1_000_000);
     if fraction != 0 {
-        canonical.push_str(format!(".{fraction:06}").trim_end_matches('0'));
+        output.push_str(format!(".{fraction:06}").trim_end_matches('0'));
     }
     if matches!(data_type, ProximaType::TimestampTz(_)) {
-        canonical.push_str("+00");
+        output.push_str("+00");
     }
-    Ok(Some(canonical))
+    Ok(output)
 }
 
 fn calendar_text(micros: i64, format: &str) -> anyhow::Result<String> {
