@@ -21,8 +21,9 @@ different vector columns (e.g. high-precision query vector + aggressively-quanti
 . Generalize the **writer** (`writer.rs:139,652-674` — currently applies one `self.quant` to all
   columns) to resolve a per-column `VectorQuant` from the canonical schema's `proxima.vector.quant`
   property. Precedence: per-column > `pax_vector_quant` (field 29) > env > the default, which is
-  RaBitQ (as `resolve_pax_vector_quant` in `src/storage/engines/sst/flush/mod.rs` resolves it
-  today; this line said "default-off" until 2026-12-24).
+  RaBitQ. The last three levels are what `resolve_pax_vector_quant` in
+  `src/storage/engines/sst/flush/mod.rs` resolves today, below the two `RawF32` escapes described
+  under the selectors section; this line said "default-off" until 2026-12-24.
 . Name vector columns on disk (today they are positional).
 
 == Key files
@@ -32,23 +33,42 @@ different vector columns (e.g. high-precision query vector + aggressively-quanti
 
 == The two collection-level selectors: what happens to each
 
-`pax_vector_quant` (a typed collection field; values `rabitq`, `sq8`, `rawf32`) is not a
-trial. RaBitQ is the default, and the field stays as the collection-level fallback under the
-per-column property this TD adds. It is retired only if per-column quantization makes a
-collection-level value meaningless, which this TD does not plan.
+`pax_vector_quant` (a typed collection field in the v1 proto; `rabitq`, `sq8`, and `rawf32` with
+the aliases `raw_f32`, `raw`, `f32`; an unrecognized value resolves to `Auto`) is not a trial.
+RaBitQ is the default, and the field stays as the collection-level fallback under the per-column
+property this TD adds. It is retired only if per-column quantization makes a collection-level
+value meaningless, which this TD does not plan. The field is not reachable from REST: the OpenAPI
+spec, the v2 proto and the generated clients do not carry it, and the REST and Arrow Flight
+create paths set it to `None`.
 
-`pax_vector_format:on|off` is a leftover of the retired `.sst` write path. `on` changes
-nothing, and `off` selects `RawF32`, the same as `pax_vector_quant = rawf32`; it also outranks
-that field. Flush and compaction both honour it. Retire the tag in the PR that generalizes
-the writer here (Next action, step 2). Nothing in `clients/`, `scripts/`, `benches/` or `examples/`
-names the tag (searched 2026-12-24); in the tree it is set only by tests, which use it to get an
-exact `RawF32` collection or as a "format tag, no index config" fixture
-(`tests/distance_metric_consistency_test.rs`, `tests/td112_postflush_recall_e2e.rs`, and unit tests
-in `src/storage/flush_materializer.rs`, `src/services/operations/vectors/legacy.rs` and
-`crates/storage/proximadb-storage-traits/src/query.rs`). In the same PR those tests
-move to `pax_vector_quant = rawf32`, or drop the tag where it is only a fixture. Before GA the removal is a documented break; a
-collection that still carries `pax_vector_format:off` is then written with its `pax_vector_quant`,
-or with the default when it has none.
+`pax_vector_format:on|off` is a leftover of the retired `.sst` write path. `on` changes nothing.
+`off` resolves the base quant to `RawF32`, as `pax_vector_quant = rawf32` does, and outranks that
+field. Flush writes that base. Compaction keeps it only when every input is exact and otherwise
+writes RaBitQ, and the local-spill path rewrites such a collection as RaBitQ plus the exact tier when every
+input is exact, and declines otherwise.
+Search reads the same resolution: a `RawF32` collection is an exact-scan authority for Adaptive
+queries. Because tags are accepted by REST and the typed field is not, the tag is today the only
+per-collection way to ask for a `RawF32` base over REST.
+
+Retire the tag when both hold: `pax_vector_quant` (or the per-column property) is settable through
+the OpenAPI spec and the generated clients, and the writer generalization here (Next action,
+step 2) is merged. The retiring PR also has to:
+
+* move the tests that set the tag to the typed field, or drop the tag where it is only a fixture:
+  `tests/distance_metric_consistency_test.rs`, `tests/td112_postflush_recall_e2e.rs`, and unit
+  tests in `src/storage/engines/sst/flush/mod.rs`, `src/storage/flush_materializer.rs`,
+  `src/services/operations/vectors/legacy.rs` and
+  `crates/storage/proximadb-storage-traits/src/query.rs` (nothing in `clients/`, `scripts/`,
+  `benches/` or `examples/` names the tag; searched 2026-12-24);
+* correct the documents that still describe or prescribe it:
+  the comment in `proto/proximadb/v1/collection_types.proto` (which also still calls the quant
+  "default-off"), `docs/_internal/status/PHASE_F_ARMING_RUNBOOK_2026_07_02.adoc` (which still
+  prescribes the tag), and ADR-081 D5 (which says the tag feeds AXIS on recovery; the code
+  and the test `format_tag_without_index_config_does_not_feed_axis` say it does not);
+* say what happens to a collection that still carries `pax_vector_format:off`: once the tag is
+  ignored it is written with its `pax_vector_quant`, or the default when it has none, and it loses
+  the exact route. Before GA that is a documented break.
+
 The owner ruled that the condition is recorded (ADR-105 §3.2 R3); the condition itself is the author's proposal of 2026-12-24 and is not ruled.
 
 == Dependencies / verification

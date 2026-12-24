@@ -128,10 +128,23 @@ records the cost of reading exact rows on the ANN path.
 
 === When the `pax_f32_tier` tag is retired
 
-The exact tier is the default for a RaBitQ base, so on such a collection the tag's
-only effect is `off`, which selects mode 1 (lossy only). On an SQ8 or FP16 base `on`
-adds the tier. The tag is therefore the only per-collection way to choose mode 1 today
-(`PROXIMADB_PAX_F32_TIER=0` does it for a whole server), and it is not a trial. Retire it when a typed collection setting selects among the three modes
-above and the default flip under Acceptance above is decided either way; a collection
-that carries the tag at that point is read as the matching mode.
+What the tag does today (`resolve_pax_f32_tier_decision`; precedence: tag, then a declared
+`fp32` precision over a lossy base, then `PROXIMADB_PAX_F32_TIER`, then the default, which is on
+for a RaBitQ base and off for the others):
+
+* `off` selects mode 1 (lossy only). It is the only way to opt one collection out, and for a
+  collection that declares `fp32` it is the only way out at all, because the declaration outranks
+  `PROXIMADB_PAX_F32_TIER=0`.
+* `on` adds the tier on a base whose default is off, and keeps it on a server started with
+  `PROXIMADB_PAX_F32_TIER=0`. It also marks the tier as explicitly requested, and only an
+  explicitly requested tier (tag, env `=1` or declared `fp32`) or a `RawF32` base makes a small
+  collection an exact-scan authority for Adaptive queries (`f32_tier_exact_route_eligible`). A tier
+  written by the default never does.
+
+So the tag is not a trial: it carries two choices that have no other per-collection spelling
+(mode 1, and the exact route without a declared precision). Retire it when a typed collection
+setting expresses both, and the default flip under Acceptance above is decided either way; under
+the Decision direction above the tag is also the `fp32` opt-in if the default becomes fp16, so it
+cannot go before that decision. A collection that carries the tag at retirement keeps the same
+tier and the same route eligibility through the typed setting.
 The owner ruled that the condition is recorded (ADR-105 §3.2 R3); the condition itself is the author's proposal of 2026-12-24 and is not ruled.
