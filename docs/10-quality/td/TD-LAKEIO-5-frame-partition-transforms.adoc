@@ -18,6 +18,12 @@ has no `mapInArrow`, `foreach` or `foreachPartition`, and its actions
 materialize. Partition transforms need defined retry and idempotency
 semantics.
 
+== Scope decided (owner, 2026-12-24; ADR-105 §3.2)
+
+Python first; a Rust-facing DataFrame API is a later goal and is not in this TD. The transforms
+take and return Arrow record batches, one partition at a time. Arbitrary closures over rows with
+lineage, as in Spark's RDD, are out of scope.
+
 == Plan
 
 . Consume the Anvai Frame (06h F3, F4, F7, F8) for the narrow prefix of a plan

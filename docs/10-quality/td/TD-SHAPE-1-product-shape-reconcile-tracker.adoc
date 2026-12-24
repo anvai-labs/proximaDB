@@ -93,6 +93,11 @@ the filing convention, verify each premise against current source before startin
 | D1
 | **One corridor service-level target**: a recall floor, a p95 latency and a cost per thousand queries on one named cloud object store, stated before any cross-system number is published. TD-ICEPROJ-1's first work item already owns pinning the latency target and the recall floor for its bake-off, and TD-CTXCORR-1 owns the workload; what this slice adds is the cost target and the statement of all three as one published corridor target. Neither TD has a pinned value today.
 | The target is written in the support contract and the corridor benchmark's publication gate checks a run against it.
+
+| S14
+| §3.2
+| **One vocabulary: table, collection, system tables** (owner, 2026-12-24). Step 1, the words: the support contract defines the three terms and the vision uses them; new pages follow, existing pages change when next edited. Step 2, at gate G2 with TD-SQLCOLL-1: the SQL surface says "table" for every such object and lists them through system tables. Step 3, decided at gate G4 from usage: whether the vector API's wire names are renamed; until then `/api/v2/collections` and the `Collection` messages keep their names. Internal Rust names change only in a file that is already being edited.
+| Step 1 done 2026-12-24. Step 2 closes with TD-SQLCOLL-1's system-table work. Step 3 closes with a recorded decision at G4.
 |===
 
 == Not in scope

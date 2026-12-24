@@ -2,7 +2,7 @@
 :toc: left
 :toclevels: 2
 :icons: font
-:last-updated: 2026-12-18
+:last-updated: 2026-12-24
 // status-as-of: 2026-11-01
 // The status-as-of tag above is checked by scripts/check_status_as_of.py (wired into
 // `make work-commit-check`): re-verify the support tiers against HEAD, then bump it.
@@ -48,6 +48,36 @@ marking themselves historical, aspirational, or implementation-only:
 
 The Technical Debt Register tracks _implementation state_, which can run ahead of support
 level; this contract wins on any disagreement about what is customer-facing.
+
+== Terms
+
+Decided by the owner on 2026-12-24 (ADR-105 §3.2). New pages use these words; existing pages change
+when they are next edited, and no wire name changes with this section.
+
+[cols="1,3", options="header"]
+|===
+| Term | Meaning
+
+| *Table*
+| The one object a user creates and queries. It has columns, rows and a primary key, in a
+  namespace owned by a tenant.
+
+| *Collection*
+| A table created through the vector API (REST v2, gRPC, the SDKs): it has a vector column and a
+  vector index. "Collection" stays the name on those surfaces (`/api/v2/collections`, the
+  `Collection` messages). It is a kind of table, not a second kind of object. Reading such a
+  table from SQL is incomplete today: TD-SQLCOLL-1 lists what works and what does not.
+
+| *System tables*
+| The read-only relations that describe the database itself: the catalog listings a SQL client
+  reads through `information_schema` and `pg_catalog`. This replaces "metadata tables" as the
+  name. The PostgreSQL reference says which answer today; `SHOW TABLES` and
+  `information_schema.tables` do not yet list every table correctly (TD-SQLCOLL-1), and fixing
+  that is part of roadmap gate G2.
+|===
+
+The wire names of the vector API are not renamed. Whether they ever are is decided at roadmap gate
+G4, from usage (TD-SHAPE-1 S14).
 
 == MVP Trust Corridor
 
