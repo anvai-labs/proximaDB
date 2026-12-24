@@ -2284,6 +2284,48 @@ mod tests {
         assert_ne!(drifted.pca_mean, shared.model.pca_mean, "drift retrains");
     }
 
+    /// TD-IVF-3: a shared model narrower than the width floor is trained again
+    /// on this path too, over the same rows, so neither drift nor size is why.
+    #[test]
+    #[serial_test::serial]
+    fn external_ivf_retrains_a_shared_model_narrower_than_the_floor() {
+        use crate::storage::engines::sst::block_cluster::{
+            CollectionModelScope, cluster_plan_ivf_probe,
+        };
+        let records = || {
+            (0..4_000)
+                .map(|index| vector_record(&format!("oid-{index:04}"), index))
+                .collect::<Vec<_>>()
+        };
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("PROXIMADB_IVF_NCOMP", "2") };
+        let narrow = cluster_plan_ivf_probe(&records(), 0, None)
+            .expect("train the narrow model")
+            .model;
+        unsafe { std::env::remove_var("PROXIMADB_IVF_NCOMP") };
+        assert_eq!(narrow.n_comp, 2);
+        let shared = std::sync::Arc::new(
+            proximadb_storage_common::centroid_directory::SharedCellSpace {
+                covered_rows: narrow.rows_covered(),
+                model: narrow,
+            },
+        );
+        let root = tempfile::tempdir().expect("test root");
+        let winners = resolve_external_mvcc(
+            root.path(),
+            spill(records()).into_iter().map(Ok),
+            64 * 1024,
+            8,
+            10_000,
+        )
+        .expect("MVCC winners");
+        let _scope = CollectionModelScope::enter(Some(shared));
+        let output =
+            cluster_external_mvcc(winners, root.path(), 64 * 1024, 8, 64 * 1024 * 1024, None)
+                .expect("cluster");
+        assert_eq!(output.model().n_comp, 8, "trained again at the full 8-d");
+    }
+
     #[test]
     fn external_ivf_rejects_training_before_exceeding_working_memory() {
         let records = (0..64)
