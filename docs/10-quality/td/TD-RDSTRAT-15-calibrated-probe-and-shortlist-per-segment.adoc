@@ -1,0 +1,80 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-RDSTRAT-15: Choose the cells read and the shortlist from each segment's own calibration
+:status: Proposed
+:filed: 2026-12-24
+:priority: P2 (proposed)
+:dim: D5 (object storage), D3 (compute-per-modality)
+:pillar: PERF
+
+[cols="1,3",options="header"]
+|===
+| Field | Value
+| Status | **Proposed.** The sweep below is measured. No code.
+| Component | `crates/storage/proximadb-storage-common/src/probe_policy.rs`; `src/storage/engines/sst/{shortlist_policy.rs, block_cluster.rs, compaction.rs, segment_format.rs}`
+| Builds on | link:TD-RDSTRAT-14-probe-policy-controller.adoc[TD-RDSTRAT-14]: the calibrated choice is one more algorithm of its probe policy, resolved through its chain. link:TD-QTIER-3-shortlist-policy.adoc[TD-QTIER-3]: the shortlist and the probe are already per-query values. Neither is superseded.
+| Leaves alone | link:TD-RDSTRAT-9-collection-read-cost-envelope.adoc[TD-RDSTRAT-9] (whether to compact; it can read this calibration later). link:TD-IOBUDGET-2-followup-verdicts-chooser-evidence-repair.adoc[TD-IOBUDGET-2] and the archived TD-IVF-4 (how large a cell is written). link:TD-IVF-3-coarse-pca-projection-width-miscalibrated.adoc[TD-IVF-3] (the projection width; see the limits below).
+| Fixes | link:TD-QTIER-10-compaction-lowers-recall-on-minilm.adoc[TD-QTIER-10]
+|===
+
+== Problem
+
+The number of cells a search reads follows from the number of cells (`ceil(2·√k)`), and the
+shortlist from `k`, the row count and a floor of 1,000. Neither looks at the data. On three
+corpora of 299,900 or 300,000 rows the setting each one needs differs by a factor of 50 in the
+shortlist and more than 4 in the cells. The defaults read too few cells on one corpus and
+re-rank ten times too many rows on another.
+
+ADR-105 D1 makes the recall target the contract. This is how the engine would meet one.
+
+== What the sweep shows
+
+Ledger entry `quant_probe_share_and_shortlist_sweep`; the tables are in
+link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence record].
+
+. **The shortlist a corpus needs does not depend on the cells.** Over 20 settings (64 to 1,024
+  cells, 6% to 50% of them read) the smallest shortlist within 0.002 of the best recall was 200
+  rows on MiniLM and 100 on arXiv in every one. On SIFT it was 5,000 in 18 and 1,000 in the two
+  that read the fewest cells.
+. **The recall the cells allow follows mostly the share of them that is read**, on a curve that
+  belongs to the corpus. At a quarter of the cells: MiniLM 0.943 to 0.963, arXiv 0.982 to 0.984,
+  SIFT 0.982 to 0.983, across a 16-fold range of cell counts.
+
+So the two choices can be calibrated apart, each as a curve in one variable, and no joint grid
+is needed per segment.
+
+== Proposal
+
+At compaction, when a segment's rows and codes are in memory:
+
+. Take a sample of the segment's own rows as queries and find their exact neighbours among its
+  rows, leaving each query row itself out.
+. Record the share of cells that holds 80%, 90%, 95%, 98% of those neighbours, and the rank in
+  the code order within which the same shares lie: a few numbers per segment, in its footer, with
+  a version marker. A segment without them is read by today's rule.
+. At search, the recall target picks both. The loss it allows is split between the two curves so
+  that the bytes read are least; both costs are known from the segment's directory.
+. `nprobe` and `shortlist_multiplier`, where a request or collection names them, still win.
+
+The collection tag `recall_target:` exists and is the natural source of the target; today only
+the in-memory index's advisor reads it.
+
+== Limits of the evidence
+
+* One clustering draw per setting. TD-IVF-3 found the order of projection widths to change from
+  draw to draw, so the gain a wider projection showed here on MiniLM (0.900 to 0.932 at 31 of 256
+  cells) is not used by this proposal.
+* 100 queries, the same ones for every setting. A best setting read off this sweep is optimistic.
+* One size (300,000 rows), one segment, no filter. Whether the shortlist grows with the row count
+  is not known.
+* Rows of a segment stand in for queries. Real queries can be distributed differently, and
+  whether the calibration holds for them has to be measured.
+
+== Done when
+
+* Default OFF, on held-out queries: the calibrated choice reaches a target of 0.95 and of 0.97
+  within 0.01 on all three corpora and on one corpus that was not used to design it.
+* At equal recall it reads no more bytes than today's default on any of them.
+* The time it adds to compaction is measured and in the ledger.
+* EXPLAIN shows the cells, the shortlist and that they came from the calibration.
+* Turning it on by default is the owner's decision.

@@ -1,6 +1,6 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
-:status: In Progress — the harness, the eval suite and the first cells (SIFT at three scales, a 384-d corpus, top-100, shortlist, filter region, three probes) are in the first PR; the 768-d corpus, the compacted layout, the memtable leg and compaction wall time are open
+:status: In Progress — the harness, the eval suite and the first cells (SIFT at three scales, a 384-d corpus, top-100, shortlist, filter region, three probes) are merged, and so are a 768-d corpus and the compacted layout; the memtable leg and compaction wall time are open
 :dim: D3 (compute-per-modality), D5 (object storage)
 :pillar: PERF
 
@@ -9,7 +9,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **In Progress** (filed 2026-12-18). The first PR landed the shared harness module, the matrix legs, three in-memory recall probes, the ANN quality eval, the documentation corrections and the first cells (results below). Open until gate G0 is met: the 768-d corpus has no bed reachable from the machine that ran the matrix, and the compacted layout, the memtable leg and compaction wall time have no leg yet.
+| Status | **In Progress** (filed 2026-12-18). The first PR landed the shared harness module, the matrix legs, three in-memory recall probes, the ANN quality eval, the documentation corrections and the first cells (results below). A 768-d corpus (arXiv abstracts) and the compacted layout were added with TD-QTIER-9 (2026-12-23). Open until gate G0 is met: the memtable leg and compaction wall time have no leg yet.
 | Priority | **HIGH.** Every later default change in the quantization program cites a cell of this matrix. Without the matrix those changes are assertions.
 | Component | `src/bench/io_cost.rs` (new); `tests/quant_matrix_eval.rs` (new); `tests/ann_quality_eval.rs` (new); `tests/sift_pax_recall_ratchet_test.rs`; `apps/proximadb-ann-bench`; `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`; `docs/10-quality/benchmarks/BENCHMARKS.adoc` |
 | Relates to | link:../../12-design/adr/ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104] (the decision record); link:TD-VECEVAL-1-io-cost-eval-harness-is-not-shipped.adoc[TD-VECEVAL-1] (this implements its design); link:TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1]; link:TD-RECALL-1-codesign-pax-scan-wrong-distances.adoc[TD-RECALL-1]; link:TD-PAXPREC-1-exact-tier-precision.adoc[TD-PAXPREC-1]; ADR-062; ADR-065; ADR-089

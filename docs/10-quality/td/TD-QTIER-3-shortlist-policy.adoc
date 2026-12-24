@@ -1,5 +1,5 @@
 = TD-QTIER-3: The shortlist is explicit data — the survivor pool and the coarse probe become per-query policy values (ADR-104 D4)
-:status: Implemented — lands with this change
+:status: Implemented (merged)
 :filed: 2026-12-19
 :priority: P2 (a cost lever an owner can set on one collection; no default changes)
 
