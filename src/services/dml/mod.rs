@@ -2661,6 +2661,13 @@ impl DmlService {
             }
             DmlStatement::InsertSelect { plan, columns }
             | DmlStatement::InsertOverwrite { plan, columns } => {
+                if capture_returned {
+                    return Err(RelationalConstraintViolation::new(
+                        RelationalConstraintKind::FeatureNotSupported,
+                        "INSERT ... SELECT with RETURNING is not supported",
+                    )
+                    .into());
+                }
                 // TD-113 family: thread the connection tenant so the target table
                 // resolves within the tenant scope and the bulk-append writes into
                 // the tenant's partition (was `None` → cross-tenant / unscoped).
@@ -5505,6 +5512,13 @@ impl DmlService {
         target_columns: &[String],
         tenant_context: Option<&TenantContext>,
     ) -> Result<DmlResult> {
+        if !matches!(plan.source, ReadSource::CatalogTable { .. }) {
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::FeatureNotSupported,
+                "INSERT ... SELECT supports only SELECT * FROM one table",
+            )
+            .into());
+        }
         let (table_schema, target_stats) = self
             .resolve_table_metadata(
                 &plan.target.qualified_name(),
@@ -5512,6 +5526,20 @@ impl DmlService {
             )
             .await?;
         Self::ensure_writable_layout(&table_schema)?;
+        // The declared names, as INSERT resolves them.
+        let mut declared = Vec::with_capacity(target_columns.len());
+        for column in target_columns {
+            let column = Self::resolve_declared_column_name(column, &table_schema)?;
+            if declared.contains(&column) {
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::DuplicateColumn,
+                    format!("column \"{column}\" specified more than once"),
+                )
+                .into());
+            }
+            declared.push(column);
+        }
+        let target_columns = declared.as_slice();
         let (_catalog, target_table_id) = self
             .catalog_manager
             .resolve_table_scoped(
@@ -5522,6 +5550,8 @@ impl DmlService {
         let dml_lock_guard = self
             .acquire_table_dml_lock(&target_table_id, tenant_context, LockIntent::Write)
             .await?;
+        // Held from the key checks to the write, as INSERT holds it.
+        let _op_lock = self.op_lock(&target_table_id).await?;
         let source_metadata = self
             .resolve_table_write_source_metadata(
                 plan,
@@ -5625,6 +5655,7 @@ impl DmlService {
             .execute(TableWriteExecutionRequest {
                 target_schema: &table_schema,
                 source_schema,
+                target_columns,
                 routed_plan: routed,
                 tenant_context,
                 warehouse_prefix: warehouse_prefix.as_deref(),
@@ -5633,6 +5664,14 @@ impl DmlService {
 
         match execution.status {
             TableWriteExecutionStatus::Completed => {
+                // After the write: the new row count, and the corpus version
+                // that retires plans cached for the old one.
+                self.bump_row_count_stats(
+                    &plan.target.qualified_name(),
+                    tenant_context.map(|tc| tc.tenant_id.as_str()),
+                    execution.rows_written as i64,
+                )
+                .await;
                 if let Some(guard) = dml_lock_guard {
                     guard.release().await;
                 }
@@ -6618,11 +6657,7 @@ impl DmlService {
             .resolve_table_scoped(&source_table_name, tenant)
             .await?;
         if !catalog.table_exists(&table_id).await? {
-            return Err(anyhow!(
-                "Source table '{}' does not exist for table write into '{}'",
-                source_table_name,
-                plan.target.qualified_name()
-            ));
+            return Err(anyhow!("Table '{source_table_name}' does not exist"));
         }
 
         let schema = catalog.get_table(&table_id).await?;
@@ -6679,7 +6714,7 @@ impl DmlService {
         let mut inserted_ids = Vec::new();
 
         for row in values {
-            let record = self.build_mutation_record(
+            let record = Self::build_mutation_record(
                 columns,
                 &row,
                 &table_schema,
@@ -6747,12 +6782,8 @@ impl DmlService {
                 .unwrap_or_else(|| "unknown error".to_string());
             // A store-level key conflict is a duplicate primary key: keep it typed
             // so every surface reports 23505, even if a pre-check missed it.
-            if batch_result.error_code.as_deref() == Some("INSERT_CONFLICT") {
-                return Err(RelationalConstraintViolation::new(
-                    RelationalConstraintKind::Unique,
-                    format!("duplicate key value violates primary key: {detail}"),
-                )
-                .into());
+            if let Some(conflict) = batch_result.key_conflict() {
+                return Err(conflict.into());
             }
             return Err(anyhow!("Insert failed: {detail}"));
         }
@@ -6811,8 +6842,8 @@ impl DmlService {
             if matches!(value, SqlValueLiteral::Null | SqlValueLiteral::Column(_)) {
                 continue;
             }
-            let value = self.effective_insert_literal(column, value, &table_schema)?;
-            self.literal_to_proxima_value_for_column(column, &value, &table_schema)?;
+            let value = Self::effective_insert_literal(column, value, &table_schema)?;
+            Self::literal_to_proxima_value_for_column(column, &value, &table_schema)?;
         }
         let dml_lock_guard = self
             .acquire_table_dml_lock(&table_id, tenant_context, LockIntent::Write)
@@ -8029,7 +8060,7 @@ impl DmlService {
         let mut inserted_ids = Vec::new();
 
         for row in values {
-            let (proposed, proposed_values) = self.build_mutation_record_with_values(
+            let (proposed, proposed_values) = Self::build_mutation_record_with_values(
                 columns,
                 &row,
                 &table_schema,
@@ -8131,7 +8162,7 @@ impl DmlService {
                     } => {
                         let result =
                             Self::evaluate_decimal_assignment(expression, ordinals, &eval_row)?;
-                        self.literal_to_proxima_value_for_column(
+                        Self::literal_to_proxima_value_for_column(
                             column_name,
                             &result,
                             &table_schema,
@@ -8545,7 +8576,7 @@ impl DmlService {
                 return Err(mismatch("text"));
             }
             let constant = if is_default {
-                Some(Ok(self.effective_insert_literal(
+                Some(Ok(Self::effective_insert_literal(
                     &column_name,
                     &SqlValueLiteral::Default,
                     table_schema,
@@ -8563,9 +8594,13 @@ impl DmlService {
                 {
                     return Err(mismatch(&literal_type_name(&literal)));
                 }
-                Some(Ok(literal)) => BoundAssignment::Constant(
-                    self.literal_to_proxima_value_for_column(&column_name, &literal, table_schema)?,
-                ),
+                Some(Ok(literal)) => {
+                    BoundAssignment::Constant(Self::literal_to_proxima_value_for_column(
+                        &column_name,
+                        &literal,
+                        table_schema,
+                    )?)
+                }
                 // A typed error the fold produced (22012 division by zero,
                 // 22003 out of range, 22P02 bad text): PostgreSQL's own.
                 Some(Err(error)) => return Err(error),
@@ -8792,7 +8827,7 @@ impl DmlService {
             ProximaValue::String(text)
                 if !matches!(column.data_type, ProximaType::String) =>
             {
-                self.literal_to_proxima_value_for_column(
+                Self::literal_to_proxima_value_for_column(
                     column_name,
                     &SqlValueLiteral::String(text.clone()),
                     table_schema,
@@ -9273,13 +9308,12 @@ impl DmlService {
 
     /// Build a canonical ProximaRecord from catalog schema and SQL literals.
     fn build_mutation_record(
-        &self,
         columns: &[String],
         values: &[SqlValueLiteral],
         table_schema: &CatalogTableSchema,
         mutation_kind: RelationalMutationKind,
     ) -> Result<ProximaRecord> {
-        self.build_mutation_record_with_values(columns, values, table_schema, mutation_kind)
+        Self::build_mutation_record_with_values(columns, values, table_schema, mutation_kind)
             .map(|(record, _)| record)
     }
 
@@ -9287,7 +9321,6 @@ impl DmlService {
     /// values keyed by declared column name (provided values plus DEFAULTs).
     /// TD-DML-3 uses them as the `EXCLUDED` row of `ON CONFLICT DO UPDATE`.
     fn build_mutation_record_with_values(
-        &self,
         columns: &[String],
         values: &[SqlValueLiteral],
         table_schema: &CatalogTableSchema,
@@ -9339,22 +9372,24 @@ impl DmlService {
             ));
         }
 
-        self.validate_insert_columns(columns, values, table_schema)?;
+        Self::validate_insert_columns(columns, values, table_schema)?;
 
         let mut row_values = HashMap::new();
         let mut created_at_ns = None;
 
         for (col, val) in columns.iter().zip(values.iter()) {
-            let effective_value = self.effective_insert_literal(col, val, table_schema)?;
+            let effective_value = Self::effective_insert_literal(col, val, table_schema)?;
             let proxima_value =
-                self.literal_to_proxima_value_for_column(col, &effective_value, table_schema)?;
+                Self::literal_to_proxima_value_for_column(col, &effective_value, table_schema)?;
 
             row_values.insert(col.clone(), proxima_value.clone());
 
             if col == "timestamp" {
-                created_at_ns = self
-                    .literal_to_timestamp(&effective_value, Self::column_type(col, table_schema))?
-                    .map(|timestamp_ms| timestamp_ms.saturating_mul(1_000_000));
+                created_at_ns = Self::literal_to_timestamp(
+                    &effective_value,
+                    Self::column_type(col, table_schema),
+                )?
+                .map(|timestamp_ms| timestamp_ms.saturating_mul(1_000_000));
                 continue;
             }
         }
@@ -9367,7 +9402,7 @@ impl DmlService {
                 continue;
             };
             let default_literal = Self::parse_default_literal(default_value)?;
-            let proxima_value = self.literal_to_proxima_value_for_column(
+            let proxima_value = Self::literal_to_proxima_value_for_column(
                 &column.name,
                 &default_literal,
                 table_schema,
@@ -9523,7 +9558,6 @@ impl DmlService {
     }
 
     fn validate_insert_columns(
-        &self,
         columns: &[String],
         values: &[SqlValueLiteral],
         table_schema: &CatalogTableSchema,
@@ -9550,18 +9584,24 @@ impl DmlService {
                 .iter()
                 .position(|column| column == &schema_column.name)
             else {
-                return Err(anyhow!(
-                    "Column '{}' is required for table '{}'",
-                    schema_column.name,
-                    table_schema.name
-                ));
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::NotNull,
+                    format!(
+                        "Column '{}' is required for table '{}'",
+                        schema_column.name, table_schema.name
+                    ),
+                )
+                .into());
             };
             if values.get(position).is_some_and(Self::literal_is_null) {
-                return Err(anyhow!(
-                    "Column '{}' cannot be NULL for table '{}'",
-                    schema_column.name,
-                    table_schema.name
-                ));
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::NotNull,
+                    format!(
+                        "Column '{}' cannot be NULL for table '{}'",
+                        schema_column.name, table_schema.name
+                    ),
+                )
+                .into());
             }
         }
 
@@ -9622,15 +9662,14 @@ impl DmlService {
         let mut assigned = Vec::with_capacity(assignments.len());
         let mut assigned_timestamp_ns = None;
         for (column_name, value) in assignments {
-            let effective_value =
-                self.effective_insert_literal(column_name, value, table_schema)?;
-            let proxima_value = self.literal_to_proxima_value_for_column(
+            let effective_value = Self::effective_insert_literal(column_name, value, table_schema)?;
+            let proxima_value = Self::literal_to_proxima_value_for_column(
                 column_name,
                 &effective_value,
                 table_schema,
             )?;
             if column_name == "timestamp"
-                && let Some(timestamp_ms) = self.literal_to_timestamp(
+                && let Some(timestamp_ms) = Self::literal_to_timestamp(
                     &effective_value,
                     Self::column_type(column_name, table_schema),
                 )?
@@ -11560,7 +11599,6 @@ impl DmlService {
     }
 
     fn effective_insert_literal(
-        &self,
         column_name: &str,
         value: &SqlValueLiteral,
         table_schema: &CatalogTableSchema,
@@ -11663,7 +11701,7 @@ impl DmlService {
     }
 
     /// Convert SqlValueLiteral to string
-    fn literal_to_string(&self, val: &SqlValueLiteral) -> Result<String> {
+    fn literal_to_string(val: &SqlValueLiteral) -> Result<String> {
         match val {
             // A NUMERIC token assigned to TEXT is rendered by the numeric
             // output function (`1e3` → `1000`, `5e-1` → `0.5`, `0e1` → `0`),
@@ -11686,7 +11724,7 @@ impl DmlService {
     /// Convert SqlValueLiteral to vector — the ONE non-finite policy:
     /// every query boundary rejects inf/NaN literals, so persisting one
     /// here writes a poison row no query can ever express.
-    fn literal_to_vector(&self, val: &SqlValueLiteral) -> Result<Vec<f32>> {
+    fn literal_to_vector(val: &SqlValueLiteral) -> Result<Vec<f32>> {
         let ensure_finite = |f: f32| {
             if f.is_finite() {
                 Ok(f)
@@ -11735,11 +11773,7 @@ impl DmlService {
     /// A literal as the milliseconds a timestamp column of `data_type` keeps
     /// (a TIMESTAMP ignores a written zone; any other type is read as an
     /// instant).
-    fn literal_to_timestamp(
-        &self,
-        val: &SqlValueLiteral,
-        data_type: &ProximaType,
-    ) -> Result<Option<i64>> {
+    fn literal_to_timestamp(val: &SqlValueLiteral, data_type: &ProximaType) -> Result<Option<i64>> {
         const INSTANT: ProximaType =
             ProximaType::TimestampTz(proximadb_data_model::TimeUnit::Millisecond);
         match val {
@@ -11784,7 +11818,6 @@ impl DmlService {
     }
 
     fn literal_to_proxima_value_for_column(
-        &self,
         column_name: &str,
         val: &SqlValueLiteral,
         table_schema: &CatalogTableSchema,
@@ -11794,7 +11827,7 @@ impl DmlService {
             .iter()
             .find(|column| column.name == column_name)
         else {
-            return self.literal_to_proxima_value(val);
+            return Self::literal_to_proxima_value(val);
         };
 
         // A boolean for a column of another type is PostgreSQL's 42804 on
@@ -11867,7 +11900,7 @@ impl DmlService {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
                     return Ok(ProximaValue::Null);
                 }
-                let text = self.literal_to_string(val)?;
+                let text = Self::literal_to_string(val)?;
                 if matches!(column.data_type, ProximaType::Uuid) {
                     Self::uuid_text(&text)
                 } else {
@@ -11882,7 +11915,7 @@ impl DmlService {
                         anyhow!("Column '{}' expects valid JSON/JSONB: {}", column_name, e)
                     })?,
                     SqlValueLiteral::Null if column.nullable => serde_json::Value::Null,
-                    _ => self.literal_to_json(val)?,
+                    _ => Self::literal_to_json(val)?,
                 };
                 if column.properties.get("json_encoding").map(String::as_str) == Some("jsonb") {
                     Ok(ProximaValue::Jsonb(json))
@@ -11894,7 +11927,7 @@ impl DmlService {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
                     Ok(ProximaValue::Null)
                 } else {
-                    self.literal_to_vector(val).map(ProximaValue::DenseVector)
+                    Self::literal_to_vector(val).map(ProximaValue::DenseVector)
                 }
             }
             ProximaType::Binary | ProximaType::BinaryVector { .. } => match val {
@@ -11906,7 +11939,7 @@ impl DmlService {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
                     return Ok(ProximaValue::Null);
                 }
-                self.literal_to_date_days(val).map(ProximaValue::Date)
+                Self::literal_to_date_days(val).map(ProximaValue::Date)
             }
             ProximaType::Time(_) => {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
@@ -11929,36 +11962,34 @@ impl DmlService {
                     _ => None,
                 };
                 milliseconds
-                    .map_or_else(|| self.literal_to_i64(val), Ok)
+                    .map_or_else(|| Self::literal_to_i64(val), Ok)
                     .map(|value| {
                         ProximaValue::Time(value, proximadb_data_model::TimeUnit::Millisecond)
                     })
             }
             ProximaType::Timestamp(_) => {
-                self.literal_to_timestamp(val, &column.data_type)
-                    .map(|value| {
-                        value
-                            .map(|timestamp| {
-                                ProximaValue::Timestamp(
-                                    timestamp,
-                                    proximadb_data_model::TimeUnit::Millisecond,
-                                )
-                            })
-                            .unwrap_or(ProximaValue::Null)
-                    })
+                Self::literal_to_timestamp(val, &column.data_type).map(|value| {
+                    value
+                        .map(|timestamp| {
+                            ProximaValue::Timestamp(
+                                timestamp,
+                                proximadb_data_model::TimeUnit::Millisecond,
+                            )
+                        })
+                        .unwrap_or(ProximaValue::Null)
+                })
             }
             ProximaType::TimestampTz(_) => {
-                self.literal_to_timestamp(val, &column.data_type)
-                    .map(|value| {
-                        value
-                            .map(|timestamp| {
-                                ProximaValue::TimestampTz(
-                                    timestamp,
-                                    proximadb_data_model::TimeUnit::Millisecond,
-                                )
-                            })
-                            .unwrap_or(ProximaValue::Null)
-                    })
+                Self::literal_to_timestamp(val, &column.data_type).map(|value| {
+                    value
+                        .map(|timestamp| {
+                            ProximaValue::TimestampTz(
+                                timestamp,
+                                proximadb_data_model::TimeUnit::Millisecond,
+                            )
+                        })
+                        .unwrap_or(ProximaValue::Null)
+                })
             }
             ProximaType::Decimal { precision, scale } => {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
@@ -11977,7 +12008,7 @@ impl DmlService {
                     SqlValueLiteral::Float32(value) if value.is_finite() => {
                         crate::core::pg_numeric::float4_digits(*value)
                     }
-                    other => self.literal_to_string(other)?,
+                    other => Self::literal_to_string(other)?,
                 };
                 // A numeric token's form is read first, as PostgreSQL's
                 // numeric input reads it (`0e10000000000` is beyond the
@@ -12025,7 +12056,7 @@ impl DmlService {
         }
     }
 
-    fn literal_to_proxima_value(&self, val: &SqlValueLiteral) -> Result<ProximaValue> {
+    fn literal_to_proxima_value(val: &SqlValueLiteral) -> Result<ProximaValue> {
         match val {
             SqlValueLiteral::Null | SqlValueLiteral::TypedNull(_) => Ok(ProximaValue::Null),
             SqlValueLiteral::Boolean(value) => Ok(ProximaValue::Boolean(*value)),
@@ -12040,7 +12071,7 @@ impl DmlService {
             SqlValueLiteral::Json(value) => Ok(ProximaValue::Json(value.clone())),
             SqlValueLiteral::Array(values) => values
                 .iter()
-                .map(|value| self.literal_to_proxima_value(value))
+                .map(Self::literal_to_proxima_value)
                 .collect::<Result<Vec<_>>>()
                 .map(ProximaValue::Array),
             SqlValueLiteral::Function { name, .. }
@@ -12493,7 +12524,7 @@ impl DmlService {
         }
     }
 
-    fn literal_to_i64(&self, val: &SqlValueLiteral) -> Result<i64> {
+    fn literal_to_i64(val: &SqlValueLiteral) -> Result<i64> {
         match val {
             SqlValueLiteral::Integer(value) => Ok(*value),
             SqlValueLiteral::NumericText(text) => {
@@ -12527,7 +12558,7 @@ impl DmlService {
     /// real day count — rather than stuffing the string in — keeps the column a
     /// true Date32 through materialization, so DataFusion compares it correctly
     /// against `DATE '...'` predicates.
-    fn literal_to_date_days(&self, val: &SqlValueLiteral) -> Result<i32> {
+    fn literal_to_date_days(val: &SqlValueLiteral) -> Result<i32> {
         match val {
             SqlValueLiteral::Integer(value) => i32::try_from(*value).map_err(|_| {
                 RelationalConstraintViolation::new(
@@ -12545,7 +12576,7 @@ impl DmlService {
     }
 
     /// Convert SqlValueLiteral to JSON value
-    fn literal_to_json(&self, val: &SqlValueLiteral) -> Result<serde_json::Value> {
+    fn literal_to_json(val: &SqlValueLiteral) -> Result<serde_json::Value> {
         // Allow recursive calls - this is intentional for array processing
         let _ = val; // Suppress unused warning while implementation is pending
         match val {
@@ -12572,8 +12603,7 @@ impl DmlService {
             }
             SqlValueLiteral::Json(j) => Ok(j.clone()),
             SqlValueLiteral::Array(arr) => {
-                let json_arr: Result<Vec<_>> =
-                    arr.iter().map(|v| self.literal_to_json(v)).collect();
+                let json_arr: Result<Vec<_>> = arr.iter().map(Self::literal_to_json).collect();
                 Ok(serde_json::Value::Array(json_arr?))
             }
             _ => Err(anyhow!("Cannot convert to JSON")),
@@ -12636,6 +12666,7 @@ impl crate::services::ddl::TableMaterializer for DmlTableMaterializer {
 }
 
 pub(crate) mod input_text;
+pub(crate) mod insert_select;
 pub mod like_pattern;
 mod materialize_append;
 mod materialize_dv_plan;
