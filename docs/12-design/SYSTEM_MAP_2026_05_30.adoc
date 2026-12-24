@@ -489,7 +489,7 @@ DataFusion and the optional, correctness-floor `DuckDbCompat` path.
 | Read-side distributed execution
 | `ComputeScheduler` and `RoutedReadPlan` exist; DataFusionLocal is the first OLAP route, while
 Ballista-backed `DataFusionDistributed` remains a planned/experimental adapter behind the same route
-contract.
+contract. _Owner, 2026-12-24 (ADR-105 §3.2): Ballista is not the plan. ADR-103 (Proposed) builds stage planning and object-store exchange in ProximaDB and takes worker launch, liveness and membership from Kubernetes; Ballista is evaluated only under ADR-103 D10's two conditions._
 
 | Native-to-Arrow scans
 | SST split discovery is implemented, but `SstBlockStream::poll_next` currently returns EOF without
@@ -581,7 +581,7 @@ default OFF and is not fully wired.
 single-node/vectorized OLAP and PAX-native scan competitiveness before MPP claims. `DataFusionDistributed`
 remains route vocabulary only: Ballista execution, scheduler/executor deployment, distributed
 cross-engine joins, SST row-producing scans, production PAX OLAP routing, and no-overlap/failure tests are not
-complete.
+complete. _Owner, 2026-12-24 (ADR-105 §3.2): Ballista is not the plan. ADR-103 (Proposed) builds stage planning and object-store exchange in ProximaDB and takes worker launch, liveness and membership from Kubernetes; Ballista is evaluated only under ADR-103 D10's two conditions._
 
 | SaaS tenancy and metering boundaries
 | REST `/api/v2`, gRPC v2, Arrow Flight, and pgwire use the shared tenant-ingress vocabulary and can

@@ -253,10 +253,12 @@ transactions as Supported.
   map, mergeable partial aggregates) over host-minted partitions, then add stage exchange through
   object storage
   (link:../12-design/adr/ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103],
-  Proposed; TD-DIST-1 sets the targets before the first run). Ballista is not used: the owner
-  confirmed on 2026-12-24 that worker pools run on what Kubernetes already supplies, and no
-  distribution framework is adopted or built. Require equivalent results under worker loss and
-  fenced retry before promoting a remote route. TD-077 governs transport and failover verification, followed by replication and
+  Proposed; TD-DIST-1 sets the targets before the first run). Ballista is not the plan (owner,
+  2026-12-24): ProximaDB builds its own stage planning and object-store exchange, and takes
+  worker launch, liveness and membership from Kubernetes instead of building them. Ballista is
+  evaluated only under ADR-103 D10's two conditions. Coordination across nodes and the worker
+  pool are commercial (ADR-084 D2); the mechanisms are open source. Require equivalent results
+  under worker loss and fenced retry before promoting a remote route. TD-077 governs transport and failover verification, followed by replication and
   multi-node failure injection, then elastic compute modes (TD-089).
 . **Agent memory**: write surface, framework adapters, branching, and the neutral fusion core
   (TD-101, TD-102, TD-117, TD-136, TD-137).

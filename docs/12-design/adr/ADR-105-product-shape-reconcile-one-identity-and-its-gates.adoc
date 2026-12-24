@@ -176,7 +176,8 @@ collections that were written through the Supported REST path, on SST, single no
 * Order of work: capability independent of storage format and of identity (TD-USUB-2, TD-USUB-3);
   collections resolve as tables (TD-SQLCOLL-1); one vector-SQL plan (TD-XMODAL-4); an
   authenticated pgwire in the published image (TD-PGWIRE-CONTAINER-1).
-* pgwire *writes* and transactions stay Beta and keep their v1.0 gates. ADR-095 is accepted at
+* pgwire *writes* and transactions stay Beta and keep their v1.0 gates. _Ruled 2026-12-24
+  (§3.2 R4): implicit transactions become the default when #2755 merges; the tier does not change._ ADR-095 is accepted at
   level PG-OLTP-1 when those gates pass, and the claim it earns is "transactional state beside
   context", not a general system of record (S2).
 * The roadmap moves "Collections are SQL tables" and "One vector-SQL plan" ahead of the remaining
@@ -403,10 +404,10 @@ here.
 | Every opt-in format is a reader someone must keep. Before GA a format may be dropped with a documented break (owner rule of 2026-11-20, which D9 item 5 adopts); the line says which outcome is intended and when, so the break is planned and not discovered.
 | D9 item 5 carries the sentence; TD-SHAPE-1 S12 owns it. Each owning TD gains the line when it is next edited. No guard checks this yet.
 
-| **R4. Implicit transactions on pgwire are on by default, as a documented pre-GA break (#2755), on three conditions.** As its author reports it, #2755 makes every pgwire write that can be staged durable as one unit at `COMMIT` or at the end of the message, with no setting that restores the old behaviour; `[oltp] atomic_commit` stays default false and no longer selects how pgwire commits. _Second ruling, 2026-12-24; it replaces the first, which set no conditions on the default._
+| **R4. Implicit transactions on pgwire become the default when #2755 merges, as a documented pre-GA break, on three conditions.** As its author reports it, #2755 makes every pgwire write that can be staged durable as one unit at `COMMIT` or at the end of the message, with no setting that restores the old behaviour; `[oltp] atomic_commit` stays default false and no longer selects how pgwire commits. _Second ruling, 2026-12-24; it replaces the first, which required only that the pull request account for four conditions._
 | The developer who points a Postgres client at the server and expects `COMMIT` to be all-or-nothing (durable outcome 1). On develop today, without the opt-in `[oltp] atomic_commit` setting, a `COMMIT` that fails partway leaves its earlier statements durable (`docs/03-api-reference/postgres.adoc`); the author reports further defects that the new write path fixes (a lost update between connections, a transaction that does not see its own writes).
 | A committed transaction is all-or-nothing. A default that returns wrong results is not kept for the sake of a switch: keeping it would mean maintaining the wrong write path beside the right one. Before GA a break is documented, not gated (owner rule of 2026-11-20).
-| #2755 merges only when all three hold, beside its own review and CI. (1) It supersedes by name, each with a dated sentence, the text it contradicts: ADR-095's status line ("ships default-OFF until its gate passes"), its D3 ("Preserve the opt-in atomic WAL configuration while those paths and same-unit reads are qualified") and D9 ("behind a default-OFF flag"); the vision's non-goal ("behind default-off gates"); the `atomic_commit` comment in `src/core/config.rs`; and the two tracker rows ("Keep implicit transaction wiring gated on" the four conditions; staged batch identity kept separate from implicit activation), and any other sentence that states the same default. (2) Every condition it does not meet stays listed as open in the tracker row and in a TD; as reported these are read visibility between connections, the outcome of a commit whose result is unknown, lease lifetime, staged batch identity, and a message that mixes staged writes with DDL or `COPY`. (3) Its body and the changelog state first that a unit with more than one operation writes a group frame even with `atomic_commit` false, so a binary from before group frames cannot read that WAL. pgwire stays Beta and ADR-095 stays Proposed.
+| #2755 merges only when all three hold, beside its own review and CI. (1) It supersedes by name, each with a dated sentence, the text it contradicts: ADR-095's status line ("ships default-OFF until its gate passes"), its D3 ("Preserve the opt-in atomic WAL configuration while those paths and same-unit reads are qualified") and D9 ("behind a default-OFF flag"); the vision's non-goal ("behind default-off gates"); the `atomic_commit` comment in `src/core/config.rs`; and the two tracker rows ("Keep implicit transaction wiring gated on" the four conditions; staged batch identity kept separate from implicit activation), and the other sentences known to state the same default: in `docs/03-api-reference/postgres.adoc`, `docs/05-concepts/architecture.adoc`, the `atomic_commit` row of the env-gate registry, and the status lines of TD-PGOLTP-1 and TD-SQLCOLL-1. (2) Every condition it does not meet stays listed as open in the tracker row and in a TD; as reported these are read visibility between connections, the outcome of a commit whose result is unknown, lease lifetime, staged batch identity, and a message that mixes staged writes with DDL or `COPY`. (3) Its body and the changelog state first that a unit with more than one operation writes a group frame even with `atomic_commit` false, so a binary from before group frames cannot read that WAL. pgwire stays Beta and ADR-095 stays Proposed.
 
 | **R5. A fix does not move a TD from Open to Partial.** The fixed part is resolved, and what remains is filed as its own Open TD.
 | The owner and any reader of the ledger, who must be able to tell finished from started.
@@ -419,12 +420,16 @@ here.
 | D3 carries the sentence; TD-SHAPE-1 S3 puts the test criterion in the merge script. #2755 is admitted by R4; its fixes also qualify here where a failing test shows the defect.
 |===
 
-Distribution, confirmed by the owner on 2026-12-24: Ballista is not used. Worker pools run on
-what Kubernetes already supplies, as
-link:ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103] D10 and
-D11 propose, and no distribution framework is adopted or built. The roadmap's "Later" item says
-so. ADR-103 stays Proposed for the rest, on the TD-DIST-1 receipts, and distribution stays after
-gate G4 (D3).
+Distribution, confirmed by the owner on 2026-12-24: Ballista is not the plan. ProximaDB builds its
+own stage planning and object-store exchange, as
+link:ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103] D2 to D5
+propose, and takes worker launch, liveness and membership from Kubernetes instead of building
+them (D11). Ballista is evaluated only under D10's two conditions. ADR-103 stays Proposed for the
+rest, on the TD-DIST-1 receipts. Distribution design stays frozen until the scorecard's
+three-workload trigger (D3), and the roadmap places it after gate G4. The roadmap's "Later" item,
+the system map, the Ballista blueprint's status and TD-OLAP-12 carry a dated note. RFC-0003,
+ADR-052 and ADR-054 still name Ballista; ADR-103 lists the sentences it replaces in them, and they
+change when it is accepted.
 
 Coordination that needed no ruling, as the sessions reported it: the SQL-read slice
 (TD-SQLCOLL-1 with TD-USUB-2, TD-USUB-3 and TD-XMODAL-4) has one owner, on branch
