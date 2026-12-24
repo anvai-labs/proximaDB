@@ -4,9 +4,9 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
-**Fixed (lost rows and wrong results, SQL on REST collections):** `props`,
-`tenant_id`, `created_at_ns` and `updated_at_ns` of a collection written through
-REST read as NULL in SQL. `WHERE props->>'lang' = 'en'` found nothing, and
+**Fixed (lost rows and wrong results, SQL on collections):** `props`,
+`tenant_id`, `created_at_ns` and `updated_at_ns` of a collection (a table created
+through the vector API) read as NULL in SQL. `WHERE props->>'lang' = 'en'` found nothing, and
 `DELETE ... WHERE props IS NULL` removed every row. They now have their values
 in SELECT, UPDATE and DELETE; `tenant_id` is the collection's owner. `WHERE
 embedding IS NULL` matched rows that have a vector, and a metadata field named
@@ -15,7 +15,7 @@ a JSON object, which replaces the whole metadata; the server sets the other
 three. Comparing a timestamp or the whole `props` object can be refused
 (TD-SQLCOLL-2).
 
-**Breaking (SQL on REST collections):** a metadata field that has the name of
+**Breaking (SQL on collections):** a metadata field that has the name of
 one of the collection's own columns (`oid`, `embedding`, `tenant_id`,
 `created_at_ns`, `updated_at_ns`, `props`) is no longer read under that name.
 Check UPDATE and DELETE first: `WHERE tenant_id <> 'x'` now compares the
