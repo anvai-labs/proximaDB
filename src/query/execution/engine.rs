@@ -77,6 +77,28 @@ pub struct ExecutionStreamResult {
     pub rows: ExecutionRowStream,
 }
 
+impl ExecutionError {
+    /// PostgreSQL's (SQLSTATE, message) when this failure is a typed operator
+    /// failure whose class is known ([`ExecutionError::Operator`]); `None`
+    /// otherwise.
+    pub fn postgresql(&self) -> Option<(&'static str, String)> {
+        match self {
+            Self::Operator(error) => error.postgresql(),
+            _ => None,
+        }
+    }
+}
+
+/// A physical operator's failure in phase `phase` (`open`, `scan`): typed
+/// when its PostgreSQL class is known ([`ExecutionError::Operator`]), else the
+/// executor's message as before.
+fn executor_error(phase: &str, error: proximadb_relational_executor::ExecError) -> ExecutionError {
+    match error.postgresql() {
+        Some(_) => ExecutionError::Operator(Box::new(error)),
+        None => ExecutionError::Execution(format!("{phase}: {error}")),
+    }
+}
+
 /// Typed execution error for physical query engines.
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutionError {
@@ -90,6 +112,13 @@ pub enum ExecutionError {
     Planning(String),
     #[error("query execution error: {0}")]
     Execution(String),
+    /// A physical operator failed with an error whose PostgreSQL class its
+    /// typed cause names — an arithmetic overflow (22003), a division by zero
+    /// (22012), an operator its operand types do not define (42883). Kept
+    /// typed, so the wire sends PostgreSQL's code and message rather than
+    /// the executor's words under XX000.
+    #[error("query execution error: {0}")]
+    Operator(Box<proximadb_relational_executor::ExecError>),
     #[error("result conversion error: {0}")]
     ResultConversion(String),
     #[error("query execution was cancelled")]
@@ -392,14 +421,12 @@ impl NativeVolcanoEngine {
         let mut exec =
             built.map_err(|e| ExecutionError::Execution(format!("build_executor: {e}")))?;
         controls.check_cancelled()?;
-        exec.open()
-            .await
-            .map_err(|e| ExecutionError::Execution(format!("open: {e}")))?;
+        exec.open().await.map_err(|e| executor_error("open", e))?;
         controls.check_cancelled()?;
         let schema = exec.schema().clone();
         let rows = collect(&mut *exec)
             .await
-            .map_err(|e| ExecutionError::Execution(format!("scan: {e}")))?;
+            .map_err(|e| executor_error("scan", e))?;
         controls.check_cancelled()?;
         finalize_row_limit(ExecutionPipelineResult { schema, rows }, &controls)
     }
@@ -436,9 +463,7 @@ impl NativeVolcanoEngine {
         let mut exec =
             built.map_err(|e| ExecutionError::Execution(format!("build_executor: {e}")))?;
         controls.check_cancelled()?;
-        exec.open()
-            .await
-            .map_err(|e| ExecutionError::Execution(format!("open: {e}")))?;
+        exec.open().await.map_err(|e| executor_error("open", e))?;
         let schema = exec.schema().clone();
 
         // State threaded through the stream: the owned executor, the request
@@ -450,7 +475,7 @@ impl NativeVolcanoEngine {
                 match exec
                     .next_row()
                     .await
-                    .map_err(|e| ExecutionError::Execution(format!("scan: {e}")))?
+                    .map_err(|e| executor_error("scan", e))?
                 {
                     Some(row) => {
                         // `cap_plan` pushed `Limit n` (Truncate) or `Limit n+1`
@@ -498,14 +523,12 @@ impl NativeVolcanoEngine {
             )
             .map_err(|e| ExecutionError::Execution(format!("build_executor: {e}")))?;
             controls.check_cancelled()?;
-            exec.open()
-                .await
-                .map_err(|e| ExecutionError::Execution(format!("open: {e}")))?;
+            exec.open().await.map_err(|e| executor_error("open", e))?;
             controls.check_cancelled()?;
             let schema = exec.schema().clone();
             let rows = collect(&mut *exec)
                 .await
-                .map_err(|e| ExecutionError::Execution(format!("scan: {e}")))?;
+                .map_err(|e| executor_error("scan", e))?;
             controls.check_cancelled()?;
             ExecutionPipelineResult { schema, rows }.enforce_row_limit(controls.max_rows)?
             // `exec` dropped here, flushing MeteredExec counters into metrics.

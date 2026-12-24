@@ -83,17 +83,12 @@ impl PkKey {
 
 fn value_to_component(v: &ProximaValue) -> KeyComponent {
     use ProximaValue as V;
+    if let Some(integer) = v.as_integer() {
+        return KeyComponent::Int(integer);
+    }
     match v {
         V::Null => KeyComponent::Null,
         V::Boolean(b) => KeyComponent::Bool(*b),
-        V::Int8(x) => KeyComponent::Int(*x as i128),
-        V::Int16(x) => KeyComponent::Int(*x as i128),
-        V::Int32(x) => KeyComponent::Int(*x as i128),
-        V::Int64(x) => KeyComponent::Int(*x as i128),
-        V::UInt8(x) => KeyComponent::Int(*x as i128),
-        V::UInt16(x) => KeyComponent::Int(*x as i128),
-        V::UInt32(x) => KeyComponent::Int(*x as i128),
-        V::UInt64(x) => KeyComponent::Int(*x as i128),
         V::Float16(x) | V::Float32(x) => KeyComponent::Float((*x as f64).to_bits()),
         V::Float64(x) => KeyComponent::Float(x.to_bits()),
         V::String(s) | V::Symbol(s) => KeyComponent::String(s.clone()),

@@ -96,7 +96,7 @@ surfaced as 42P01 on INSERT too. `RelationalConstraintKind` gains
 gains the expression and binding SQLSTATEs of the new path: invalid text for the
 column type (22P02), division by zero (22012), overflow (22003), type mismatch
 (42804), unknown column in a target, SET or expression (42703), duplicate SET
-column (42701) and PK assignment (0A000).
+column (42601) and PK assignment (0A000).
 
 *Review fixes (adversarial review of `c7c5e9f64`).*
 
