@@ -1345,6 +1345,30 @@ pub trait TableRecordStore: Send + Sync {
         false
     }
 
+    /// Whether this store holds writes to `table_schema` that the store it reads
+    /// from does not — a transaction's staged writes, visible to reads through
+    /// this store and to no other route. Never for a plain store. A route that
+    /// cannot read through this store (the parquet-backed OLAP engine) must
+    /// refuse a query that reads such a table rather than answer without them
+    /// (ADR-095 D3).
+    fn has_staged_writes_for(
+        &self,
+        table_schema: &CatalogTableSchema,
+        tenant_context: Option<&TenantContext>,
+    ) -> bool {
+        let _ = (table_schema, tenant_context);
+        false
+    }
+
+    /// Whether [`Self::commit_atomic`] can make a unit writing `table_schema`
+    /// durable as one. False by default (the default `commit_atomic` refuses):
+    /// a store that implements it says so here, so a caller decides BEFORE
+    /// staging whether a transaction can include the table at all.
+    fn supports_atomic_commit_for(&self, table_schema: &CatalogTableSchema) -> bool {
+        let _ = table_schema;
+        false
+    }
+
     /// Capture the snapshot LSN for MATERIALIZE before it scans the table
     /// (ADR-025). The default reads the table's newest change, which is sound
     /// only when the WAL never truncates; the WAL-backed store pins history
@@ -1887,6 +1911,11 @@ impl TableRecordStore for CatalogRoutingTableRecordStore {
         self.store_for_schema(table_schema)
             .drop_table_records(table_schema, tenant_context)
             .await
+    }
+
+    fn supports_atomic_commit_for(&self, table_schema: &CatalogTableSchema) -> bool {
+        self.store_for_schema(table_schema)
+            .supports_atomic_commit_for(table_schema)
     }
 
     /// One atomic unit needs one log: delegate only when every batch routes to
@@ -4059,6 +4088,10 @@ impl TableRecordStore for DirectWalTableRecordStore {
         let mut result = TableRecordWriteResult::success(record_ids);
         result.max_lsn = lsns.as_ref().and_then(|v| v.iter().max().copied());
         Ok(result)
+    }
+
+    fn supports_atomic_commit_for(&self, _table_schema: &CatalogTableSchema) -> bool {
+        true
     }
 
     /// ADR-095 D3 / TD-PGOLTP-1: make a whole transaction durable as ONE WAL
