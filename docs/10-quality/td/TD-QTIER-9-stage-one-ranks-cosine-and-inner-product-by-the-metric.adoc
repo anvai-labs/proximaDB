@@ -1,7 +1,7 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
 = TD-QTIER-9: Stage 1 ranks cosine and inner product by what the metric measures
-:status: Implemented — lands with this change
+:status: Implemented — merged as #2780
 :filed: 2026-12-23
 :priority: P1 (recall of the default cascade on text embeddings searched by cosine; no stored byte changes)
 :dim: D3 (compute-per-modality)

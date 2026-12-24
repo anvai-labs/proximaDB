@@ -1,0 +1,101 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-RDSTRAT-15: Choose the cells read and the shortlist from each segment's own calibration
+:status: Proposed
+:filed: 2026-12-24
+:priority: P2 (proposed)
+:dim: D5 (object storage), D3 (compute-per-modality)
+:pillar: PERF
+
+[cols="1,3",options="header"]
+|===
+| Field | Value
+| Status | **Proposed.** The sweep below is measured. No code.
+| Component | `crates/storage/proximadb-storage-common/src/probe_policy.rs`; `src/storage/engines/sst/{shortlist_policy.rs, block_cluster.rs, compaction.rs, segment_format.rs}`
+| Builds on | link:TD-RDSTRAT-14-probe-policy-controller.adoc[TD-RDSTRAT-14]: the calibrated choice is one more algorithm of its probe policy, resolved through its chain. link:TD-QTIER-3-shortlist-policy.adoc[TD-QTIER-3]: the shortlist and the probe are already per-query values. Neither is superseded.
+| Leaves alone | link:TD-RDSTRAT-9-collection-read-cost-envelope.adoc[TD-RDSTRAT-9] (whether to compact; it can read this calibration later). link:TD-IOBUDGET-2-followup-verdicts-chooser-evidence-repair.adoc[TD-IOBUDGET-2] and the archived TD-IVF-4 (how large a cell is written). link:TD-IVF-3-coarse-pca-projection-width-miscalibrated.adoc[TD-IVF-3] (the projection width; see the limits below).
+| Fixes | link:TD-QTIER-10-compaction-lowers-recall-on-minilm.adoc[TD-QTIER-10]
+|===
+
+== Problem
+
+The number of cells a search reads follows from the number of cells (`ceil(2·√k)`), and the
+shortlist from `k`, the number of rows in the cells read and a floor of 1,000. Neither looks at
+the data. On three corpora of 299,900 or 300,000 rows, arXiv is served by a shortlist of 100 and
+SIFT gains up to 5,000. With 256 cells, the smallest tried number of them that allows 0.97 is
+128 on MiniLM, 31 on arXiv and 16 on SIFT. The defaults read too few cells on one corpus and
+re-rank ten times the rows another needs.
+
+ADR-105 D1 makes the recall target the contract. This is how the engine would meet one.
+
+== What the sweep shows
+
+Ledger entry `quant_probe_share_and_shortlist_sweep`; the tables are in
+link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence record].
+
+. **The shortlist a corpus needs hardly moves with the cells.** Over 20 settings (64 to 1,024
+  cells, 6% to 50% of them read) the smallest tried shortlist within 0.002 of the best recall was
+  200 rows on MiniLM and 100 on arXiv in every one. On SIFT it was 5,000, the largest tried, in 18
+  and 1,000 in two (4 of 64 cells and 8 of 128).
+. **The recall the cells allow depends on the corpus, on the share read and, at small shares, on
+  the number of cells.** The best recall across 64 to 1,024 cells:
++
+[cols="^1,^2,^2,^2",options="header"]
+|===
+| Share read | MiniLM | arXiv | SIFT
+| 6% | 0.738 to 0.866 | 0.884 to 0.957 | 0.910 to 0.981
+| 12% | 0.871 to 0.928 | 0.968 to 0.978 | 0.976 to 0.983
+| 25% | 0.943 to 0.963 | 0.982 to 0.984 | 0.982 to 0.983
+| 50% | 0.968 to 0.977 | 0.984 | 0.983
+|===
++
+By the formulas, the local-disk default reads about 13% of the cells on MiniLM, 9% on arXiv and
+22% on SIFT, and at the smaller shares the number of cells still matters.
+
+A written segment has one number of cells. For that number, the share read and the shortlist can
+be calibrated apart, each as a curve in one variable. A curve measured at one number of cells
+does not carry over to another, so each segment needs its own, and choosing how many cells to
+write stays a separate question.
+
+== Proposal
+
+At compaction, while a segment is written (the local-spill executor does not hold all its rows in
+memory, so the sample is drawn as they stream past):
+
+. Take a sample of the segment's own rows as queries and find their exact neighbours among its
+  rows, leaving each query row itself out.
+. Record the share of cells that holds 80%, 90%, 95%, 98% of those neighbours, and the rank in
+  the code order within which the same shares lie: a few numbers per segment, in its footer, with
+  a version marker. A segment without them is read by today's rule.
+. At search, the recall target picks both. The loss it allows is split between the two curves so
+  that the bytes read are least; both costs are known from the segment's directory.
+. `nprobe` and `shortlist_multiplier`, where a request or collection names them, still win.
+
+The collection tag `recall_target:` exists and is the natural source of the target. It already
+has other effects, to be kept or separated first: it makes the engine selector choose SST
+(`src/services/collection/engine_selector.rs`), it sets HNSW and IVF parameters of the in-memory
+index (`src/services/collection/recall_target.rs`), and the recall-drift sweeper reads it. The SST
+cascade does not read it.
+
+== Limits of the evidence
+
+* One clustering draw per setting. TD-IVF-3 found the order of projection widths to change from
+  draw to draw, so the gain a wider projection showed here on MiniLM (0.900 to 0.932 at 31 of 256
+  cells) is not used by this proposal.
+* The shortlists tried were 20, 50, 100, 200, 500, 1,000 and 5,000 rows. SIFT needs more than
+  1,000 and possibly more than 5,000; arXiv needs more than 50 and at most 100.
+* Cells of the local-disk size and their neighbours. Cloud defaults were not run.
+* 100 queries, the same ones for every setting. A best setting read off this sweep is optimistic.
+* One size (300,000 rows), one segment, no filter. Whether the shortlist grows with the row count
+  is not known.
+* Rows of a segment stand in for queries. Real queries can be distributed differently, and
+  whether the calibration holds for them has to be measured.
+
+== Done when
+
+* Default OFF, on held-out queries: the calibrated choice reaches a target of 0.95 and of 0.97
+  within 0.01 on all three corpora and on one corpus that was not used to design it.
+* At equal recall it reads no more bytes than today's default on any of them.
+* The time it adds to compaction is measured and in the ledger.
+* EXPLAIN shows the cells, the shortlist and that they came from the calibration.
+* Turning it on by default is the owner's decision.
