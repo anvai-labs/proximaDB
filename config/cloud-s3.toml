@@ -8,7 +8,7 @@
 # Strategy: Use larger block and page sizes to amortize first-byte latency.
 
 [storage]
-# SST, SWIFT, and HELIX use ProximaBlocks. A larger block size is better for S3.
+# SST and HELIX use ProximaBlocks. A larger block size is better for S3.
 # This reduces the number of GET requests for sequential scans and is efficient
 # when the engine's high-level pruning (e.g., HELIX's Hilbert curves) is effective.
 [storage.sst_config]

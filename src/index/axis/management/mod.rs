@@ -39,3 +39,4 @@ pub use migration_engine::{
 pub use monitor::{AxisMonitor, MonitoringMetrics};
 pub use recall_drift::{DriftKind, RecallDriftInput, RecallDriftReport, detect_recall_drift};
 pub use strategy::{IndexStrategy, StrategyRecommendation, StrategySelector};
+mod segment_coverage;

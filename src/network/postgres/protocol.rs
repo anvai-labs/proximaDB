@@ -8,6 +8,7 @@
 // - COPY protocol (for bulk data)
 
 mod bind_shape;
+mod copy;
 mod legacy_select;
 mod row_batch;
 
@@ -36,7 +37,6 @@ use super::types::{FieldDescription, PgType};
 use crate::catalog::CatalogManager;
 use crate::core::utils::find_ascii_ci;
 use crate::graph::GraphService;
-use crate::network::arrow_ipc::ArrowProtoCodec;
 use crate::observability::ObservabilityService;
 use crate::query::execution::{ExecutionControls, ExecutionPipelineResult, RowLimitMode};
 use crate::query::multimodal_router::{self, DataModel};
@@ -409,22 +409,19 @@ impl TransactionBuffer {
     }
 }
 
-/// An atomic COMMIT whose outcome is unknown (SQLSTATE 08007, sent as FATAL).
+/// A FATAL error the client has already been sent: an atomic COMMIT whose
+/// outcome is unknown (08007), or a COPY message that cannot be read to its end.
 /// Propagating it ends the connection (ADR-095 review F2).
 #[derive(Debug)]
-struct AtomicCommitFatal(String);
+struct FatalSent(String);
 
-impl std::fmt::Display for AtomicCommitFatal {
+impl std::fmt::Display for FatalSent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "atomic COMMIT outcome unknown; connection closed: {}",
-            self.0
-        )
+        write!(f, "connection closed: {}", self.0)
     }
 }
 
-impl std::error::Error for AtomicCommitFatal {}
+impl std::error::Error for FatalSent {}
 
 /// Outcome of [`PostgresProtocol::execute_autocommit_dml`]: an ordinary
 /// statement error (mapped by the caller as before) or a failure of the atomic
@@ -624,8 +621,8 @@ fn parse_truncate_tables(query: &str) -> Option<Vec<String>> {
     Some(tables).filter(|tables| !tables.is_empty())
 }
 
-/// The three canonical pgwire DML verbs (INSERT/DELETE/UPDATE) that share
-/// one pgwire execution body (`execute_dml_via_dml_service`). Carries the
+/// The canonical pgwire write verbs. INSERT, DELETE and UPDATE share one
+/// execution body (`execute_dml_via_dml_service`); COPY has its own. Carries the
 /// per-verb wire differences: the misdirected-write phrase, the
 /// CommandComplete tag shape, and the statement-failure mapping.
 #[derive(Clone, Copy, Debug)]
@@ -633,6 +630,7 @@ enum DmlVerb {
     Insert,
     Delete,
     Update,
+    Copy,
 }
 
 impl DmlVerb {
@@ -641,6 +639,7 @@ impl DmlVerb {
             DmlVerb::Insert => "INSERT",
             DmlVerb::Delete => "DELETE",
             DmlVerb::Update => "UPDATE",
+            DmlVerb::Copy => "COPY",
         }
     }
 
@@ -651,6 +650,7 @@ impl DmlVerb {
             DmlVerb::Insert => "INSERT for",
             DmlVerb::Delete => "DELETE for",
             DmlVerb::Update => "UPDATE for",
+            DmlVerb::Copy => "COPY into",
         }
     }
 
@@ -663,6 +663,7 @@ impl DmlVerb {
             DmlVerb::Insert => "Insert",
             DmlVerb::Delete => "Delete",
             DmlVerb::Update => "Update",
+            DmlVerb::Copy => "COPY",
         }
     }
 
@@ -674,6 +675,7 @@ impl DmlVerb {
             DmlVerb::Insert => format!("INSERT 0 {rows}"),
             DmlVerb::Delete => format!("DELETE {rows}"),
             DmlVerb::Update => format!("UPDATE {rows}"),
+            DmlVerb::Copy => format!("COPY {rows}"),
         }
     }
 }
@@ -1801,19 +1803,6 @@ struct PortalExecutionState {
 }
 
 // DataModel imported from crate::query::multimodal_router (canonical definition)
-
-/// COPY format type for bulk data transfer
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CopyFormat {
-    /// Text format (default PostgreSQL)
-    Text,
-    /// CSV format
-    Csv,
-    /// PostgreSQL binary format
-    Binary,
-    /// Arrow IPC format (ProximaDB extension, most efficient)
-    Arrow,
-}
 
 fn pg_type_for_catalog_column(column_type: &str) -> PgType {
     match column_type {
@@ -3415,7 +3404,7 @@ impl PostgresProtocol {
                 // A FATAL (atomic commit outcome unknown) was already sent: end the
                 // connection instead of following it with an ERROR + ReadyForQuery
                 // (review S4a F2).
-                Ok(Err(e)) if e.downcast_ref::<AtomicCommitFatal>().is_some() => return Err(e),
+                Ok(Err(e)) if e.downcast_ref::<FatalSent>().is_some() => return Err(e),
                 Ok(Err(e)) => {
                     let message = format!("execution failed: {e}");
                     self.send_error("ERROR", execution_error_sqlstate(&e), &message)
@@ -3646,7 +3635,7 @@ impl PostgresProtocol {
                             // for ROLLBACK. The error response is already on
                             // the wire.
                             error!("transaction COMMIT replay failed: {error:#}");
-                            if error.downcast_ref::<AtomicCommitFatal>().is_some() {
+                            if error.downcast_ref::<FatalSent>().is_some() {
                                 // FATAL already sent: end the connection.
                                 return Err(error);
                             }
@@ -3727,7 +3716,7 @@ impl PostgresProtocol {
                     // connection, so no ROLLBACK tag can follow a committed
                     // transaction.
                     self.send_error("FATAL", "08007", &message).await?;
-                    return Err(AtomicCommitFatal(message).into());
+                    return Err(FatalSent(message).into());
                 }
                 // Nothing was committed and the transaction is over: the session
                 // returns to idle, as after a failed COMMIT in PostgreSQL.
@@ -3885,7 +3874,7 @@ impl PostgresProtocol {
         let message = error.message();
         if error.maybe_durable() {
             self.send_error("FATAL", "08007", &message).await?;
-            return Err(AtomicCommitFatal(message).into());
+            return Err(FatalSent(message).into());
         }
         self.send_error("ERROR", error.sqlstate("XX000"), &message)
             .await
@@ -3935,7 +3924,7 @@ impl PostgresProtocol {
                     self.session.write().await.fail_transaction();
                     let message = format!("{e:#}");
                     self.send_error("FATAL", "08007", &message).await?;
-                    return Err(AtomicCommitFatal(message).into());
+                    return Err(FatalSent(message).into());
                 }
                 Err(e) => {
                     // Keep the UNREPLAYED remainder so ROLLBACK is a clean
@@ -5629,19 +5618,6 @@ impl PostgresProtocol {
             .unwrap_or(after_from.len());
         let table = after_from[..table_end].trim();
         Ok((!table.is_empty()).then(|| crate::core::utils::decode_identifier(table).into_owned()))
-    }
-
-    /// Extract vector from query string (e.g., '[0.1, 0.2, 0.3]')
-    fn extract_vector_from_query(&self, query: &str) -> Option<Vec<f32>> {
-        let start = query.find('[')?;
-        let end = query.find(']')?;
-        if end <= start {
-            return None;
-        }
-
-        let vector_str = &query[start + 1..end];
-        let values: Result<Vec<f32>, _> = vector_str.split(',').map(|s| s.trim().parse()).collect();
-        values.ok()
     }
 
     /// Extract LIMIT value from query
@@ -7629,45 +7605,7 @@ impl PostgresProtocol {
                         return self.send_autocommit_atomic_failure(error).await;
                     }
                     Err(AutocommitFailure::Statement(e)) => {
-                        if let Some((resource, holder)) =
-                            crate::errors::extract_dml_lock_conflict(&e)
-                        {
-                            let msg = match holder {
-                                Some(h) => {
-                                    format!("lock not available on {resource} (held by {h})")
-                                }
-                                None => format!("lock not available on {resource}"),
-                            };
-                            warn!("DmlService {} blocked by DML lock: {msg}", verb.as_str());
-                            return self.send_error("ERROR", "55P03", &msg).await;
-                        }
-                        match verb {
-                            DmlVerb::Update => {
-                                // DmlService UPDATE returns error for
-                                // not-implemented. This is expected — UPDATE
-                                // requires a delete + insert pattern.
-                                warn!("DmlService UPDATE: {}", e);
-                                let code = dml_error_sqlstate(&e, "0A000");
-                                self.send_error("ERROR", code, &format!("{}", e)).await
-                            }
-                            other => {
-                                warn!("DmlService {} failed: {}", other.as_str(), e);
-                                // TD-DML-1: an integrity violation (INSERT or any
-                                // UPSERT spelling) carries its own SQLSTATE
-                                // (23505/23503/23514/21000) so drivers can key
-                                // on it. A missing table or column has its own
-                                // class; anything else is an internal error (the
-                                // old 42P01 catch-all called a bad value a
-                                // missing table).
-                                let code = dml_error_sqlstate(&e, "XX000");
-                                self.send_error(
-                                    "ERROR",
-                                    code,
-                                    &format!("{} failed: {}", other.failure_label(), e),
-                                )
-                                .await
-                            }
-                        }
+                        self.send_dml_statement_error(verb, e).await
                     }
                 }
             }
@@ -7696,9 +7634,45 @@ impl PostgresProtocol {
         }
     }
 
-    /// Detect store type for INSERT from table name or query content
-    fn detect_insert_store_type(&self, table_name: &str, query: &str) -> DataModel {
-        multimodal_router::detect_store_type_from_query(query, table_name, None)
+    /// The ErrorResponse of a DML statement DmlService refused.
+    async fn send_dml_statement_error(&mut self, verb: DmlVerb, e: anyhow::Error) -> Result<()> {
+        if let Some((resource, holder)) = crate::errors::extract_dml_lock_conflict(&e) {
+            let msg = match holder {
+                Some(h) => {
+                    format!("lock not available on {resource} (held by {h})")
+                }
+                None => format!("lock not available on {resource}"),
+            };
+            warn!("DmlService {} blocked by DML lock: {msg}", verb.as_str());
+            return self.send_error("ERROR", "55P03", &msg).await;
+        }
+        match verb {
+            DmlVerb::Update => {
+                // DmlService UPDATE returns error for
+                // not-implemented. This is expected — UPDATE
+                // requires a delete + insert pattern.
+                warn!("DmlService UPDATE: {}", e);
+                let code = dml_error_sqlstate(&e, "0A000");
+                self.send_error("ERROR", code, &format!("{}", e)).await
+            }
+            other => {
+                warn!("DmlService {} failed: {}", other.as_str(), e);
+                // TD-DML-1: an integrity violation (INSERT or any
+                // UPSERT spelling) carries its own SQLSTATE
+                // (23505/23503/23514/21000) so drivers can key
+                // on it. A missing table or column has its own
+                // class; anything else is an internal error (the
+                // old 42P01 catch-all called a bad value a
+                // missing table).
+                let code = dml_error_sqlstate(&e, "XX000");
+                self.send_error(
+                    "ERROR",
+                    code,
+                    &format!("{} failed: {}", other.failure_label(), e),
+                )
+                .await
+            }
+        }
     }
 
     /// Execute DELETE through canonical catalog-backed DML.
@@ -7802,495 +7776,6 @@ impl PostgresProtocol {
                 self.send_error("ERROR", sqlstate, &message).await
             }
         }
-    }
-
-    // ========================================================================
-    // COPY Command Support (Bulk Data Transfer)
-    // ========================================================================
-
-    /// Execute COPY command for bulk data transfer
-    /// Supports:
-    /// - COPY table FROM STDIN [WITH (FORMAT ARROW)]  - Arrow IPC format (most efficient)
-    /// - COPY table FROM STDIN [WITH (FORMAT CSV)]    - CSV format
-    /// - COPY table FROM STDIN [WITH (FORMAT BINARY)] - PostgreSQL binary format
-    /// - COPY table FROM STDIN                        - Text format (default)
-    async fn execute_copy(&mut self, query: &str) -> Result<()> {
-        let upper = query.to_uppercase();
-
-        // Parse COPY command: COPY table FROM STDIN [WITH (...)]
-        if !upper.contains("FROM STDIN") {
-            // COPY TO is not supported (export)
-            return self
-                .send_error(
-                    "ERROR",
-                    "0A000",
-                    "COPY TO is not supported; use SELECT queries",
-                )
-                .await;
-        }
-
-        // Extract table name
-        let copy_pos =
-            find_ascii_ci(query, "COPY ").ok_or_else(|| anyhow::anyhow!("Invalid COPY syntax"))?;
-        let after_copy = query[copy_pos + 5..].trim();
-        let table_end = after_copy
-            .find(|c: char| c.is_whitespace() || c == '(')
-            .unwrap_or(after_copy.len());
-        let table_name = after_copy[..table_end].trim().to_lowercase();
-
-        if table_name.is_empty() {
-            return self
-                .send_error("ERROR", "42601", "Table name required for COPY")
-                .await;
-        }
-
-        // Detect format from WITH clause
-        let format = self.detect_copy_format(&upper);
-
-        debug!("COPY {} FROM STDIN with format {:?}", table_name, format);
-
-        // Detect store type
-        let store_type = self.detect_insert_store_type(&table_name, &upper);
-
-        // TD-PGWIRE-COPY-1: COPY is a pgwire write like INSERT — it resolves the
-        // same tenant, passes the same primary-pod gate, and ingests through the
-        // tenant-scoped insert-only path (`copy_insert`) instead of the unscoped
-        // `insert_batch`. Gate BEFORE CopyInResponse so
-        // a misrouted client never streams its payload to the wrong pod.
-        let write_tenant = match self
-            .resolve_write_tenant_gated("COPY into", &table_name)
-            .await?
-        {
-            Some(write_tenant) => write_tenant,
-            None => return Ok(()),
-        };
-        let tenant_ctx =
-            crate::storage::tenant::context::TenantContext::for_tenant_id(write_tenant.clone());
-
-        // Send CopyInResponse to signal client to start sending data
-        self.send_copy_in_response(&format).await?;
-
-        // Receive and process COPY data
-        let row_count = self
-            .receive_copy_data(&table_name, store_type, &format, &tenant_ctx)
-            .await?;
-
-        // Send command complete
-        self.send_command_complete(&format!("COPY {}", row_count))
-            .await
-    }
-
-    /// Detect COPY format from WITH clause
-    fn detect_copy_format(&self, query: &str) -> CopyFormat {
-        if query.contains("FORMAT ARROW") || query.contains("FORMAT 'ARROW'") {
-            CopyFormat::Arrow
-        } else if query.contains("FORMAT CSV") || query.contains("FORMAT 'CSV'") {
-            CopyFormat::Csv
-        } else if query.contains("FORMAT BINARY") || query.contains("FORMAT 'BINARY'") {
-            CopyFormat::Binary
-        } else {
-            CopyFormat::Text
-        }
-    }
-
-    /// Send CopyInResponse message
-    async fn send_copy_in_response(&mut self, format: &CopyFormat) -> Result<()> {
-        // CopyInResponse format:
-        // - overall format (0=text, 1=binary)
-        // - number of columns (int16)
-        // - format codes for each column (int16 each)
-
-        let overall_format: i8 = match format {
-            CopyFormat::Binary | CopyFormat::Arrow => 1, // Binary
-            _ => 0,                                      // Text
-        };
-
-        // For simplicity, use 2 columns (id, vector) with matching format
-        let num_columns: i16 = 2;
-        let format_code: i16 = overall_format as i16;
-
-        let len = 4 + 1 + 2 + (num_columns as usize * 2);
-        self.write_buffer.put_u8(b'G'); // CopyInResponse
-        self.write_buffer.put_i32(len as i32);
-        self.write_buffer.put_i8(overall_format);
-        self.write_buffer.put_i16(num_columns);
-        for _ in 0..num_columns {
-            self.write_buffer.put_i16(format_code);
-        }
-        self.flush_write_buffer().await
-    }
-
-    /// Receive COPY data from client
-    async fn receive_copy_data(
-        &mut self,
-        table_name: &str,
-        store_type: DataModel,
-        format: &CopyFormat,
-        tenant_ctx: &crate::storage::tenant::context::TenantContext,
-    ) -> Result<usize> {
-        let mut all_data = Vec::new();
-
-        loop {
-            // Read message type
-            let msg_type = self.read_byte().await?;
-
-            match msg_type {
-                b'd' => {
-                    // CopyData message
-                    let length = self
-                        .read_validated_length(4, MAX_PGWIRE_MESSAGE_LEN, "CopyData")
-                        .await?;
-                    let data = self.read_bytes(length - 4).await?;
-                    all_data.extend(data);
-                }
-                b'c' => {
-                    // CopyDone message
-                    let _length = self.read_i32().await?;
-                    debug!("COPY done, received {} bytes", all_data.len());
-                    break;
-                }
-                b'f' => {
-                    // CopyFail message
-                    let length = self
-                        .read_validated_length(4, MAX_PGWIRE_MESSAGE_LEN, "CopyFail")
-                        .await?;
-                    let msg = self.read_bytes(length - 4).await?;
-                    let error_msg = String::from_utf8_lossy(&msg);
-                    warn!("COPY failed: {}", error_msg);
-                    return Err(anyhow::anyhow!("COPY failed: {}", error_msg));
-                }
-                _ => {
-                    warn!("Unexpected message during COPY: {}", msg_type as char);
-                    return Err(anyhow::anyhow!("Unexpected message during COPY"));
-                }
-            }
-        }
-
-        // Process the collected data based on format
-        let row_count = match format {
-            CopyFormat::Arrow => {
-                self.process_arrow_copy_data(table_name, store_type, &all_data, tenant_ctx)
-                    .await?
-            }
-            CopyFormat::Csv => {
-                self.process_csv_copy_data(table_name, store_type, &all_data, tenant_ctx)
-                    .await?
-            }
-            CopyFormat::Text => {
-                self.process_text_copy_data(table_name, store_type, &all_data, tenant_ctx)
-                    .await?
-            }
-            CopyFormat::Binary => {
-                self.process_binary_copy_data(table_name, store_type, &all_data, tenant_ctx)
-                    .await?
-            }
-        };
-
-        info!(
-            "COPY completed: {} rows inserted into '{}'",
-            row_count, table_name
-        );
-        Ok(row_count)
-    }
-
-    /// The one write every COPY format funnels into (TD-PGWIRE-COPY-1).
-    ///
-    /// * Tenant-scoped: records are stamped with — and must agree with — the
-    ///   connection's write tenant (an Arrow `tenant_id` column can no longer
-    ///   forge a different tenant).
-    /// * Insert-only, like INSERT and like COPY's previous `insert_batch`
-    ///   (`insert_vectors_via_wal_insert_only`): a duplicate id within the
-    ///   payload, or an id that already exists, rejects the batch instead of
-    ///   silently overwriting — re-running a `\copy` must not upsert.
-    /// * Honest completion: a rejected batch is an ERROR, never `COPY n` for
-    ///   rows that were not written.
-    async fn copy_insert(
-        &self,
-        format: &str,
-        table_name: &str,
-        records: Vec<proximadb_records::ProximaRecord>,
-        tenant_ctx: &crate::storage::tenant::context::TenantContext,
-    ) -> Result<usize> {
-        let count = records.len();
-        let result = self
-            .vector_ops
-            .insert_records_only_with_tenant_context(table_name, records, Some(tenant_ctx))
-            .await
-            .map_err(|e| anyhow::anyhow!("{format} COPY insert failed: {e}"))?;
-        if !result.success {
-            let reason = if result.errors.is_empty() {
-                "write rejected".to_string()
-            } else {
-                result.errors.join("; ")
-            };
-            let code = result
-                .error_code
-                .map(|code| format!(" [{code}]"))
-                .unwrap_or_default();
-            warn!("{format} COPY into '{table_name}' rejected{code}: {reason}");
-            anyhow::bail!("{format} COPY insert rejected{code}: {reason}");
-        }
-        Ok(count)
-    }
-
-    /// Process Arrow IPC format COPY data (most efficient path)
-    async fn process_arrow_copy_data(
-        &mut self,
-        table_name: &str,
-        _store_type: DataModel,
-        data: &[u8],
-        tenant_ctx: &crate::storage::tenant::context::TenantContext,
-    ) -> Result<usize> {
-        if data.is_empty() {
-            return Ok(0);
-        }
-
-        // Decode Arrow IPC stream
-        let cursor = std::io::Cursor::new(data);
-        let reader = match arrow_ipc::reader::StreamReader::try_new(cursor, None) {
-            Ok(r) => r,
-            Err(e) => {
-                warn!("Failed to parse Arrow IPC stream: {}", e);
-                return self
-                    .send_error("ERROR", "22P02", &format!("Invalid Arrow IPC data: {}", e))
-                    .await
-                    .map(|_| 0);
-            }
-        };
-
-        // Collect all record batches
-        let batches: Vec<arrow_array::RecordBatch> = reader.filter_map(|r| r.ok()).collect();
-
-        if batches.is_empty() {
-            return Ok(0);
-        }
-
-        // Convert Arrow batches directly to canonical ProximaRecord envelopes.
-        let vectors = match ArrowProtoCodec::batches_to_proxima_records(batches) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("Failed to convert Arrow data to ProximaRecords: {}", e);
-                return Err(anyhow::anyhow!("Failed to convert Arrow data: {}", e));
-            }
-        };
-
-        let count = vectors.len();
-        debug!(
-            "Decoded {} vectors from Arrow IPC for COPY into '{}'",
-            count, table_name
-        );
-
-        let inserted = self
-            .copy_insert("Arrow", table_name, vectors, tenant_ctx)
-            .await?;
-        info!(
-            "Arrow COPY inserted {} vectors into '{}'",
-            inserted, table_name
-        );
-        Ok(inserted)
-    }
-
-    /// Process CSV format COPY data
-    async fn process_csv_copy_data(
-        &mut self,
-        table_name: &str,
-        _store_type: DataModel,
-        data: &[u8],
-        tenant_ctx: &crate::storage::tenant::context::TenantContext,
-    ) -> Result<usize> {
-        let text = String::from_utf8_lossy(data);
-        let mut records = Vec::new();
-
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-
-            // Parse CSV: id,vector_data
-            let parts: Vec<&str> = line.splitn(2, ',').collect();
-            if parts.len() < 2 {
-                continue;
-            }
-
-            let id = parts[0].trim().trim_matches('"');
-            let vector_str = parts[1].trim();
-
-            let vector = self.parse_csv_vector(vector_str);
-            if vector.is_empty() {
-                continue;
-            }
-
-            let dim = vector.len() as u32;
-            let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-            records.push(proximadb_records::ProximaRecord {
-                oid: id.to_string(),
-                embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
-                    "default", "vector", dim, vector,
-                )],
-                created_at_ns: now_ns,
-                updated_at_ns: now_ns,
-                record_version: 1,
-                ..Default::default()
-            });
-        }
-
-        let count = records.len();
-        if count == 0 {
-            return Ok(0);
-        }
-
-        self.copy_insert("CSV", table_name, records, tenant_ctx)
-            .await
-    }
-
-    /// Parse vector from CSV string
-    fn parse_csv_vector(&self, s: &str) -> Vec<f32> {
-        // Remove brackets if present
-        let clean = s.trim().trim_start_matches('[').trim_end_matches(']');
-        clean
-            .split(',')
-            .filter_map(|v| v.trim().parse::<f32>().ok())
-            .collect()
-    }
-
-    /// Process text format COPY data (PostgreSQL default)
-    async fn process_text_copy_data(
-        &mut self,
-        table_name: &str,
-        _store_type: DataModel,
-        data: &[u8],
-        tenant_ctx: &crate::storage::tenant::context::TenantContext,
-    ) -> Result<usize> {
-        let text = String::from_utf8_lossy(data);
-        let mut records = Vec::new();
-
-        for line in text.lines() {
-            if line.trim().is_empty() || line == "\\." {
-                continue;
-            }
-
-            // Parse tab-separated: id\tvector_data
-            let parts: Vec<&str> = line.splitn(2, '\t').collect();
-            if parts.len() < 2 {
-                continue;
-            }
-
-            let id = parts[0].trim();
-            let vector = self.extract_vector_from_query(parts[1]);
-
-            if let Some(vector) = vector {
-                let dim = vector.len() as u32;
-                let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-                records.push(proximadb_records::ProximaRecord {
-                    oid: id.to_string(),
-                    embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
-                        "default", "vector", dim, vector,
-                    )],
-                    created_at_ns: now_ns,
-                    updated_at_ns: now_ns,
-                    record_version: 1,
-                    ..Default::default()
-                });
-            }
-        }
-
-        let count = records.len();
-        if count == 0 {
-            return Ok(0);
-        }
-
-        self.copy_insert("Text", table_name, records, tenant_ctx)
-            .await
-    }
-
-    /// Process PostgreSQL binary format COPY data
-    async fn process_binary_copy_data(
-        &mut self,
-        table_name: &str,
-        _store_type: DataModel,
-        data: &[u8],
-        tenant_ctx: &crate::storage::tenant::context::TenantContext,
-    ) -> Result<usize> {
-        if data.len() < 11 {
-            return Ok(0);
-        }
-
-        // PostgreSQL binary format header: PGCOPY\n\377\r\n\0
-        // Then flags (4 bytes), header extension (4 bytes)
-        // Then tuples until -1 field count
-
-        let header = b"PGCOPY\n\xff\r\n\x00";
-        if &data[..11] != header {
-            warn!("Invalid PostgreSQL binary COPY header");
-            return Err(anyhow::anyhow!("Invalid binary COPY format"));
-        }
-
-        let mut cursor = std::io::Cursor::new(&data[11..]);
-        use bytes::Buf;
-
-        // Skip flags and header extension
-        let _flags = cursor.get_i32();
-        let ext_len = cursor.get_i32();
-        cursor.advance(ext_len as usize);
-
-        let mut records = Vec::new();
-
-        loop {
-            if cursor.remaining() < 2 {
-                break;
-            }
-
-            let field_count = cursor.get_i16();
-            if field_count == -1 {
-                // End of data
-                break;
-            }
-
-            // Read id field
-            if cursor.remaining() < 4 {
-                break;
-            }
-            let id_len = cursor.get_i32() as usize;
-            if cursor.remaining() < id_len {
-                break;
-            }
-            let id_bytes: Vec<u8> = (0..id_len).map(|_| cursor.get_u8()).collect();
-            let id = String::from_utf8_lossy(&id_bytes).to_string();
-
-            // Read vector field
-            if cursor.remaining() < 4 {
-                break;
-            }
-            let vec_len = cursor.get_i32() as usize;
-            if cursor.remaining() < vec_len {
-                break;
-            }
-
-            // Parse vector as array of float4
-            let num_floats = vec_len / 4;
-            let vector: Vec<f32> = (0..num_floats).map(|_| cursor.get_f32()).collect();
-
-            let dim = vector.len() as u32;
-            let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-            records.push(proximadb_records::ProximaRecord {
-                oid: id,
-                embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
-                    "default", "vector", dim, vector,
-                )],
-                created_at_ns: now_ns,
-                updated_at_ns: now_ns,
-                record_version: 1,
-                ..Default::default()
-            });
-        }
-
-        let count = records.len();
-        if count == 0 {
-            return Ok(0);
-        }
-
-        self.copy_insert("Binary", table_name, records, tenant_ctx)
-            .await
     }
 
     /// TD-PGEXT-1: the PostgreSQL binary representation of a cell, from the
@@ -9918,7 +9403,7 @@ impl PostgresProtocol {
             }
             // A FATAL (atomic commit outcome unknown) was already sent: end the
             // connection, exactly as the simple-query path does.
-            Err(error) if error.downcast_ref::<AtomicCommitFatal>().is_some() => Err(error),
+            Err(error) if error.downcast_ref::<FatalSent>().is_some() => Err(error),
             // Any other execution error is a SQL error, not a reason to drop the
             // socket (TD-PGEXT-1 review: the extended path closed the
             // connection on every Execute-time error; the simple path has

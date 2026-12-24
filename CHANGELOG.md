@@ -4,6 +4,18 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (lost rows, SQL):** `COPY table FROM STDIN` stores the rows of a SQL
+table. It reported success and stored nothing. Text and CSV are read, with a
+column list and the usual options, from `psql \copy` and from drivers; a row
+that cannot be stored refuses the whole COPY, as in INSERT. BYTEA and TIME
+columns cannot be loaded yet. One COPY takes at most 1,000,000 rows and 256 MiB.
+COPY into a collection now refuses a row it cannot read, a blank line included,
+instead of leaving it out (TD-PGWIRE-COPY-2).
+
+**Fixed (missing results, SST):** with the in-memory index turned on
+(`enable_axis_indexes`, off by default), a search after a restart could miss
+stored rows once enough new ones had arrived (TD-SEARCH-5).
+
 **Fixed (tenant isolation):** the SQL table functions `DOCUMENT_QUERY`,
 `GRAPH_QUERY`, `LOGS`, `METRICS`, `TRACES` and `documents`, the AQL
 `observability` source and a gRPC graph query without a `graph_id` now read only
@@ -66,6 +78,18 @@ stale at the next write. Window functions need that copy and stay refused with
 `unsupported_capability` instead of an empty list. With `[oltp] atomic_commit`,
 a transaction that writes to a collection is refused, as it already was for
 such tables (TD-SQLCOLL-1).
+
+**Fixed (wrong results, SST collections):** a vector search by cosine or by dot
+product could keep the wrong rows for its rerank when the vectors of the collection
+share a direction, as text embeddings do. The first stage of the search ranked by
+the inner product of two residuals; it now ranks by the metric. On InstructorXL
+embeddings of 300,000 arXiv abstracts (768 dimensions, cosine), after a full
+compaction, a shortlist of 100 rows keeps 97.2% of the nearest neighbours
+where it kept 81.4%, and the engine's default shortlist keeps 97.2%
+where it kept 96.5%. A cosine search took 2% to 12% longer at the default shortlist in
+our runs. Stored segments are unchanged. Recall is still
+lower in a cosine collection whose vectors differ much in length; store unit
+vectors there (TD-QTIER-9).
 
 **Fixed:** `ALTER TABLE … MATERIALIZE` failed with an internal error on a table
 with a `VECTOR` column. Flushing a table with a `VECTOR` and a JSON column failed

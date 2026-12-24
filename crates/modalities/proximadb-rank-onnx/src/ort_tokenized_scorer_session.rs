@@ -138,7 +138,14 @@ impl TokenizedScorerSession for OrtTokenizedScorerSession {
                 },
             )?;
         let token_type_ids_arr = if expects_token_type_ids {
-            let tti_flat: Vec<i64> = flatten_i64(batch.token_type_ids.as_ref().unwrap());
+            let tti = batch
+                .token_type_ids
+                .as_ref()
+                .ok_or_else(|| RankError::ModelInference {
+                    model_id: self.descriptor.key.to_string(),
+                    reason: "model expects token_type_ids but batch has none".to_string(),
+                })?;
+            let tti_flat: Vec<i64> = flatten_i64(tti);
             Some(
                 ndarray::Array2::from_shape_vec((batch_size, seq_len), tti_flat).map_err(|e| {
                     RankError::ModelInference {

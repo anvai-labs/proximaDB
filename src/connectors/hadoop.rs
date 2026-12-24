@@ -327,10 +327,6 @@ impl ProximaRecordReader {
     /// records by default), so per-record latency stays bounded by
     /// the buffer pop. Returns false only when the buffer is empty
     /// AND the server signalled `next_cursor: null` (end of scan).
-    // expect() is intentional: the current-thread runtime build is infallible, and
-    // the join().expect re-raises a panic from the bridged async task (same crash the
-    // caller would see) — both are non-recoverable programmer/runtime errors.
-    #[allow(clippy::expect_used)]
     pub fn next_record(&mut self) -> bool {
         if self.record_buffer.is_empty() && !self.exhausted {
             let fetch_result = std::thread::scope(|s| {
@@ -338,11 +334,20 @@ impl ProximaRecordReader {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .expect("build tokio runtime for sync next_record bridge");
+                        .map_err(|e| HadoopError {
+                            message: format!(
+                                "failed to build tokio runtime for sync next_record bridge: {e}"
+                            ),
+                            code: HadoopErrorCode::Internal,
+                        })?;
                     rt.block_on(self.fetch_next_page())
                 })
                 .join()
-                .expect("sync-bridge thread panicked")
+                .map_err(|_| HadoopError {
+                    message: "sync-bridge thread panicked".to_string(),
+                    code: HadoopErrorCode::Internal,
+                })
+                .and_then(|inner| inner)
             });
             match fetch_result {
                 Ok(records) => {

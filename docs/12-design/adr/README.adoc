@@ -500,7 +500,7 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 
 | link:ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105]
 | Product-shape reconcile: one identity, a SQL-read corridor, and the gates that keep scope behind it
-| Proposed (2026-12-22)
+| D1–D3 Accepted (2026-12-23); D4–D9 Proposed
 | The ADR-096 D5.6 conflict audit, run against develop `cc34d2bd6`: the direction documents agree with each other and all documentation gates pass, but the product promises three category identities, keeps its stated difference (SQL) outside the supported corridor, and carries more surface than one team can gate. Proposes: one identity with the M1 query on a context table as the proof; a read-only SQL slice as the next corridor surface; a corridor build profile, a freeze list and a work-in-progress ratchet; the canonical record WAL as the single authority; one read token with coverage-stamped projections; declared durability classes; access predicates inside candidate generation; one executor rule; named roadmap gates. Tracked by TD-SHAPE-1 and the existing TDs its §5 names.
 
 | link:ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083]

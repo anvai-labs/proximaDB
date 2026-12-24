@@ -108,7 +108,7 @@ pub use prune::{BlockZoneSource, FieldToColumn, PruneResult, evaluate_block, eva
 pub use ranged::{BlockLayout, MetadataRanges, footer_tail_range, metadata_ranges};
 pub use reader::{
     PaxBlockReader, RankMetric, VerifiedTextStripe, bloom_may_contain_hash, decode_str_chunk,
-    decode_str_chunk_checked,
+    decode_str_chunk_checked, rank_lut,
 };
 pub use record::{
     ColumnDescriptor, FlatRow, canonical_columns, col_id, encode_f32_vec_col, encode_i64_col,

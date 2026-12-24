@@ -62,11 +62,13 @@ pub struct PaxBlockReader<'a> {
 pub enum RankMetric {
     /// Squared L2 distance (lower = nearer) — the validated default (recall 0.932).
     L2,
-    /// Cosine: stage-1 ranks by inner product (`ip_rank_score`), stage-2 computes
-    /// the exact cosine distance `1 − cos_sim` on SQ8-decoded vectors.
+    /// Cosine: stage-1 ranks by the cosine each code estimates ([`rank_lut`]);
+    /// stage-2 computes the exact cosine distance `1 − cos_sim` on SQ8-decoded
+    /// vectors.
     Cosine,
-    /// DotProduct (max inner product): stage-1 uses the same IP proxy as Cosine
-    /// (`ip_rank_score`); stage-2 scores negated inner product (lower = nearer).
+    /// DotProduct (max inner product): stage-1 ranks by the inner product each
+    /// code estimates ([`rank_lut`]); stage-2 scores negated inner product
+    /// (lower = nearer).
     DotProduct,
 }
 
@@ -275,13 +277,52 @@ pub(crate) fn rank_codes(
     metric: RankMetric,
 ) -> Result<Vec<usize>> {
     let rotation = rabitq::build_rotation_cached(params.dim, params.seed)?;
-    let q_rotated = rabitq::rotate_query(query, params, &rotation)?;
+    let lut = rank_lut(query, params, &rotation, metric)?;
     Ok(match metric {
-        RankMetric::L2 => rabitq::rank_candidates(&q_rotated, codes, pool),
+        RankMetric::L2 => rabitq::rank_candidates_lut(&lut, codes, pool),
         RankMetric::Cosine | RankMetric::DotProduct => {
-            rabitq::rank_candidates_ip(&q_rotated, codes, pool)
+            rabitq::rank_candidates_ip_lut(&lut, codes, pool)
         }
     })
+}
+
+/// Stage-1 ranking tables for `query` against the codes of one region, whose
+/// header is `params` (centroid and seed). The metric decides what is ranked:
+///
+/// * Squared L2 ranks the residual against the centred query,
+///   `R · (query − centroid)`.
+/// * Inner product ranks it against the query itself, `R · query`:
+///   `⟨vector, query⟩` is `⟨centroid, query⟩` plus the residual's part, and the
+///   first term is the same for every row.
+/// * Cosine is that inner product over the vector's norm, which the same code
+///   estimates against the rotated centroid.
+///
+/// The two inner-product metrics cannot share the centred query: it ranks two
+/// residuals against each other, so a row is set back by `⟨vector, centroid⟩`,
+/// which differs between rows (TD-QTIER-9).
+///
+/// Fails when the query is not of the codes' dimension, whatever the metric.
+pub fn rank_lut(
+    query: &[f32],
+    params: &RaBitQParams,
+    rotation: &proximadb_codec::functions::rotation::Rotation,
+    metric: RankMetric,
+) -> Result<rabitq::QueryLut> {
+    use proximadb_codec::functions::rabitq::QueryLut;
+    if query.len() != params.dim {
+        bail!(
+            "query dimension {} does not match the codes' dimension {}",
+            query.len(),
+            params.dim
+        );
+    }
+    match metric {
+        RankMetric::L2 => Ok(QueryLut::build(&rabitq::rotate_query(
+            query, params, rotation,
+        )?)),
+        RankMetric::DotProduct => QueryLut::build_inner_product(query, rotation),
+        RankMetric::Cosine => QueryLut::build_cosine(query, params, rotation),
+    }
 }
 
 impl<'a> PaxBlockReader<'a> {
@@ -2872,17 +2913,36 @@ mod tests {
     /// (for unit vectors cosine similarity == inner product).
     fn build_cold_recall_corpus_and_block_normalized(n: usize) -> (Vec<Vec<f32>>, Vec<u8>) {
         const DIM: usize = 64;
-        let normalize = |v: Vec<f32>| -> Vec<f32> {
-            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if norm > 0.0 {
-                v.iter().map(|x| x / norm).collect()
-            } else {
-                v
-            }
-        };
-        let corpus: Vec<Vec<f32>> = (0..n).map(|i| normalize(lcg_vec(i as u64, DIM))).collect();
+        let corpus: Vec<Vec<f32>> = (0..n).map(|i| normalized(lcg_vec(i as u64, DIM))).collect();
         let block = rabitq_block_of(&corpus);
         (corpus, block)
+    }
+
+    /// A normalized corpus whose vectors also share a direction, as text
+    /// embeddings do: a common direction plus a private one of 0.65 times its
+    /// length, which leaves the mean vector 0.84 long. InstructorXL embeddings
+    /// of arXiv abstracts measure 0.84.
+    fn build_cold_recall_corpus_and_block_shared_direction(n: usize) -> (Vec<Vec<f32>>, Vec<u8>) {
+        const DIM: usize = 128;
+        let shared = normalized(lcg_vec(u64::MAX - 5, DIM));
+        let corpus: Vec<Vec<f32>> = (0..n)
+            .map(|i| {
+                let private = normalized(lcg_vec(i as u64, DIM));
+                normalized((0..DIM).map(|d| shared[d] + 0.65 * private[d]).collect())
+            })
+            .collect();
+        let block = rabitq_block_of(&corpus);
+        (corpus, block)
+    }
+
+    fn normalized(mut v: Vec<f32>) -> Vec<f32> {
+        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for x in &mut v {
+                *x /= norm;
+            }
+        }
+        v
     }
 
     /// TD-RDSTRAT-3 S1b parity, as an independent oracle for the Stage-2
@@ -3066,6 +3126,30 @@ mod tests {
             "Phase E: cosine RaBitQ→SQ8 cascade recall@{K} at N={N} = {mean:.3} < ratchet \
              {RATCHET}. The cosine stage-1 proxy (ip_rank_score) needs tuning \
              (pool/REFINE) or an f32 rerank column."
+        );
+    }
+
+    /// The cosine ratchet on a corpus that shares a direction. The corpus above
+    /// has a mean vector near zero; this one's is 0.84 long.
+    #[test]
+    fn rabitq_cold_recall_harness_cosine_shared_direction_n1000_recall_at_10() {
+        const N: usize = 1_000;
+        const Q: usize = 50;
+        const K: usize = 10;
+        const REFINE: usize = 100;
+        const RATCHET: f32 = 0.90;
+
+        let (corpus, block) = build_cold_recall_corpus_and_block_shared_direction(N);
+        let reader = PaxBlockReader::open(&block).unwrap();
+        let mean = cold_cascade_recall_mean_cosine(&reader, &corpus, Q, K, REFINE);
+        eprintln!(
+            "[recall-ratchet/cosine, shared direction] N={N} REFINE={REFINE} mean recall@{K} = {mean:.4}"
+        );
+        assert!(
+            mean >= RATCHET,
+            "cosine RaBitQ→SQ8 cascade recall@{K} at N={N} on a corpus that shares a direction = \
+             {mean:.3} < ratchet {RATCHET}. Stage 1 must rank by the metric: the cosine each \
+             code estimates, not the inner product of two residuals."
         );
     }
 

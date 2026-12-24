@@ -561,7 +561,7 @@ impl SegmentDecodeKey {
             .map_err(|_| anyhow::anyhow!("decode key block table exceeds u32"))?;
         buf.extend_from_slice(&n_blocks.to_le_bytes());
         for (block, stats) in self.blocks.iter().zip(&self.block_stats) {
-            write_block_entry(buf, block, stats.as_ref());
+            write_block_entry(buf, block, stats.as_ref())?;
         }
         match &self.object_etag {
             Some(etag) => {

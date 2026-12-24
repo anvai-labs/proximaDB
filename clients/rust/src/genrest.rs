@@ -4234,7 +4234,7 @@ pub mod types {
     ///      ]
     ///    },
     ///    "engine": {
-    ///      "description": "Storage engine selection\n\nOptions: \"auto\", \"sst\", \"helix\", \"swift\", \"nova\", \"raptor\", \"tst\"\nDefault: \"auto\" (system selects optimal engine)\n(\"viper\" is no longer accepted — deprecated by ADR-093)\n`storage_engine` is accepted as an alias.",
+    ///      "description": "Storage engine selection\n\nOptions: \"auto\", \"sst\", \"helix\", \"nova\", \"raptor\", \"tst\"\nDefault: \"auto\" (system selects optimal engine)\n(\"viper\" and \"swift\" are no longer accepted — removed by ADR-093 and ADR-096 §3)\n`storage_engine` is accepted as an alias.",
     ///      "type": [
     ///        "string",
     ///        "null"
@@ -4366,9 +4366,9 @@ pub mod types {
         pub enable_proxima_record: ::std::option::Option<bool>,
         /// Storage engine selection
         ///
-        /// Options: "auto", "sst", "helix", "swift", "nova", "raptor", "tst"
+        /// Options: "auto", "sst", "helix", "nova", "raptor", "tst"
         /// Default: "auto" (system selects optimal engine)
-        /// ("viper" is no longer accepted — deprecated by ADR-093)
+        /// ("viper" and "swift" are no longer accepted — removed by ADR-093 and ADR-096 §3)
         /// `storage_engine` is accepted as an alias.
         #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
         pub engine: ::std::option::Option<::std::string::String>,

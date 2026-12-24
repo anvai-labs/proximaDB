@@ -338,6 +338,15 @@ pub fn db_err(e: &tokio_postgres::Error) -> String {
 /// Run a simple query and return one `Vec<String>` of column values per row.
 /// Panics with the SQL and the server `DbError` detail on failure.
 pub async fn rows(client: &tokio_postgres::Client, sql: &str) -> Vec<Vec<String>> {
+    rows_null_as(client, sql, "").await
+}
+
+/// [`rows`], with NULL written as `null`.
+pub async fn rows_null_as(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    null: &str,
+) -> Vec<Vec<String>> {
     let msgs = client
         .simple_query(sql)
         .await
@@ -346,7 +355,7 @@ pub async fn rows(client: &tokio_postgres::Client, sql: &str) -> Vec<Vec<String>
         .filter_map(|m| match m {
             tokio_postgres::SimpleQueryMessage::Row(r) => Some(
                 (0..r.len())
-                    .map(|i| r.get(i).unwrap_or("").to_string())
+                    .map(|i| r.get(i).unwrap_or(null).to_string())
                     .collect::<Vec<_>>(),
             ),
             _ => None,
@@ -357,21 +366,8 @@ pub async fn rows(client: &tokio_postgres::Client, sql: &str) -> Vec<Vec<String>
 /// Same as [`rows`] but each row is rendered as one pipe-joined
 /// `"a|b|c"` string.
 pub async fn pipe_rows(client: &tokio_postgres::Client, sql: &str) -> Vec<String> {
-    let msgs = client
-        .simple_query(sql)
-        .await
-        .unwrap_or_else(|e| panic!("{sql}\n  {}", db_err(&e)));
-    msgs.iter()
-        .filter_map(|m| match m {
-            tokio_postgres::SimpleQueryMessage::Row(r) => Some(
-                (0..r.len())
-                    .map(|i| r.get(i).unwrap_or("").to_string())
-                    .collect::<Vec<_>>()
-                    .join("|"),
-            ),
-            _ => None,
-        })
-        .collect()
+    let rows = rows(client, sql).await;
+    rows.iter().map(|row| row.join("|")).collect()
 }
 
 /// Insert one REST vector batch and report the response body on failure.

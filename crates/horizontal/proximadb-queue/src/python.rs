@@ -46,14 +46,14 @@ use crate::{
 /// initialized on first use. Multi-thread so block_on doesn't starve.
 static RT: OnceCell<Runtime> = OnceCell::new();
 
-fn rt() -> &'static Runtime {
-    RT.get_or_init(|| {
+fn rt() -> PyResult<&'static Runtime> {
+    RT.get_or_try_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("proximadb-queue-pyo3")
             .build()
-            .expect("proximadb-queue PyO3 runtime init")
     })
+    .map_err(err)
 }
 
 fn err(e: impl std::fmt::Display) -> PyErr {
@@ -98,7 +98,7 @@ impl PyQueueClient {
                 config.topics.insert(name, topic_cfg);
             }
         }
-        let inner = rt().block_on(RsQueueClient::open(config)).map_err(err)?;
+        let inner = rt()?.block_on(RsQueueClient::open(config)).map_err(err)?;
         Ok(Self { inner })
     }
 
@@ -115,7 +115,7 @@ impl PyQueueClient {
     }
 
     fn shutdown(&self) -> PyResult<()> {
-        rt().block_on(self.inner.shutdown()).map_err(err)
+        rt()?.block_on(self.inner.shutdown()).map_err(err)
     }
 }
 
@@ -139,8 +139,9 @@ impl PyProducer {
     ) -> PyResult<PyMessageReceipt> {
         let payload_bytes = payload.as_bytes().to_vec();
         let msg = RsMessage::new(topic, tenant_id, payload_bytes);
+        let runtime = rt()?;
         let receipt = py
-            .detach(|| rt().block_on(self.inner.send(msg)))
+            .detach(|| runtime.block_on(self.inner.send(msg)))
             .map_err(err)?;
         Ok(PyMessageReceipt {
             message_id: receipt.message_id.0,
@@ -159,7 +160,8 @@ pub struct PyConsumer {
 #[pymethods]
 impl PyConsumer {
     fn subscribe(&self, topic: String, partitions: Vec<u32>) -> PyResult<()> {
-        rt().block_on(self.inner.subscribe(&topic, &partitions))
+        rt()?
+            .block_on(self.inner.subscribe(&topic, &partitions))
             .map_err(err)
     }
 
@@ -168,8 +170,9 @@ impl PyConsumer {
     #[pyo3(signature = (max_batch, max_wait_ms))]
     fn poll(&self, py: Python<'_>, max_batch: usize, max_wait_ms: u64) -> PyResult<Vec<PyMessage>> {
         let wait = Duration::from_millis(max_wait_ms);
+        let runtime = rt()?;
         let msgs = py
-            .detach(|| rt().block_on(self.inner.poll(max_batch, wait)))
+            .detach(|| runtime.block_on(self.inner.poll(max_batch, wait)))
             .map_err(err)?;
         Ok(msgs
             .into_iter()
@@ -185,13 +188,15 @@ impl PyConsumer {
 
     fn ack(&self, py: Python<'_>, message_ids: Vec<String>) -> PyResult<()> {
         let ids: Vec<RsMessageId> = message_ids.into_iter().map(RsMessageId).collect();
-        py.detach(|| rt().block_on(self.inner.ack(&ids)))
+        let runtime = rt()?;
+        py.detach(|| runtime.block_on(self.inner.ack(&ids)))
             .map_err(err)
     }
 
     fn nack(&self, py: Python<'_>, message_ids: Vec<String>) -> PyResult<()> {
         let ids: Vec<RsMessageId> = message_ids.into_iter().map(RsMessageId).collect();
-        py.detach(|| rt().block_on(self.inner.nack(&ids)))
+        let runtime = rt()?;
+        py.detach(|| runtime.block_on(self.inner.nack(&ids)))
             .map_err(err)
     }
 }

@@ -317,13 +317,21 @@ pub async fn put_primary_pod(
         body.pod.clone(),
         body.reason,
     );
-    // The `assign` call above unconditionally inserts the entry; the
-    // following `lookup` reads the same map and is guaranteed to find it.
-    #[allow(clippy::expect_used)]
-    let primary = state
+    let Some(primary) = state
         .primary_pod_registry
         .lookup(&tenant_id, &collection_id)
-        .expect("lookup must succeed immediately after assign");
+    else {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(OperatorErrorResponse {
+                error: "primary_pod_lookup_failed",
+                message: format!(
+                    "primary-pod assignment for ({tenant_id}, {collection_id}) missing after assign"
+                ),
+                code: 500,
+            }),
+        ));
+    };
 
     tracing::info!(
         target = "proximadb.primary_pod.audit",

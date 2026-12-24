@@ -412,6 +412,9 @@ pub struct AxisManager {
     /// This is the source of truth for metadata-aware fallback execution and MVCC timestamps.
     collection_vectors: Arc<RwLock<HashMap<String, HashMap<String, ProximaRecord>>>>,
 
+    /// The segments `collection_vectors` was filled from (TD-SEARCH-5).
+    pub(crate) indexed_segments: super::segment_coverage::IndexedSegments,
+
     /// HMGI - Hierarchical Multi-modality Graph Indexing components
     /// Registry for managing per-modality HNSW partitions
     hmgi_registry: Option<Arc<HmgiRegistry>>,
@@ -563,6 +566,7 @@ impl AxisManager {
             ivf_pending_vectors: Arc::new(RwLock::new(HashMap::new())), // Buffer for IVF training
             index_generations: Arc::new(RwLock::new(HashMap::new())), // Served-index swap generations
             collection_vectors: Arc::new(RwLock::new(HashMap::new())),
+            indexed_segments: Default::default(),
             // HMGI components initialized up front; collections are enabled on demand.
             hmgi_registry: Some(hmgi_registry),
             hmgi_router: Some(hmgi_router),
@@ -2904,6 +2908,7 @@ impl AxisManager {
         {
             let mut collection_vectors = self.collection_vectors.write().await;
             collection_vectors.remove(collection_id);
+            self.indexed_segments.forget(collection_id);
         }
 
         // Update metrics
@@ -2937,10 +2942,12 @@ impl AxisManager {
     pub async fn clear_collection_vectors(&self, collection_id: &str) -> Result<()> {
         let removed_count = {
             let mut collection_vectors = self.collection_vectors.write().await;
-            collection_vectors
+            let removed = collection_vectors
                 .remove(collection_id)
                 .map(|vectors| vectors.len())
-                .unwrap_or(0)
+                .unwrap_or(0);
+            self.indexed_segments.forget(collection_id);
+            removed
         };
 
         // Defense-in-depth: drop the collection's entries from the global ID index
@@ -3138,6 +3145,9 @@ impl AxisManager {
             collection_id
         );
 
+        let filling = self.indexed_segments.begin(collection_id);
+        let segments = files_created.clone();
+
         // Handle indexing based on update mode
         match index_config.update_mode {
             crate::index::config::IndexUpdateMode::Synchronous => {
@@ -3158,6 +3168,7 @@ impl AxisManager {
                 .await?;
             }
         }
+        self.indexed_segments.add(collection_id, filling, &segments);
 
         tracing::info!(
             "✅ AXIS: Completed indexing notification for collection {}",
@@ -3296,6 +3307,12 @@ impl AxisManager {
         tracing::debug!(
             "🚀 AXIS: Asynchronous indexing completed for collection {}",
             collection_id
+        );
+        // Every row was tried; a segment whose rows are not all here is not covered.
+        anyhow::ensure!(
+            indexed_count == batch_size,
+            "{} of {batch_size} vectors were not indexed",
+            batch_size - indexed_count
         );
         Ok(())
     }

@@ -1584,16 +1584,11 @@ pub fn simd_double_delta_decode_f32(double_deltas: &[i64], count: usize) -> Resu
     // Reconstruct first deltas from double deltas
     let mut first_deltas: Vec<i64> = Vec::with_capacity(count - 1);
     first_deltas.push(first_delta);
+    let mut prev_delta = first_delta;
 
     for dd in double_deltas.iter().skip(2) {
-        #[expect(
-            clippy::expect_used,
-            reason = "first_delta was pushed before skip(2), so last() is always Some"
-        )]
-        let prev_delta = *first_deltas
-            .last()
-            .expect("first_deltas should have at least one element");
-        first_deltas.push(prev_delta + dd);
+        prev_delta += dd;
+        first_deltas.push(prev_delta);
     }
 
     // Reconstruct values from first deltas

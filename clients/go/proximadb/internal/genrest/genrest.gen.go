@@ -1341,9 +1341,9 @@ type CreateCollectionV2Request struct {
 
 	// Engine Storage engine selection
 	//
-	// Options: "auto", "sst", "helix", "swift", "nova", "raptor", "tst"
+	// Options: "auto", "sst", "helix", "nova", "raptor", "tst"
 	// Default: "auto" (system selects optimal engine)
-	// ("viper" is no longer accepted — deprecated by ADR-093)
+	// ("viper" and "swift" are no longer accepted — removed by ADR-093 and ADR-096 §3)
 	// `storage_engine` is accepted as an alias.
 	Engine *string `json:"engine,omitempty"`
 

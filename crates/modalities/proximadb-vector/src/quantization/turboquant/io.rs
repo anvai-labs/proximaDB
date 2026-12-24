@@ -160,20 +160,26 @@ impl TqHeader {
         let bit_width = buf[6];
         check_bit_width(bit_width)?;
         let calibration_mode = calibration_from_tag(buf[7])?;
-        let rotation_seed = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-        let dim = u64::from_le_bytes(buf[16..24].try_into().unwrap()) as usize;
+        let read_u64 =
+            |range: std::ops::Range<usize>, field: &str| -> Result<u64, TurboQuantError> {
+                buf[range].try_into().map(u64::from_le_bytes).map_err(|_| {
+                    TurboQuantError::InvalidFileFormat(format!("invalid {field} slice"))
+                })
+            };
+        let rotation_seed = read_u64(8..16, "rotation_seed")?;
+        let dim = read_u64(16..24, "dim")? as usize;
         check_dim(dim)?;
-        let n_vectors = u64::from_le_bytes(buf[24..32].try_into().unwrap()) as usize;
+        let n_vectors = read_u64(24..32, "n_vectors")? as usize;
         Ok(Self {
             bit_width,
             calibration_mode,
             rotation_seed,
             dim,
             n_vectors,
-            encoded_epoch: u64::from_le_bytes(buf[32..40].try_into().unwrap()),
-            codes_offset: u64::from_le_bytes(buf[40..48].try_into().unwrap()),
-            scales_offset: u64::from_le_bytes(buf[48..56].try_into().unwrap()),
-            calibration_offset: u64::from_le_bytes(buf[56..64].try_into().unwrap()),
+            encoded_epoch: read_u64(32..40, "encoded_epoch")?,
+            codes_offset: read_u64(40..48, "codes_offset")?,
+            scales_offset: read_u64(48..56, "scales_offset")?,
+            calibration_offset: read_u64(56..64, "calibration_offset")?,
         })
     }
 

@@ -124,6 +124,22 @@ fn parse_args() -> Args {
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
 
+    let parse_arg = |args: &[String], idx: usize, flag: &str| -> usize {
+        let Some(raw) = args.get(idx + 1) else {
+            eprintln!("Missing value for {flag}");
+            print_help();
+            process::exit(1);
+        };
+        match raw.parse() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("Invalid {flag} value: {raw}");
+                print_help();
+                process::exit(1);
+            }
+        }
+    };
+
     while i < args.len() {
         match args[i].as_str() {
             "--dataset" => {
@@ -139,31 +155,31 @@ fn parse_args() -> Args {
                 i += 2;
             }
             "--k" => {
-                k = args[i + 1].parse().expect("Invalid k value");
+                k = parse_arg(&args, i, "--k");
                 i += 2;
             }
             "--runs" => {
-                runs = args[i + 1].parse().expect("Invalid runs value");
+                runs = parse_arg(&args, i, "--runs");
                 i += 2;
             }
             "--m" => {
-                m = Some(args[i + 1].parse().expect("Invalid m value"));
+                m = Some(parse_arg(&args, i, "--m"));
                 i += 2;
             }
             "--ef-construction" => {
-                ef_construction = Some(args[i + 1].parse().expect("Invalid ef-construction value"));
+                ef_construction = Some(parse_arg(&args, i, "--ef-construction"));
                 i += 2;
             }
             "--ef-search" => {
-                ef_search = Some(args[i + 1].parse().expect("Invalid ef-search value"));
+                ef_search = Some(parse_arg(&args, i, "--ef-search"));
                 i += 2;
             }
             "--nlist" => {
-                nlist = Some(args[i + 1].parse().expect("Invalid nlist value"));
+                nlist = Some(parse_arg(&args, i, "--nlist"));
                 i += 2;
             }
             "--nprobe" => {
-                nprobe = Some(args[i + 1].parse().expect("Invalid nprobe value"));
+                nprobe = Some(parse_arg(&args, i, "--nprobe"));
                 i += 2;
             }
             "--help" => {

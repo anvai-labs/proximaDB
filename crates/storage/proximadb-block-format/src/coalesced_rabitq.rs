@@ -48,12 +48,12 @@ use anyhow::{Result, bail};
 use proximadb_codec::functions::rabitq::encode;
 use proximadb_codec::functions::rabitq::{
     QueryLut, RaBitQEncodeScratch, RaBitQPlanes, build_rotation, build_rotation_cached,
-    encode_into, fit_params, rank_candidates, rank_candidates_ip, rotate_query,
+    encode_into, fit_params, rank_candidates_ip_lut, rank_candidates_lut,
 };
 use proximadb_codec::functions::rotation::{Rotation, validate_seed};
 use proximadb_codec::{RaBitQCode, RaBitQParams};
 
-use crate::reader::{RankMetric, parse_rabitq_rows};
+use crate::reader::{RankMetric, parse_rabitq_rows, rank_lut};
 
 /// `[n_rows u32][dim u32][seed u64]` — the fixed part of the region header, before
 /// the centroid. The centroid (`dim × f32`) follows immediately.
@@ -287,10 +287,11 @@ impl RaBitQRegion {
         })
     }
 
-    /// `R · (query − centroid)`, or `None` when the query is shorter than the
-    /// region's dimension (such a query cannot be ranked).
-    fn rotated_query(&self, query: &[f32]) -> Option<Vec<f32>> {
-        rotate_query(query, &self.header.to_params(), &self.rotation).ok()
+    /// The query's stage-1 tables for this region's codes ([`rank_lut`]), or
+    /// `None` when the query is not of the region's dimension (such a query
+    /// cannot be ranked).
+    fn rank_lut(&self, query: &[f32], metric: RankMetric) -> Option<QueryLut> {
+        rank_lut(query, &self.header.to_params(), &self.rotation, metric).ok()
     }
 
     /// Number of rows (code slots) in the region.
@@ -303,13 +304,13 @@ impl RaBitQRegion {
     /// row order. `pool` is the survivor budget: `pool == n_rows` scans every
     /// code (keep=100%). Reuses the codec's LUT-accelerated ranker.
     pub fn rank(&self, query: &[f32], metric: RankMetric, pool: usize) -> Vec<usize> {
-        let Some(q_rotated) = self.rotated_query(query) else {
+        let Some(lut) = self.rank_lut(query, metric) else {
             return Vec::new();
         };
         match metric {
-            RankMetric::L2 => rank_candidates(&q_rotated, &self.codes, pool),
+            RankMetric::L2 => rank_candidates_lut(&lut, &self.codes, pool),
             RankMetric::Cosine | RankMetric::DotProduct => {
-                rank_candidates_ip(&q_rotated, &self.codes, pool)
+                rank_candidates_ip_lut(&lut, &self.codes, pool)
             }
         }
     }
@@ -334,11 +335,9 @@ impl RaBitQRegion {
         pool: usize,
         rows: std::ops::Range<usize>,
     ) -> Vec<(usize, f32)> {
-        use proximadb_codec::baseline::functions::rabitq::QueryLut;
-        let Some(q_rotated) = self.rotated_query(query) else {
+        let Some(lut) = self.rank_lut(query, metric) else {
             return Vec::new();
         };
-        let lut = QueryLut::build(&q_rotated);
         let start = rows.start.min(self.codes.len());
         let end = rows.end.min(self.codes.len());
         let mut scored: Vec<(usize, f32)> = self.codes[start..end]
@@ -370,14 +369,12 @@ impl RaBitQRegion {
         pool: usize,
         allow: &crate::row_allow::RowAllow,
     ) -> Vec<usize> {
-        use proximadb_codec::baseline::functions::rabitq::QueryLut;
         if allow.is_empty() || pool == 0 {
             return Vec::new();
         }
-        let Some(q_rotated) = self.rotated_query(query) else {
+        let Some(lut) = self.rank_lut(query, metric) else {
             return Vec::new();
         };
-        let lut = QueryLut::build(&q_rotated);
         let mut scored: Vec<(usize, f32)> = self
             .codes
             .iter()
@@ -470,8 +467,7 @@ pub fn rank_probed_rows_allowed(
     }
     let params = header.to_params();
     let rotation = build_rotation_cached(params.dim, params.seed)?;
-    let q_rotated = rotate_query(query, &params, &rotation)?;
-    let lut = QueryLut::build(&q_rotated);
+    let lut = rank_lut(query, &params, &rotation, metric)?;
     let mut scored = Vec::with_capacity(total_rows);
     for &(row_start, bytes) in runs {
         for (local_row, packed) in bytes.chunks_exact(stride).enumerate() {
@@ -534,8 +530,7 @@ impl PreparedProbeRank {
     ) -> Result<Self> {
         let params = header.to_params();
         let rotation = build_rotation_cached(params.dim, params.seed)?;
-        let q_rotated = rotate_query(query, &params, &rotation)?;
-        let lut = QueryLut::build(&q_rotated);
+        let lut = rank_lut(query, &params, &rotation, metric)?;
         Ok(Self {
             lut: std::sync::Arc::new(lut),
             metric,
@@ -753,9 +748,9 @@ mod tests {
         assert_ne!(RABITQ_SEED_BASE, RABITQ_SEED_BASE_V1);
     }
 
-    /// A query shorter than the region's dimension cannot be ranked.
+    /// A query of another dimension than the region's cannot be ranked.
     #[test]
-    fn a_short_query_ranks_nothing() {
+    fn a_query_of_another_dimension_ranks_nothing() {
         const DIM: usize = 64;
         const N: usize = 16;
         let corpus: Vec<Vec<f32>> = (0..N).map(|i| synth_vec(i as u64, DIM)).collect();
@@ -776,6 +771,15 @@ mod tests {
                 .rank_allowed(&short, RankMetric::L2, 8, &allow)
                 .is_empty()
         );
+        for metric in [RankMetric::L2, RankMetric::DotProduct, RankMetric::Cosine] {
+            for dim in [DIM - 1, DIM + 1] {
+                let other = vec![0.5f32; dim];
+                assert!(
+                    parsed.rank(&other, metric, 8).is_empty(),
+                    "{metric:?}, {dim}"
+                );
+            }
+        }
         // The same query at full dimension ranks normally.
         assert_eq!(parsed.rank(&corpus[0], RankMetric::L2, 8).len(), 8);
     }
@@ -1361,5 +1365,87 @@ mod tests {
                 "the second plane is read"
             );
         }
+    }
+
+    /// A unit vector with a common direction and a private one of 0.65 times its
+    /// length: the mean of such rows is 0.84 long, as InstructorXL embeddings of
+    /// arXiv abstracts measure. `length` scales the row after that.
+    fn shared_direction(row: u64, dim: usize, length: f32) -> Vec<f32> {
+        let unit = |v: Vec<f32>| -> Vec<f32> {
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.iter().map(|x| x / norm).collect()
+        };
+        let shared = unit(synth_vec(u64::MAX - 5, dim));
+        let private = unit(synth_vec(row, dim));
+        unit((0..dim).map(|d| shared[d] + 0.65 * private[d]).collect())
+            .into_iter()
+            .map(|x| length * x)
+            .collect()
+    }
+
+    /// Mean recall@10 of the `pool` rows a region keeps for thirty held-out
+    /// queries, against the exact top ten under `nearer` (higher = nearer).
+    fn shortlist_recall(
+        metric: RankMetric,
+        length: impl Fn(u64) -> f32,
+        nearer: impl Fn(&[f32], &[f32]) -> f32,
+    ) -> f32 {
+        const DIM: usize = 128;
+        const N: usize = 3_000;
+        const QUERIES: u64 = 30;
+        const POOL: usize = 100;
+        let base: Vec<Vec<f32>> = (0..N as u64)
+            .map(|row| shared_direction(row, DIM, length(row)))
+            .collect();
+        let vectors: Vec<Option<&[f32]>> = base.iter().map(|v| Some(v.as_slice())).collect();
+        let (region, _) = encode_region(&vectors, DIM as u32, RABITQ_SEED_BASE ^ 91).unwrap();
+        let parsed = RaBitQRegion::from_bytes(&region).unwrap();
+        let mut kept = 0usize;
+        for query in
+            (N as u64..N as u64 + QUERIES).map(|row| shared_direction(row, DIM, length(row)))
+        {
+            let mut exact: Vec<usize> = (0..N).collect();
+            exact.sort_by(|&a, &b| nearer(&base[b], &query).total_cmp(&nearer(&base[a], &query)));
+            let truth: std::collections::HashSet<usize> = exact.into_iter().take(10).collect();
+            kept += parsed
+                .rank(&query, metric, POOL)
+                .into_iter()
+                .filter(|row| truth.contains(row))
+                .count();
+        }
+        kept as f32 / (QUERIES * 10) as f32
+    }
+
+    fn dot(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(x, y)| x * y).sum()
+    }
+
+    /// A cosine corpus whose vectors share a direction — text embeddings do:
+    /// the mean of InstructorXL embeddings of arXiv abstracts is 0.84 long —
+    /// keeps its neighbours in a short shortlist. Tables built from the centred
+    /// query, which rank two residuals against each other, kept 0.673 of them.
+    #[test]
+    fn cosine_shortlist_keeps_the_neighbours_of_a_corpus_that_shares_a_direction() {
+        let cosine = |a: &[f32], b: &[f32]| dot(a, b) / (dot(a, a).sqrt() * dot(b, b).sqrt());
+        let recall = shortlist_recall(RankMetric::Cosine, |_| 1.0, cosine);
+        eprintln!("cosine shortlist of 100 in 3,000: recall@10 {recall:.3}");
+        assert!(
+            recall >= 0.76,
+            "cosine recall@10 of a shortlist of 100 in 3,000: {recall:.3}"
+        );
+    }
+
+    /// An inner-product corpus whose vectors differ fourfold in length: the
+    /// shortlist follows the inner product. Tables built from the centred query
+    /// follow the residual's, and kept 0.367 of the neighbours.
+    #[test]
+    fn inner_product_shortlist_follows_the_inner_product() {
+        let lengths = |row: u64| ((row % 5) as f32 / 2.0 - 1.0).exp2();
+        let recall = shortlist_recall(RankMetric::DotProduct, lengths, dot);
+        eprintln!("inner-product shortlist of 100 in 3,000: recall@10 {recall:.3}");
+        assert!(
+            recall >= 0.55,
+            "inner-product recall@10 of a shortlist of 100 in 3,000: {recall:.3}"
+        );
     }
 }

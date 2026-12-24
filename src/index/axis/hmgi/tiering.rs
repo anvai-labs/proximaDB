@@ -317,23 +317,28 @@ impl HmgiTierPolicy {
 }
 
 impl Default for HmgiTierPolicy {
-    // `Default::default()` is infallible by trait, and the inputs here are
-    // hard-coded literal strings (`"hmgi_default"` + `"/mnt/nvme"`). Both
-    // are valid `CollectionStorageConfig` inputs by construction, so the
-    // `from_base_location` call cannot fail at runtime. Keeping the unwrap
-    // documents the static-input invariant.
-    #[allow(clippy::unwrap_used)]
     fn default() -> Self {
-        use crate::infrastructure::tier_policy_engine::CollectionStorageConfig;
+        use crate::infrastructure::InfrastructureTier;
+        use crate::infrastructure::tier_policy_engine::{
+            CollectionStorageConfig, CollectionStorageLimits,
+        };
 
-        let collection_config = CollectionStorageConfig::from_base_location(
-            "hmgi_default".to_string(),
-            "/mnt/nvme".to_string(),
-        )
-        .unwrap();
+        let collection_config = CollectionStorageConfig {
+            collection_id: "hmgi_default".to_string(),
+            base_location: "/mnt/nvme".to_string(),
+            durable_baseline: InfrastructureTier::NvmeSsd {
+                mount_path: "/mnt/nvme".to_string(),
+            },
+            max_acceleration_tier: Some(InfrastructureTier::Memory),
+            storage_limits: CollectionStorageLimits {
+                max_memory_bytes: Some(1024 * 1024 * 1024),
+                max_local_disk_bytes: Some(10 * 1024 * 1024 * 1024),
+                max_monthly_cost_usd: Some(100.0),
+            },
+        };
         let available_tiers = vec![
-            crate::infrastructure::InfrastructureTier::Memory,
-            crate::infrastructure::InfrastructureTier::NvmeSsd {
+            InfrastructureTier::Memory,
+            InfrastructureTier::NvmeSsd {
                 mount_path: "/mnt/nvme".to_string(),
             },
         ];

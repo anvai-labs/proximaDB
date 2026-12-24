@@ -262,16 +262,10 @@ impl ProximaScanExec {
     }
 
     /// Create a simple scan exec with minimal configuration.
-    // build() cannot fail here: the builder has every required field set, so the
-    // Result is infallible by construction (keeping `new` panic-on-bug, infallible API).
-    #[allow(clippy::expect_used)]
     pub fn new(schema: SchemaRef, splits: Vec<FileSplit>, reader: Arc<dyn SplitReader>) -> Self {
         Self::builder()
-            .schema(schema)
             .splits(splits)
-            .reader(reader)
-            .build()
-            .expect("Failed to build ProximaScanExec")
+            .build_with_required(schema, reader)
     }
 
     /// Get the number of partitions.
@@ -725,14 +719,23 @@ impl ProximaScanExecBuilder {
 
     /// Build the ProximaScanExec.
     pub fn build(self) -> DFResult<ProximaScanExec> {
-        let schema = self.schema.ok_or_else(|| {
+        let schema = self.schema.clone().ok_or_else(|| {
             DataFusionError::Plan("Schema is required for ProximaScanExec".to_string())
         })?;
 
-        let reader = self.reader.ok_or_else(|| {
+        let reader = self.reader.clone().ok_or_else(|| {
             DataFusionError::Plan("Reader is required for ProximaScanExec".to_string())
         })?;
 
+        Ok(self.build_with_required(schema, reader))
+    }
+
+    /// Build a `ProximaScanExec` once the required `schema` and `reader` are present.
+    fn build_with_required(
+        self,
+        schema: SchemaRef,
+        reader: Arc<dyn SplitReader>,
+    ) -> ProximaScanExec {
         let splits = self.splits.unwrap_or_default();
         let batch_size = if self.batch_size > 0 {
             self.batch_size
@@ -752,16 +755,14 @@ impl ProximaScanExecBuilder {
         let projected_schema = ProximaScanExec::project_schema(&schema, &self.projection);
 
         // Create plan properties
-        let partitioning = Partitioning::UnknownPartitioning(partitions.len().max(1));
-        let eq_properties = EquivalenceProperties::new(projected_schema.clone());
         let properties = PlanProperties::new(
-            eq_properties,
-            partitioning,
+            EquivalenceProperties::new(projected_schema.clone()),
+            Partitioning::UnknownPartitioning(partitions.len().max(1)),
             datafusion::physical_plan::execution_plan::EmissionType::Incremental,
             datafusion::physical_plan::execution_plan::Boundedness::Bounded,
         );
 
-        Ok(ProximaScanExec {
+        ProximaScanExec {
             schema: projected_schema,
             original_schema: schema,
             partitions,
@@ -778,7 +779,7 @@ impl ProximaScanExecBuilder {
             // query scope) so `execute()` — driven on spawned partition tasks —
             // can still attribute its split-pruning counters (TD-OLAP-3).
             trace: crate::observability::io_trace::current_handle(),
-        })
+        }
     }
 }
 

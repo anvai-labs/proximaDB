@@ -172,6 +172,10 @@ impl IndexMetrics for AxisManager {
         AxisManager::registered_vector_count(self, collection_id).await
     }
 
+    async fn segment_coverage(&self, collection_id: &str, segments: &[&str]) -> Option<u64> {
+        self.indexed_segments.covers(collection_id, segments)
+    }
+
     async fn has_ivf_index(&self, collection_id: &str) -> bool {
         AxisManager::has_ivf_index(self, collection_id).await
     }

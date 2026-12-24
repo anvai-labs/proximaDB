@@ -414,10 +414,16 @@ pub fn compile_security_filter(
         }
     }
 
-    Some(match resolved.len() {
-        1 => resolved.into_iter().next().expect("len == 1"),
-        _ => FilterExpression::And(resolved),
-    })
+    if resolved.len() == 1 {
+        Some(
+            resolved
+                .into_iter()
+                .next()
+                .unwrap_or_else(unsatisfiable_filter),
+        )
+    } else {
+        Some(FilterExpression::And(resolved))
+    }
 }
 
 #[cfg(test)]

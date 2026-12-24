@@ -339,16 +339,39 @@ fn encode_second_plane(rotated: &[f32], inv_sqrt_d: f32, bits: &mut [u8]) -> f32
     weighted
 }
 
-/// `⟨x̄, q̃⟩` of a packed code from `dot`, the product of one plane with the
-/// query. The planes are told apart by length alone: a one-plane code is
-/// `plane_len` bytes. `None` for any other length.
+/// The planes of a packed code. They are told apart by length alone: a one-plane
+/// code is `plane_len` bytes. `None` for any other length than one or two planes.
 #[inline(always)]
-fn dot_of_planes(bits: &[u8], plane_len: usize, dot: impl Fn(&[u8]) -> f32) -> Option<f32> {
+fn planes_of(bits: &[u8], plane_len: usize) -> Option<(&[u8], Option<&[u8]>)> {
     if bits.len() == plane_len {
-        return Some(dot(bits));
+        return Some((bits, None));
     }
     let (first, second) = bits.split_at_checked(plane_len)?;
-    (second.len() == plane_len).then(|| LEVEL_BASE * dot(first) + LEVEL_STEP * dot(second))
+    (second.len() == plane_len).then_some((first, Some(second)))
+}
+
+/// `⟨x̄, q̃⟩` of a packed code from `dot`, the product of one plane with the query.
+#[inline(always)]
+fn dot_of_planes(bits: &[u8], plane_len: usize, dot: impl Fn(&[u8]) -> f32) -> Option<f32> {
+    let (first, second) = planes_of(bits, plane_len)?;
+    Some(match second {
+        None => dot(first),
+        Some(second) => LEVEL_BASE * dot(first) + LEVEL_STEP * dot(second),
+    })
+}
+
+/// `‖x̄‖²` of a four-level code, the mean square of its levels. The planes agree
+/// where a coordinate takes the outer level and differ where it takes the inner.
+#[inline(always)]
+fn four_level_norm_squared(first: &[u8], second: &[u8], inv_sqrt_d: f32) -> f32 {
+    let inner: u32 = first
+        .iter()
+        .zip(second)
+        .map(|(a, b)| (a ^ b).count_ones())
+        .sum();
+    let inner_share = inner as f32 * inv_sqrt_d * inv_sqrt_d;
+    let (outer_level, inner_level) = (LEVEL_BASE + LEVEL_STEP, LEVEL_BASE - LEVEL_STEP);
+    outer_level * outer_level * (1.0 - inner_share) + inner_level * inner_level * inner_share
 }
 
 /// Rotate a query's residual once per query: `q̃ = R · (query − centroid)`.
@@ -406,16 +429,6 @@ impl RaBitQCode {
         let r = self.dist_to_centroid;
         r * r - 2.0 * r * self.estimate_unit_ip(q_rotated)
     }
-
-    /// Inner-product ranking score against a rotated query (lower = higher IP =
-    /// nearer) — the cosine / max-IP analog of [`l2_rank_score`]. Ranks by the
-    /// residual inner product `‖r‖·⟨r̂, q̃⟩`; the centroid·q term is dropped, as in
-    /// the L2 proxy (a ranking approximation validated empirically by the cosine
-    /// recall ratchet). Negated so the shared ascending "lower = nearer" order
-    /// selects max inner-product first.
-    pub fn ip_rank_score(&self, q_rotated: &[f32]) -> f32 {
-        -self.dist_to_centroid * self.estimate_unit_ip(q_rotated)
-    }
 }
 
 /// Stage-1 RaBitQ candidate ranking: score every present code with the binary L2
@@ -427,19 +440,6 @@ impl RaBitQCode {
 pub fn rank_candidates(q_rotated: &[f32], codes: &[Option<RaBitQCode>], pool: usize) -> Vec<usize> {
     let lut = QueryLut::build(q_rotated);
     rank_candidates_lut(&lut, codes, pool)
-}
-
-/// Stage-1 RaBitQ candidate ranking by **inner product** (cosine / max-IP):
-/// mirror of [`rank_candidates`] using [`RaBitQCode::ip_rank_score`] so the
-/// ascending "lower score = nearer" order surfaces the max-IP candidates first.
-/// Stage-2 rerank then computes the exact metric on the SQ8-decoded vectors.
-pub fn rank_candidates_ip(
-    q_rotated: &[f32],
-    codes: &[Option<RaBitQCode>],
-    pool: usize,
-) -> Vec<usize> {
-    let lut = QueryLut::build(q_rotated);
-    rank_candidates_ip_lut(&lut, codes, pool)
 }
 
 // ---------------------------------------------------------------------------
@@ -462,6 +462,26 @@ pub struct QueryLut {
     n_bytes: usize,
     inv_sqrt_d: f32,
     sum_q: f32,
+    /// Present for a cosine ranking only: the region's terms each vector's norm
+    /// is estimated from ([`QueryLut::build_cosine`]).
+    cosine: Option<Box<CosineTerms>>,
+}
+
+/// What a cosine ranking needs of a region besides the query's tables. A code
+/// estimates `⟨vector − centroid, v⟩` against any rotated vector `v` the way it
+/// estimates it against the rotated query, so the same tables serve for the
+/// centroid. `‖vector‖²` is then `‖centroid‖² + 2·⟨vector − centroid, centroid⟩
+/// + ‖vector − centroid‖²`, and the last term is the distance the code stores.
+struct CosineTerms {
+    /// The tables of the region's rotated centroid.
+    centroid: QueryLut,
+    /// `⟨centroid, query⟩`.
+    centroid_query: f32,
+    /// `‖centroid‖²`.
+    centroid_norm_squared: f32,
+    /// `9 · 4 · ‖centroid‖² / (D − 1)`: what turns a code's `r² · (inv² − 1)` into
+    /// the square of three standard errors of the squared norm it estimates.
+    norm_error_scale: f32,
 }
 
 impl QueryLut {
@@ -490,7 +510,35 @@ impl QueryLut {
             n_bytes,
             inv_sqrt_d,
             sum_q,
+            cosine: None,
         }
+    }
+
+    /// [`Self::build`] for an inner-product ranking: the query rotated about the
+    /// origin. `⟨vector, query⟩` is `⟨centroid, query⟩` plus
+    /// `⟨vector − centroid, query⟩`, and the first term is the same for every row.
+    /// Fails when the query is not of the rotation's dimension.
+    pub fn build_inner_product(query: &[f32], rotation: &Rotation) -> Result<Self> {
+        Ok(Self::build(&rotation.apply(query)?))
+    }
+
+    /// [`Self::build_inner_product`] for a cosine ranking, with the terms that
+    /// divide the inner product by the vector's norm ([`CosineTerms`]). Fails
+    /// when the query or the centroid is not of the rotation's dimension.
+    pub fn build_cosine(query: &[f32], params: &RaBitQParams, rotation: &Rotation) -> Result<Self> {
+        let rotated = rotation.apply(query)?;
+        let centroid = rotation.apply(&params.centroid)?;
+        let centroid_norm_squared: f32 = params.centroid.iter().map(|c| c * c).sum();
+        let other_dims = params.dim.saturating_sub(1).max(1) as f32;
+        Ok(Self {
+            cosine: Some(Box::new(CosineTerms {
+                centroid: Self::build(&centroid),
+                centroid_query: query.iter().zip(&params.centroid).map(|(q, c)| q * c).sum(),
+                centroid_norm_squared,
+                norm_error_scale: 36.0 * centroid_norm_squared / other_dims,
+            })),
+            ..Self::build(&rotated)
+        })
     }
 
     /// Fast `binary_dot` via LUT lookup: 16 indexed loads + 15 additions.
@@ -519,7 +567,8 @@ impl QueryLut {
             .unwrap_or(f32::INFINITY)
     }
 
-    /// IP rank score (lower = higher IP = nearer).
+    /// IP rank score (lower = higher IP = nearer). For tables built by
+    /// [`Self::build_cosine`]: the estimated cosine, negated.
     #[inline(always)]
     pub fn ip_rank_score(&self, code: &RaBitQCode) -> f32 {
         self.ip_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits)
@@ -542,7 +591,8 @@ impl QueryLut {
             .map(|ip| r * r - 2.0 * r * ip)
     }
 
-    /// Inner-product rank score directly from the packed code fields.
+    /// Inner-product rank score directly from the packed code fields; for tables
+    /// built by [`Self::build_cosine`], the estimated cosine, negated.
     #[inline(always)]
     pub fn ip_rank_score_parts(
         &self,
@@ -550,7 +600,94 @@ impl QueryLut {
         inv_factor: f32,
         bits: &[u8],
     ) -> Option<f32> {
-        Some(-dist_to_centroid * self.unit_ip(inv_factor, bits)?)
+        let Some(cosine) = &self.cosine else {
+            return Some(-dist_to_centroid * self.unit_ip(inv_factor, bits)?);
+        };
+        let (first, second) = planes_of(bits, self.n_bytes)?;
+        let (mut query, mut centroid) = self.binary_dot_pair(&cosine.centroid, first);
+        let mut code_norm_squared = 1.0;
+        if let Some(second) = second {
+            let (query_step, centroid_step) = self.binary_dot_pair(&cosine.centroid, second);
+            query = LEVEL_BASE * query + LEVEL_STEP * query_step;
+            centroid = LEVEL_BASE * centroid + LEVEL_STEP * centroid_step;
+            code_norm_squared = four_level_norm_squared(first, second, self.inv_sqrt_d);
+        }
+        Some(cosine.rank_score(
+            dist_to_centroid,
+            inv_factor,
+            code_norm_squared,
+            query,
+            centroid,
+        ))
+    }
+
+    /// [`Self::binary_dot`] of `self` and of `other` for the same code, in one
+    /// pass over it. A sum of table lookups is a chain of additions in which
+    /// each waits for the one before. Two tables read in four places each give
+    /// eight such chains to overlap, so the pair costs less than one chain
+    /// alone. The two tables must be of one dimension.
+    #[inline(always)]
+    fn binary_dot_pair(&self, other: &QueryLut, bits: &[u8]) -> (f32, f32) {
+        debug_assert_eq!(self.n_bytes, other.n_bytes);
+        let mut sums = [0.0f32; 8];
+        let (groups, rest) = bits.as_chunks::<4>();
+        for (group, places) in groups.iter().enumerate() {
+            for (place, &byte) in places.iter().enumerate() {
+                let column = (group * 4 + place) * 256;
+                sums[place] += self.tables[column + byte as usize];
+                sums[place + 4] += other.tables[column + byte as usize];
+            }
+        }
+        for (place, &byte) in rest.iter().enumerate() {
+            let column = (groups.len() * 4 + place) * 256;
+            sums[place] += self.tables[column + byte as usize];
+            sums[place + 4] += other.tables[column + byte as usize];
+        }
+        (
+            (2.0 * (sums[0] + sums[1] + sums[2] + sums[3]) - self.sum_q) * self.inv_sqrt_d,
+            (2.0 * (sums[4] + sums[5] + sums[6] + sums[7]) - other.sum_q) * other.inv_sqrt_d,
+        )
+    }
+}
+
+impl CosineTerms {
+    /// The cosine a code estimates, negated: a negative score is a positive
+    /// cosine. `query_dot` and `centroid_dot` are the code's dots with the
+    /// rotated query and centroid.
+    ///
+    /// The squared norm is itself an estimate. For a vector shorter than the
+    /// centroid its error is a large share of it: divided by the estimate alone,
+    /// the rows whose error happens to be negative score above any cosine and
+    /// take the places of neighbours. So the norm used is the estimate and three
+    /// standard errors of it, added in quadrature: next to nothing for a vector
+    /// of ordinary length, and all of it for one the code cannot measure. A
+    /// code estimates `⟨residual_unit, v⟩` with standard error
+    /// `‖v‖ · √((1/cos² − 1) / (D − 1))` (the RaBitQ bound), `cos` being that of
+    /// the unit residual and the code: `1/cos²` is `inv_factor²` times the code's
+    /// squared norm, which is 1 for a sign code.
+    #[inline(always)]
+    fn rank_score(
+        &self,
+        dist_to_centroid: f32,
+        inv_factor: f32,
+        code_norm_squared: f32,
+        query_dot: f32,
+        centroid_dot: f32,
+    ) -> f32 {
+        let scale = dist_to_centroid * inv_factor;
+        let residual_squared = dist_to_centroid * dist_to_centroid;
+        let estimated = self.centroid_norm_squared + residual_squared + 2.0 * scale * centroid_dot;
+        // In f64: these are fourth powers of a length, which leave the range of an f32.
+        let error_squared = f64::from(self.norm_error_scale)
+            * f64::from(residual_squared)
+            * f64::from((inv_factor * inv_factor * code_norm_squared - 1.0).max(0.0));
+        let estimated = f64::from(estimated.max(0.0));
+        let norm_squared = (estimated * estimated + error_squared).sqrt() as f32;
+        // Only a zero vector about a zero centroid is left without a length.
+        if norm_squared <= 0.0 {
+            return 0.0;
+        }
+        -(self.centroid_query + scale * query_dot) / norm_squared.sqrt()
     }
 }
 
@@ -569,7 +706,8 @@ pub fn rank_candidates_lut(
     select_top_scores(scored, pool)
 }
 
-/// LUT-accelerated `rank_candidates_ip` — takes a pre-built [`QueryLut`].
+/// [`rank_candidates_lut`] by inner product or cosine, whichever the tables were
+/// built for ([`QueryLut::build_inner_product`], [`QueryLut::build_cosine`]).
 pub fn rank_candidates_ip_lut(
     lut: &QueryLut,
     codes: &[Option<RaBitQCode>],
@@ -977,23 +1115,152 @@ mod tests {
         let query = (0..129)
             .map(|index| (index as f32 * 0.137).sin())
             .collect::<Vec<_>>();
-        let lut = QueryLut::build(&query);
         let code = RaBitQCode {
             dist_to_centroid: 3.25,
             inv_factor: 0.875,
             bits: (0..17).map(|index| (index * 37 + 11) as u8).collect(),
         };
-        assert_eq!(
-            lut.l2_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits),
-            Some(lut.l2_rank_score(&code))
-        );
-        assert_eq!(
-            lut.ip_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits),
-            Some(lut.ip_rank_score(&code))
-        );
+        let mut luts = vec![QueryLut::build(&query)];
+        // A zero centroid leaves the cosine tables the inner product over the
+        // stored distance, and both score the same packed row either way.
+        let params = fit_params(&[], 129, RABITQ_SEED_BASE_V2 ^ 5);
+        let rotation = build_rotation(129, params.seed).expect("valid seed");
+        luts.push(QueryLut::build_cosine(&query, &params, &rotation).expect("matching dim"));
+        luts.push(QueryLut::build_inner_product(&query, &rotation).expect("matching dim"));
+        for lut in &luts {
+            assert_eq!(
+                lut.l2_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits),
+                Some(lut.l2_rank_score(&code))
+            );
+            assert_eq!(
+                lut.ip_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits),
+                Some(lut.ip_rank_score(&code))
+            );
+            assert!(
+                lut.l2_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits[..16])
+                    .is_none()
+            );
+            assert!(
+                lut.ip_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits[..16])
+                    .is_none()
+            );
+        }
+    }
+
+    /// Unit vectors with a common direction and a private one of 0.65 times its
+    /// length: the mean is 0.84 long, as InstructorXL embeddings of arXiv
+    /// abstracts measure.
+    struct SharedDirection {
+        params: RaBitQParams,
+        rotation: Rotation,
+        base: Vec<Vec<f32>>,
+        queries: Vec<Vec<f32>>,
+        codes: Vec<RaBitQCode>,
+    }
+
+    impl SharedDirection {
+        /// `n - queries` rows and `queries` held-out queries; `length` scales a row
+        /// after it was normalised.
+        fn new(dim: usize, n: usize, queries: usize, length: impl Fn(usize) -> f32) -> Self {
+            let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let row = |s: usize| -> Vec<f32> {
+                let shared = synth(dim, usize::MAX - 5);
+                let private = synth(dim, s);
+                let (shared_norm, private_norm) = (norm(&shared), norm(&private));
+                let unit: Vec<f32> = (0..dim)
+                    .map(|d| shared[d] / shared_norm + 0.65 * private[d] / private_norm)
+                    .collect();
+                let unit_norm = norm(&unit);
+                unit.iter().map(|x| length(s) * x / unit_norm).collect()
+            };
+            let base: Vec<Vec<f32>> = (0..n - queries).map(row).collect();
+            let queries: Vec<Vec<f32>> = (n - queries..n).map(row).collect();
+            let refs: Vec<&[f32]> = base.iter().map(Vec::as_slice).collect();
+            let seed = RABITQ_SEED_BASE_V2 ^ 91;
+            let params = fit_params(&refs, dim, seed);
+            let rotation = build_rotation(dim, seed).expect("valid seed");
+            let codes = refs.iter().map(|r| encode(r, &params, &rotation)).collect();
+            Self {
+                params,
+                rotation,
+                base,
+                queries,
+                codes,
+            }
+        }
+
+        /// Mean recall@10 of the 100 rows `tables` keeps for each query,
+        /// against the exact top ten under `similarity` (higher = nearer).
+        fn recall(
+            &self,
+            tables: impl Fn(&Self, &[f32]) -> QueryLut,
+            similarity: impl Fn(&[f32], &[f32]) -> f32,
+        ) -> f32 {
+            let mut kept = 0usize;
+            for query in &self.queries {
+                let mut exact: Vec<(usize, f32)> = self
+                    .base
+                    .iter()
+                    .map(|row| similarity(row, query))
+                    .enumerate()
+                    .collect();
+                exact.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let truth: std::collections::HashSet<usize> =
+                    exact.into_iter().take(10).map(|(row, _)| row).collect();
+                let lut = tables(self, query);
+                let mut shortlist: Vec<(usize, f32)> = self
+                    .codes
+                    .iter()
+                    .map(|code| lut.ip_rank_score(code))
+                    .enumerate()
+                    .collect();
+                shortlist.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                kept += shortlist
+                    .into_iter()
+                    .take(100)
+                    .filter(|(row, _)| truth.contains(row))
+                    .count();
+            }
+            kept as f32 / (10 * self.queries.len()) as f32
+        }
+
+        fn cosine_tables(&self, query: &[f32]) -> QueryLut {
+            QueryLut::build_cosine(query, &self.params, &self.rotation).expect("matching dim")
+        }
+
+        fn inner_product_tables(&self, query: &[f32]) -> QueryLut {
+            QueryLut::build_inner_product(query, &self.rotation).expect("matching dim")
+        }
+
+        /// The control: tables of the centred query, which the L2 ranking uses.
+        fn centred_tables(&self, query: &[f32]) -> QueryLut {
+            let rotated = rotate_query(query, &self.params, &self.rotation);
+            QueryLut::build(&rotated.expect("matching dim"))
+        }
+
+        fn cosine(a: &[f32], b: &[f32]) -> f32 {
+            Self::dot(a, b) / (Self::dot(a, a).sqrt() * Self::dot(b, b).sqrt())
+        }
+
+        fn dot(a: &[f32], b: &[f32]) -> f32 {
+            a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>()
+        }
+    }
+
+    /// The cosine tables on unit vectors: 0.83 of the neighbours in a shortlist
+    /// of 100 in 3,000, where tables built from the centred query keep 0.67.
+    #[test]
+    fn cosine_tables_keep_the_neighbours_of_a_corpus_that_shares_a_direction() {
+        let corpus = SharedDirection::new(128, 3_000, 30, |_| 1.0);
+        let metric = corpus.recall(SharedDirection::cosine_tables, SharedDirection::cosine);
+        // Control: tables built from the centred query rank two residuals
+        // against each other, which leaves out what `⟨vector, centroid⟩` moves.
+        let residual = corpus.recall(SharedDirection::centred_tables, SharedDirection::cosine);
+        eprintln!("cosine tables {metric:.3}, centred tables {residual:.3}");
+        assert!(metric >= 0.76, "cosine tables: recall@10 {metric:.3}");
         assert!(
-            lut.l2_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits[..16])
-                .is_none()
+            residual < metric - 0.05,
+            "centred tables: recall@10 {residual:.3}; cosine tables {metric:.3}"
         );
     }
 
@@ -1061,6 +1328,91 @@ mod tests {
         }
     }
 
+    /// A two-plane cosine is the four-level estimate over the norm the same code
+    /// estimates, computed here from the definitions. The error of that norm
+    /// takes the cosine between the unit residual and the four-level code.
+    #[test]
+    fn two_planes_score_the_cosine_by_its_definition() {
+        for dim in [64usize, 100, 768] {
+            let rows: Vec<Vec<f32>> = (0..40).map(|s| wave(s, dim)).collect();
+            let refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
+            let seed = RaBitQPlanes::Two.mark_seed(RABITQ_SEED_BASE_V2 ^ 20);
+            let params = fit_params(&refs, dim, seed);
+            let rotation = build_rotation(dim, seed).unwrap();
+            let query = wave(99, dim);
+            let lut = QueryLut::build_cosine(&query, &params, &rotation).unwrap();
+            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+            let rotated_query = rotation.apply(&query).unwrap();
+            let rotated_centroid = rotation.apply(&params.centroid).unwrap();
+            let centroid_squared = dot(&params.centroid, &params.centroid);
+            let scale = 1.0 / (dim as f32).sqrt();
+            for row in &rows {
+                let residual: Vec<f32> = row
+                    .iter()
+                    .zip(&params.centroid)
+                    .map(|(a, b)| a - b)
+                    .collect();
+                let r = dot(&residual, &residual).sqrt();
+                let unit: Vec<f32> = residual.iter().map(|x| x / r).collect();
+                let unit = rotation.apply(&unit).unwrap();
+                let levels: Vec<f32> = unit
+                    .iter()
+                    .map(|x| {
+                        let outer = x.abs() >= 0.9817 * scale;
+                        x.signum() * scale * if outer { 1.5104 } else { 0.4528 }
+                    })
+                    .collect();
+                let with_self = dot(&levels, &unit);
+                let along = |v: &[f32]| r * dot(&levels, v) / with_self;
+                let norm_squared = centroid_squared + r * r + 2.0 * along(&rotated_centroid);
+                let cos_squared = with_self * with_self / dot(&levels, &levels);
+                let error = 6.0 * r * (centroid_squared * (1.0 / cos_squared - 1.0)).sqrt()
+                    / ((dim - 1) as f32).sqrt();
+                let norm = norm_squared.max(0.0).hypot(error).sqrt();
+                let expected = -(dot(&params.centroid, &query) + along(&rotated_query)) / norm;
+                let score = lut.ip_rank_score(&encode(row, &params, &rotation));
+                assert!(
+                    (score - expected).abs() < 1e-3 * (1.0 + expected.abs()),
+                    "dim {dim}: {score}, by definition {expected}"
+                );
+            }
+        }
+    }
+
+    /// On a corpus that shares a direction the second plane adds to what the
+    /// metric's tables keep, for cosine and for inner product.
+    #[test]
+    fn two_planes_keep_more_neighbours_of_a_corpus_that_shares_a_direction() {
+        let lengths = |row: usize| ((row % 5) as f32 / 2.0 - 1.0).exp2();
+        for (name, unit, tables, similarity) in [
+            (
+                "cosine",
+                true,
+                SharedDirection::cosine_tables as fn(&SharedDirection, &[f32]) -> QueryLut,
+                SharedDirection::cosine as fn(&[f32], &[f32]) -> f32,
+            ),
+            (
+                "inner product",
+                false,
+                SharedDirection::inner_product_tables,
+                SharedDirection::dot,
+            ),
+        ] {
+            let mut corpus =
+                SharedDirection::new(128, 3_000, 30, |row| if unit { 1.0 } else { lengths(row) });
+            let one = corpus.recall(tables, similarity);
+            corpus.params.seed = RaBitQPlanes::Two.mark_seed(corpus.params.seed);
+            corpus.codes = corpus
+                .base
+                .iter()
+                .map(|row| encode(row, &corpus.params, &corpus.rotation))
+                .collect();
+            let two = corpus.recall(tables, similarity);
+            eprintln!("{name}: one plane {one:.3}, two planes {two:.3}");
+            assert!(two > one + 0.05, "{name}: one {one:.3}, two {two:.3}");
+        }
+    }
+
     /// The four-level estimate is closer to the true inner product than the sign
     /// estimate, which is what the extra bytes are for.
     #[test]
@@ -1089,5 +1441,141 @@ mod tests {
             two < 0.5 * one,
             "squared error: two planes {two}, one plane {one}"
         );
+    }
+
+    #[test]
+    fn cosine_tables_hold_when_vector_lengths_differ_fourfold() {
+        let corpus =
+            SharedDirection::new(128, 3_000, 30, |row| ((row % 5) as f32 / 2.0 - 1.0).exp2());
+        let cosine = corpus.recall(SharedDirection::cosine_tables, SharedDirection::cosine);
+        let residual = corpus.recall(SharedDirection::centred_tables, SharedDirection::cosine);
+        eprintln!("lengths 0.5 to 2: cosine tables {cosine:.3}, centred tables {residual:.3}");
+        assert!(
+            cosine >= 0.55,
+            "cosine tables on lengths 0.5 to 2: {cosine:.3}"
+        );
+    }
+
+    #[test]
+    fn inner_product_tables_follow_the_inner_product() {
+        let corpus =
+            SharedDirection::new(128, 3_000, 30, |row| ((row % 5) as f32 / 2.0 - 1.0).exp2());
+        let metric = corpus.recall(SharedDirection::inner_product_tables, SharedDirection::dot);
+        let residual = corpus.recall(SharedDirection::centred_tables, SharedDirection::dot);
+        eprintln!("inner-product tables {metric:.3}, centred tables {residual:.3}");
+        assert!(
+            metric >= 0.60,
+            "inner-product tables: recall@10 {metric:.3}"
+        );
+        assert!(residual < 0.50, "centred tables: recall@10 {residual:.3}");
+    }
+
+    /// The one-pass pair is the two single dots, whatever remainder the code's
+    /// byte length leaves after its groups of four.
+    #[test]
+    fn the_one_pass_pair_is_the_two_single_dots_for_every_code_length() {
+        for dim in [8usize, 16, 24, 32, 40, 100, 129, 1_000] {
+            let first = QueryLut::build(&synth(dim, 1));
+            let second = QueryLut::build(&synth(dim, 2));
+            let bits: Vec<u8> = (0..dim.div_ceil(8)).map(|i| (i * 37 + 11) as u8).collect();
+            let (a, b) = first.binary_dot_pair(&second, &bits);
+            let (one, two) = (first.binary_dot(&bits), second.binary_dot(&bits));
+            assert!((a - one).abs() < 1e-4, "dim {dim}: first {a}, alone {one}");
+            assert!((b - two).abs() < 1e-4, "dim {dim}: second {b}, alone {two}");
+        }
+    }
+
+    /// Rows much shorter than the rest have a squared norm the code estimates
+    /// badly. They must not displace the neighbours of ordinary rows. A tenth of
+    /// the length is below the error of the estimate; three tenths, in 768
+    /// dimensions, is just above it, where a floor under the estimate alone lets
+    /// them fill the shortlist.
+    #[test]
+    fn short_rows_do_not_displace_the_neighbours_of_the_others() {
+        short_rows_leave_the_others_alone(128, 20, 0.1, 0.72);
+        short_rows_leave_the_others_alone(768, 5, 0.3, 0.72);
+    }
+
+    /// One row in `every` is `length` long; recall is over the other rows.
+    fn short_rows_leave_the_others_alone(dim: usize, every: usize, length: f32, bar: f32) {
+        let corpus =
+            SharedDirection::new(
+                dim,
+                3_000,
+                27,
+                |row| {
+                    if row % every == 2 { length } else { 1.0 }
+                },
+            );
+        // The ten nearest among the ordinary rows only.
+        let ordinary = |a: &[f32], b: &[f32]| {
+            let length = SharedDirection::dot(a, a).sqrt();
+            if length < 0.5 {
+                -1.0
+            } else {
+                SharedDirection::cosine(a, b)
+            }
+        };
+        let cosine = corpus.recall(SharedDirection::cosine_tables, ordinary);
+        let centred = corpus.recall(SharedDirection::centred_tables, ordinary);
+        let case = format!("{dim} dimensions, one row in {every} at {length}");
+        eprintln!("{case}: cosine tables {cosine:.3}, centred tables {centred:.3}");
+        assert!(cosine >= bar, "{case}: cosine tables {cosine:.3}");
+        assert!(
+            cosine > centred,
+            "{case}: {cosine:.3}, centred {centred:.3}"
+        );
+    }
+
+    #[test]
+    fn a_vector_of_no_length_never_ranks_as_a_neighbour() {
+        let corpus = SharedDirection::new(64, 500, 1, |_| 1.0);
+        let lut = corpus.cosine_tables(&corpus.base[0]);
+        let nearest = lut.ip_rank_score(&corpus.codes[0]);
+        for length in [0.0f32, 1e-6, 1e-3] {
+            let row: Vec<f32> = corpus.base[0].iter().map(|x| x * length).collect();
+            let score = lut.ip_rank_score(&encode(&row, &corpus.params, &corpus.rotation));
+            assert!(
+                score.abs() < 0.5 * nearest.abs(),
+                "length {length}: {score}, nearest {nearest}"
+            );
+        }
+        // No centroid and no length: nothing to divide by.
+        let origin = fit_params(&[], 64, corpus.params.seed);
+        let lut = QueryLut::build_cosine(&corpus.base[0], &origin, &corpus.rotation).expect("dim");
+        assert_eq!(
+            lut.ip_rank_score(&encode(&[0.0; 64], &origin, &corpus.rotation)),
+            0.0
+        );
+    }
+
+    /// A cosine does not depend on the unit of length, nor may its estimate: the
+    /// error of a squared norm grows with the fourth power of the length.
+    #[test]
+    fn cosine_scores_do_not_depend_on_the_scale_of_the_vectors() {
+        let scores = |length: f32| -> Vec<f32> {
+            let corpus = SharedDirection::new(64, 200, 1, |_| length);
+            let lut = corpus.cosine_tables(&corpus.base[0]);
+            // The query is as long as the rows; a cosine is over its length too.
+            let score = |code| lut.ip_rank_score(code) / length;
+            corpus.codes.iter().map(score).collect()
+        };
+        let unit = scores(1.0);
+        for length in [1e-6f32, 1e6, 1e12] {
+            for (row, (scaled, unit)) in scores(length).into_iter().zip(&unit).enumerate() {
+                assert!(
+                    (scaled - unit).abs() < 1e-3,
+                    "length {length:e}, row {row}: {scaled} against {unit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ranking_tables_refuse_a_query_of_another_dimension() {
+        let corpus = SharedDirection::new(64, 64, 1, |_| 1.0);
+        let short = &corpus.base[0][..63];
+        assert!(QueryLut::build_cosine(short, &corpus.params, &corpus.rotation).is_err());
+        assert!(QueryLut::build_inner_product(short, &corpus.rotation).is_err());
     }
 }
