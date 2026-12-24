@@ -100,6 +100,8 @@ live version on every read surface until compaction removes both; one known gap 
 (TD-MEMTABLE-MVCC-1: the in-memory version order is not total). With the
 `[oltp] atomic_commit` gate on, a transaction commits as one checksummed WAL frame
 (link:../12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095]).
+_Superseded 2026-12-24 (ADR-105 §3.2 R4): no gate is needed. Every pgwire transaction, explicit or
+implicit, commits as one frame, whatever `[oltp] atomic_commit` says._
 
 == Query path
 

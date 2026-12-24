@@ -4,6 +4,12 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Breaking (WAL on disk, pgwire transactions):** a pgwire transaction, explicit or implicit,
+that holds more than one operation writes one WAL group frame, even with
+`[oltp] atomic_commit = false`. A binary from before group frames cannot read that WAL.
+Rolling back across this change is unsupported: before upgrading, keep a copy of the data
+directory if you may need the older binary. There is no switch that turns it off.
+
 **Fixed (lost writes):** a write that carried an older time than the row's last
 write was accepted and then not returned: a gRPC upsert without `updated_at_ms`
 and `timestamp_ms`, or a SQL UPDATE that set a column named `timestamp`. By
