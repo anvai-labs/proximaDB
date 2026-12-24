@@ -537,11 +537,12 @@ impl CosineTerms {
         let scale = dist_to_centroid * inv_factor;
         let residual_squared = dist_to_centroid * dist_to_centroid;
         let estimated = self.centroid_norm_squared + residual_squared + 2.0 * scale * centroid_dot;
-        let error_squared =
-            self.norm_error_scale * residual_squared * (inv_factor * inv_factor - 1.0).max(0.0);
-        // In f64: the square of a squared norm leaves the range of an f32.
+        // In f64: these are fourth powers of a length, which leave the range of an f32.
+        let error_squared = f64::from(self.norm_error_scale)
+            * f64::from(residual_squared)
+            * f64::from((inv_factor * inv_factor - 1.0).max(0.0));
         let estimated = f64::from(estimated.max(0.0));
-        let norm_squared = (estimated * estimated + f64::from(error_squared)).sqrt() as f32;
+        let norm_squared = (estimated * estimated + error_squared).sqrt() as f32;
         // Only a zero vector about a zero centroid is left without a length.
         if norm_squared <= 0.0 {
             return 0.0;
@@ -1227,6 +1228,28 @@ mod tests {
             lut.ip_rank_score(&encode(&[0.0; 64], &origin, &corpus.rotation)),
             0.0
         );
+    }
+
+    /// A cosine does not depend on the unit of length, nor may its estimate: the
+    /// error of a squared norm grows with the fourth power of the length.
+    #[test]
+    fn cosine_scores_do_not_depend_on_the_scale_of_the_vectors() {
+        let scores = |length: f32| -> Vec<f32> {
+            let corpus = SharedDirection::new(64, 200, 1, |_| length);
+            let lut = corpus.cosine_tables(&corpus.base[0]);
+            // The query is as long as the rows; a cosine is over its length too.
+            let score = |code| lut.ip_rank_score(code) / length;
+            corpus.codes.iter().map(score).collect()
+        };
+        let unit = scores(1.0);
+        for length in [1e-6f32, 1e6, 1e12] {
+            for (row, (scaled, unit)) in scores(length).into_iter().zip(&unit).enumerate() {
+                assert!(
+                    (scaled - unit).abs() < 1e-3,
+                    "length {length:e}, row {row}: {scaled} against {unit}"
+                );
+            }
+        }
     }
 
     #[test]
