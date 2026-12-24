@@ -61,6 +61,9 @@ TD-PGOLTP-1's torn-COMMIT, but the same user-visible contract violation
 * `[oltp] atomic_commit` / TD-PGOLTP-1 stages *transactions*; on the default
   (legacy, autocommit) path each statement commits as it goes, so per-row writes
   land before the PK check completes.
+  _Superseded 2026-12-24 (ADR-105 §3.2 R4): over pgwire a lone statement that can stage is
+  staged and commits as one unit, whatever that setting says (fix direction 2 below). The direct
+  path is left for what cannot stage. The regression test of direction 3 is still to be written._
 * The uniqueness validation appears to consult the store (or an index) that the
   earlier rows of the SAME statement already updated, so the violation is
   detected against the statement's own writes.
