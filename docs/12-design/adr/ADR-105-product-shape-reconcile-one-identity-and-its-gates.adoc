@@ -116,7 +116,7 @@ Every row below cites what was read or measured. "Unverified" means this review 
 
 | D-g
 | **Scan, admission and metering contracts are co-owned with another product.**
-| ADR-102: ProximaDB adopts pgdatalake module 06h and "cannot redefine one". Neither ADR-102 nor ADR-103 says how the two products divide the user-facing surface (§3).
+| ADR-102: ProximaDB adopts pgdatalake module 06h and "cannot redefine one". Neither ADR-102 nor ADR-103 says how the two products divide the user-facing surface (decided since: §3.1).
 |===
 
 === 1.4 Implementation

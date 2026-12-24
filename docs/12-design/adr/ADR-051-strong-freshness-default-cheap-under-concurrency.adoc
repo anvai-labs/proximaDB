@@ -9,7 +9,7 @@
 |Deciders|Vijaykumar Singh
 |Relates to|ADR-020 (canonical WAL authority — durability vs read-visibility), ADR-046 (LSN-coherent merge read — the cheap-LSN primitive this reuses), ADR-011 (filtered-ANN modes — freshness is an orthogonal axis), TD-074 (per-collection freshness catalog wiring — the per-collection opt-out lever), TD-096 (SST block-skip — the OTHER, distinct-query scan-cost term; explicitly out of scope)
 |Supersedes|—
-|Tracked under|D2 implemented in this change; D3 + the ungated-cache-site audit tracked as TD-STRONG-1.
+|Tracked under|D2 implemented in this change; D3 + the ungated-cache-site audit were tracked as TD-STRONG-1 (Done 2026-07-04; D3 dropped).
 |===
 
 == Context
@@ -79,7 +79,7 @@ the entry is simply never served (conservative under-caching, never a stale hit)
 **What it fixes:** repeated identical Strong queries (dashboards, retries, hot
 queries, health checks) — which were 100% recomputed before — now amortize.
 
-=== D3 — Per-(collection, LSN) shared WAL-tail candidate pool (designed; TD-STRONG-1)
+=== D3 — Per-(collection, LSN) shared WAL-tail candidate pool (designed; withdrawn, #655)
 
 For **distinct**-query concurrency (the #634 benchmark ran all-random vectors,
 so D2's cache does not help it), the immutable unflushed tail at a fixed LSN is
