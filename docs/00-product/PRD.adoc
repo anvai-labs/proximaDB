@@ -80,7 +80,7 @@ heading is roadmap gate G4.
 | `tests/tpch_pgwire_e2e.rs`, `tests/tpcds_pgwire_e2e.rs`, ADR-018
 
 | Transactions with Postgres semantics
-| COMMIT is all-or-nothing, survives a crash and a volume reattach, and a fenced writer cannot acknowledge. *Ratchet, not an exit criterion:* the declared compatibility level (PG-OLTP-1 first, ADR-105 D2) only goes up.
+| COMMIT is all-or-nothing, survives a crash and a volume reattach, and a fenced writer cannot acknowledge. *Ratchet, not an exit criterion:* the compatibility level, once declared, does not go down (PG-OLTP-1; no higher level is planned, ADR-105 §3.1).
 | ADR-095, TD-PGOLTP-1..10, `scripts/smoke_oltp_reattach_minio.sh`
 
 | Object-storage durability and recovery

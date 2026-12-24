@@ -25,14 +25,18 @@ requirements, support and diagrams. Explicitly move deferred gates here with a r
 Packaging code alone does not prove the published release image. SF1 load/publication memory
 proof is not SF1 query correctness or SF10 readiness.
 
-Every release note carries one line that names the gates the release closed, or says
-"closes no gate". (No release-note template file exists; this paragraph is the rule, and the
-notes under `docs/release-notes/` follow it from the next release on.)
+The written notes of a release (`docs/release-notes/vX.Y.Z.md`) carry one line that names the
+gates the release closed, or says "closes no gate"; the
+link:../04-operations/release/release-procedure.md[release procedure] makes that a step of the
+version PR, from the next release on. The GitHub release body that `release.yml` generates
+holds install instructions and does not carry the line.
 
 **Ratchets, not exit criteria** (ADR-105 D1). The PG-OLTP compatibility level and the TPC-H and
-TPC-DS pass counts only go up, and a change that lowers one fails. They do not close a gate
-until the SQL-read corridor of ADR-105 D2 is Supported. Where a row below names them, read
-them that way.
+TPC-DS pass counts only go up. A change that lowers a TPC count fails its suite. The PG-OLTP
+level is not declared yet (ADR-095 is Proposed) and no automated check holds it; PG-OLTP-1 is
+the only level planned (ADR-105 §3.1). Neither closes a gate until the SQL-read corridor of
+ADR-105 D2 is Supported; no gate table has a row for that event yet, it is TD-SHAPE-1 S1.
+Where a row below names them, read them that way.
 
 == Immediate milestone and dependencies
 
@@ -42,16 +46,20 @@ This query, over a table that carries an embedding, is the release proof (ADR-10
 run over tables without vectors is not.
 
 Order of work (ADR-105 D2): the next surface to enter the corridor is read-only SQL, so these
-four rows come before the remaining OLTP rows, in this order.
+four rows come before the remaining OLTP rows, in this order. This list is the work order;
+the order of rows inside a gate's table is not, and a gate does not have to close before
+work on the next one starts.
 
 . Native table provider by default (G1; TD-USUB-2, TD-USUB-3).
 . Collections are SQL tables (G2; TD-SQLCOLL-1).
 . One vector-SQL plan (G2; TD-XMODAL-4).
 . pgwire reachable from the published image (G1; TD-PGWIRE-CONTAINER-1).
 
-The OLTP rows that wait behind them: the open slices of "Transactions and recovery" (G1), "ORM
-and driver compatibility" (G2) and "Declared Postgres compatibility" (G4). pgwire writes and
-transactions stay Beta and keep their G4 conditions.
+D2 names "Collections are SQL tables" and "One vector-SQL plan" as moving ahead; the other two
+come from its order of work. D2 does not list the OLTP rows. This page reads them as the open
+slices of "Transactions and recovery" (G1), "ORM and driver compatibility" (G2) and "Declared
+Postgres compatibility" (G4); "Drivers work" (G1) serves reads and is not held back. pgwire
+writes and transactions stay Beta and keep their G4 conditions.
 
 ----
 G1 recovery + v3 read/write + provider parity
@@ -219,7 +227,7 @@ the one canonical record.
 |===
 | Work | Exit criterion | TDs
 
-| pgwire enters the MVP corridor
+| pgwire writes and transactions enter the MVP corridor (read-only SQL enters earlier, ADR-105 D2)
 | Session identity, SCRAM and ABAC parity on pgwire; the corridor's suite runs over pgwire.
 | TD-ABAC-10, TD-PGWIRE-AUTH-1
 

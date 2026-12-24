@@ -149,7 +149,7 @@ link:PLATFORM_PLAN.adoc#embedded-cloud-lifecycle[platform plan].
 
 == Durable outcomes (targets, not current support claims)
 
-The roadmap sequences these by release; this list does not carry dates.
+The roadmap sequences these by named gate; this list does not carry dates.
 
 . **A developer points a Postgres client at ProximaDB** and gets correct SQL, transactions and
   vector search over object storage, with a single `docker run`.

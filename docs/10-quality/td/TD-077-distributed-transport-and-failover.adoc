@@ -6,7 +6,7 @@
 |===
 | Field | Value
 | Status | **Open** (filed 2026-10-17). The ID was cited as the blocker for all multi-node work since May 2026 but had never been filed; this file gives those citations a record.
-| Priority | **MEDIUM** now; it becomes the gating item after v1.0 (roadmap "Later": scale out).
+| Priority | **MEDIUM** now; it becomes the gating item after roadmap gate G4 (roadmap "Later": scale out).
 | Component | the `cluster` cargo feature (Experimental, opt-in); partition leases; the coordinator's RPC fan-out; Raft election, heartbeat, state machine and snapshots
 | Relates to | TD-089 (multi-node elastic compute modes — blocked on this), the removed vision sprint plan's M9 (multi-node failure injection), `SUPPORTED_SURFACE.adoc` near-term exit criterion "distributed claims backed by real transport and failover verification", ADR-096 (sequenced after v1.0)
 |===
