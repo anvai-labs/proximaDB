@@ -9,7 +9,7 @@
 |===
 | Field | Value
 | Status | **Open — reproduced on a real corpus (128-d BIGANN) and by executing unit tests. Onset is far deeper than first estimated, so it does NOT bound the width the system wants.**
-| Priority | **P3 — latent.** No live defect: the shipped width is 10–14, and the measured onset on real corpora is component 111 at worst. It does not currently block TD-IVF-3, which ships a ceiling of 64. It would bind if the width were ever pushed toward 100+, or on a corpus with a much faster-decaying spectrum than any measured.
+| Priority | **P3 — latent.** No recall defect is known. Since 2026-12-24 the shipped width is up to 64 (TD-IVF-3), not 10–14, and the measured onset on real corpora is component 111 at worst. A corpus with a fast-decaying spectrum can now meet it: on synthetic data with a `0.90^j` spectrum a review found 7 to 14 duplicate components among 64 (a Python port of the extractor), with at most about 0.007 of simulated cell recall moved. It would bind if the width were ever pushed toward 100+, or on a corpus with a much faster-decaying spectrum than any measured.
 | Component | `crates/storage/proximadb-engine-core/src/proximablocks/spatial_clustering.rs` — `IncrementalPCA::finalize`, `power_iteration`, `deflate_matrix`. Guarded by `deep_component_conditioning_tests` in the same file.
 | Evidence | Our extractor re-fit on the **real** corpora (20k sampled rows each: 128-d BIGANN, 384-d BGE, 768-d BGE) plus four deterministic synthetic spectra (dim=96, 4000 rows). Reproduced in-tree.
 |===
@@ -79,7 +79,7 @@ re-ranked by the SQ8 tier and then exactly. A skewed cell ranking costs extra
 probes at the recall floor — it does not produce wrong results — so it surfaces as
 a slightly worse GET/query curve, indistinguishable from ordinary geometry
 variation. The entire 26-bed width study ran at widths where this never triggered
-(the deepest production width is 14) except at the sweep's own `n_comp=128`
+(the deepest production width was 14 then; it is 64 since 2026-12-24) except at the sweep's own `n_comp=128`
 points, where it would have been present and unattributed.
 
 This was initially proposed as an explanation for the one anomaly in the TD-IVF-3

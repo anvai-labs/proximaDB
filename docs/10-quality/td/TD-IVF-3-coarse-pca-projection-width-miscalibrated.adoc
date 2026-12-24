@@ -403,7 +403,7 @@ draw one measured. Expect **single-digit percent** at top-20, not 20%, and price
 the +9…15% one-time write cost against that smaller number rather than against the
 withdrawn one.
 
-**Explicitly not recommended: a floor of 64.** It was the original recommendation,
+**Explicitly not recommended at the time (superseded for recall, <<default-64-2026-12-24>>): a floor of 64.** It was the original recommendation,
 and it is the width the control shows at parity-or-worse with the shipping default
 at the alternate draw. Adopting it would pay the full write cost for a saving that
 depends on which clustering draw a collection happens to land in.
@@ -667,6 +667,8 @@ the range over the draws, GETs and MB per query are means.
   about GETs at 768-d stands.
 * 64 does not bring MiniLM to 0.975. The rest is TD-RDSTRAT-15's part.
 * Not measured: other row counts, cloud cell sizes, the write cost on a quiet machine, several segments.
+* A record of runs on a development machine, with the harness of `quant_cell_ranking_width_64_default`;
+  it has no ledger entry of its own, and the later 1,000-query runs are the claim.
 
 [[default-64-2026-12-24]]
 == The default is 64 (2026-12-24)
@@ -678,11 +680,22 @@ link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence r
 "The width that ranks the cells" (ledger entry `quant_cell_ranking_width_64_default`).
 
 * The reason is recall at the same number of cells read. The withdrawn claim about GETs stays
-  withdrawn: GETs fall by 3% on the text corpora and rise by about 2% on SIFT.
+  withdrawn: GETs fall by about 3% on the text corpora. On SIFT they rose in one draw and fell in the
+  other, 2.7% more on average.
 * The cost is at compaction: choosing the cells takes about twice as long on arXiv and 2.6 times as
   long on MiniLM as with the rule. The k-means++ change of the same pull request cut both.
-* The two preconditions about size and conditioning hold at 64 by the guards named above
-  (`a0_size_budget_tests`, `deep_component_conditioning_tests`).
-* `ncomp_floor = 0` or `PROXIMADB_IVF_NCOMP_FLOOR=0` gives the rule back. A segment already written
-  keeps its width until it is compacted again.
+* This overrides the advice against a floor of 64 above, which was about GETs at a fixed recall, and
+  the rule that all four preconditions pass first. Where they stand: seed replication was run (the
+  recall gain holds in every draw, the GET saving does not); the size guard covers the largest
+  directory; the conditioning guard covers synthetic 96-d data only, and link:TD-IVF-5-pca-deflation-returns-duplicate-components-at-depth.adoc[TD-IVF-5]
+  has what is known beyond it; the optimum at the eligible read cap was not checked again.
+* *Small segments keep a narrow width.* The directory costs `(dim + cells)·4` bytes per component
+  whatever the row count, so the floor applies only as far as the directory stays within 1/32 of the
+  segment's SQ8 bytes. The full 64 needs about 8,200 rows. The share is a choice, not a measured
+  optimum.
+* *Collections compacted before this reach the new width at their next compaction.* A compaction
+  reuses the collection's cell model, so a model narrower than the floor is now a reason to train
+  again, like drift. A model wider than the floor is kept.
+* `ncomp_floor = 0` or `PROXIMADB_IVF_NCOMP_FLOOR=0` gives the rule back for models trained from then
+  on. A collection already at 64 keeps its model until it is trained again for another reason.
 * Not measured: cloud cell sizes, several segments, other row counts.
