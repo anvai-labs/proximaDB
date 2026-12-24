@@ -25,4 +25,5 @@ stored copy, and the newer one wins. For such a row the read now costs what it c
 flushed one, on SST a read of every segment, and it fails if storage cannot be read, because the
 newest copy is then unknown. Vector search applies the same rule to stored candidates.
 
-Test: `tests/pgwire_newest_version_wins_e2e.rs`.
+Test: `tests/pgwire_newest_version_wins_e2e.rs`. Its REST search covers the vector search rule; a SQL
+`<->` search of a table is an exact scan and does not use that code.

@@ -11,9 +11,15 @@
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use pg_server::{TestPgServer, pipe_rows};
 
 const TENANT: &str = "proximadb";
+
+/// Every REST search asks for its own `top_k`, above the row count. It is part of the query
+/// cache's key, so no search can be answered from the one before a flush.
+static NEXT_TOP_K: AtomicU32 = AtomicU32::new(9);
 
 struct Table {
     server: TestPgServer,
@@ -64,7 +70,37 @@ impl Table {
         serde_json::from_str(&body).expect("compact answers JSON")
     }
 
-    /// `rows` (id|tag|embedding) by scan and by key, and `nearest` (id|distance to [1,0]).
+    /// All rows (id|tag, by id) of a REST search. SQL searches a table by an exact
+    /// scan; this one merges the hits of the write buffer, the storage engine and, when one is on,
+    /// the index.
+    async fn rest_search(&self) -> Vec<String> {
+        let (http, base) = self.server.rest_client().expect("REST client");
+        let top_k = NEXT_TOP_K.fetch_add(1, Ordering::Relaxed);
+        let response = http
+            .post(format!("{base}/api/v2/collections/{}/search", self.name))
+            .header("X-Tenant-ID", TENANT)
+            .json(&serde_json::json!({"vector": [1.0, 0.0], "top_k": top_k}))
+            .send()
+            .await
+            .expect("send search");
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.expect("search answers JSON");
+        assert!(status.is_success(), "search: {status} {body}");
+        let hits = body["results"].as_array().expect("results");
+        let mut rows: Vec<String> = hits
+            .iter()
+            .map(|hit| {
+                let [id, tag] =
+                    [&hit["id"], &hit["props"]["tag"]["value"]].map(|v| v.as_str().unwrap_or("?"));
+                format!("{id}|{tag}")
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// `rows` (id|tag|embedding) by scan and by key, their id|tag by REST search, and `nearest`
+    /// (id|distance to [1,0]).
     async fn expect(&self, rows: &[&str], nearest: &[&str], when: &str) {
         let client = self.server.connect_as(TENANT).await.expect("connect");
         let t = &self.name;
@@ -84,6 +120,11 @@ impl Table {
         }
         let search = format!("SELECT id, embedding <-> '[1,0]' AS d FROM {t} ORDER BY d LIMIT 9");
         assert_eq!(pipe_rows(&client, &search).await, nearest, "search, {when}");
+        let id_and_tag: Vec<&str> = rows
+            .iter()
+            .map(|row| row.rsplit_once('|').expect("id|tag|embedding").0)
+            .collect();
+        assert_eq!(self.rest_search().await, id_and_tag, "REST search, {when}");
     }
 }
 
