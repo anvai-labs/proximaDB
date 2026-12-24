@@ -90,6 +90,12 @@ line below names the test that proves it.
   CSV, at most 1,000,000 rows and 256 MiB each
   (`tests/pgwire_td064_write_tenant_isolation_e2e.rs`). Typed values land in `ProximaRecord.props`
   (`tests/pgwire_insert_props_e2e.rs`).
+* **Metadata of a collection** — a table created through the vector API (a collection) has its metadata in
+  the JSON column `props`: `SELECT … WHERE props->>'lang' = 'en'`, and `INSERT` or `UPDATE … SET props = '{…}'`,
+  which replaces the metadata. The columns declared in the collection's schema, filterable ones included,
+  are not part of it in SQL: set them by name, as in `SET category = 'x'`; inside `props` they are refused.
+  `tenant_id`, `created_at_ns` and `updated_at_ns` are set by the server
+  (`tests/pgwire_crossmodal_join_e2e.rs`). Some comparisons are refused (TD-SQLCOLL-2).
 * **Foreign keys** — `ON DELETE RESTRICT | CASCADE | SET NULL` on single-column keys
   (`tests/pgwire_fk_referential_actions_e2e.rs`).
 * **Transactions** — `BEGIN` / `COMMIT` / `ROLLBACK` and read-only transactions (ADR-018 P2.D,

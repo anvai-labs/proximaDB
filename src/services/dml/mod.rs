@@ -482,9 +482,15 @@ fn numeric_filter_literal(data_type: &ProximaType, literal: &str) -> Option<serd
 /// (`!=`, `NOT IN`, `LIKE`, `IS NULL`) return `None`.
 fn predicate_tree_to_filter_expression(
     tree: &RelationalPredicateTree,
+    table_schema: &CatalogTableSchema,
 ) -> Option<proximadb_filter_expression::FilterExpression> {
     use proximadb_filter_expression::{ComparisonOperator as FxOp, FilterExpression as Fx};
     match tree {
+        RelationalPredicateTree::Leaf(pred)
+            if !collection_columns::can_push_down(&pred.column, table_schema) =>
+        {
+            None
+        }
         RelationalPredicateTree::Leaf(pred) => {
             let field = pred.column.name.clone();
             match &pred.condition {
@@ -524,7 +530,7 @@ fn predicate_tree_to_filter_expression(
         RelationalPredicateTree::And(children) => {
             let parts: Vec<_> = children
                 .iter()
-                .filter_map(predicate_tree_to_filter_expression)
+                .filter_map(|child| predicate_tree_to_filter_expression(child, table_schema))
                 .collect();
             if parts.is_empty() {
                 None
@@ -537,7 +543,7 @@ fn predicate_tree_to_filter_expression(
             // branch could be wrongly skipped.
             let parts: Option<Vec<_>> = children
                 .iter()
-                .map(predicate_tree_to_filter_expression)
+                .map(|child| predicate_tree_to_filter_expression(child, table_schema))
                 .collect();
             parts.map(Fx::Or)
         }
@@ -1008,6 +1014,7 @@ enum RowWriteConstraintMode<'a> {
     },
 }
 
+mod collection_columns;
 pub(crate) mod legacy_replay;
 
 /// DML Service for executing DML statements
@@ -2673,12 +2680,7 @@ impl DmlService {
             .relational_read_prelude(table_name, tenant_context, identity)
             .await?;
         // Full column set — predicates are evaluated against a complete row.
-        let all_columns: Vec<String> = table_schema
-            .columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect();
-        let full_selected = Self::resolve_select_projection(&table_schema, &all_columns)?;
+        let full_selected = Self::every_column(&table_schema)?;
         // Output column set the caller wants emitted (defaults to all columns).
         let output_selected = match output_columns {
             Some(cols) => Self::resolve_select_projection(&table_schema, cols)?,
@@ -2839,6 +2841,9 @@ impl DmlService {
             }
         }
 
+        if let Some(filter) = filter {
+            collection_columns::check_filter(filter, &schema)?;
+        }
         let filter_columns = schema.columns.clone();
         let filter_predicate = |row: &[ProximaValue]| -> Result<bool, ExprError> {
             let Some(filter) = filter else {
@@ -4265,33 +4270,18 @@ impl DmlService {
         key: &str,
         tenant_context: Option<&TenantContext>,
     ) -> Result<Option<Vec<ProximaValue>>> {
-        let (table_schema, table_id_name) = self
-            .resolve_select_table(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
-            .await?;
-        let all_columns: Vec<String> = table_schema
-            .columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect();
-        let full_selected = Self::resolve_select_projection(&table_schema, &all_columns)?;
-        let record = self
-            .record_store
-            .get_by_key(
+        let (table_schema, table_id_name, full_selected) =
+            self.resolve_full_rows(table_name, tenant_context).await?;
+        match self
+            .record_by_key(
                 &table_schema,
-                TableRecordGetRequest {
-                    table_id: table_id_name,
-                    key: key.to_string(),
-                    include_vector: true,
-                    include_props: true,
-                },
+                &table_id_name,
+                key.to_string(),
                 tenant_context,
-                #[cfg(feature = "abac-policy")]
-                &ReadContext::system(SystemReadReason::Statistics, "dml [CLIENT-PLACEHOLDER]"),
             )
-            .await?;
-        match record {
-            Some(rich) => {
-                let record = Self::rich_result_to_record(rich);
+            .await?
+        {
+            Some(record) => {
                 let row = Self::project_one_record(&record, &table_schema, &full_selected)?;
                 Ok(Some(row))
             }
@@ -4313,15 +4303,8 @@ impl DmlService {
         keys: &[String],
         tenant_context: Option<&TenantContext>,
     ) -> Result<Vec<Vec<ProximaValue>>> {
-        let (table_schema, table_id_name) = self
-            .resolve_select_table(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
-            .await?;
-        let all_columns: Vec<String> = table_schema
-            .columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect();
-        let full_selected = Self::resolve_select_projection(&table_schema, &all_columns)?;
+        let (table_schema, table_id_name, full_selected) =
+            self.resolve_full_rows(table_name, tenant_context).await?;
         let mut rows = Vec::with_capacity(keys.len());
         for key in keys {
             let record = self
@@ -4381,12 +4364,7 @@ impl DmlService {
         else {
             return Ok(None);
         };
-        let all_columns: Vec<String> = table_schema
-            .columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect();
-        let full_selected = Self::resolve_select_projection(&table_schema, &all_columns)?;
+        let full_selected = Self::every_column(&table_schema)?;
         let mut rows = Vec::with_capacity(candidate_oids.len());
         for oid in candidate_oids {
             let record = self
@@ -4428,55 +4406,18 @@ impl DmlService {
         tree: &RelationalPredicateTree,
         tenant_context: Option<&TenantContext>,
     ) -> Result<(RelationalSelectAccessPath, Vec<ProximaRecord>)> {
-        let primary_key = table_schema.primary_key.first().map(String::as_str);
-
-        // PK fast-path: only fires under a top-level conjunction (extract_pk_candidate_ids
-        // returns empty under top-level OR, so `id = 5 OR status = 'x'` correctly scans).
-        // Each candidate is re-checked against the FULL tree before counting as a match.
-        let pk_candidates = self.extract_pk_candidate_ids(where_clause, table_schema)?;
-        // TD-RELIDEQ-1: with no declared key the "key" is the `id`/`record_id`
-        // fallback, which equals the record oid only for collections written
-        // through the record API. A keyless pgwire row has a generated oid, so a
-        // miss there proves nothing: fall through to the predicate scan.
-        let key_is_declared = Self::table_declares_primary_key(table_schema);
-        let mut fallback_key_missed = false;
-        if !pk_candidates.is_empty() {
-            let cap = limit.unwrap_or(usize::MAX);
-            let mut records = Vec::new();
-            for candidate in pk_candidates {
-                if records.len() >= cap {
-                    break;
-                }
-                let Some(rich) = self
-                    .record_store
-                    .get_by_key(
-                        table_schema,
-                        TableRecordGetRequest {
-                            table_id: table_id_name.to_string(),
-                            key: candidate,
-                            include_vector: true,
-                            include_props: true,
-                        },
-                        tenant_context,
-                        #[cfg(feature = "abac-policy")]
-                        &ReadContext::system(
-                            SystemReadReason::Statistics,
-                            "dml [CLIENT-PLACEHOLDER]",
-                        ),
-                    )
-                    .await?
-                else {
-                    fallback_key_missed |= !key_is_declared;
-                    continue;
-                };
-                let record = Self::rich_result_to_record(rich);
-                if Self::eval_predicate_tree(&record, tree, primary_key) {
-                    records.push(record);
-                }
-            }
-            if !fallback_key_missed {
-                return Ok((RelationalSelectAccessPath::PrimaryKeyLookup, records));
-            }
+        if let Some(records) = self
+            .records_found_by_key(
+                table_schema,
+                table_id_name,
+                limit,
+                where_clause,
+                tree,
+                tenant_context,
+            )
+            .await?
+        {
+            return Ok((RelationalSelectAccessPath::PrimaryKeyLookup, records));
         }
 
         // TD-127 secondary-index fast-path: a single-column equality / IN-list on
@@ -4499,29 +4440,13 @@ impl DmlService {
                     if records.len() >= cap {
                         break;
                     }
-                    let Some(rich) = self
-                        .record_store
-                        .get_by_key(
-                            table_schema,
-                            TableRecordGetRequest {
-                                table_id: table_id_name.to_string(),
-                                key: oid,
-                                include_vector: true,
-                                include_props: true,
-                            },
-                            tenant_context,
-                            #[cfg(feature = "abac-policy")]
-                            &ReadContext::system(
-                                SystemReadReason::Statistics,
-                                "dml [CLIENT-PLACEHOLDER]",
-                            ),
-                        )
+                    let Some(record) = self
+                        .record_by_key(table_schema, table_id_name, oid, tenant_context)
                         .await?
                     else {
                         continue;
                     };
-                    let record = Self::rich_result_to_record(rich);
-                    if Self::eval_predicate_tree(&record, tree, primary_key) {
+                    if Self::eval_predicate_tree(&record, tree, table_schema) {
                         records.push(record);
                     }
                 }
@@ -4530,7 +4455,7 @@ impl DmlService {
         }
 
         // No usable PK predicate: push the full tree into the store scan + limit.
-        let pred = |record: &ProximaRecord| Self::eval_predicate_tree(record, tree, primary_key);
+        let pred = |record: &ProximaRecord| Self::eval_predicate_tree(record, tree, table_schema);
         let predicate: Option<&proximadb_records::RecordScanPredicate<'_>> = Some(&pred);
         let records = self
             .record_store
@@ -4539,7 +4464,7 @@ impl DmlService {
                 TableRecordScanRequest {
                     // Block/row-group pushdown for object-store vector tables; the
                     // `predicate` closure remains the row-exact authority.
-                    filter: predicate_tree_to_filter_expression(tree),
+                    filter: predicate_tree_to_filter_expression(tree, table_schema),
                     table_id: table_id_name.to_string(),
                     limit,
                     include_vector: true,
@@ -4595,6 +4520,28 @@ impl DmlService {
             .await
             .ok()
             .map(|(_, collection_id)| collection_id)
+    }
+
+    fn every_column(table_schema: &CatalogTableSchema) -> Result<Vec<CatalogColumn>> {
+        let names: Vec<String> = table_schema
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect();
+        Self::resolve_select_projection(table_schema, &names)
+    }
+
+    /// [`Self::resolve_select_table`], with every column of the table selected.
+    async fn resolve_full_rows(
+        &self,
+        table_name: &str,
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<(CatalogTableSchema, String, Vec<CatalogColumn>)> {
+        let (table_schema, table_id_name) = self
+            .resolve_select_table(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
+            .await?;
+        let full_selected = Self::every_column(&table_schema)?;
+        Ok((table_schema, table_id_name, full_selected))
     }
 
     async fn resolve_select_table(
@@ -4656,13 +4603,12 @@ impl DmlService {
                     &ReadContext::system(SystemReadReason::Statistics, "dml [CLIENT-PLACEHOLDER]"),
                 )
                 .await?;
-            let primary_key = table_schema.primary_key.first().map(String::as_str);
             return Ok((
                 RelationalSelectAccessPath::PrimaryKeyLookup,
                 record
                     .map(Self::rich_result_to_record)
                     .filter(|record| {
-                        Self::record_matches_select_predicates(record, predicates, primary_key)
+                        Self::record_matches_select_predicates(record, predicates, table_schema)
                     })
                     .into_iter()
                     .take(limit.unwrap_or(usize::MAX))
@@ -4673,9 +4619,8 @@ impl DmlService {
         // Push the resolved `WHERE` predicate + limit INTO the scan so the store
         // filters during iteration and stops at the limit — instead of cloning
         // the whole table (embeddings included) and filtering in memory here.
-        let primary_key = table_schema.primary_key.first().map(String::as_str);
         let pred = |record: &ProximaRecord| {
-            Self::record_matches_select_predicates(record, predicates, primary_key)
+            Self::record_matches_select_predicates(record, predicates, table_schema)
         };
         let predicate: Option<&proximadb_records::RecordScanPredicate<'_>> =
             if predicates.is_empty() {
@@ -5300,9 +5245,10 @@ impl DmlService {
         predicates
             .iter()
             .map(|predicate| {
+                let column = Self::resolve_select_column(table_schema, &predicate.column_name)?;
+                collection_columns::check_condition(column, &predicate.condition, table_schema)?;
                 Ok(RelationalSelectPredicate {
-                    column: Self::resolve_select_column(table_schema, &predicate.column_name)?
-                        .clone(),
+                    column: column.clone(),
                     condition: predicate.condition.clone(),
                 })
             })
@@ -5439,10 +5385,8 @@ impl DmlService {
                 .collect(),
             embeddings,
             record_version: result.version.map(u64::from).unwrap_or_default(),
-            created_at_ns: result
-                .timestamp
-                .map(|timestamp_ms| timestamp_ms.saturating_mul(1_000_000))
-                .unwrap_or_default(),
+            created_at_ns: result.created_at_ns,
+            updated_at_ns: result.updated_at_ns,
             origin: result.source,
             ..ProximaRecord::default()
         }
@@ -5482,6 +5426,9 @@ impl DmlService {
         primary_key: Option<&str>,
         table_schema: &CatalogTableSchema,
     ) -> Result<ProximaValue> {
+        if let Some(value) = collection_columns::read(record, column, table_schema) {
+            return Ok(value);
+        }
         if let Some(proximadb_records::ProximaTreeNode::Value(value)) =
             record.props.get(&column.name)
         {
@@ -5504,11 +5451,11 @@ impl DmlService {
     pub fn record_matches_select_predicates(
         record: &ProximaRecord,
         predicates: &[RelationalSelectPredicate],
-        primary_key: Option<&str>,
+        table_schema: &CatalogTableSchema,
     ) -> bool {
         predicates
             .iter()
-            .all(|predicate| Self::eval_predicate_leaf(record, predicate, primary_key))
+            .all(|predicate| Self::eval_predicate_leaf(record, predicate, table_schema))
     }
 
     /// Evaluate a single catalog-resolved leaf predicate against a record
@@ -5517,11 +5464,12 @@ impl DmlService {
     fn eval_predicate_leaf(
         record: &ProximaRecord,
         predicate: &RelationalSelectPredicate,
-        primary_key: Option<&str>,
+        table_schema: &CatalogTableSchema,
     ) -> bool {
         // A NULL column value is `None`: unknown, which no comparison, IN or
         // LIKE answers true — negated or not — and which `IS NULL` names.
-        let value = Self::record_column_value_for_predicate(record, &predicate.column, primary_key);
+        let value =
+            Self::record_column_value_for_predicate(record, &predicate.column, table_schema);
         match &predicate.condition {
             RelationalSelectPredicateCondition::IsNull { negated } => {
                 let matches = value.is_none();
@@ -5568,18 +5516,18 @@ impl DmlService {
     fn eval_predicate_tree(
         record: &ProximaRecord,
         tree: &RelationalPredicateTree,
-        primary_key: Option<&str>,
+        table_schema: &CatalogTableSchema,
     ) -> bool {
         match tree {
             RelationalPredicateTree::Leaf(predicate) => {
-                Self::eval_predicate_leaf(record, predicate, primary_key)
+                Self::eval_predicate_leaf(record, predicate, table_schema)
             }
             RelationalPredicateTree::And(children) => children
                 .iter()
-                .all(|child| Self::eval_predicate_tree(record, child, primary_key)),
+                .all(|child| Self::eval_predicate_tree(record, child, table_schema)),
             RelationalPredicateTree::Or(children) => children
                 .iter()
-                .any(|child| Self::eval_predicate_tree(record, child, primary_key)),
+                .any(|child| Self::eval_predicate_tree(record, child, table_schema)),
         }
     }
 
@@ -5594,7 +5542,7 @@ impl DmlService {
         Ok(Self::record_matches_select_predicates(
             record,
             &predicates,
-            table_schema.primary_key.first().map(String::as_str),
+            table_schema,
         ))
     }
 
@@ -5610,8 +5558,12 @@ impl DmlService {
     fn record_column_value_for_predicate(
         record: &ProximaRecord,
         column: &proximadb_catalog::CatalogColumn,
-        primary_key: Option<&str>,
+        table_schema: &CatalogTableSchema,
     ) -> Option<String> {
+        if let Some(value) = collection_columns::read(record, column, table_schema) {
+            return (!matches!(value, ProximaValue::Null))
+                .then(|| Self::proxima_value_to_predicate_text(&value));
+        }
         if let Some(proximadb_records::ProximaTreeNode::Value(value)) =
             record.props.get(&column.name)
         {
@@ -5620,7 +5572,7 @@ impl DmlService {
                 value => Some(Self::proxima_value_to_predicate_text(value)),
             };
         }
-        if primary_key.is_some_and(|primary_key| column.name == primary_key) {
+        if table_schema.primary_key.first() == Some(&column.name) {
             return Some(record.oid.clone());
         }
         None
@@ -8373,7 +8325,7 @@ impl DmlService {
         let typed_values = row_values.clone();
         let catalog_row =
             CatalogRow::validate(table_schema, row_values, &RelationalWriteProfile::oltp())?;
-        let record = catalog_row.to_mutation_record(
+        let mut record = catalog_row.to_mutation_record(
             table_schema,
             mutation_kind,
             RelationalRecordOptions {
@@ -8382,6 +8334,17 @@ impl DmlService {
                 ..RelationalRecordOptions::default()
             },
         )?;
+        if is_collection(table_schema) {
+            let row = std::mem::take(&mut record.props);
+            let values = row.into_iter().filter_map(|(name, node)| match node {
+                ProximaTreeNode::Value(value) => Some((name, value)),
+                ProximaTreeNode::Object(_) => None,
+            });
+            collection_columns::assign(&mut record.props, values, table_schema)?;
+            if !collection_columns::has_vector(&typed_values, table_schema) {
+                record.embeddings.clear();
+            }
+        }
         Ok((record, typed_values))
     }
 
@@ -8665,6 +8628,7 @@ impl DmlService {
             updated_at_ns = timestamp_ns;
         }
         row_values.extend(assigned.iter().cloned());
+        let has_vector = collection_columns::has_vector(&row_values, table_schema);
 
         let catalog_row =
             CatalogRow::validate(table_schema, row_values, &RelationalWriteProfile::oltp())?;
@@ -8719,17 +8683,13 @@ impl DmlService {
                     })
                 });
                 let mut props = previous.props.clone();
-                props.extend(
-                    assigned
-                        .into_iter()
-                        .map(|(name, value)| (name, ProximaTreeNode::Value(value))),
-                );
+                collection_columns::assign(&mut props, assigned, table_schema)?;
                 return Ok(ProximaRecord {
                     props,
-                    embeddings: if assigns_vector {
-                        record.embeddings
-                    } else {
-                        previous.embeddings.clone()
+                    embeddings: match (assigns_vector, has_vector) {
+                        (true, true) => record.embeddings,
+                        (true, false) => Vec::new(),
+                        (false, _) => previous.embeddings.clone(),
                     },
                     record_version: record.record_version,
                     created_at_ns: record.created_at_ns,
@@ -10090,7 +10050,75 @@ impl DmlService {
         Ok(())
     }
 
-    /// Extract IDs from WHERE clause using the catalog primary key.
+    async fn record_by_key(
+        &self,
+        table_schema: &CatalogTableSchema,
+        table_id_name: &str,
+        key: String,
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<Option<ProximaRecord>> {
+        let found = self
+            .record_store
+            .get_by_key(
+                table_schema,
+                TableRecordGetRequest {
+                    table_id: table_id_name.to_string(),
+                    key,
+                    include_vector: true,
+                    include_props: true,
+                },
+                tenant_context,
+                #[cfg(feature = "abac-policy")]
+                &ReadContext::system(SystemReadReason::Statistics, "dml [CLIENT-PLACEHOLDER]"),
+            )
+            .await?;
+        Ok(found.map(Self::rich_result_to_record))
+    }
+
+    /// The rows a `WHERE` that pins the primary key selects, fetched by key, or `None` when
+    /// they have to be scanned for.
+    ///
+    /// Only sound under a top-level conjunction: `extract_pk_candidate_ids` returns nothing
+    /// under a top-level OR, so `id = 5 OR status = 'x'` scans. Each candidate is re-checked
+    /// against the FULL tree before it counts as a match.
+    async fn records_found_by_key(
+        &self,
+        table_schema: &CatalogTableSchema,
+        table_id_name: &str,
+        limit: Option<usize>,
+        where_clause: &WhereClause,
+        tree: &RelationalPredicateTree,
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<Option<Vec<ProximaRecord>>> {
+        let candidates = self.extract_pk_candidate_ids(where_clause, table_schema)?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        // TD-RELIDEQ-1: with no declared key the "key" is the `id`/`record_id`
+        // fallback, which equals the record oid only for collections written
+        // through the record API. A keyless pgwire row has a generated oid, so a
+        // miss there proves nothing: fall through to the predicate scan.
+        let key_is_declared = Self::table_declares_primary_key(table_schema);
+        let mut fallback_key_missed = false;
+        let mut records = Vec::new();
+        for key in candidates {
+            if limit.is_some_and(|limit| records.len() >= limit) {
+                break;
+            }
+            let Some(record) = self
+                .record_by_key(table_schema, table_id_name, key, tenant_context)
+                .await?
+            else {
+                fallback_key_missed |= !key_is_declared;
+                continue;
+            };
+            if Self::eval_predicate_tree(&record, tree, table_schema) {
+                records.push(record);
+            }
+        }
+        Ok((!fallback_key_missed).then_some(records))
+    }
+
     /// Resolve the canonical OIDs of the rows an UPDATE/DELETE `WHERE` clause
     /// targets, honoring the FULL predicate (any catalog column), not just the
     /// primary key. Reuses the same predicate evaluator + scan push-down as
@@ -10104,60 +10132,30 @@ impl DmlService {
         tenant_context: Option<&TenantContext>,
     ) -> Result<Vec<String>> {
         let tree = self.where_clause_to_predicate_tree(where_clause, table_schema)?;
-        let primary_key = table_schema.primary_key.first().map(String::as_str);
 
-        // PK fast-path: when the WHERE pins primary-key `=`/`IN` candidates (only
-        // sound under a top-level conjunction — see `extract_pk_candidate_ids`),
-        // fetch them by key and keep only those that ALSO satisfy the full tree.
-        let pk_candidates = self.extract_pk_candidate_ids(where_clause, table_schema)?;
-        // TD-RELIDEQ-1: see `select_table_records_with_tree` — a miss on the
-        // `id`/`record_id` fallback key falls through to the predicate scan.
-        let key_is_declared = Self::table_declares_primary_key(table_schema);
-        let mut fallback_key_missed = false;
-        if !pk_candidates.is_empty() {
-            let mut ids = Vec::new();
-            for candidate in pk_candidates {
-                let Some(rich) = self
-                    .record_store
-                    .get_by_key(
-                        table_schema,
-                        TableRecordGetRequest {
-                            table_id: table_id_name.to_string(),
-                            key: candidate,
-                            include_vector: true,
-                            include_props: true,
-                        },
-                        tenant_context,
-                        #[cfg(feature = "abac-policy")]
-                        &ReadContext::system(
-                            SystemReadReason::Statistics,
-                            "dml [CLIENT-PLACEHOLDER]",
-                        ),
-                    )
-                    .await?
-                else {
-                    fallback_key_missed |= !key_is_declared;
-                    continue;
-                };
-                let record = Self::rich_result_to_record(rich);
-                if Self::eval_predicate_tree(&record, &tree, primary_key) {
-                    ids.push(record.oid);
-                }
-            }
-            if !fallback_key_missed {
-                return Ok(ids);
-            }
+        if let Some(records) = self
+            .records_found_by_key(
+                table_schema,
+                table_id_name,
+                None,
+                where_clause,
+                &tree,
+                tenant_context,
+            )
+            .await?
+        {
+            return Ok(records.into_iter().map(|record| record.oid).collect());
         }
 
         // No PK predicate: push the full predicate tree into the store scan.
-        let pred = |record: &ProximaRecord| Self::eval_predicate_tree(record, &tree, primary_key);
+        let pred = |record: &ProximaRecord| Self::eval_predicate_tree(record, &tree, table_schema);
         let predicate: Option<&proximadb_records::RecordScanPredicate<'_>> = Some(&pred);
         let records = self
             .record_store
             .scan_records_filtered(
                 table_schema,
                 TableRecordScanRequest {
-                    filter: predicate_tree_to_filter_expression(&tree),
+                    filter: predicate_tree_to_filter_expression(&tree, table_schema),
                     table_id: table_id_name.to_string(),
                     limit: None,
                     include_vector: true,

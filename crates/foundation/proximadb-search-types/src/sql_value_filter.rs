@@ -243,11 +243,14 @@ pub fn proxima_value_to_filter_literal(pv: &ProximaValue) -> serde_json::Value {
             serde_json::Value::Array(items.iter().map(proxima_value_to_filter_literal).collect())
         }
         ProximaValue::Map(map) | ProximaValue::Struct(map) => {
-            let obj: serde_json::Map<String, serde_json::Value> = map
-                .iter()
-                .map(|(k, v)| (k.clone(), proxima_value_to_filter_literal(v)))
-                .collect();
-            serde_json::Value::Object(obj)
+            let mut fields: Vec<_> = map.iter().collect();
+            fields.sort_by_key(|(key, _)| *key);
+            serde_json::Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), proxima_value_to_filter_literal(v)))
+                    .collect(),
+            )
         }
         // Temporal types — represent as milliseconds integer
         ProximaValue::Timestamp(ns, _) | ProximaValue::TimestampTz(ns, _) => {
@@ -334,6 +337,14 @@ pub fn proxima_tree_to_json_map(props: &ProximaTree) -> HashMap<String, serde_js
 /// byte-for-byte with the dependency graph. Sorting explicitly pins the
 /// serialised form — the same bytes `BTreeMap` semantics produced before.
 pub fn proxima_tree_to_canonical_json_string(props: &ProximaTree) -> String {
+    serde_json::to_string(&proxima_tree_to_canonical_json(props, |_, _| true)).unwrap_or_default()
+}
+
+/// [`proxima_tree_to_canonical_json_string`] as a value, of the top-level entries `keep` admits.
+pub fn proxima_tree_to_canonical_json(
+    props: &ProximaTree,
+    keep: impl Fn(&str, &ProximaTreeNode) -> bool,
+) -> serde_json::Value {
     fn node_to_canonical_json(node: &ProximaTreeNode) -> serde_json::Value {
         match node {
             ProximaTreeNode::Value(pv) => proxima_value_to_filter_literal(pv),
@@ -350,11 +361,11 @@ pub fn proxima_tree_to_canonical_json_string(props: &ProximaTree) -> String {
 
     let mut entries: Vec<(String, serde_json::Value)> = props
         .iter()
+        .filter(|(key, node)| keep(key, node))
         .map(|(key, node)| (key.clone(), node_to_canonical_json(node)))
         .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    serde_json::to_string(&serde_json::Value::Object(entries.into_iter().collect()))
-        .unwrap_or_default()
+    serde_json::Value::Object(entries.into_iter().collect())
 }
 
 /// Flatten a `ProximaTree` into the canonical `OptimizedSearchRecord` metadata map.

@@ -3588,7 +3588,12 @@ jobs:
                   cargo nextest run --test "$test_name" --profile integration --retries 0
                   continue
                   ;;
-                document_json_pgwire_e2e|events_tsbs_pgwire_e2e|pgwire_extended_relational_e2e|pgwire_insert_props_e2e|native_tpch_q18_q20_e2e|udtf_only_datafusion_e2e|pgwire_crossmodal_join_e2e)
+                pgwire_crossmodal_join_e2e)
+                  # Same reason: its servers give their collections the same ids.
+                  RUST_MIN_STACK=2097152 cargo nextest run --test "$test_name" --profile integration --retries 0
+                  continue
+                  ;;
+                document_json_pgwire_e2e|events_tsbs_pgwire_e2e|pgwire_extended_relational_e2e|pgwire_insert_props_e2e|native_tpch_q18_q20_e2e|udtf_only_datafusion_e2e)
                   RUST_MIN_STACK=2097152 cargo test --test "$test_name" -- --test-threads=1
                   continue
                   ;;

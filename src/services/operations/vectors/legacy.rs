@@ -398,6 +398,8 @@ fn v1_search_result_to_rich(
                 version: record.version,
                 timestamp: record.timestamp,
                 source: record.source,
+                created_at_ns: 0,
+                updated_at_ns: 0,
             })
             .collect(),
         total_found: result.total_found,
@@ -445,7 +447,7 @@ pub(crate) fn corroborate_tenant_label(
     }
 }
 
-fn vector_record_to_rich_result(record: ProximaRecord) -> RichSearchResult {
+pub(crate) fn vector_record_to_rich_result(record: ProximaRecord) -> RichSearchResult {
     // INT-2.5b: RichSearchResult holds Vec<f32>; promote non-Fp32 variants.
     let vector: Vec<f32> = record
         .embeddings
@@ -485,6 +487,8 @@ fn vector_record_to_rich_result(record: ProximaRecord) -> RichSearchResult {
             Some(record.created_at_ns / 1_000_000)
         },
         source: record.origin,
+        created_at_ns: record.created_at_ns,
+        updated_at_ns: record.updated_at_ns,
     }
 }
 
