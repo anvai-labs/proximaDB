@@ -175,8 +175,8 @@ These return a specific SQLSTATE instead of running:
 * **DDL and `COPY` inside a transaction** — `0A000` (ADR-018 P2.D).
 * **`INSERT … SELECT` inside an atomic transaction** — `0A000`, only when the unreleased
   `[oltp] atomic_commit` gate is on (TD-PGOLTP-1).
-* **Literal-only predicates on vector-profile tables** (`WHERE 1 = 1`) — `XX000`
-  (TD-PGWIRE-LITPRED-1).
+* **Conditions that name no column** (`WHERE 1 = 1`, `WHERE TRUE`) on a single table — `0A000`
+  (TD-PGWIRE-LITPRED-2).
 * **Triggers, stored procedures and PL/pgSQL** — not on the ADR-095 path.
 * **`ON UPDATE` foreign-key actions and composite foreign keys** — TD-110.
 

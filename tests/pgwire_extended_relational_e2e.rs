@@ -201,7 +201,6 @@ async fn legacy_select_refuses_shapes_it_cannot_execute_e2e() {
         "SELECT id + 1 FROM menu_items",
         "SELECT id FROM menu_items OFFSET 1",
         "SELECT id FROM menu_items WHERE id = ANY(ARRAY[1, 2])",
-        "SELECT id FROM menu_items WHERE wrong.id = 2",
         "SELECT id FROM menu_items FOR UPDATE",
         "SELECT id FROM menu_items TABLESAMPLE BERNOULLI (0)",
         "SELECT id FROM ONLY menu_items",

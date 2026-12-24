@@ -4,15 +4,15 @@ use std::{borrow::Cow, ops::ControlFlow};
 
 use anyhow::Result;
 use sqlparser::ast::{
-    BinaryOperator, Distinct, Expr, GroupByExpr, Ident, LimitClause, ObjectName, OrderByKind,
-    OrderBySort, Query, Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    Statement, TableFactor, UnaryOperator, Value, WildcardAdditionalOptions, visit_expressions,
+    Distinct, Expr, GroupByExpr, Ident, LimitClause, ObjectName, OrderByKind, OrderBySort, Query,
+    Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
+    TableFactor, UnaryOperator, Value, WildcardAdditionalOptions, visit_expressions,
     visit_relations,
 };
 use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
 
 use crate::query::sql_frontend::admission::parse_admitted;
-use crate::query::sql_frontend::parser::ExactPredicateCast;
+use crate::query::sql_frontend::parser::{check_qualifiers, is_predicate_cast, qualifies_table};
 
 #[derive(Debug, thiserror::Error)]
 #[error("legacy single-table SELECT cannot serve {0}")]
@@ -22,7 +22,6 @@ pub(super) struct LegacySelect {
     pub(super) columns: Vec<String>,
     pub(super) order_by: Vec<LegacyOrder>,
     pub(super) quoted_predicate_columns: Vec<String>,
-    pub(super) requires_where_ast: bool,
     aliases: Vec<Option<String>>,
     quoted_columns: Vec<bool>,
     limit: Option<Expr>,
@@ -275,78 +274,20 @@ impl LegacySelect {
             _ => return Err(LegacySelectUnsupported("OFFSET or nonstandard LIMIT").into()),
         };
 
-        let table_name = name
-            .0
-            .iter()
-            .filter_map(|part| part.as_ident())
-            .collect::<Vec<_>>();
-        let qualifier = alias
-            .as_ref()
-            .map_or_else(|| table_name, |alias| vec![&alias.name]);
-        let valid_qualifier = |parts: &[Ident]| {
-            let Some(start) = qualifier.len().checked_sub(parts.len()) else {
-                return false;
-            };
-            parts
-                .iter()
-                .zip(&qualifier[start..])
-                .all(|(part, name)| identifier(part) == identifier(name))
-        };
+        let valid_qualifier = |parts: &[Ident]| qualifies_table(parts, name, alias.as_ref());
 
+        if let Some(predicate) = &select.selection {
+            check_qualifiers(predicate, name, alias.as_ref())?;
+        }
         let mut quoted_predicate_columns = Vec::new();
-        let mut requires_where_ast = false;
         if let Some(predicate) = &select.selection
             && let ControlFlow::Break(reason) = visit_expressions(predicate, |expr| match expr {
                 Expr::AnyOp { .. } | Expr::AllOp { .. } => {
                     ControlFlow::Break("ANY or ALL predicates")
                 }
-                Expr::Like {
-                    any, escape_char, ..
-                } if *any || escape_char.is_some() => ControlFlow::Break("this LIKE modifier"),
-                Expr::Cast { .. } if ExactPredicateCast::from_expr(expr).is_none() => {
+                Expr::Like { any: true, .. } => ControlFlow::Break("this LIKE modifier"),
+                Expr::Cast { .. } if !is_predicate_cast(expr) => {
                     ControlFlow::Break("this CAST in WHERE")
-                }
-                Expr::Cast { .. } | Expr::TypedString(_) => {
-                    requires_where_ast = true;
-                    ControlFlow::Continue(())
-                }
-                // Arithmetic — bitwise included — is the AST reader's to
-                // evaluate or refuse: the text reader took `0 - -5` for a
-                // string and answered `id = 1 << 2` with no row.
-                Expr::BinaryOp {
-                    op:
-                        BinaryOperator::Plus
-                        | BinaryOperator::Minus
-                        | BinaryOperator::Multiply
-                        | BinaryOperator::Divide
-                        | BinaryOperator::Modulo
-                        | BinaryOperator::PGExp
-                        | BinaryOperator::StringConcat
-                        | BinaryOperator::BitwiseAnd
-                        | BinaryOperator::BitwiseOr
-                        | BinaryOperator::BitwiseXor
-                        | BinaryOperator::PGBitwiseXor
-                        | BinaryOperator::PGBitwiseShiftLeft
-                        | BinaryOperator::PGBitwiseShiftRight,
-                    ..
-                } => {
-                    requires_where_ast = true;
-                    ControlFlow::Continue(())
-                }
-                // A negation of anything but a number literal is the AST
-                // reader's too: `- '1'` is `- unknown` (42725) and `- -2` is 2
-                // — the text reader answered both with rows. A plain `-5`
-                // stays text.
-                Expr::UnaryOp {
-                    op: UnaryOperator::Minus,
-                    expr,
-                } if !matches!(
-                    expr.as_ref(),
-                    Expr::Value(value) if matches!(value.value, Value::Number(_, _))
-                ) =>
-                {
-                    requires_where_ast = true;
-                    ControlFlow::Continue(())
                 }
                 Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {
                     ControlFlow::Break("subqueries in WHERE")
@@ -415,7 +356,6 @@ impl LegacySelect {
         }
         Ok(Self {
             quoted_predicate_columns,
-            requires_where_ast,
             columns,
             order_by,
             aliases,
@@ -494,50 +434,6 @@ impl LegacySelect {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Arithmetic — and the bitwise operators, which the text reader answered
-    /// with zero rows — in a WHERE is the AST reader's to evaluate or refuse:
-    /// the text reader compared `0 - -5` as a string and matched no row.
-    #[test]
-    fn arithmetic_in_where_requires_the_ast_reader() -> Result<()> {
-        for sql in [
-            "SELECT id FROM t WHERE fl > 0 - -5",
-            "SELECT id FROM t WHERE fl > 1.5 * 2",
-            "SELECT id FROM t WHERE fl > 4 / 2 AND id = 1",
-            "SELECT id FROM t WHERE name = 'a' || 'b'",
-            "SELECT id FROM t WHERE id = 1 << 2",
-            "SELECT id FROM t WHERE id = 5 & 1",
-            "SELECT id FROM t WHERE id = 5 | 2",
-            "SELECT id FROM t WHERE id = 6 # 3",
-            "SELECT id FROM t WHERE id = 1 >> 2",
-            // A negation of anything but a number literal: `- '1'` is
-            // `- unknown` (42725) and `- -2` is 2 on the AST reader.
-            "SELECT id FROM t WHERE id = - '1'",
-            "SELECT id FROM t WHERE id = - - '2'",
-            "SELECT id FROM t WHERE id = - -2",
-            "SELECT id FROM t WHERE id = - (2)",
-        ] {
-            assert!(LegacySelect::parse(sql)?.requires_where_ast, "{sql}");
-        }
-        // A float cast — how Bind writes a float-typed parameter — is admitted
-        // and is the AST reader's.
-        for sql in [
-            "SELECT id FROM t WHERE fl > CAST('2.5' AS DOUBLE PRECISION)",
-            "SELECT id FROM t WHERE fl > 2.5::float8",
-            "SELECT id FROM t WHERE fl > CAST('2.5' AS REAL)",
-        ] {
-            let legacy = LegacySelect::parse(sql)?;
-            assert!(legacy.requires_where_ast, "{sql}");
-        }
-        for sql in [
-            "SELECT id FROM t WHERE fl > -5",
-            "SELECT id FROM t WHERE fl > - 2.5",
-            "SELECT id FROM t WHERE id = 1 OR fl < 2",
-        ] {
-            assert!(!LegacySelect::parse(sql)?.requires_where_ast, "{sql}");
-        }
-        Ok(())
-    }
 
     #[test]
     fn legacy_projection_keeps_catalog_columns_and_output_names() -> Result<()> {
@@ -705,7 +601,7 @@ mod tests {
         for sql in [
             "SELECT id FROM t FOR XML RAW",
             "SELECT id FROM t WINDOW w AS (PARTITION BY id)",
-            "SELECT id FROM t WHERE id LIKE 'item!_%' ESCAPE '!'",
+            "SELECT id FROM t WHERE id LIKE ANY ('item%')",
         ] {
             assert!(
                 LegacySelect::parse(sql).is_err_and(|error| error.is::<LegacySelectUnsupported>()),

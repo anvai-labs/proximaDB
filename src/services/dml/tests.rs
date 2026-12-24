@@ -28,6 +28,34 @@ async fn catalog_with_default_namespace(
     (manager, ddl)
 }
 
+/// A DELETE reads every listed table for its foreign keys. One that another
+/// connection drops meanwhile references nothing; it is no error of the DELETE.
+#[tokio::test]
+async fn a_table_dropped_since_it_was_listed_is_no_error() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
+    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+    let create = parser
+        .parse_ddl("CREATE TABLE passing (id INT PRIMARY KEY);")
+        .expect("parse")
+        .expect("ddl");
+    ddl.execute(create).await.expect("create table");
+    let catalog = manager.default_catalog().await.expect("catalog");
+    let listed = catalog
+        .list_all_tables_in_scope(None)
+        .await
+        .expect("list tables");
+    let id = listed
+        .iter()
+        .find(|id| id.name == "passing")
+        .expect("listed");
+    let found = super::listed_table(catalog.as_ref(), id).await;
+    assert!(found.expect("read").is_some());
+    catalog.drop_table(id, false).await.expect("drop table");
+    let gone = super::listed_table(catalog.as_ref(), id).await;
+    assert!(gone.expect("a dropped table is no error").is_none());
+}
+
 /// A DML service over `record_store`, writing tables through the planned-only
 /// executor (nothing is materialized).
 fn dml_over(
@@ -487,7 +515,7 @@ fn select_predicates_use_the_same_catalog_names_as_projection() -> Result<()> {
         column_name: name.to_string(),
         condition: RelationalSelectPredicateCondition::Comparison {
             operator: RelationalSelectPredicateOperator::Equal,
-            literal: "7".to_string(),
+            literal: SqlValueLiteral::String("7".to_string()),
         },
     };
 
@@ -568,7 +596,7 @@ fn test_select_route_metadata_carries_catalog_read_route() {
         column: schema.columns[0].clone(),
         condition: RelationalSelectPredicateCondition::Comparison {
             operator: RelationalSelectPredicateOperator::Equal,
-            literal: "7".to_string(),
+            literal: ProximaValue::Int64(7),
         },
     }];
 
@@ -2096,7 +2124,7 @@ async fn direct_record_storage_update_and_delete_conformance() {
                 column_name: "id".to_string(),
                 condition: RelationalSelectPredicateCondition::Comparison {
                     operator: RelationalSelectPredicateOperator::Equal,
-                    literal: "i1".to_string(),
+                    literal: SqlValueLiteral::String("i1".to_string()),
                 },
             }],
             None,
@@ -2136,79 +2164,78 @@ async fn direct_record_storage_update_and_delete_conformance() {
     assert_eq!(after_delete.rows.len(), 1, "only i1 must remain");
 }
 
+/// A service over a table `inv (id, status, qty)` that holds the first `rows`
+/// of four rows. The directory lives as long as the caller keeps it.
+async fn inventory(
+    rows: usize,
+) -> (
+    DmlService,
+    crate::query::sql_frontend::SqlFrontendParser,
+    Arc<CatalogManager>,
+    tempfile::TempDir,
+) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (manager, dml) = dml_over_wal_table(
+        directory.path(),
+        "CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));",
+        "inventory.wal",
+    )
+    .await;
+    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+    let all = [
+        ("i1", "active", 5),
+        ("i2", "active", 15),
+        ("i3", "idle", 25),
+        ("i4", "idle", 35),
+    ];
+    for (id, status, qty) in &all[..rows] {
+        let insert =
+            format!("INSERT INTO inv (id, status, qty) VALUES ('{id}', '{status}', {qty});");
+        exec(&dml, &parser, &insert).await;
+    }
+    (dml, parser, manager, directory)
+}
+
+/// Parse and execute one DML statement.
+async fn exec(
+    dml: &DmlService,
+    parser: &crate::query::sql_frontend::SqlFrontendParser,
+    sql: &str,
+) -> DmlResult {
+    let stmt = parser.parse_dml(sql).expect("parse").expect("dml stmt");
+    dml.execute(stmt).await.expect("execute")
+}
+
+/// The `status` of the row `id` of `table`; `None` where there is no such row.
+async fn status_of(dml: &DmlService, table: &str, id: &str) -> Option<String> {
+    let selected = dml
+        .select_table_records_with_projection(
+            table,
+            &["id".to_string(), "status".to_string()],
+            None,
+            &[RelationalSelectPredicateInput {
+                column_name: "id".to_string(),
+                condition: RelationalSelectPredicateCondition::Comparison {
+                    operator: RelationalSelectPredicateOperator::Equal,
+                    literal: SqlValueLiteral::String(id.to_string()),
+                },
+            }],
+            None,
+        )
+        .await
+        .expect("select");
+    selected.rows.first().map(|row| match &row[1] {
+        ProximaValue::String(status) => status.clone(),
+        other => format!("{other:?}"),
+    })
+}
+
 /// UPDATE/DELETE WHERE supports OR / nested groups / BETWEEN / NOT BETWEEN
 /// via the resolved predicate tree (reusing the catalog-aware leaf eval), and
 /// the PK fast-path stays OR-safe (a PK leaf under OR forces a full scan).
 #[tokio::test]
 async fn update_delete_support_or_nested_between_where() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-tree.wal");
-    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
-
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
-
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = dml_over(&manager, record_store);
-
-    async fn exec(
-        dml: &DmlService,
-        parser: &crate::query::sql_frontend::SqlFrontendParser,
-        sql: &str,
-    ) -> DmlResult {
-        let stmt = parser.parse_dml(sql).expect("parse").expect("dml stmt");
-        dml.execute(stmt).await.expect("execute")
-    }
-    async fn status_of(dml: &DmlService, id: &str) -> Option<String> {
-        let sel = dml
-            .select_table_records_with_projection(
-                "inv",
-                &["id".to_string(), "status".to_string()],
-                None,
-                &[RelationalSelectPredicateInput {
-                    column_name: "id".to_string(),
-                    condition: RelationalSelectPredicateCondition::Comparison {
-                        operator: RelationalSelectPredicateOperator::Equal,
-                        literal: id.to_string(),
-                    },
-                }],
-                None,
-            )
-            .await
-            .expect("select");
-        sel.rows.first().map(|row| match &row[1] {
-            ProximaValue::String(s) => s.clone(),
-            other => format!("{other:?}"),
-        })
-    }
-
-    for (id, status, qty) in [
-        ("i1", "active", 5),
-        ("i2", "active", 15),
-        ("i3", "idle", 25),
-        ("i4", "idle", 35),
-    ] {
-        exec(
-            &dml,
-            &parser,
-            &format!("INSERT INTO inv (id, status, qty) VALUES ('{id}', '{status}', {qty});"),
-        )
-        .await;
-    }
+    let (dml, parser, _manager, _dir) = inventory(4).await;
 
     // (1) OR: status='active' OR qty >= 30 → i1,i2 (active) + i4 (qty 35).
     let r = exec(
@@ -2218,14 +2245,23 @@ async fn update_delete_support_or_nested_between_where() {
     )
     .await;
     assert_eq!(r.rows_affected, 3, "OR union");
-    assert_eq!(status_of(&dml, "i1").await.as_deref(), Some("archived"));
-    assert_eq!(status_of(&dml, "i2").await.as_deref(), Some("archived"));
     assert_eq!(
-        status_of(&dml, "i3").await.as_deref(),
+        status_of(&dml, "inv", "i1").await.as_deref(),
+        Some("archived")
+    );
+    assert_eq!(
+        status_of(&dml, "inv", "i2").await.as_deref(),
+        Some("archived")
+    );
+    assert_eq!(
+        status_of(&dml, "inv", "i3").await.as_deref(),
         Some("idle"),
         "untouched"
     );
-    assert_eq!(status_of(&dml, "i4").await.as_deref(), Some("archived"));
+    assert_eq!(
+        status_of(&dml, "inv", "i4").await.as_deref(),
+        Some("archived")
+    );
 
     // (2) BETWEEN on an INT column (catalog-aware): qty 20..30 → i3 only.
     let r = exec(
@@ -2235,7 +2271,7 @@ async fn update_delete_support_or_nested_between_where() {
     )
     .await;
     assert_eq!(r.rows_affected, 1, "BETWEEN matches i3 (qty 25)");
-    assert_eq!(status_of(&dml, "i3").await.as_deref(), Some("mid"));
+    assert_eq!(status_of(&dml, "inv", "i3").await.as_deref(), Some("mid"));
 
     // (3) NOT BETWEEN: qty outside 10..30 → i1 (5) and i4 (35).
     let r = exec(
@@ -2245,8 +2281,14 @@ async fn update_delete_support_or_nested_between_where() {
     )
     .await;
     assert_eq!(r.rows_affected, 2, "NOT BETWEEN matches i1 + i4");
-    assert_eq!(status_of(&dml, "i1").await.as_deref(), Some("extreme"));
-    assert_eq!(status_of(&dml, "i4").await.as_deref(), Some("extreme"));
+    assert_eq!(
+        status_of(&dml, "inv", "i1").await.as_deref(),
+        Some("extreme")
+    );
+    assert_eq!(
+        status_of(&dml, "inv", "i4").await.as_deref(),
+        Some("extreme")
+    );
 
     // (4) Nested + PK-under-OR safety: id='i2' OR (status='extreme' AND qty < 10)
     // → i2 (PK) + i1 (extreme AND qty 5<10). The PK leaf under OR must NOT
@@ -2262,22 +2304,22 @@ async fn update_delete_support_or_nested_between_where() {
         "i2 (pk) + i1 (nested) — PK fast-path stayed OR-safe"
     );
     assert_eq!(
-        status_of(&dml, "i1").await,
+        status_of(&dml, "inv", "i1").await,
         None,
         "i1 deleted via nested branch"
     );
     assert_eq!(
-        status_of(&dml, "i2").await,
+        status_of(&dml, "inv", "i2").await,
         None,
         "i2 deleted via PK branch"
     );
     assert_eq!(
-        status_of(&dml, "i3").await.as_deref(),
+        status_of(&dml, "inv", "i3").await.as_deref(),
         Some("mid"),
         "i3 survives"
     );
     assert_eq!(
-        status_of(&dml, "i4").await.as_deref(),
+        status_of(&dml, "inv", "i4").await.as_deref(),
         Some("extreme"),
         "i4 survives"
     );
@@ -2290,44 +2332,7 @@ async fn update_delete_support_or_nested_between_where() {
 /// are NOT flattened.
 #[tokio::test]
 async fn select_where_supports_or_nested_and_pk_or_safety() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-select-tree.wal");
-    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
-
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
-
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = dml_over(&manager, record_store);
-
-    for (id, status, qty) in [
-        ("i1", "active", 5),
-        ("i2", "active", 15),
-        ("i3", "idle", 25),
-        ("i4", "idle", 35),
-    ] {
-        let stmt = parser
-            .parse_dml(&format!(
-                "INSERT INTO inv (id, status, qty) VALUES ('{id}', '{status}', {qty});"
-            ))
-            .expect("parse insert")
-            .expect("insert stmt");
-        dml.execute(stmt).await.expect("insert");
-    }
+    let (dml, parser, _manager, _dir) = inventory(4).await;
 
     // Run a full SELECT string through the WhereClause-tree path; return the
     // chosen access path, the route-metadata predicate_count (tree leaf count),
@@ -2485,7 +2490,6 @@ async fn select_where_supports_or_nested_and_pk_or_safety() {
 #[tokio::test]
 #[serial_test::serial]
 async fn select_where_uses_secondary_index_for_nonpk_name_and_file() {
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     use proximadb_catalog::{
         CatalogColumn, CatalogIndex, CatalogIndexType, CatalogStorageSpecialization,
         CatalogTableSchema, RelationalCapabilities,
@@ -2543,15 +2547,7 @@ async fn select_where_uses_secondary_index_for_nonpk_name_and_file() {
         .await
         .expect("register table");
 
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = dml_over(&manager, record_store);
+    let dml = wal_dml(&manager, &wal_path).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for (oid, name, file) in [
@@ -2699,43 +2695,7 @@ async fn select_where_uses_secondary_index_for_nonpk_name_and_file() {
 /// projection + a full-row predicate + limit into the record-store scan.
 #[tokio::test]
 async fn scan_table_relational_pushes_projection_predicate_limit() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-scan-rel.wal");
-    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
-
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
-
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = dml_over(&manager, record_store);
-    for (id, status, qty) in [
-        ("i1", "active", 5),
-        ("i2", "active", 15),
-        ("i3", "idle", 25),
-        ("i4", "idle", 35),
-    ] {
-        let stmt = parser
-            .parse_dml(&format!(
-                "INSERT INTO inv (id, status, qty) VALUES ('{id}', '{status}', {qty});"
-            ))
-            .expect("parse insert")
-            .expect("insert stmt");
-        dml.execute(stmt).await.expect("insert");
-    }
+    let (dml, _parser, _manager, _dir) = inventory(4).await;
 
     // (a) No predicate / no projection → all rows, full column order [id,status,qty].
     let (schema, rows) = dml
@@ -2860,44 +2820,10 @@ async fn published_data_files(
 /// at the published location, so the OLAP router will treat it as Parquet-backed.
 #[tokio::test]
 async fn materialize_table_writes_parquet_and_flips_catalog_layout() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     use futures::StreamExt;
     use proximadb_iceberg_engine::IcebergObjectStoreBridge;
 
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-materialize.wal");
-    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
-
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
-
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = dml_over(&manager, record_store);
-    for (id, status, qty) in [
-        ("i1", "active", 5),
-        ("i2", "active", 15),
-        ("i3", "idle", 25),
-    ] {
-        let stmt = parser
-            .parse_dml(&format!(
-                "INSERT INTO inv (id, status, qty) VALUES ('{id}', '{status}', {qty});"
-            ))
-            .expect("parse insert")
-            .expect("insert stmt");
-        dml.execute(stmt).await.expect("insert");
-    }
+    let (dml, _parser, manager, _dir) = inventory(3).await;
 
     // A shared in-memory bridge: we reuse the SAME handle to read the snapshot
     // back (from_url("memory://") would open a fresh, empty store).
@@ -4978,38 +4904,7 @@ async fn materialize_is_fenced_and_serialized_per_table() {
 /// primary key in `schema.columns` order, and `None` for a missing key.
 #[tokio::test]
 async fn point_lookup_relational_returns_full_row_by_pk() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-pklookup.wal");
-    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
-
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
-
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = dml_over(&manager, record_store);
-    for (id, status, qty) in [("i1", "active", 5), ("i2", "active", 15)] {
-        let stmt = parser
-            .parse_dml(&format!(
-                "INSERT INTO inv (id, status, qty) VALUES ('{id}', '{status}', {qty});"
-            ))
-            .expect("parse insert")
-            .expect("insert stmt");
-        dml.execute(stmt).await.expect("insert");
-    }
+    let (dml, _parser, _manager, _dir) = inventory(2).await;
 
     // Existing key → full row [id, status, qty] in schema order.
     let row = dml
@@ -5061,37 +4956,6 @@ async fn update_delete_honor_non_primary_key_where_predicates() {
     ));
     let dml = dml_over(&manager, record_store);
 
-    async fn exec(
-        dml: &DmlService,
-        parser: &crate::query::sql_frontend::SqlFrontendParser,
-        sql: &str,
-    ) -> DmlResult {
-        let stmt = parser.parse_dml(sql).expect("parse").expect("dml stmt");
-        dml.execute(stmt).await.expect("execute")
-    }
-    async fn status_of(dml: &DmlService, id: &str) -> Option<String> {
-        let sel = dml
-            .select_table_records_with_projection(
-                "orders",
-                &["id".to_string(), "status".to_string()],
-                None,
-                &[RelationalSelectPredicateInput {
-                    column_name: "id".to_string(),
-                    condition: RelationalSelectPredicateCondition::Comparison {
-                        operator: RelationalSelectPredicateOperator::Equal,
-                        literal: id.to_string(),
-                    },
-                }],
-                None,
-            )
-            .await
-            .expect("select");
-        sel.rows.first().map(|row| match &row[1] {
-            ProximaValue::String(s) => s.clone(),
-            other => format!("{other:?}"),
-        })
-    }
-
     for (id, status) in [("o1", "active"), ("o2", "active"), ("o3", "inactive")] {
         exec(
             &dml,
@@ -5110,10 +4974,16 @@ async fn update_delete_honor_non_primary_key_where_predicates() {
     .await;
     assert!(r.success);
     assert_eq!(r.rows_affected, 2, "only the two active rows update");
-    assert_eq!(status_of(&dml, "o1").await.as_deref(), Some("archived"));
-    assert_eq!(status_of(&dml, "o2").await.as_deref(), Some("archived"));
     assert_eq!(
-        status_of(&dml, "o3").await.as_deref(),
+        status_of(&dml, "orders", "o1").await.as_deref(),
+        Some("archived")
+    );
+    assert_eq!(
+        status_of(&dml, "orders", "o2").await.as_deref(),
+        Some("archived")
+    );
+    assert_eq!(
+        status_of(&dml, "orders", "o3").await.as_deref(),
         Some("inactive"),
         "non-matching row must be untouched"
     );
@@ -5132,7 +5002,7 @@ async fn update_delete_honor_non_primary_key_where_predicates() {
         "id matches but the non-PK condition fails"
     );
     assert_eq!(
-        status_of(&dml, "o3").await.as_deref(),
+        status_of(&dml, "orders", "o3").await.as_deref(),
         Some("inactive"),
         "row must NOT be mutated when the full predicate is not satisfied"
     );
@@ -5146,10 +5016,10 @@ async fn update_delete_honor_non_primary_key_where_predicates() {
     .await;
     assert!(r.success);
     assert_eq!(r.rows_affected, 2);
-    assert_eq!(status_of(&dml, "o1").await, None, "o1 deleted");
-    assert_eq!(status_of(&dml, "o2").await, None, "o2 deleted");
+    assert_eq!(status_of(&dml, "orders", "o1").await, None, "o1 deleted");
+    assert_eq!(status_of(&dml, "orders", "o2").await, None, "o2 deleted");
     assert_eq!(
-        status_of(&dml, "o3").await.as_deref(),
+        status_of(&dml, "orders", "o3").await.as_deref(),
         Some("inactive"),
         "o3 survives"
     );
@@ -5495,7 +5365,10 @@ async fn in_and_not_in_predicates_filter_correctly() {
     let in_predicate = RelationalSelectPredicateInput {
         column_name: "status".to_string(),
         condition: RelationalSelectPredicateCondition::In {
-            literals: vec!["active".to_string(), "pending".to_string()],
+            literals: vec![
+                SqlValueLiteral::String("active".to_string()),
+                SqlValueLiteral::String("pending".to_string()),
+            ],
             negated: false,
         },
     };
@@ -5513,7 +5386,7 @@ async fn in_and_not_in_predicates_filter_correctly() {
     let not_in_predicate = RelationalSelectPredicateInput {
         column_name: "status".to_string(),
         condition: RelationalSelectPredicateCondition::In {
-            literals: vec!["active".to_string()],
+            literals: vec![SqlValueLiteral::String("active".to_string())],
             negated: true,
         },
     };
@@ -5572,7 +5445,7 @@ async fn like_predicate_filters_correctly() {
     let like_predicate = RelationalSelectPredicateInput {
         column_name: "name".to_string(),
         condition: RelationalSelectPredicateCondition::Like {
-            pattern: "alice%".to_string(),
+            pattern: LikeMatcher::new("alice%").expect("pattern"),
             negated: false,
         },
     };
@@ -5596,7 +5469,7 @@ async fn like_predicate_filters_correctly() {
     let not_like_predicate = RelationalSelectPredicateInput {
         column_name: "name".to_string(),
         condition: RelationalSelectPredicateCondition::Like {
-            pattern: "alice%".to_string(),
+            pattern: LikeMatcher::new("alice%").expect("pattern"),
             negated: true,
         },
     };
@@ -7672,54 +7545,6 @@ async fn concurrent_sql_inserts_are_all_counted() {
     );
 }
 
-#[test]
-fn sql_like_fast_paths_match_dp() {
-    // Each case is (value, pattern). The fast path and DP must agree.
-    let cases: &[(&str, &str)] = &[
-        // exact-match fast path
-        ("hello", "hello"),
-        ("hello", "world"),
-        ("", ""),
-        // suffix fast path: leading %
-        ("hello world", "%world"),
-        ("hello world", "%earth"),
-        ("", "%"),
-        // prefix fast path: trailing %
-        ("hello world", "hello%"),
-        ("hello world", "world%"),
-        // contains fast path: %x%
-        ("hello world", "%lo wo%"),
-        ("hello world", "%missing%"),
-        // single % in middle: DP path
-        ("hello world", "he%ld"),
-        ("hello world", "ab%cd"),
-        // underscore: DP path
-        ("abc", "a_c"),
-        ("abc", "a_d"),
-        ("abc", "a__"),
-        // mixed wildcards: DP path
-        ("hello world", "h_llo%world"),
-        // empty pattern, non-empty value
-        ("abc", ""),
-        // pattern with multiple percents only (matches everything)
-        ("abc", "%%"),
-        ("", "%%"),
-        // multi-byte (non-ASCII) — must take DP path
-        ("héllo", "héllo"),
-        ("héllo", "h%o"),
-        ("héllo", "h_llo"),
-    ];
-
-    for (value, pattern) in cases {
-        let fast = DmlService::sql_like_matches(value, pattern);
-        let dp = DmlService::sql_like_matches_dp(value, pattern);
-        assert_eq!(
-            fast, dp,
-            "LIKE mismatch for value={value:?} pattern={pattern:?}: fast={fast} dp={dp}"
-        );
-    }
-}
-
 #[tokio::test]
 async fn exact_table_vector_search_is_bounded_projection_aware_and_uses_full_primary_key() {
     use crate::services::record_store::DirectWalTableRecordStore;
@@ -8799,8 +8624,9 @@ async fn on_conflict_do_nothing_skips_and_counts_only_inserted_rows() {
 }
 
 /// TD-DML-3: DO UPDATE SET evaluates assignments against the existing row
-/// (unqualified and table-qualified) with EXCLUDED as the proposed row, keeps
-/// unassigned columns, honours WHERE, and resolves a non-PK target.
+/// (table-qualified; an unqualified name is ambiguous, as in PostgreSQL) with
+/// EXCLUDED as the proposed row, keeps unassigned columns, honours WHERE, and
+/// resolves a non-PK target.
 #[tokio::test]
 async fn on_conflict_do_update_evaluates_assignments_against_existing_row() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
@@ -8817,12 +8643,30 @@ async fn on_conflict_do_update_evaluates_assignments_against_existing_row() {
     assert_eq!(result.rows_affected, 1);
     assert_eq!(dml3_rows(&dml).await, vec!["1|a|15|n1", "2|b|20|n2"]);
 
+    // An unqualified column the table carries names two rows here (the
+    // existing and the proposed): 42702, as PostgreSQL refuses it, and
+    // nothing is written. The table-qualified form names the existing row.
+    let ambiguous = dml
+        .execute(stmt(
+            "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'zz', 0, 'p') \
+             ON CONFLICT (id) DO UPDATE SET counter = counter + 1, note = excluded.note || '!';",
+        ))
+        .await
+        .expect_err("ambiguous");
+    let violation = proximadb_catalog::relational::find_relational_constraint_violation(&ambiguous)
+        .unwrap_or_else(|| panic!("{ambiguous:#}"));
+    assert_eq!(violation.sqlstate(), "42702");
+    assert_eq!(
+        violation.message,
+        "column reference \"counter\" is ambiguous"
+    );
+    assert_eq!(dml3_rows(&dml).await, vec!["1|a|15|n1", "2|b|20|n2"]);
     dml.execute(stmt(
         "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'zz', 0, 'p') \
-         ON CONFLICT (id) DO UPDATE SET counter = counter + 1, note = excluded.note || '!';",
+         ON CONFLICT (id) DO UPDATE SET counter = ctr.counter + 1, note = excluded.note || '!';",
     ))
     .await
-    .expect("unqualified column names the existing row");
+    .expect("the table-qualified column names the existing row");
     assert_eq!(dml3_rows(&dml).await, vec!["1|a|16|p!", "2|b|20|n2"]);
 
     let result = dml
@@ -9075,11 +8919,6 @@ async fn on_conflict_expression_errors_carry_postgres_sqlstates() {
             "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'z', 1, '') \
              ON CONFLICT (nosuch) DO NOTHING;",
             "42703",
-        ),
-        (
-            "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'z', 1, '') \
-             ON CONFLICT (id) DO UPDATE SET counter = 1, counter = 2;",
-            "42701",
         ),
         (
             "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'z', 1, '') \
@@ -10874,6 +10713,121 @@ fn numeric_text_into_text_is_rendered_by_the_output_function() {
     }
 }
 
+/// A NUMERIC literal beyond PostgreSQL's numeric format is refused as its
+/// input refuses it (22003 `value overflows numeric format`), never read as
+/// a value: an exponent of 2^30 or more in magnitude (`0e10000000000` was
+/// stored as 0), a display scale past 16383 digits, or a nonzero value with
+/// more than 131072 integer digits. Zero with any exponent the format holds
+/// is zero, and `0.1e131072` / `0.01e131073` are `1e131071`.
+#[test]
+fn numeric_literal_beyond_the_numeric_format_is_an_overflow() {
+    for token in [
+        "0e10000000000",
+        "0e1073741824",
+        "1e1073741824",
+        "1e10000000000",
+        "0e99999999999999999999",
+        "0e-16384",
+        "1e-16384",
+        "1.0e-16383",
+        "10e-16384",
+        "0.0e-16383",
+        "1e131072",
+        "10e131071",
+        "0.1e131073",
+        "1e+131072",
+        "-1e131072",
+        "0e-200000",
+    ] {
+        assert!(DmlService::numeric_literal_overflows(token), "{token}");
+    }
+    for token in [
+        "0",
+        "1",
+        "-1",
+        "1.5",
+        "1e3",
+        "1e400",
+        "1e-400",
+        "0e200",
+        "0e1000000000",
+        "0e1073741823",
+        "0e131072",
+        "0e131073",
+        "0.0e131073",
+        "1e131071",
+        "0.1e131072",
+        "0.01e131073",
+        "0.001e131074",
+        "0.0001e131075",
+        "0e-16383",
+        "1e-16383",
+        "1.0e-16382",
+        "123456789012345678901234567890e131042",
+        "2147483647",
+        "9223372036854775808",
+    ] {
+        assert!(!DmlService::numeric_literal_overflows(token), "{token}");
+    }
+    let error = DmlService::numeric_format_overflow();
+    let violation =
+        proximadb_catalog::relational::find_relational_constraint_violation(&error).expect("typed");
+    assert_eq!(violation.sqlstate(), "22003");
+    assert_eq!(violation.message, "value overflows numeric format");
+}
+
+/// LIKE is defined for text only: a LIKE on a column of any other type has
+/// no operator (42883), named for the column's type and the pattern's, on the
+/// resolution every reader goes through; the legacy reader used to evaluate
+/// it (`i LIKE '1'` matched, a compound `NOT LIKE NULL OR …` deleted every
+/// row). A TEXT column keeps it.
+#[test]
+fn like_on_a_non_text_column_has_no_operator() {
+    let schema = CatalogTableSchema::new("l1")
+        .with_column(CatalogColumn::new(1, "i", ProximaType::Int32))
+        .with_column(CatalogColumn::new(2, "r", ProximaType::Float32))
+        .with_column(CatalogColumn::new(3, "d", ProximaType::Float64))
+        .with_column(CatalogColumn::new(4, "t", ProximaType::String))
+        .with_column(CatalogColumn::new(5, "dt", ProximaType::Date))
+        .with_column(CatalogColumn::new(6, "b", ProximaType::Int64))
+        .with_column(CatalogColumn::new(
+            7,
+            "n",
+            ProximaType::Decimal {
+                precision: 38,
+                scale: 9,
+            },
+        ));
+    let like = |column: &str, negated: bool| RelationalSelectPredicateInput {
+        column_name: column.to_string(),
+        condition: RelationalSelectPredicateCondition::Like {
+            pattern: LikeMatcher::new("%").expect("pattern"),
+            negated,
+        },
+    };
+    for (column, negated, message) in [
+        ("i", false, "operator does not exist: integer ~~ unknown"),
+        ("i", true, "operator does not exist: integer !~~ unknown"),
+        ("r", false, "operator does not exist: real ~~ unknown"),
+        (
+            "d",
+            false,
+            "operator does not exist: double precision ~~ unknown",
+        ),
+        ("dt", true, "operator does not exist: date !~~ unknown"),
+        ("b", false, "operator does not exist: bigint ~~ unknown"),
+        ("n", false, "operator does not exist: numeric ~~ unknown"),
+    ] {
+        let error = DmlService::resolve_select_predicates(&schema, &[like(column, negated)])
+            .expect_err("no operator");
+        let violation = proximadb_catalog::relational::find_relational_constraint_violation(&error)
+            .unwrap_or_else(|| panic!("{column}: {error:#}"));
+        assert_eq!(violation.sqlstate(), "42883", "{column}");
+        assert_eq!(violation.message, message, "{column}");
+    }
+    assert!(DmlService::resolve_select_predicates(&schema, &[like("t", false)]).is_ok());
+}
+
 /// End to end through the DML service: INSERT, UPDATE and ON CONFLICT DO
 /// UPDATE refuse a value outside the column's type with 22003 and leave the
 /// table as it was; a WHERE that compares with NULL matches no row (it used to
@@ -10983,10 +10937,17 @@ async fn writes_refuse_out_of_range_values_and_where_handles_null_and_arithmetic
     ] {
         assert_eq!(ids(&dml, &parser, sql).await, expected, "{sql}");
     }
-    // Arithmetic the reader cannot evaluate is refused, not compared as text.
+    // Decimal arithmetic folds as NUMERIC (3), and an operand that is no
+    // number is refused, not compared as text.
     assert!(
         parser
             .parse_select_where_clause("SELECT id FROM bt WHERE fl > 1.5 * 2")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        parser
+            .parse_select_where_clause("SELECT id FROM bt WHERE fl > 1.5 * 'x'")
             .is_err()
     );
     // UPDATE and DELETE with a NULL comparison touch no row.
@@ -11174,13 +11135,13 @@ fn the_tenant_of_a_collection_is_not_pushed_down() {
         COLLECTION_PROVENANCE_VALUE.to_string(),
     );
     let equals = |column: usize| {
-        RelationalPredicateTree::Leaf(RelationalSelectPredicate {
+        RelationalPredicateTree::Leaf(Box::new(RelationalSelectPredicate {
             column: table.columns[column].clone(),
             condition: RelationalSelectPredicateCondition::Comparison {
                 operator: RelationalSelectPredicateOperator::Equal,
-                literal: "x".to_string(),
+                literal: ProximaValue::String("x".to_string()),
             },
-        })
+        }))
     };
     let both = || vec![equals(0), equals(1)];
     let fields = |tree: &RelationalPredicateTree, schema: &CatalogTableSchema| {
@@ -11196,4 +11157,52 @@ fn the_tenant_of_a_collection_is_not_pushed_down() {
     assert_eq!(fields(&or, &table), [true, true]);
     assert_eq!(fields(&and, &collection), [false, true]);
     assert_eq!(fields(&or, &collection), [false, false]);
+}
+
+/// A key or an index is probed by the one text its value is stored as, and by
+/// nothing where equal values are stored in several texts: a probe that misses
+/// one of them loses the row, and a lookup that is not probed is a full scan.
+#[test]
+fn a_literal_probes_a_key_only_by_its_one_stored_text() {
+    let decimal = ProximaType::Decimal {
+        precision: 10,
+        scale: 2,
+    };
+    let number = |text: &str| SqlValueLiteral::NumericText(text.to_string());
+    let text = |text: &str| SqlValueLiteral::String(text.to_string());
+    let upper = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11";
+    for (data_type, literal, probe) in [
+        (ProximaType::Int64, number("7"), Some("7")),
+        (ProximaType::Int64, SqlValueLiteral::Integer(7), Some("7")),
+        (ProximaType::Int64, text(" 007 "), Some("7")),
+        (ProximaType::Int64, number("7.5"), None),
+        (decimal.clone(), number("3"), None),
+        (decimal.clone(), SqlValueLiteral::Integer(3), None),
+        (decimal, text("3.00"), None),
+        (ProximaType::Float64, number("3"), None),
+        (ProximaType::Date, text("2026-01-15"), None),
+        (ProximaType::String, text("007"), Some("007")),
+        (
+            ProximaType::Uuid,
+            text(upper),
+            Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+        ),
+        // No probe: the predicate tree refuses these before any row is read.
+        (ProximaType::Int64, text("seven"), None),
+        (ProximaType::Uuid, text("nope"), None),
+        (ProximaType::String, number("7"), None),
+    ] {
+        let column = CatalogColumn::new(1, "k", data_type);
+        let probed = DmlService::probe_values(&column, std::slice::from_ref(&literal));
+        assert_eq!(
+            probed
+                .as_deref()
+                .and_then(<[_]>::first)
+                .and_then(DmlService::key_text)
+                .as_deref(),
+            probe,
+            "{:?} = {literal:?}",
+            column.data_type
+        );
+    }
 }

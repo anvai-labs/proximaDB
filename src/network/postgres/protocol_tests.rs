@@ -1,44 +1,23 @@
 use super::*;
 use crate::catalog::{CatalogColumn, CatalogTableSchema};
 use crate::query::multimodal_router;
+use crate::services::dml::{
+    RelationalSelectPredicateCondition as SelectPredicateCondition,
+    RelationalSelectPredicateInput as SelectPredicate,
+    RelationalSelectPredicateOperator as SelectPredicateOperator, SqlValueLiteral,
+};
 use proximadb_records::{ProximaRecord, ProximaTreeNode};
 
+/// A WHERE that is there and cannot be read is refused: it must never become
+/// an unfiltered scan.
 #[test]
-fn extract_where_handles_trailing_where_and_prefixed_columns() {
-    // WHERE ending the string must not panic (the -1/+7 dance sliced one
-    // past the end — abort-class under panic=abort).
-    for trailing in [
+fn a_malformed_where_is_refused_and_an_absent_one_is_none() {
+    let parser = SqlFrontendParser::new();
+    for malformed in [
         "SELECT ' WHERE ' FROM t WHERE",
         "SELECT * FROM t WHERE\n",
-        "SELECT * FROM t WHERE\t",
         "SELECT * FROM t WHERE\u{2003}",
-        "SELECT * FROM t WHERE\u{00a0}",
         "SELECT * FROM t WHERE/* comment */",
-    ] {
-        assert!(PostgresProtocol::extract_select_where_clause(trailing).is_some());
-        assert!(PostgresProtocol::extract_select_where_predicates(trailing).is_none());
-        assert!(PostgresProtocol::extract_legacy_select_predicates(trailing).is_err());
-    }
-
-    // A 'limit_val' column must not shadow a later real LIMIT terminator.
-    let predicate = PostgresProtocol::extract_select_where_clause(
-        "SELECT * FROM t WHERE limit_val > 5 LIMIT 3",
-    );
-    assert_eq!(predicate, Some("limit_val > 5"));
-
-    // Clause keywords used as qualified identifiers are not clauses. The
-    // scanner must continue to the real top-level WHERE/ORDER BY tokens.
-    let predicate = PostgresProtocol::extract_select_where_clause(
-        "SELECT t.where FROM t WHERE t.limit > 5 ORDER BY t.id",
-    );
-    assert_eq!(predicate, Some("t.limit > 5"));
-
-    let predicate = PostgresProtocol::extract_select_where_clause(
-        "SELECT COUNT(*) FILTER (WHERE active) FROM t WHERE id = 7",
-    );
-    assert_eq!(predicate, Some("id = 7"));
-
-    for malformed in [
         "SELECT * FROM t ( WHERE id = 7",
         "SELECT * FROM t )",
         "SELECT * FROM t (]",
@@ -46,17 +25,23 @@ fn extract_where_handles_trailing_where_and_prefixed_columns() {
         "SELECT * FROM t /* WHERE id = 7",
         "SELECT * FROM t WHERE id = 1 LIMIT 2 (",
         "SELECT * FROM t WHERE id = 1 LIMIT 2 /* unterminated",
+        "SELECT * FROM t WHERE id = 1 << 2",
+        "SELECT * FROM t WHERE n = 0e10000000000",
     ] {
         assert!(
-            PostgresProtocol::extract_legacy_select_predicates(malformed).is_err(),
-            "malformed structure must not become an unfiltered scan: {malformed}"
+            parser.parse_select_where_clause(malformed).is_err(),
+            "{malformed}"
         );
     }
-    assert!(
-        PostgresProtocol::extract_legacy_select_predicates("SELECT somewhere FROM t")
-            .expect("an identifier containing WHERE is still WHERE-less")
-            .is_empty()
-    );
+    for without in ["SELECT somewhere FROM t", "SELECT ' WHERE ' FROM t"] {
+        assert!(
+            parser
+                .parse_select_where_clause(without)
+                .expect(without)
+                .is_none(),
+            "{without}"
+        );
+    }
 }
 
 #[test]
@@ -651,7 +636,7 @@ fn a_double_precision_row_count_is_rounded_half_to_even_at_bind() {
         let mut rendered = vec![Some(value.to_string())];
         let which =
             row_counts_rounded(sql, &mut rendered, std::slice::from_ref(ty)).expect("a row count");
-        (rendered[0].clone().unwrap_or_default(), which)
+        (rendered[0].clone().unwrap_or_default(), which.bare)
     };
     let limit = "SELECT id FROM t ORDER BY id LIMIT +$1";
     assert_eq!(
@@ -694,7 +679,6 @@ fn a_double_precision_row_count_is_rounded_half_to_even_at_bind() {
         (&PgType::Int8, "+2", "2"),
         (&PgType::Int8, "002", "2"),
         (&PgType::Int8, " 2 ", "2"),
-        (&PgType::Int8, " -3 ", "-3"),
         (&PgType::Int2, "2", "2"),
         (&PgType::Int4, "2", "2"),
     ] {
@@ -725,10 +709,75 @@ fn a_double_precision_row_count_is_rounded_half_to_even_at_bind() {
             format!("invalid input syntax for type {name}: \"{text}\"")
         );
     }
-    assert_eq!(
-        rounded("SELECT $1 LIMIT $1", &PgType::Float8, "2.5"),
-        ("2.5".into(), vec![])
-    );
+    // A negative count is PostgreSQL's 2201W, named for its clause.
+    for (ty, text, sql, message) in [
+        (
+            &PgType::Int8,
+            " -3 ",
+            "SELECT 1 LIMIT $1",
+            "LIMIT must not be negative",
+        ),
+        (
+            &PgType::Float8,
+            "-1",
+            "SELECT 1 LIMIT $1",
+            "LIMIT must not be negative",
+        ),
+        (
+            &PgType::Float8,
+            "-0.6",
+            "SELECT 1 OFFSET $1",
+            "OFFSET must not be negative",
+        ),
+    ] {
+        let mut rendered = vec![Some(text.to_string())];
+        let refused =
+            row_counts_rounded(sql, &mut rendered, std::slice::from_ref(ty)).expect_err("refused");
+        assert_eq!(refused.to_string(), message, "{ty:?} {text:?} {sql}");
+    }
+    // Half to even rounds -0.5 to zero, which is not negative (PostgreSQL
+    // accepts `OFFSET -0.5` and refuses `OFFSET -0.6`).
+    let mut rendered = vec![Some("-0.5".to_string())];
+    let counts = row_counts_rounded("SELECT 1 OFFSET $1", &mut rendered, &[PgType::Float8])
+        .expect("not negative");
+    assert_eq!(counts.bare, vec![1]);
+    assert_eq!(rendered[0].as_deref(), Some("0"));
+}
+
+/// A double precision parameter that is a row count AND appears elsewhere is
+/// the rounded integer at its count uses alone (`rounded`: each use's token
+/// location and text) and keeps its value everywhere else; it used to be left
+/// as sent and the count read `LIMIT CAST('2.5' AS DOUBLE PRECISION)`, which
+/// the legacy reader refused (0A000 where PostgreSQL answered rows).
+#[test]
+fn a_float_row_count_used_elsewhere_is_rounded_at_its_count_uses_alone() {
+    let sql = "SELECT id FROM w WHERE i <= $1 LIMIT $1";
+    let mut rendered = vec![Some("2.5".to_string())];
+    let counts = row_counts_rounded(sql, &mut rendered, &[PgType::Float8]).expect("a row count");
+    assert_eq!(rendered[0].as_deref(), Some("2.5"), "the value is kept");
+    assert!(counts.bare.is_empty());
+    assert_eq!(counts.rounded.len(), 1, "{counts:?}");
+    let (at, text) = &counts.rounded[0];
+    assert_eq!(text, "2");
+    let offset = ByteLocations::new(sql).seek(*at).expect("a byte offset");
+    assert!(sql[offset..].starts_with("$1"), "{at:?} {offset}");
+    assert!(sql[..offset].ends_with("LIMIT "), "{sql}");
+    // Two uses as counts: one rounded text per use.
+    let sql = "SELECT id FROM w WHERE i <= $1 ORDER BY id LIMIT $1 OFFSET $1";
+    let counts = row_counts_rounded(sql, &mut rendered, &[PgType::Float8]).expect("a row count");
+    assert_eq!(counts.rounded.len(), 2, "{counts:?}");
+    assert!(counts.rounded.iter().all(|(_, text)| text == "2"));
+    // The count alone stays as before: the parameter itself is the integer.
+    let mut rendered = vec![Some("2.5".to_string())];
+    let counts = row_counts_rounded(
+        "SELECT id FROM w LIMIT $1",
+        &mut rendered,
+        &[PgType::Float8],
+    )
+    .expect("a row count");
+    assert_eq!(rendered[0].as_deref(), Some("2"));
+    assert_eq!(counts.bare, vec![1]);
+    assert!(counts.rounded.is_empty());
 }
 
 /// ParameterDescription reports the OID of the type Bind decodes a value by.
@@ -1261,59 +1310,6 @@ fn test_write_intent_overrides_from_session_parameters() {
 }
 
 #[test]
-fn test_extract_select_where_predicates_for_relational_scan() {
-    let predicates = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM customers WHERE c_name = 'alice updated' AND c_active = true LIMIT 1;",
-    )
-    .expect("simple AND predicates should parse");
-
-    assert_eq!(predicates.len(), 2);
-    assert_eq!(predicates[0].column_name, "c_name");
-    match &predicates[0].condition {
-        SelectPredicateCondition::Comparison { operator, literal } => {
-            assert_eq!(*operator, SelectPredicateOperator::Equal);
-            assert_eq!(literal, "alice updated");
-        }
-        other => panic!("unexpected predicate: {other:?}"),
-    }
-    assert_eq!(predicates[1].column_name, "c_active");
-    match &predicates[1].condition {
-        SelectPredicateCondition::Comparison { literal, .. } => {
-            assert_eq!(literal, "true");
-        }
-        other => panic!("unexpected predicate: {other:?}"),
-    }
-}
-
-#[test]
-fn test_extract_select_where_in_like_and_null_predicates() {
-    let predicates = PostgresProtocol::extract_select_where_predicates(
-            "SELECT * FROM customers WHERE c_id IN (1, 2) AND c_name LIKE 'alice%' AND c_notes IS NULL;",
-        )
-        .expect("IN, LIKE, and IS NULL predicates should parse");
-
-    assert_eq!(predicates.len(), 3);
-    match &predicates[0].condition {
-        SelectPredicateCondition::In { literals, negated } => {
-            assert!(!negated);
-            assert_eq!(literals, &vec!["1".to_string(), "2".to_string()]);
-        }
-        other => panic!("unexpected predicate: {other:?}"),
-    }
-    match &predicates[1].condition {
-        SelectPredicateCondition::Like { pattern, negated } => {
-            assert!(!negated);
-            assert_eq!(pattern, "alice%");
-        }
-        other => panic!("unexpected predicate: {other:?}"),
-    }
-    match &predicates[2].condition {
-        SelectPredicateCondition::IsNull { negated } => assert!(!negated),
-        other => panic!("unexpected predicate: {other:?}"),
-    }
-}
-
-#[test]
 fn test_record_matches_relational_scan_predicates() {
     let record = ProximaRecord {
         oid: "1".to_string(),
@@ -1351,21 +1347,21 @@ fn test_record_matches_relational_scan_predicates() {
             column_name: "name".to_string(),
             condition: SelectPredicateCondition::Comparison {
                 operator: SelectPredicateOperator::Equal,
-                literal: "alice".to_string(),
+                literal: SqlValueLiteral::String("alice".to_string()),
             },
         },
         SelectPredicate {
             column_name: "balance".to_string(),
             condition: SelectPredicateCondition::Comparison {
                 operator: SelectPredicateOperator::GreaterThanOrEqual,
-                literal: "75.00".to_string(),
+                literal: SqlValueLiteral::String("75.00".to_string()),
             },
         },
         SelectPredicate {
             column_name: "active".to_string(),
             condition: SelectPredicateCondition::Comparison {
                 operator: SelectPredicateOperator::Equal,
-                literal: "true".to_string(),
+                literal: SqlValueLiteral::String("true".to_string()),
             },
         },
     ];
@@ -1374,6 +1370,14 @@ fn test_record_matches_relational_scan_predicates() {
         DmlService::record_matches_select_predicate_inputs(&record, &schema, &predicates)
             .expect("predicates should resolve")
     );
+}
+
+/// Untyped text literals, as an `IN` list holds them.
+fn texts(values: &[&str]) -> Vec<SqlValueLiteral> {
+    values
+        .iter()
+        .map(|value| SqlValueLiteral::String((*value).to_string()))
+        .collect()
 }
 
 #[test]
@@ -1401,14 +1405,15 @@ fn test_record_matches_in_like_and_null_relational_scan_predicates() {
         SelectPredicate {
             column_name: "id".to_string(),
             condition: SelectPredicateCondition::In {
-                literals: vec!["1".to_string(), "2".to_string()],
+                literals: texts(&["1", "2"]),
                 negated: false,
             },
         },
         SelectPredicate {
             column_name: "name".to_string(),
             condition: SelectPredicateCondition::Like {
-                pattern: "alice%".to_string(),
+                pattern: crate::services::dml::like_pattern::LikeMatcher::new("alice%")
+                    .expect("pattern"),
                 negated: false,
             },
         },
@@ -1439,7 +1444,7 @@ fn test_record_matches_not_in_rejects_excluded_values() {
     let predicates = vec![SelectPredicate {
         column_name: "id".to_string(),
         condition: SelectPredicateCondition::In {
-            literals: vec!["1".to_string(), "2".to_string(), "5".to_string()],
+            literals: texts(&["1", "2", "5"]),
             negated: true,
         },
     }];
@@ -1546,184 +1551,6 @@ fn test_extract_vector_dimension() {
         extract("CREATE TABLE broken (id TEXT, v VECTOR(abc))"),
         None
     );
-}
-
-#[test]
-fn test_or_predicate_same_column_folds_to_in() {
-    let predicates = PostgresProtocol::extract_select_where_predicates(
-        "SELECT c_id, c_name FROM pgwire_smoke_customer WHERE c_id = 1 OR c_id = 2;",
-    )
-    .expect("single-column OR should fold to IN");
-
-    assert_eq!(predicates.len(), 1);
-    assert_eq!(predicates[0].column_name, "c_id");
-    match &predicates[0].condition {
-        SelectPredicateCondition::In { literals, negated } => {
-            assert!(!negated);
-            assert_eq!(literals, &vec!["1".to_string(), "2".to_string()]);
-        }
-        other => panic!("expected In, got: {other:?}"),
-    }
-}
-
-#[test]
-fn test_or_predicate_three_values_folds_to_in() {
-    let predicates = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM orders WHERE status = 'N' OR status = 'P' OR status = 'C';",
-    )
-    .expect("three-value OR on same column should fold");
-
-    assert_eq!(predicates.len(), 1);
-    match &predicates[0].condition {
-        SelectPredicateCondition::In { literals, .. } => {
-            assert_eq!(
-                literals,
-                &vec!["N".to_string(), "P".to_string(), "C".to_string()]
-            );
-        }
-        other => panic!("expected In, got: {other:?}"),
-    }
-}
-
-#[test]
-fn test_or_predicate_multi_column_falls_back_to_full_scan() {
-    // Different columns: col1 = v1 OR col2 = v2 — cannot fold, returns None → full scan
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE col1 = 1 OR col2 = 2;",
-    );
-    assert!(
-        result.is_none(),
-        "multi-column OR should return None (full scan)"
-    );
-}
-
-#[test]
-fn test_or_predicate_non_equality_falls_back_to_full_scan() {
-    // OR with non-equality: col > v1 OR col < v2 — cannot fold
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE col > 5 OR col < 0;",
-    );
-    assert!(
-        result.is_none(),
-        "non-equality OR should return None (full scan)"
-    );
-}
-
-#[test]
-fn test_and_chain_with_in_predicate_parses_correctly() {
-    // AND-chain: one IN predicate + one equality — both must be extracted
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE c_id IN (1, 2, 3) AND c_active = true;",
-    );
-    let predicates = result.expect("AND chain with IN must parse");
-    assert_eq!(predicates.len(), 2);
-    let in_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("c_id"))
-        .expect("IN predicate for c_id must be present");
-    match &in_pred.condition {
-        SelectPredicateCondition::In { literals, negated } => {
-            assert!(!negated);
-            assert_eq!(literals.len(), 3);
-        }
-        other => panic!("expected In condition, got {:?}", other),
-    }
-    let eq_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("c_active"))
-        .expect("equality predicate for c_active must be present");
-    match &eq_pred.condition {
-        SelectPredicateCondition::Comparison { literal, .. } => {
-            assert_eq!(literal, "true");
-        }
-        other => panic!("expected Comparison condition, got {:?}", other),
-    }
-}
-
-#[test]
-fn test_and_chain_with_is_null_predicate() {
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE label IS NULL AND c_id = 5;",
-    );
-    let predicates = result.expect("AND chain with IS NULL must parse");
-    assert_eq!(predicates.len(), 2);
-    let null_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("label"))
-        .expect("IS NULL predicate for label must be present");
-    match &null_pred.condition {
-        SelectPredicateCondition::IsNull { negated } => {
-            assert!(!negated, "IS NULL must not be negated");
-        }
-        other => panic!("expected IsNull condition, got {:?}", other),
-    }
-}
-
-#[test]
-fn test_and_chain_with_like_predicate_parses_correctly() {
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE label LIKE 'prefix%' AND c_id = 5;",
-    );
-    let predicates = result.expect("AND chain with LIKE must parse");
-    assert_eq!(predicates.len(), 2);
-    let like_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("label"))
-        .expect("LIKE predicate for label must be present");
-    match &like_pred.condition {
-        SelectPredicateCondition::Like { pattern, negated } => {
-            assert_eq!(pattern, "prefix%");
-            assert!(!negated, "LIKE must not be negated");
-        }
-        other => panic!("expected Like condition, got {:?}", other),
-    }
-    let id_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("c_id"))
-        .expect("comparison predicate for c_id must be present");
-    assert!(matches!(
-        &id_pred.condition,
-        SelectPredicateCondition::Comparison { literal, .. } if literal == "5"
-    ));
-}
-
-#[test]
-fn test_and_chain_with_is_not_null_predicate() {
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE label IS NOT NULL AND c_active = true;",
-    );
-    let predicates = result.expect("AND chain with IS NOT NULL must parse");
-    assert_eq!(predicates.len(), 2);
-    let not_null_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("label"))
-        .expect("IS NOT NULL predicate for label must be present");
-    match &not_null_pred.condition {
-        SelectPredicateCondition::IsNull { negated } => {
-            assert!(*negated, "IS NOT NULL must be negated=true");
-        }
-        other => panic!("expected IsNull(negated=true) condition, got {:?}", other),
-    }
-}
-
-#[test]
-fn test_and_chain_with_not_in_predicate_parses_correctly() {
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE c_id NOT IN (10, 20, 30) AND c_active = false;",
-    );
-    let predicates = result.expect("AND chain with NOT IN must parse");
-    assert_eq!(predicates.len(), 2);
-    let not_in_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("c_id"))
-        .expect("NOT IN predicate for c_id must be present");
-    match &not_in_pred.condition {
-        SelectPredicateCondition::In { literals, negated } => {
-            assert_eq!(literals.len(), 3);
-            assert!(*negated, "NOT IN must be negated=true");
-        }
-        other => panic!("expected In(negated=true) condition, got {:?}", other),
-    }
 }
 
 // === ADR-018 Phase 2: IF NOT EXISTS tests ===
@@ -2267,6 +2094,14 @@ fn missing_column_and_table_errors_map_to_their_sqlstates() {
         (
             "query execution error: open: expression error: division by zero",
             "22012",
+        ),
+        (
+            "query execution error: open: reader error: predicate evaluation failed: cast from String to Date is not supported",
+            "0A000",
+        ),
+        (
+            "query execution error: open: reader error: predicate evaluation failed: invalid input syntax for type Uuid: \"no\npe\"",
+            "22P02",
         ),
         (
             "catalog-table vector search failed: query vector has dimension 3, but 't.embedding' requires 4",
