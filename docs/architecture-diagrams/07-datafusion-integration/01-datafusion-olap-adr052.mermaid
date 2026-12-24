@@ -21,7 +21,7 @@ graph TB
         DF_TABLE_PROV["ProximaTableProvider\n- Implements TableProvider trait\n- scan(): returns PaxScanExec plan\n- statistics(): row count, size\n- Supports filter pushdown"]
         DF_SCAN_EXEC["PaxScanExec\nCustom ExecutionPlan\n- Reads PAX blocks → Arrow RecordBatch\n- Zone-map + bloom filter pruning\n- Column projection\n- Concurrent segment reads\n- TD-OLAP-1: native investment"]
         DF_ICE_SCAN["IcebergParquetScan\n- ParquetExec wrapped\n- Partition pruning from manifests\n- Row-group stats filtering\n- Snapshot-based consistency"]
-        DF_OPS["DataFusion Operators\n- HashAggregate\n- HashJoin\n- SortExec\n- WindowFunction\n- CoalescePartitions\n❌ NOT building native versions"]
+        DF_OPS["DataFusion Operators\n- HashAggregate\n- HashJoin\n- SortExec\n- WindowFunction\n- CoalescePartitions\nNative versions only as a default-off\noptimizer-rule substitution (ADR-054, ADR-097 D1)"]
     end
 
     subgraph "ADR-039 Allow-List"
@@ -29,7 +29,7 @@ graph TB
     end
 
     subgraph "ADR-052 Decision"
-        DECISION["ADR-052 (Accepted 2026-07-04)\n- DataFusion IS the OLAP engine\n- PAX-native SCAN is the native investment\n- Do NOT build native HashAgg/HashJoin/Sort\n- Seam keeps backend swappable\n- Row-wise Volcano = OLTP floor only"]
+        DECISION["ADR-052 (Accepted 2026-07-04)\n- DataFusion IS the OLAP engine\n- PAX-native SCAN is the native investment\n- Native HashAgg/HashJoin/Sort only under ADR-054:\n  default-off, ledger-gated, for a corridor or M1 query (ADR-105 D8)\n- Seam keeps backend swappable\n- Row-wise Volcano = OLTP floor only"]
     end
 
     PGWIRE --> SCHEDULER

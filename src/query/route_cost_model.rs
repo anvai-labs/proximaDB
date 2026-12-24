@@ -902,7 +902,6 @@ fn parse_backend_label(label: &str) -> Option<ComputeBackend> {
         "Native(Volcano)" => Some(ComputeBackend::Native),
         "DataFusionLocal" => Some(ComputeBackend::DataFusionLocal),
         "DataFusionDistributed" => Some(ComputeBackend::DataFusionDistributed),
-        "PolarsLocal" => Some(ComputeBackend::PolarsLocal),
         "DuckDbCompat" => Some(ComputeBackend::DuckDbCompat),
         _ => label
             .strip_prefix("ExternalDelegated(")
@@ -2723,6 +2722,23 @@ mod tests {
                 .any(|c| backend_label(&c.backend) == "DuckDbCompat"),
             "a build without the duckdb feature must never rank DuckDbCompat"
         );
+    }
+
+    /// A label is the cost table's key: every backend must read back from
+    /// the label it is written under.
+    #[test]
+    fn every_backend_label_parses_back_to_its_backend() {
+        for backend in [
+            ComputeBackend::Native,
+            ComputeBackend::DataFusionLocal,
+            ComputeBackend::DataFusionDistributed,
+            ComputeBackend::DuckDbCompat,
+            ComputeBackend::ExternalDelegated("trino".to_string()),
+        ] {
+            let label = backend_label(&backend);
+            assert_eq!(parse_backend_label(&label), Some(backend), "{label}");
+        }
+        assert_eq!(parse_backend_label("PolarsLocal"), None);
     }
 
     #[test]

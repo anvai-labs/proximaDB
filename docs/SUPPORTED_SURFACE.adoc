@@ -160,7 +160,7 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
 | *REST `POST /api/v2/query`* (unified query port)
 | *UQL* (unified multi-modal), *Federated* SQL extensions, *AQL*
 | ProximaDB-native cross-modal queries (vector + graph + relational) that SQL cannot express.
-| UQL/Federated Beta; AQL Planned
+| UQL/Federated Beta; AQL Planned. Frozen (ADR-105 D8): UQL and the federated SQL extensions take no new features, and AQL is not started.
 
 | *gRPC `proximadb.v2.ProximaGraphService`*
 | Node/edge/query/traversal/shortest-path/stats + analytic
@@ -173,7 +173,7 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
 | Declarative graph query — supported openCypher subset (single-node patterns
   and linear traversal chains with equality property constraints) on v2 (TD-124).
 | Now on v2 `ProximaGraphService`. GREMLIN reserved/unbacked.
-| Beta (subset)
+| Beta (subset). The subset does not grow until the graph modality's corridor gate decides it (ADR-105 D8).
 
 | *Legacy graph `ExecuteHybridQuery` / `CreateGraphWithEngine` / `GetPulsarStats` names*
 | Cross-modality hybrid query; engine-typed graph create; PULSAR stats
@@ -204,6 +204,9 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
 
 [NOTE]
 ====
+* SQL is the query language that gains features now (ADR-105 D8). UQL and the federated SQL
+  extensions take no new features, AQL is not started, and the openCypher subset and PromQL keep
+  their current subsets; whether either grows is decided with its modality's corridor gate.
 * pgwire is *SQL-only* and cannot serve UQL/AQL/Cypher; those non-SQL languages require the
   unified query port (`/api/v2/query`) or the graph service — they are not replaceable by pgwire.
 * SQL is served by *three adapters over one execution authority* (TD-121/TD-135).

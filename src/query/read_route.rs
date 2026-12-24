@@ -371,7 +371,6 @@ pub fn backend_name(backend: &ComputeBackend) -> String {
         ComputeBackend::Native => "Native".to_string(),
         ComputeBackend::DataFusionLocal => "DataFusionLocal".to_string(),
         ComputeBackend::DataFusionDistributed => "DataFusionDistributed".to_string(),
-        ComputeBackend::PolarsLocal => "PolarsLocal".to_string(),
         ComputeBackend::DuckDbCompat => "DuckDbCompat".to_string(),
         ComputeBackend::ExternalDelegated(name) => format!("ExternalDelegated({name})"),
     }

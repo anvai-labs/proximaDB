@@ -264,7 +264,7 @@ not an SLA.
 | Recall@10 | ~97% (historical internal HNSW reference; not an SLA). HNSW M=32, SST engine, 100K vectors, single host: ledger entry `recall_at_10`
 |===
 
-* link:docs/10-quality/benchmarks/BENCHMARKS.adoc[Benchmark notes]: methodology, hardware, scaling
+* link:docs/10-quality/benchmarks/BENCHMARKS.adoc[Benchmark notes]: the measured figures, each with its ledger entry
 * link:docs/10-quality/benchmarks/ENGINE_PERFORMANCE_BENCHMARK.adoc[Engine performance]
 * link:scripts/run_benchmarks.sh[Run the benchmarks yourself]
 

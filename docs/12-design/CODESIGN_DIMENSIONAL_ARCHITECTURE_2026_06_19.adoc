@@ -258,7 +258,7 @@ pruning + late materialization minimize bytes scanned.
 quantized scan → rerank; `SearchEffort`→ef/nprobe knob.
 | Graph | RAPTOR (`crates/modalities/proximadb-graph`) | CSR topology; BFS/PageRank/Cypher.
 | Document / FTS | Tantivy (`crates/modalities/proximadb-document`) | JSONB shredding; BM25.
-| Local analytics | Polars (reserved) | benchmark-gated; enable only if DataFusion overhead is measured.
+| Local analytics | Polars (reserved) | benchmark-gated; enable only if DataFusion overhead is measured. _Since 2026-12-24 (ADR-105 D8): the reserved `PolarsLocal` backend is removed; DataFusion plans and executes._
 |===
 
 The co-design discipline: the scheduler must *cost* each route against the *measured* dimensional

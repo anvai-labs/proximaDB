@@ -47,6 +47,6 @@ The project's rule is that a number without a ledger entry is not a claim
 ## The ANN-benchmarks harness
 
 The harness (`apps/proximadb-ann-bench`, `src/bench/ann_benchmarks/`, `benches/README.md`) is
-still in the tree. Until its query-statistics path measures instead of returning fixed values,
-its output is not evidence. TD-SHAPE-1 (slice S9) tracks the decision to make it measure or
-retire it.
+still in the tree. Its runner returned fixed values per algorithm; since 2026-12-24 it returns an
+error that says it does not measure (TD-SHAPE-1, slice S9). The `io-cost` command of the same
+binary is the measured harness.
