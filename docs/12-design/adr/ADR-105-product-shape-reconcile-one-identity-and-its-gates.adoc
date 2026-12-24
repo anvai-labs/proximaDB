@@ -3,14 +3,14 @@
 = ADR-105: Product-shape reconcile — one identity, a SQL-read corridor, and the gates that keep scope behind it
 :toc: left
 :toclevels: 2
-:last-updated: 2026-12-22
+:last-updated: 2026-12-23
 
 [cols="1,3"]
 |===
-| Status | **D1, D2 and D3 Accepted (owner, 2026-12-23); D4 to D9 Proposed (2026-12-22).** Filed from the conflict audit that link:ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096] D5.6 requires at each release cut. The owner directed "continue as recommended" on the audit's findings on 2026-12-22; each decision below is still accepted, amended or withdrawn individually by the owner. Merging this ADR changes no default, setting, supported surface or dependency.
+| Status | **Accepted (owner, 2026-12-23): D1 to D9, each as annotated below.** D1, D2 and D3 were accepted first; D4 to D9 and the three items of §3.1 were accepted the same day as one set, when the owner directed "continue as recommended" on a written recommendation for each. D4 is accepted as a target with a measurement before any code, and D8 carries one added ruling. Filed from the conflict audit that link:ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096] D5.6 requires at each release cut. Accepting this ADR changes no default, setting, supported surface or dependency; the work items of §5 do that, each in its own change.
 | Date | 2026-12-22
 | Deciders | Vijaykumar Singh
-| Proposes amending | ADR-096 D1 (what the release proof is) and D4 (roadmap milestones are named gates, not version numbers); link:ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097] D4 (the proof is the M1 query on a context table); ADR-054 (one added admission condition, D8); the exit criteria of the PRD and the roadmap (the TPC and PG-OLTP counts become ratchets); the roadmap's order (the SQL-read slice moves ahead of the remaining OLTP items); the agent-rule seeds (the storage-format migration mandate's pre-GA carve-out, the storage-spine mandate's WAL name, the OLAP executor sentence). Mandate numbers in this ADR are those of `CLAUDE.md.seed` (8 and 18a); `GEMINI.md.seed` numbers the same two rules 22 and 31a.
+| Amends | ADR-096 D1 (what the release proof is) and D4 (roadmap milestones are named gates, not version numbers); link:ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097] D4 (the proof is the M1 query on a context table); ADR-054 (one added admission condition, D8); the exit criteria of the PRD and the roadmap (the TPC and PG-OLTP counts become ratchets); the roadmap's order (the SQL-read slice moves ahead of the remaining OLTP items); the agent-rule seeds (the storage-format migration mandate's pre-GA carve-out, the storage-spine mandate's WAL name, the OLAP executor sentence). Mandate numbers in this ADR are those of `CLAUDE.md.seed` (8 and 18a); `GEMINI.md.seed` numbers the same two rules 22 and 31a.
 | Keeps | ADR-096 D2, D3 and D5, and the front-door decision of D1; ADR-094; ADR-097 D0–D3; ADR-099; ADR-084 D2; the support contract's authority; every ratchet.
 | Relates to | ADR-052, ADR-054, ADR-059 (executor); ADR-046, ADR-051 (freshness); ADR-069, ADR-095, ADR-098 (durability); ADR-102, ADR-103 (distribution, pgdatalake contracts); `docs/00-product/MVP_TRUST_CORRIDOR.toml`; `docs/00-product/MVP_EXECUTION_SCORECARD.adoc`
 | Tracked under | link:../../10-quality/td/TD-SHAPE-1-product-shape-reconcile-tracker.adoc[TD-SHAPE-1] (new) for the items with no owner; existing TDs for the rest (§5)
@@ -142,7 +142,7 @@ Every row below cites what was read or measured. "Unverified" means this review 
 | ADR-094 defects (b) and (c); TD-USUB-2 and TD-USUB-3. This is a prerequisite of P1.
 |===
 
-== 2. Decisions (proposed)
+== 2. Decisions
 
 === D1 — One identity sentence, one proof
 
@@ -204,6 +204,8 @@ _Accepted 2026-12-23, with the freeze list as proposed below._
 
 === D4 — One WAL authority
 
+_Accepted 2026-12-23 as the target. No convergence code is written before the measurement in the second paragraph, and the throughput the canonical framing must hold is written into TD-WAL-2 before the run, so that the run decides._
+
 ADR-097 S2 is the later, Accepted decision: every modality write appends through the canonical
 record WAL (`TableWalAppender`) before an engine applies it. Recommendation: keep it, and make the
 vector write buffer its apply-and-flush stage (the ADR-069 driver and the precision-aware size
@@ -217,6 +219,8 @@ alternative is to amend ADR-097 S2, not to keep several logs.
 
 === D5 — One read token; every projection carries its coverage
 
+_Accepted 2026-12-23. ADR-046 is Accepted with it; its implementation stays with TD-LTAP-2._
+
 * Accept ADR-046. The read token is the pair (catalog snapshot, LSN). Every scan provider (S5)
   and every index projection (S7) reports the LSN it covers.
 * For a query's token the router does one of three things, and says which in EXPLAIN: wait, merge
@@ -225,6 +229,8 @@ alternative is to amend ADR-097 S2, not to keep several logs.
   in-memory sidecar is outside every supported claim.
 
 === D6 — Durability is a declared class
+
+_Accepted 2026-12-23 for the `volume` and `object` classes. `quorum` is named only so that the support contract can say it is commercial and not offered in the open-source engine; nothing is promised about it._
 
 ADR-098 D3 (Accepted; TD-SPINE-5) already declares two server-wide modes, resolved at boot:
 `local_volume`, and `object_store_serverless`, in which the vector WAL object is durable on the
@@ -248,6 +254,8 @@ on a real cloud store.
 
 === D7 — What tenancy claims, and where access control runs
 
+_Accepted 2026-12-23._
+
 * The isolation claim is the tenant path partition and nothing else, until TD-TENANT-2,
   TD-COLLNAME-1 and TD-PGWIRE-VECTENANT-1 close.
 * Inside a tenant, an access predicate is part of candidate generation (the allow-set of the
@@ -258,6 +266,8 @@ on a real cloud store.
   not verified by this review; the first step is to observe it.
 
 === D8 — One executor rule; non-SQL languages are frozen
+
+_Accepted 2026-12-23, with the ruling on the native published path at the end of this section._
 
 * DataFusion plans and executes. A native physical operator is admitted only as an optimizer-rule
   substitution (ADR-097 D1), default-off, when the ledger shows a corridor or M1 query whose
@@ -273,8 +283,19 @@ on a real cloud store.
   path under TD-FEDPATH-1.
 * Routing is decided by the trace-driven cost model already in the tree (D-e; TD-115) before any
   learned planner is considered. The RL planner is frozen (D3).
+* **Ruling on the native published path (2026-12-23).** `src/datafusion/native_tiles` is not an
+  optimizer-rule substitution: it is a separate planning and execution path, reached from
+  `src/query/execution/native_published.rs` and compiled only with the `native-sql-tiles`
+  feature, which is not a default feature. ADR-102 (Proposed) calls its state "opt-in
+  qualification only". It keeps that state: it stays behind its feature, earns no supported
+  claim, and new operators for it meet the same condition as any native operator (a ledger entry
+  showing a corridor or M1 query whose dominant cost term it moves). Whether it becomes a
+  substitution inside a DataFusion plan or stays a separate path is decided with ADR-102, not
+  here. How much of the delivery queue this moves was not assessed.
 
 === D9 — Governance that keeps the audit cheap
+
+_Accepted 2026-12-23, all five items. The dispositions of item 2 are recorded below the list._
 
 . **Roadmap milestones are named gates**, decoupled from version numbers: G1 correct and durable,
   G2 context in SQL, G3 evidence on real object stores, G4 SQL in the supported promise. A release
@@ -288,16 +309,42 @@ on a real cloud store.
 . **The storage-format migration mandate (8) gains the pre-GA carve-out** the owner decided on 2026-11-20, and every default-OFF
   gate gets an expiry: promote or delete (TD-ENVGATE-1).
 
+Dispositions under item 2 (2026-12-23):
+
+[cols="1,4", options="header"]
+|===
+| ADR | Disposition
+| ADR-046 | Accepted (D5).
+| ADR-051 | D1 and D2 Accepted: Strong is the shipped, test-asserted default for vector search, and LSN-pinned cache eligibility is implemented. D3 (a shared WAL-tail candidate pool) stays Proposed; ADR-051 names a tracking entry for it that was never filed.
+| ADR-069 | Accepted for S1 to S4, which shipped and were live-verified. The acceptance items its status line lists as open stay open as work, not as a reason to call the decision undecided.
+| ADR-095 | Stays Proposed, with a dated note: D2 of this ADR accepts it at level PG-OLTP-1 when the gates of that level pass.
+|===
+
 == 3. Not decided here
 
-* **The boundary with pgdatalake (D-g).** One option is that pgdatalake owns Postgres OLTP and
-  lake reads while ProximaDB is the context and index tier over them; ADR-099's 2026-12-12 note
-  already describes a disposable PAX search index over an externally owned table. That would
-  shrink ADR-095. This review knows pgdatalake only through ADR-102 and ADR-103, so this is a
-  question for the owner, not a finding.
 * **Which cloud object store is first**, pricing and packaging (unchanged from ADR-096 §4).
 * **Whether the guard patterns for pgwire transaction claims should relax** now that transaction
   control is Beta; only their wording was corrected.
+
+=== 3.1 Decided after filing (owner, 2026-12-23)
+
+* **The boundary with pgdatalake (D-g).** ProximaDB stops at PG-OLTP-1, "transactional state
+  beside context" (D2). General Postgres OLTP and lake reads are pgdatalake's; ProximaDB is the
+  context and index tier over them, as ADR-099's 2026-12-12 note already describes for a
+  disposable PAX search index over an externally owned table. Work on ADR-095 beyond level
+  PG-OLTP-1 is therefore not planned here. The recommendation was made knowing pgdatalake only
+  through ADR-102 and ADR-103; what it changes in ADR-095, ADR-102 and ADR-103 is not yet
+  written into them (TD-SHAPE-1 S11).
+* **The remaining SWIFT code is removed now, not at v1.0** (ledger row TD-152): one change that
+  removes the internal enum variant and the code written for SWIFT, and marks the wire value
+  reserved. This follows the owner's 2026-11-20 rule that a pre-GA break is documented, not
+  gated. RAPTOR's removal is already decided (D3) and is a separate change.
+* **Small items.** The cover image that advertised seven storage engines as production ready is
+  deleted with this change (no file referred to it). The corridor's binary targets stay the two
+  it lists; macOS on Apple Silicon is shipped and outside the corridor until the release smoke
+  runs on it. Two more are decided and not yet done (TD-SHAPE-1 S9): the benchmark page's
+  unmeasured figures are replaced by its measured baseline, and the ANN-benchmarks harness
+  returns an error where it returns fixed statistics today.
 
 == 4. Related work
 
