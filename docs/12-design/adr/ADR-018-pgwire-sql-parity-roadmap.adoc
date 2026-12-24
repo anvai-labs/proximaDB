@@ -454,6 +454,108 @@ merge read). ADR-095 also closes the two P2.D divergences recorded above. A tran
 reads overlay the transaction's own write set (TD-PGOLTP-4). Savepoints and transactional DDL
 (P3.B / P2.D residue) are TD-PGOLTP-9.
 
+== Amendment 2026-12-21: implicit transactions delivered (the 2026-12-15 contract on the wire)
+
+Verified against PostgreSQL 19.0 on the raw wire for every statement below
+(census of 2026-12-21; the oracle script is `pg_oracle.sh`). One write path now:
+every pgwire transaction — explicit, or the implicit unit of a simple Query
+message / an extended-protocol Sync group — stages its DML when the statement
+runs, through `StagedDmlTransaction` (`src/services/atomic_txn.rs`, opened
+lazily at the unit's first write), and one `commit_atomic` makes it durable.
+Each statement first takes the table locks it needs that the unit does not hold
+yet, and reads only then: one that waited for another transaction acts on the
+rows that one left. The wait is bounded (`LockWait`): expiry is 55P03, the
+session `lock_timeout` replaces the 10 s default, a shorter `statement_timeout`
+ends the wait with 57014, and a client that closes its connection ends it too, so
+nothing is applied for a client that was told it failed or has gone. A unit
+that already holds 64 MiB of staged rows takes no more (54000, nothing written);
+the rows are measured by the one record-size estimator, and one statement is not
+refused for its own size.
+
+* *Delimitation.* Simple protocol: outside an explicit transaction a Query
+  message is one implicit unit, whether it holds one statement or several; it
+  commits before the command tag of its last statement (`ReadyForQuery` still
+  reports idle), so the tag of a lone `INSERT` means the row is durable. Extended protocol: the
+  Executes between two Sync messages are one implicit unit, committed before
+  the `ReadyForQuery` of that Sync. `BEGIN` promotes an open unit (its staged
+  writes are the explicit transaction's). After an explicit `COMMIT` or
+  `ROLLBACK` inside a batch, the remaining statements form a new unit.
+* *Read-your-writes.* Inside a unit every read goes through the unit's
+  service — the base catalog, policies and locks over the staged view — so the
+  connection sees its own INSERT/UPDATE/DELETE rows and no other connection
+  does. The OLAP result cache is neither consulted nor fed inside a unit. The
+  parquet-backed OLAP engine cannot read staged rows and refuses (0A000) a
+  query that reads a table the unit has written, instead of answering without
+  them; it answers for every other table.
+* *Command tags* come from the staged statement's result (`UPDATE 1`,
+  `DELETE 1`, `INSERT 0 1`), and a duplicate key inside a transaction answers
+  23505 at the statement (it used to surface only at COMMIT as 25P02).
+* *`RETURNING`* (`INSERT|UPDATE|DELETE|UPSERT … RETURNING col [AS alias],
+  t.col, *`): the stored rows for INSERT/UPSERT, the new images for UPDATE,
+  the pre-image for DELETE; `RowDescription` resolved at Parse (so
+  Describe(statement/portal) reports the columns and Execute encodes binary by
+  them); zero affected rows keep the description and return no row. The list
+  is column references: an expression is refused 0A000 at Parse (TD-PGOLTP-5
+  keeps that).
+* *Statement error.* Inside an explicit transaction any error fails it (25P02
+  until `ROLLBACK`; `COMMIT` answers `ROLLBACK`), and the staged writes are
+  gone with it. Inside an implicit unit an error discards the unit and the
+  rest of the message is not run (`INSERT; INSERT; SELECT 1/0` keeps nothing).
+* *Transaction control, as PostgreSQL answers it:* `COMMIT`/`ROLLBACK` with no
+  transaction in progress → WARNING 25P01 and the tag; inside an implicit unit
+  `COMMIT` also commits what the unit staged so far (a later error in the
+  message does not undo it) and `ROLLBACK` discards it, and a new unit
+  continues either way; a
+  nested `BEGIN` → WARNING 25001; `SET TRANSACTION …` outside a transaction →
+  WARNING 25P01 and nothing is kept for the next one (`SET SESSION
+  CHARACTERISTICS` sets that, and a READ ONLY default refuses a write outside
+  a block too). That default is the session parameter
+  `default_transaction_read_only` and nothing else: `SET`, `RESET`, `RESET ALL`
+  and `DISCARD ALL` act on it, and a parameter set inside a transaction that does
+  not commit goes back to its old value. In a failed transaction Parse answers
+  25P02 for anything but its end, and what follows a `ROLLBACK` or `COMMIT` in
+  the same message runs in a unit of its own. `SET NAMES 'UTF8'` / `SET client_encoding` is
+  accepted (the server speaks UTF-8 only; another encoding is 22023).
+* *Two connections.* A unit holds its tables' op-locks until it ends, so a
+  second connection's write to the same table waits (PostgreSQL: the row lock),
+  then sees the committed rows: the duplicate answers 23505 after the first
+  commits and succeeds after it rolls back. A second connection never sees the
+  first's uncommitted rows. The lock is the whole table's: a writer of an
+  unrelated row waits too, where PostgreSQL does not (TD-PGOLTP-4). An error
+  releases the locks at once, in an explicit transaction too. DROP and ALTER
+  over pgwire take the same lock, and COMMIT refuses (40001) when a table the
+  unit wrote was dropped, recreated or its columns altered by a path that does
+  not.
+* *Statements that do not stage* — DDL, COPY, TRUNCATE, `EXPLAIN ANALYZE` of a
+  write, `INSERT … SELECT` — are refused inside an explicit transaction
+  (0A000). In an implicit unit they run, after what the unit staged is
+  committed: they see it, and cannot wait for this connection's own locks.
+  TRUNCATE, `EXPLAIN ANALYZE` of a write, `INSERT … SELECT` and a write to a
+  vector-profile table take their table locks before they read, under the same
+  bounded wait as a staged statement (`LockedDirectWrite`), and so do DROP and
+  ALTER. COPY takes no table lock. The
+  unit is therefore not atomic across such a statement, where PostgreSQL's is
+  (TD-PGOLTP-9).
+* *Durability is one unit; visibility is not yet.* A reader on another
+  connection can see a commit partly applied (TD-PGOLTP-4).
+* *Retired:* the P2.D text-buffer replay (`TransactionBuffer` entries,
+`replay_transaction_buffer`, `DmlService::replay_legacy_statement`, the
+`legacy_replay` module). `[oltp] atomic_commit` (`PROXIMADB_OLTP_ATOMIC_COMMIT`)
+no longer selects a pgwire COMMIT path or the path of a cascading DELETE (always
+one unit now); it keeps governing the direct-path multi-row append frame.
+* *Breaking change (accepted pre-GA):* a transaction with more than one
+  operation always writes one group frame, whatever `[oltp] atomic_commit`
+  says; a binary from before group frames cannot read it. Mixed-version
+  rollbacks across it are unsupported.
+
+Out of scope, each verified against the oracle and listed with both answers in
+the PR: DDL inside a transaction (0A000; PostgreSQL runs it), savepoints
+(0A000; PostgreSQL 25P01 outside a block, and they work inside one),
+REPEATABLE READ / SERIALIZABLE (0A000), `SET CONSTRAINTS` (0A000), `PREPARE
+TRANSACTION` (0A000; PostgreSQL 25P01 outside a block), `SHOW
+transaction_isolation` (empty), RETURNING expressions, a `RETURNING` row set
+larger than `Execute(max_rows)`. TD-PGOLTP-9 keeps the first two.
+
 == Amendment 2026-12-15: implicit transaction boundaries
 
 This contract gates the wire integration. The coordinator refactor preserves

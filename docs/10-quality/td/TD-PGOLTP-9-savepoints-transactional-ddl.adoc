@@ -29,3 +29,10 @@
   crash.
 * Alembic and Prisma migrate run inside a transaction.
 * psql's `ON_ERROR_ROLLBACK` (which uses implicit savepoints) works.
+
+== Added 2026-12-22 (review of the pgwire transaction PR)
+
+In an *implicit* unit, DDL, COPY, TRUNCATE, `EXPLAIN ANALYZE` of a write and `INSERT … SELECT`
+commit what the unit staged before they run. `INSERT INTO t …; CREATE TABLE u …; SELECT 1/0` in
+one message therefore keeps the row and the table; PostgreSQL keeps neither. Closing this needs
+the transactional DDL above.

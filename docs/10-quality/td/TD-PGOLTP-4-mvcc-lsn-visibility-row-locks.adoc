@@ -43,3 +43,21 @@
   throughput scaling is measured under pgbench `-c 1/8/32`.
 * `SELECT … FOR UPDATE` blocks a second writer until COMMIT or ROLLBACK.
 * A memory bound under a long-running snapshot is demonstrated.
+
+== Added 2026-12-22 (review of the pgwire transaction PR)
+
+Since transactions stage at the statement, the table op-lock is held from the first write to the
+end of the transaction, not only during COMMIT. Until the key-lock table above exists:
+
+* Two transactions that write different rows of one table serialize; PostgreSQL runs both.
+* Over pgwire every writer waits at most `lock_timeout` (10 s by default) or `statement_timeout`,
+  a lone statement included. REST and gRPC writes wait without a bound.
+* Two transactions that lock tables in crossing order (one writes `a` then `b`, the other `b` then
+  `a`) have no deadlock detector. Both wait the whole `lock_timeout`, 10 s by default, both end with
+  55P03, and the work of both is lost; meanwhile every other writer of the two tables waits too.
+  PostgreSQL finds the cycle after `deadlock_timeout` (1 s by default), ends one with 40P01 and lets
+  the other commit. A retry that repeats the order can fail the same way: until the key-lock table
+  exists, write tables in one order, or set a short `lock_timeout`.
+* A statement that waited reads everything the transaction it waited for committed, rows that one
+  inserted included. PostgreSQL's READ COMMITTED snapshot leaves those out of an UPDATE or DELETE.
+* Another connection can count a commit that is partly applied.

@@ -67,6 +67,20 @@ pub enum ProximaTreeNode {
     Object(ProximaTree),
 }
 
+impl ProximaTreeNode {
+    /// The bytes this node holds beyond its own fixed size: a value's payload
+    /// ([`ProximaValue::payload_bytes`]), or an object's names and nodes.
+    pub fn payload_bytes(&self) -> usize {
+        match self {
+            Self::Value(value) => value.payload_bytes(),
+            Self::Object(fields) => fields
+                .iter()
+                .map(|(name, node)| name.len() + std::mem::size_of::<Self>() + node.payload_bytes())
+                .sum(),
+        }
+    }
+}
+
 /// Nested property map — the `props` field of [`ProximaRecord`].
 pub type ProximaTree = HashMap<String, ProximaTreeNode>;
 

@@ -18,7 +18,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::GenericDialect;
 use tracing::{debug, info};
 
-use super::{AutocommitFailure, DmlVerb, FatalSent, MAX_PGWIRE_MESSAGE_LEN, PostgresProtocol};
+use super::{DmlVerb, FatalSent, MAX_PGWIRE_MESSAGE_LEN, PostgresProtocol};
 use crate::network::arrow_ipc::ArrowProtoCodec;
 use crate::query::sql_frontend::admission::parse_admitted;
 use crate::query::sql_frontend::parser::{unquote_identifier_text, unquote_object_name};
@@ -719,16 +719,11 @@ impl PostgresProtocol {
             return self.send_copy_complete(table, 0).await;
         }
         match self
-            .execute_autocommit_dml(dml_service, insert, Some(tenant_ctx), table, tenant)
+            .execute_direct_dml(dml_service, insert, Some(tenant_ctx), table, tenant, &[])
             .await
         {
             Ok(result) => self.send_copy_complete(table, result.rows_affected).await,
-            Err(AutocommitFailure::Atomic(error)) => {
-                self.send_autocommit_atomic_failure(error).await
-            }
-            Err(AutocommitFailure::Statement(error)) => {
-                self.send_dml_statement_error(DmlVerb::Copy, error).await
-            }
+            Err(error) => self.send_dml_unit_error(DmlVerb::Copy, error).await,
         }
     }
 

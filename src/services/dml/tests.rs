@@ -7380,13 +7380,11 @@ fn statistics_delta_fold_matches_the_four_helpers_it_replaced() {
 async fn commit_atomically(dml: &Arc<DmlService>, statements: Vec<DmlStatement>) {
     let unit: Vec<_> = statements
         .into_iter()
-        .map(|statement| crate::services::atomic_txn::AtomicStatement {
-            statement,
-            tenant: None,
-            table: "cost_tbl".to_string(),
+        .map(|statement| {
+            crate::services::atomic_txn::AtomicStatement::new(statement, None, "cost_tbl")
         })
         .collect();
-    crate::services::atomic_txn::execute_atomically(dml, &unit, None)
+    crate::services::atomic_txn::execute_atomically(dml, &unit)
         .await
         .expect("transaction commits");
 }
@@ -8290,13 +8288,68 @@ async fn transaction_fork_defers_statistics_until_commit() {
     assert_eq!(row_count().await, 2, "committed rows are counted once");
 }
 
+/// A DELETE and a TRUNCATE that wait for a table's op-lock read their rows after
+/// the wait, on the shared service every surface calls (REST and gRPC wait here;
+/// pgwire takes the lock before it calls).
+#[tokio::test]
+async fn a_delete_that_waited_for_the_table_lock_reads_its_rows_after_it() -> Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let (dml, parser) = native_table_fixture(
+        &temp_dir,
+        "CREATE TABLE waited (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));",
+    )
+    .await;
+    let run = |sql: &str| {
+        parser
+            .parse_dml(sql)
+            .map(|statement| statement.expect("DML"))
+    };
+    dml.execute(run(
+        "INSERT INTO waited (id, val) VALUES ('a', 'x'), ('b', 'x');",
+    )?)
+    .await?;
+
+    for (while_locked, truncate, deleted) in [
+        ("UPDATE waited SET val = 'kept' WHERE id = 'b';", false, 1),
+        ("INSERT INTO waited (id, val) VALUES ('c', 'x');", true, 2),
+    ] {
+        let table = [("waited".to_string(), None, TxnLockScope::Target)];
+        let tables = dml.transaction_op_lock_set(&table).await?;
+        let permits = dml.acquire_transaction_op_locks(&tables).await?;
+        let waiting = async {
+            if truncate {
+                dml.truncate_table("waited", None).await
+            } else {
+                dml.execute(run("DELETE FROM waited WHERE val = 'x';")?)
+                    .await
+            }
+        };
+        let holder = async {
+            // The DELETE has run up to the lock when this future is polled.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let result = dml
+                .holding_op_locks(tables)
+                .execute(run(while_locked)?)
+                .await;
+            drop(permits);
+            result
+        };
+        let (waited, held) = tokio::join!(waiting, holder);
+        held?;
+        assert_eq!(waited?.rows_affected, deleted, "after `{while_locked}`");
+    }
+    Ok(())
+}
+
 /// Review S4a F5: a transaction fork must RETAIN the cross-pod DML lease a
 /// statement took, not release it when the statement finishes staging — the
 /// commit task releases it only after the durable write. Without this, another
 /// pod could write between staging and commit (TD-110 S1 guarantee).
 #[tokio::test]
 async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
-    use crate::services::atomic_txn::{AtomicStatement, execute_atomically};
+    use crate::services::atomic_txn::{
+        AtomicStatement, LockWait, StagedDmlTransaction, execute_atomically,
+    };
     use crate::services::record_store::{
         CatalogRoutingTableRecordStore, DirectWalTableRecordStore,
     };
@@ -8396,6 +8449,42 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         .expect("the other pod gets the lease once it is released");
     after.release().await;
 
+    // A statement that matches no row keeps its lease until its unit ends too.
+    let dml = Arc::new(dml);
+    for sql in [
+        "UPDATE leased SET val = 'w' WHERE id = 'nobody';",
+        "DELETE FROM leased WHERE id = 'nobody';",
+    ] {
+        let zero_rows = AtomicStatement::new(
+            parser.parse_dml(sql)?.expect("a DML statement"),
+            None,
+            "leased",
+        );
+        let unit = StagedDmlTransaction::begin_lazy(&dml)
+            .map_err(|error| anyhow::anyhow!(error.message()))?;
+        let (unit, result) = unit
+            .execute(&zero_rows, LockWait::default())
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message()))?;
+        assert_eq!(result.rows_affected, 0, "{sql}");
+        // Asked of the unit, not of the other pod: a dropped guard is released
+        // in the background, so the pod could still be refused for a moment.
+        let retained = unit.read_service().retained_dml_guards.clone();
+        assert_eq!(
+            retained.map(|guards| guards.lock().len()),
+            Some(1),
+            "the lease of `{sql}` must outlive the statement"
+        );
+        unit.commit()
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message()))?;
+        let after = other_pod
+            .acquire_table_dml_lock(&table_id, None, LockIntent::Write)
+            .await?
+            .expect("the other pod gets the lease once the unit has ended");
+        after.release().await;
+    }
+
     // Volatile WAL accepts ordinary atomic units, but cannot check retained
     // generations. A lease-enabled commit must keep its guards through both
     // the coordinator and catalog router, and refuse before append here.
@@ -8409,16 +8498,12 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         direct.clone(),
         direct,
     ));
-    let statement = [AtomicStatement {
-        statement: insert,
-        tenant: None,
-        table: "leased".to_string(),
-    }];
+    let statement = [AtomicStatement::new(insert, None, "leased")];
     let guarded = Arc::new(
         DmlService::with_record_store(manager.clone(), router.clone())
             .with_dml_lock_service(lock_service),
     );
-    let error = execute_atomically(&guarded, &statement, None)
+    let error = execute_atomically(&guarded, &statement)
         .await
         .err()
         .expect("the guarded commit must refuse the volatile WAL");
@@ -8431,10 +8516,71 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
     assert!(volatile_wal.entries().await.is_empty());
 
     let unguarded = Arc::new(DmlService::with_record_store(manager, router));
-    execute_atomically(&unguarded, &statement, None)
+    execute_atomically(&unguarded, &statement)
         .await
         .expect("the same router and WAL accept a transaction without leases");
     assert_eq!(volatile_wal.entries().await.len(), 1);
+    Ok(())
+}
+
+/// Not every writer of the catalog takes a table's op-lock. COMMIT compares the
+/// definition it locked with the one that is there: a table that was dropped,
+/// or dropped and created again, gets none of the transaction's rows (40001).
+#[tokio::test]
+async fn commit_refuses_a_table_that_was_replaced_without_its_lock() -> Result<()> {
+    use crate::services::atomic_txn::{AtomicStatement, LockWait, StagedDmlTransaction};
+    use crate::services::record_store::DirectWalTableRecordStore;
+    use crate::services::{MemoryTableWalAppender, MemtableRecordStorage};
+
+    #[derive(Debug, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        Dropped,
+        Replaced,
+    }
+    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+    let insert = parser
+        .parse_dml("INSERT INTO swapped (id, val) VALUES ('a', 'v');")?
+        .expect("a DML statement");
+    for meanwhile in [Meanwhile::Nothing, Meanwhile::Dropped, Meanwhile::Replaced] {
+        let temp_dir = tempfile::tempdir()?;
+        let manager = native_catalog_with_table(
+            temp_dir.path(),
+            &parser,
+            "CREATE TABLE swapped (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));",
+        )
+        .await;
+        let wal = Arc::new(MemoryTableWalAppender::new());
+        let rows = Arc::new(MemtableRecordStorage::new());
+        let store = DirectWalTableRecordStore::new(rows, wal.clone());
+        let dml = Arc::new(dml_over(&manager, Arc::new(store)));
+        let begin = StagedDmlTransaction::begin_lazy(&dml);
+        let unit = begin.map_err(|error| anyhow::anyhow!(error.message()))?;
+        let statement = AtomicStatement::new(insert.clone(), None, "swapped");
+        let (unit, _) = unit
+            .execute(&statement, LockWait::default())
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message()))?;
+
+        let (catalog, table_id) = manager.resolve_table("swapped").await?;
+        let mut schema = catalog.get_table(&table_id).await?;
+        if meanwhile != Meanwhile::Nothing {
+            assert!(catalog.drop_table(&table_id, true).await?);
+        }
+        if meanwhile == Meanwhile::Replaced {
+            schema.object_id = None;
+            catalog.create_table(&table_id, schema).await?;
+        }
+        let outcome = unit.commit().await.map_err(|error| error.sqlstate("XX000"));
+        let written = wal.entries().await.len();
+        if meanwhile == Meanwhile::Nothing {
+            assert!(outcome.is_ok(), "{outcome:?}");
+            assert_eq!(written, 1);
+        } else {
+            assert_eq!(outcome.err(), Some("40001"), "{meanwhile:?}");
+            assert_eq!(written, 0, "{meanwhile:?}");
+        }
+    }
     Ok(())
 }
 

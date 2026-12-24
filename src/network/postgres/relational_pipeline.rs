@@ -1921,6 +1921,9 @@ pub(super) async fn try_run_select_typed(
         sql_names
     };
     let mut in_vector_store = false;
+    // Whether the calling transaction staged a write to a table this query reads.
+    #[cfg(feature = "datafusion-integration")]
+    let mut reads_staged_writes = false;
     // P1: per-table Parquet location (object-store backed), populated only under the
     // `datafusion-integration` feature so the OLAP DataFusion route is never taken
     // (nor advertised) when the build can't honor it.
@@ -1979,6 +1982,11 @@ pub(super) async fn try_run_select_typed(
             Ok(catalog_schema) => {
                 in_vector_store |= TableRecordStoreRoute::for_schema(&catalog_schema)
                     != TableRecordStoreRoute::RelationalStorage;
+                #[cfg(feature = "datafusion-integration")]
+                {
+                    reads_staged_writes |=
+                        dml.has_staged_writes_for(&catalog_schema, tenant_ctx.as_ref());
+                }
                 if catalog_schema
                     .storage_layouts
                     .iter()
@@ -2366,6 +2374,18 @@ pub(super) async fn try_run_select_typed(
                     .map(|tr| (t.table_name.clone(), *tr))
             })
             .collect();
+
+        // ADR-095 D3: every OLAP engine below reads Parquet plus the WAL change feed,
+        // neither of which holds a transaction's staged writes. Answering from
+        // here for a table the calling transaction wrote would silently miss
+        // its own earlier statements, so refuse (typed, before any result). A
+        // query over other tables is answered.
+        if reads_staged_writes {
+            return Some(Err(coded_error(
+                "0A000",
+                "this query routes to the parquet-backed OLAP engine, which cannot read the rows the current transaction wrote to a table of this query; commit or roll back first",
+            )));
+        }
 
         // PRIMARY dispatch — a thin match over the authoritative backend. Each arm
         // attempts its engine and RETURNS on success; on decline it falls through

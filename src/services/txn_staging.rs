@@ -34,6 +34,7 @@ use crate::services::record_store::{
     TableRecordStore, TableRecordWriteResult, UniqueCandidateSet, UniqueConflict,
     memtable_partition_keys, proxima_record_to_get_response, record_unique_tuple,
 };
+use crate::storage::memtable::specialized::wal_behavior::WALVectorBatch;
 use crate::storage::tenant::context::TenantContext;
 
 /// The record store (or the route a transaction spans) cannot commit atomically.
@@ -92,7 +93,13 @@ type TableOverlay = BTreeMap<String, Option<ProximaRecord>>;
 struct StagedState {
     writes: Vec<StagedTableWrite>,
     overlay: HashMap<TableKey, TableOverlay>,
+    /// Estimated memory of `writes` ([`StagingTableRecordStore::staged_bytes`]).
+    bytes: usize,
 }
+
+/// What one staged write is charged beyond its records: its batch holds the
+/// table's schema, so many one-row writes are bounded too.
+const STAGED_WRITE_OVERHEAD: usize = 512;
 
 /// Captures a transaction's writes and serves reads as base ∪ staged.
 pub struct StagingTableRecordStore {
@@ -148,6 +155,15 @@ impl StagingTableRecordStore {
     /// The captured writes, in execution order, for `commit_atomic`.
     pub fn into_batches(self) -> Vec<StagedTableWrite> {
         self.state.into_inner().writes
+    }
+
+    /// The memory the staged writes are estimated to hold: every record image
+    /// staged so far, by the one record-size estimator
+    /// ([`WALVectorBatch::estimate_records_size`]). A row written twice counts
+    /// twice, since both images are kept for the commit. The overlay's copy of
+    /// each row's latest image is not counted.
+    pub fn staged_bytes(&self) -> usize {
+        self.state.lock().bytes
     }
 
     /// Staged state for one key: `None` = untouched by the transaction,
@@ -275,8 +291,19 @@ impl TableRecordStore for StagingTableRecordStore {
             }
         }
 
+        if mutations.is_empty() {
+            return Ok(TableRecordWriteResult::success(Vec::new()));
+        }
         let record_ids: Vec<String> = mutations.iter().map(|m| m.record.oid.clone()).collect();
+        let bytes: usize = mutations
+            .iter()
+            .map(|m| WALVectorBatch::estimate_records_size(std::slice::from_ref(&m.record)))
+            .sum();
         let mut state = self.state.lock();
+        state.bytes = state
+            .bytes
+            .saturating_add(bytes)
+            .saturating_add(STAGED_WRITE_OVERHEAD);
         let table = state.overlay.entry(key).or_default();
         for mutation in &mutations {
             let image = match mutation.kind {
@@ -571,6 +598,21 @@ impl TableRecordStore for StagingTableRecordStore {
 
     fn has_change_feed(&self, table_schema: &CatalogTableSchema) -> bool {
         self.base.has_change_feed(table_schema)
+    }
+
+    fn has_staged_writes_for(
+        &self,
+        table_schema: &CatalogTableSchema,
+        tenant_context: Option<&TenantContext>,
+    ) -> bool {
+        self.state
+            .lock()
+            .overlay
+            .contains_key(&table_key(table_schema, tenant_context))
+    }
+
+    fn supports_atomic_commit_for(&self, table_schema: &CatalogTableSchema) -> bool {
+        self.base.supports_atomic_commit_for(table_schema)
     }
 
     async fn capture_snapshot_lsn(
