@@ -142,7 +142,7 @@ for a RaBitQ base and off for the others):
   written by the default never does.
 
 So the tag is not a trial: it carries two choices that have no other per-collection spelling
-(mode 1, and the exact route without a declared precision). Retire it when a typed collection
+(mode 1, and the exact route on a lossy base without a declared precision). Retire it when a typed collection
 setting expresses both, and the default flip under Acceptance above is decided either way; under
 the Decision direction above the tag is also the `fp32` opt-in if the default becomes fp16, so it
 cannot go before that decision. A collection that carries the tag at retirement keeps the same

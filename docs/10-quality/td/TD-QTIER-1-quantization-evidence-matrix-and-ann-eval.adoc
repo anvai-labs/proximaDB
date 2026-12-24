@@ -273,7 +273,8 @@ Each row was checked in source before this TD was filed. Corrections are in the 
 in-block `RERANK_BASE` stripe. On the default coalesced layout that stripe is not written (the
 writer hoists the vector tier, and Region B, which search reranks from, is always SQ8; see the
 premises table above and the env-gate registry row), so the tag changes nothing on disk. It
-acts only on a server started with `PROXIMADB_PAX_COALESCED_RABITQ=0` and a RaBitQ base. Retire
+acts only where the layout is not coalesced: a RaBitQ base on a server started with
+`PROXIMADB_PAX_COALESCED_RABITQ=0`, or the legacy `Auto` writer with `PROXIMADB_VECTOR_RABITQ_ENABLE`. Retire
 the tag and the gate when that kill-switch is removed. If Region B gains a selectable encoding
 before then, a finer value becomes the default only when this TD's matrix shows, on every corpus
 it carries, a recall@10 gain over SQ8 at the default shortlist together with the bytes read per

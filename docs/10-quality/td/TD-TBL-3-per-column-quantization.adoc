@@ -38,7 +38,7 @@ the aliases `raw_f32`, `raw`, `f32`; an unrecognized value resolves to `Auto`) i
 RaBitQ is the default, and the field stays as the collection-level fallback under the per-column
 property this TD adds. It is retired only if per-column quantization makes a collection-level
 value meaningless, which this TD does not plan. The field is not reachable from REST: the OpenAPI
-spec, the v2 proto and the generated clients do not carry it, and the REST and Arrow Flight
+spec, the v2 proto and the generated REST clients do not carry it (the v1 gRPC stubs do), and the REST and Arrow Flight
 create paths set it to `None`.
 
 `pax_vector_format:on|off` is a leftover of the retired `.sst` write path. `on` changes nothing.
