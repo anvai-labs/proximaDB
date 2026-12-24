@@ -31,8 +31,7 @@ embedding IS NULL` matched rows that have a vector, and a metadata field named
 a JSON object, which replaces the metadata and leaves the declared columns,
 the ones given in the collection's schema with their type; a declared column is
 set by its name and refused inside `props`. The server sets
-the other three. Comparing a timestamp or the whole `props` object can be refused
-(TD-SQLCOLL-2).
+the other three. Comparing the whole `props` object can be refused (TD-SQLCOLL-2).
 
 **Breaking (SQL on collections):** a metadata field that has the name of
 one of the collection's own columns (`oid`, `embedding`, `tenant_id`,
@@ -69,6 +68,75 @@ instead of leaving it out (TD-PGWIRE-COPY-2).
 **Fixed (missing results, SST):** with the in-memory index turned on
 (`enable_axis_indexes`, off by default), a search after a restart could miss
 stored rows once enough new ones had arrived (TD-SEARCH-5).
+
+**Fixed (data loss):** over pgwire, a `DELETE` or `UPDATE` could change rows its
+`WHERE` does not match: `d > '2026-01-15'` on a `DATE` column, `f < 1e400`,
+`i NOT LIKE NULL OR i LIKE '%'` on an integer column, or a malformed date or
+UUID after `<>` changed every row. Dates, times, UUIDs, booleans and numbers now
+compare as values, and text the column's type cannot read is refused.
+So could a backslash or an `ESCAPE` in `LIKE`, which was ignored, a date
+compared with a text column, a float compared with a large integer or a
+`NUMERIC`, and a column of another table (`other.id = 1`), which is now `42P01`.
+`LIMIT`, `ORDER BY`, `USING` and `FROM` in a `DELETE` or `UPDATE` were ignored, so
+`DELETE … LIMIT 1` deleted every match; they are refused, as is a column assigned
+twice in one `SET`. A cast inside another cast, a sign before a date or a text,
+and a `NaN`, time or interval parameter are read by their type or refused.
+`NUMERIC` arithmetic in a `WHERE` has PostgreSQL's digits and scale
+(`n <> 1 / 3.0`), and a parameter keeps its declared type under a cast
+(`t = $1::text` for a UUID in capitals).
+
+**Fixed (wrong data):** a number below 0.1 written with an exponent (`5e-2`,
+`8.1e-5`) was stored as 1 or -1 in an integer column; it is 0. A `REAL` stored in
+a `NUMERIC` column has the six digits it is good for, a `DOUBLE PRECISION` 15.
+Rows stored before keep their value.
+
+**Fixed (performance):** a cast over float arithmetic was evaluated twice at every
+level, so each nested cast doubled the time of a statement.
+
+**Breaking (pgwire SQL):** an unqualified target column in `ON CONFLICT … DO
+UPDATE` is refused with `42702`, as in PostgreSQL: write
+`SET counter = t.counter + 1`. A `WHERE` the server cannot read is refused with
+`0A000` in a `SELECT`, an `UPDATE` and a `DELETE`; the last two said `42601`. `TIME '24:00:00'` is not stored.
+
+**Breaking (gRPC SQL):** `ExecuteQuery` returns a `UUID` column as a `uuid_value`
+(16 bytes, declared `UUID`); it was a `text_value`. REST and pgwire still answer
+its text, and the Python client turns the value into the same text, with hyphens.
+
+**Fixed (vector search over a table):** the `WHERE` beside `ORDER BY … <->` compared
+a literal's text with the column, so a condition on a `DATE`, `NUMERIC` or `UUID`
+column found nothing and `<>` found every row. It reads as any other `WHERE` now.
+A column that does not exist is refused with `42703`; the search returned no rows.
+
+**Fixed (wrong results):** `max`, `min` and `ORDER BY` over an expression that mixes integer
+and float types, as in `max(CASE WHEN ... THEN i ELSE 0 END)` or
+`max(GREATEST(i, b))`, followed the order of the rows. They compare the numbers.
+A `NUMERIC` column is still ordered by its text there (TD-ROWORDER-1).
+
+**Changed (SQL conditions):** a stored value that the column's type cannot read,
+such as an empty text in a UUID column, matches no comparison: `u <> '...'`
+no longer finds that row. An aggregate, a join or an upsert reads such a UUID as
+NULL. SQL no longer writes such a value, and earlier versions did.
+
+**Fixed (wrong rows):** in an aggregate, a join, `GREATEST`, `LEAST` or the `WHERE` of an
+upsert, `NaN` was equal to every number or to none, so an upsert could change a row it
+had to leave and a join missed the rows that hold it. It equals a `NaN` and is above
+every number, as in PostgreSQL. There, too,
+the text of a constant cast to `VARCHAR(n)` is cut to its length now, and a cast to
+`CHAR(n)` is refused; over a table that `ALTER TABLE … MATERIALIZE` published neither is
+so everywhere, and the length is still ignored for a column (TD-RELCAST-1).
+
+**Fixed (pgwire):** a parameter a client declares as `unknown` (OID 705) takes its type
+from the statement, as one it leaves undeclared; the query was refused.
+
+**Fixed (SQL):** `concat` skips a `NULL` argument on every route.
+
+**Fixed (SQL):** a `DELETE` failed with an internal error when another connection
+dropped an unrelated table at the same moment.
+
+**Changed (pgwire):** a `UUID` is stored in lower case with hyphens, whatever
+spelling was written. Rewrite a row whose UUID key was stored in another
+spelling: `=` does not find it. Integer overflow and division by zero answer
+`22003` and `22012`.
 
 **Fixed (tenant isolation):** the SQL table functions `DOCUMENT_QUERY`,
 `GRAPH_QUERY`, `LOGS`, `METRICS`, `TRACES` and `documents`, the AQL

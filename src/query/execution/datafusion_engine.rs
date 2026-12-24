@@ -506,9 +506,9 @@ impl DataFusionLocalEngine {
         };
 
         let df = match lowered_plan {
-            None if pinned_uses_engine_sql => {
-                engine_sql(&ctx, sql).await.map_err(|e| typed("sql", e))?
-            }
+            None if pinned_uses_engine_sql => engine_sql(&ctx, &uuid_constants_as_text(sql))
+                .await
+                .map_err(|e| typed("sql", e))?,
             Some(plan) => {
                 tracing::debug!(
                     target: "proximadb::compute_route",
@@ -557,7 +557,7 @@ impl DataFusionLocalEngine {
                     }
                 }
                 let repaired = case_repair_sql_for_datafusion(sql, &spellings);
-                engine_sql(&ctx, &repaired)
+                engine_sql(&ctx, &uuid_constants_as_text(&repaired))
                     .await
                     .map_err(|e| typed("sql", e))?
             }
@@ -702,6 +702,60 @@ impl proximadb_relational_frontend::CatalogLookup for ParquetSchemaCatalog {
             .get(&normalize_table_key(name))
             .map(std::sync::Arc::clone)
     }
+}
+
+/// `CAST('…' AS UUID)`, as Bind writes a parameter declared a uuid, as its text
+/// in PostgreSQL's spelling: DataFusion has no UUID, and the published files hold
+/// the text. A cast of anything but a constant is left, and refused there.
+fn uuid_constants_as_text(sql: &str) -> std::borrow::Cow<'_, str> {
+    use sqlparser::ast::{DataType, Expr as SqlExpr, Value, visit_expressions_mut};
+    if !sql
+        .as_bytes()
+        .windows(4)
+        .any(|word| word.eq_ignore_ascii_case(b"uuid"))
+    {
+        return sql.into();
+    }
+    let dialect = sqlparser::dialect::GenericDialect {};
+    let Ok(mut statements) = sqlparser::parser::Parser::parse_sql(&dialect, sql) else {
+        return sql.into();
+    };
+    let mut changed = false;
+    let _ = visit_expressions_mut(&mut statements, |expr| {
+        if let SqlExpr::Cast {
+            expr: inner,
+            data_type: data_type @ DataType::Uuid,
+            ..
+        } = expr
+            && let SqlExpr::Value(constant) = inner.as_mut()
+        {
+            let text = match &constant.value {
+                Value::Null => None,
+                Value::SingleQuotedString(text) => {
+                    let Some(uuid) = proximadb_data_model::parse_uuid_text(text) else {
+                        return std::ops::ControlFlow::<()>::Continue(());
+                    };
+                    Some(proximadb_data_model::uuid_text(&uuid))
+                }
+                _ => return std::ops::ControlFlow::Continue(()),
+            };
+            changed = true;
+            *data_type = DataType::Text;
+            if let Some(text) = text {
+                constant.value = Value::SingleQuotedString(text);
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    if !changed {
+        return sql.into();
+    }
+    statements
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+        .into()
 }
 
 /// TD-OLAP-18: repair unquoted identifier case for DataFusion's SQL planner.
@@ -2022,14 +2076,248 @@ pub(crate) mod constant_select {
         first_rejected(&query.body)
     }
 
+    /// The constant arithmetic PostgreSQL refuses before it runs a statement
+    /// and the engine evaluates by its own rules instead: DataFusion wraps
+    /// integer arithmetic (`9223372036854775807 + 1` is the bigint minimum,
+    /// where PostgreSQL answers 22003 `bigint out of range`; `SELECT $1 + $1`
+    /// with a smallint `16384` is -32768, 22003 `smallint out of range`), and
+    /// a NUMERIC literal beyond the numeric format (`0e10000000000`) is read
+    /// as a value. Read with the same fold the record reader's WHERE uses —
+    /// each typed parameter as the `CAST` of its type, as Bind writes it —
+    /// on both Describe and Execute. `None` where nothing refuses.
+    ///
+    /// An operand PostgreSQL does not evaluate raises neither 22003 nor
+    /// 22012: a CASE branch whose constant condition rules it out, an argument
+    /// after COALESCE's first non-NULL constant, the right side of `false AND`
+    /// and `true OR` (`CASE WHEN $1 = 0 THEN 0 ELSE 100 / $1 END`). Where the
+    /// deciding constant is not one the fold reads (a function call), a
+    /// division by zero is left to the engine, which raises it if it gets
+    /// there; an overflow is refused here, because the engine's integers wrap
+    /// (`CASE WHEN length('a') = 2 THEN 1 ELSE 9223372036854775807 + 1 END`).
+    fn constant_arithmetic_postgresql_refuses(sql: &str) -> Option<DataFusionSqlError> {
+        use crate::query::sql_frontend::parser::{SqlFrontendParser, is_arithmetic_operator};
+        use proximadb_catalog::relational::{
+            RelationalConstraintKind, RelationalConstraintViolation,
+        };
+        use sqlparser::ast::{
+            BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator,
+            Value, Visit, Visitor,
+        };
+        use std::ops::ControlFlow;
+
+        struct Refusals {
+            parser: SqlFrontendParser,
+            /// The operands PostgreSQL does not evaluate (`Some(false)`) and
+            /// those the fold cannot tell of (`None`), by address: the visitor
+            /// hands out the statement's own nodes.
+            unevaluated: std::collections::HashMap<*const Expr, Option<bool>>,
+            /// How many operands of the first kind enclose the node visited.
+            skipped: usize,
+            /// How many of the second kind do.
+            undecided: usize,
+            /// The constant whose operands are being visited: its fold has
+            /// read them all.
+            folded: Option<*const Expr>,
+        }
+
+        impl Refusals {
+            fn mark_unevaluated(&mut self, expr: &Expr) {
+                match expr {
+                    Expr::Case {
+                        operand,
+                        conditions,
+                        else_result,
+                        ..
+                    } => {
+                        let branches = self.parser.unevaluated_case_branches(
+                            operand.as_deref(),
+                            conditions,
+                            else_result.as_deref(),
+                        );
+                        self.unevaluated.extend(
+                            branches
+                                .into_iter()
+                                .map(|(branch, reached)| (std::ptr::from_ref(branch), reached)),
+                        );
+                    }
+                    Expr::BinaryOp {
+                        left,
+                        op: op @ (BinaryOperator::And | BinaryOperator::Or),
+                        right,
+                    } => {
+                        let reached = self
+                            .parser
+                            .evaluates_right_operand(left, matches!(op, BinaryOperator::Or));
+                        if reached != Some(true) {
+                            self.unevaluated
+                                .insert(std::ptr::from_ref(right.as_ref()), reached);
+                        }
+                    }
+                    Expr::Function(call)
+                        if call.name.to_string().eq_ignore_ascii_case("coalesce") =>
+                    {
+                        let FunctionArguments::List(list) = &call.args else {
+                            return;
+                        };
+                        let mut reached = Some(true);
+                        for argument in &list.args {
+                            let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) = argument
+                            else {
+                                return;
+                            };
+                            if reached != Some(true) {
+                                self.unevaluated
+                                    .insert(std::ptr::from_ref(argument), reached);
+                            }
+                            reached = match self.parser.constant_is_null(argument) {
+                                Some(true) => reached,
+                                Some(false) => Some(false),
+                                None => reached.and_then(|reached| (!reached).then_some(false)),
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            /// What folding `expr` refuses. One that is a constant is noted, so
+            /// that its operands are not each folded again.
+            fn fold(&mut self, expr: &Expr) -> Option<RelationalConstraintViolation> {
+                match self.parser.folds_to_a_constant(expr) {
+                    Ok(constant) => {
+                        self.folded = constant.then_some(std::ptr::from_ref(expr));
+                        None
+                    }
+                    Err(violation) => self.evaluated(Some(violation)),
+                }
+            }
+
+            fn violation(&mut self, expr: &Expr) -> Option<RelationalConstraintViolation> {
+                match expr {
+                    // Read where the token is written, evaluated or not.
+                    Expr::Value(value) => match &value.value {
+                        Value::Number(number, _)
+                            if number.parse::<i64>().is_err()
+                                && crate::services::dml::DmlService::numeric_literal_overflows(
+                                    number,
+                                ) =>
+                        {
+                            proximadb_catalog::relational::find_relational_constraint_violation(
+                                &crate::services::dml::DmlService::numeric_format_overflow(),
+                            )
+                            .cloned()
+                        }
+                        _ => None,
+                    },
+                    Expr::BinaryOp { op, .. } if is_arithmetic_operator(op) => self.fold(expr),
+                    Expr::UnaryOp {
+                        op: UnaryOperator::Minus,
+                        ..
+                    } => self.fold(expr),
+                    _ => None,
+                }
+            }
+
+            /// `violation`, unless evaluating the operand is what raises it
+            /// and nothing evaluates it. An operator its types do not define
+            /// is refused wherever it is written.
+            fn evaluated(
+                &self,
+                violation: Option<RelationalConstraintViolation>,
+            ) -> Option<RelationalConstraintViolation> {
+                violation.filter(|violation| match violation.kind {
+                    RelationalConstraintKind::NumericValueOutOfRange => self.skipped == 0,
+                    RelationalConstraintKind::DivisionByZero => {
+                        self.skipped == 0 && self.undecided == 0
+                    }
+                    _ => true,
+                })
+            }
+
+            /// The count of enclosing operands `expr` belongs to, if to any.
+            fn enclosing(&mut self, expr: &Expr) -> Option<&mut usize> {
+                match self.unevaluated.get(&std::ptr::from_ref(expr))? {
+                    None => Some(&mut self.undecided),
+                    Some(_) => Some(&mut self.skipped),
+                }
+            }
+        }
+
+        impl Visitor for Refusals {
+            type Break = RelationalConstraintViolation;
+
+            fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+                if self.folded.is_some() {
+                    return ControlFlow::Continue(());
+                }
+                if let Some(count) = self.enclosing(expr) {
+                    *count += 1;
+                }
+                self.mark_unevaluated(expr);
+                self.violation(expr)
+                    .map_or(ControlFlow::Continue(()), ControlFlow::Break)
+            }
+
+            fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+                if self.folded == Some(std::ptr::from_ref(expr)) {
+                    self.folded = None;
+                }
+                if self.folded.is_some() {
+                    return ControlFlow::Continue(());
+                }
+                if let Some(count) = self.enclosing(expr) {
+                    *count -= 1;
+                }
+                ControlFlow::Continue(())
+            }
+        }
+
+        let statements =
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql)
+                .ok()?;
+        let mut refusals = Refusals {
+            parser: SqlFrontendParser::new(),
+            unevaluated: std::collections::HashMap::new(),
+            skipped: 0,
+            undecided: 0,
+            folded: None,
+        };
+        match statements.visit(&mut refusals) {
+            ControlFlow::Break(violation) => Some(DataFusionSqlError::with_message(
+                violation.sqlstate(),
+                &violation.message,
+            )),
+            ControlFlow::Continue(()) => None,
+        }
+    }
+
+    /// What a statement's own text refuses before the engine plans it, read
+    /// on both Describe and Execute: a syntax PostgreSQL rejects (42601), then
+    /// the constant arithmetic or NUMERIC literal it refuses (22003, 22012).
+    fn statement_refusal(sql: &str) -> Option<DataFusionSqlError> {
+        if let Some(message) = syntax_postgresql_rejects(sql) {
+            return Some(DataFusionSqlError::with_message("42601", &message));
+        }
+        constant_arithmetic_postgresql_refuses(sql)
+    }
+
+    /// [`constant_arithmetic_postgresql_refuses`] for a test, by the whole
+    /// statement.
+    #[cfg(test)]
+    pub(crate) fn constant_arithmetic_postgresql_refuses_for_test(
+        sql: &str,
+    ) -> Option<DataFusionSqlError> {
+        constant_arithmetic_postgresql_refuses(sql)
+    }
+
     /// The result columns (name, type) of a FROM-less SELECT, read from the
     /// plan of it — the columns Execute emits. Plans, never runs.
     pub(crate) async fn describe(
         sql: &str,
         identity: &OwnedPortIdentity,
     ) -> Result<Vec<(String, ProximaType)>, DataFusionSqlError> {
-        if let Some(message) = syntax_postgresql_rejects(sql) {
-            return Err(DataFusionSqlError::with_message("42601", &message));
+        if let Some(error) = statement_refusal(sql) {
+            return Err(error);
         }
         let (session, frame, names) = plan(sql, identity, ExecutionControls::default()).await?;
         drop(session);
@@ -2054,8 +2342,8 @@ pub(crate) mod constant_select {
         identity: &OwnedPortIdentity,
         controls: ExecutionControls,
     ) -> Result<ExecutionPipelineResult, DataFusionSqlError> {
-        if let Some(message) = syntax_postgresql_rejects(sql) {
-            return Err(DataFusionSqlError::with_message("42601", &message));
+        if let Some(error) = statement_refusal(sql) {
+            return Err(error);
         }
         let started = std::time::Instant::now();
         let outcome: Result<ExecutionPipelineResult, EngineFailure> = async {
