@@ -14,13 +14,10 @@ use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstrai
 use proximadb_catalog::table_properties::is_collection;
 use proximadb_catalog::{CatalogColumn, CatalogTableSchema};
 use proximadb_data_model::{ProximaType, ProximaValue, TimeUnit};
-use proximadb_filter_expression::FilterExpression;
 use proximadb_records::conversions::json_to_proxima;
 use proximadb_records::{ProximaRecord, ProximaTree, ProximaTreeNode};
 use proximadb_search_types::sql_value_filter::proxima_tree_to_canonical_json;
 use proximadb_tenant::{CollectionOwner, DEFAULT_TENANT, collection_entry_owner};
-
-use super::RelationalSelectPredicateCondition;
 
 const PROPS: &str = "props";
 /// Set by the server on every write.
@@ -118,56 +115,11 @@ fn refusal(message: String) -> anyhow::Error {
         .into()
 }
 
-/// Refuses a condition the row filter would answer wrongly: it compares text, and none of a
-/// timestamp, a JSON object and a vector orders as its text does. Whether they are NULL it
-/// can say.
-pub(super) fn check_condition(
-    column: &CatalogColumn,
-    condition: &RelationalSelectPredicateCondition,
-    schema: &CatalogTableSchema,
-) -> Result<()> {
-    if matches!(condition, RelationalSelectPredicateCondition::IsNull { .. }) {
-        return Ok(());
-    }
-    check_comparable(&column.name, schema)
-}
-
-/// [`check_condition`] for the filter of a vector search, which compares JSON values.
-pub(super) fn check_filter(filter: &FilterExpression, schema: &CatalogTableSchema) -> Result<()> {
-    match filter {
-        FilterExpression::Comparison { field, .. } => check_comparable(field, schema),
-        FilterExpression::And(children) | FilterExpression::Or(children) => children
-            .iter()
-            .try_for_each(|child| check_filter(child, schema)),
-        FilterExpression::Not(child) => check_filter(child, schema),
-    }
-}
-
-fn check_comparable(name: &str, schema: &CatalogTableSchema) -> Result<()> {
-    let compares_wrongly = |column: &CatalogColumn| {
-        is_vector(column)
-            || matches!(
-                column.name.as_str(),
-                PROPS | "created_at_ns" | "updated_at_ns"
-            )
-    };
-    if is_collection(schema)
-        && schema
-            .columns
-            .iter()
-            .any(|column| column.name.eq_ignore_ascii_case(name) && compares_wrongly(column))
-    {
-        return Err(refusal(format!(
-            "column \"{name}\" of a collection cannot be compared here"
-        )));
-    }
-    Ok(())
-}
-
-/// Whether the store may skip data by a condition on this column. It holds no tenant for the
-/// rows REST wrote, so a filter on `tenant_id` would skip rows that match.
+/// Whether the store may skip data by a condition on this column. Those the server sets are
+/// not among the fields it filters by, and it holds no tenant for the rows REST wrote, so a
+/// filter on one would skip rows that match.
 pub(super) fn can_push_down(column: &CatalogColumn, schema: &CatalogTableSchema) -> bool {
-    column.name != "tenant_id" || !is_collection(schema)
+    !SERVER_SET.contains(&column.name.as_str()) || !is_collection(schema)
 }
 
 /// Whether `name` is a column whose value is kept among the metadata fields: a declared one,

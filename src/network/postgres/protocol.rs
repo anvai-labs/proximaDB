@@ -46,11 +46,6 @@ use crate::query::sql_frontend::admission::{
 };
 use crate::query::table_write_plan::WriteIntentOverrides;
 use crate::services::VectorOperationsService;
-use crate::services::dml::{
-    RelationalSelectPredicateCondition as SelectPredicateCondition,
-    RelationalSelectPredicateInput as SelectPredicate,
-    RelationalSelectPredicateOperator as SelectPredicateOperator,
-};
 use crate::services::{DdlService, DmlService};
 use crate::storage::document::DocumentService;
 use proximadb_data_model::ProximaType;
@@ -471,7 +466,7 @@ fn dml_error_sqlstate(err: &anyhow::Error, fallback: &'static str) -> &'static s
 /// PostgreSQL's `relation "x" does not exist`). A word inside a user value
 /// (`'table not found'` in a failed INSERT) never matches: the message must
 /// BE the producer's, from its first character.
-fn not_found_sqlstate(message: &str) -> Option<&'static str> {
+pub(super) fn not_found_sqlstate(message: &str) -> Option<&'static str> {
     static PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
         std::sync::LazyLock::new(|| {
             let ident = r#"[^'"\s]+"#;
@@ -559,6 +554,14 @@ fn expression_error_sqlstate(message: &str) -> Option<&'static str> {
                 (
                     r"^query execution error: open: expression error: division by zero$",
                     "22012",
+                ),
+                (
+                    r"^query execution error: open: (reader error: predicate evaluation failed|expression error): cast from [A-Za-z0-9]+.* is not supported$",
+                    "0A000",
+                ),
+                (
+                    r#"(?s)^query execution error: open: (reader error: predicate evaluation failed|expression error): invalid input syntax for type [A-Z][A-Za-z0-9]+.*: ".*"$"#,
+                    "22P02",
                 ),
                 (
                     r"^(catalog-table|native collection) vector search failed: [Qq]uery vector has dimension \d+,? but .+ (requires|expects dimension) \d+$",
@@ -1735,6 +1738,11 @@ struct PreparedStatement {
     /// A shape the server declines (an unsupported pgvector form): Describe
     /// answers 0A000 instead of a description, as before TD-PGEXT-1.
     describe_error: Option<String>,
+    /// The type OIDs the client declared at Parse, 0 for one it left open. A
+    /// parameter declared TEXT is typed text in a WHERE (`integer = text` has
+    /// no operator); one the server deduced to be text is an untyped `unknown`
+    /// there, as PostgreSQL's open parameter is.
+    declared: Vec<i32>,
 }
 
 /// How the text was produced. Bound text has already lost the original
@@ -5656,284 +5664,6 @@ impl PostgresProtocol {
         Some((Self::clean_identifier(column), value))
     }
 
-    fn extract_select_where_predicates(query: &str) -> Option<Vec<SelectPredicate>> {
-        let predicate = Self::extract_select_where_clause(query)?;
-        if predicate.is_empty() {
-            return None;
-        }
-
-        // OR detected: try to fold `col = v1 OR col = v2` into `col IN (v1, v2)`.
-        // Mixed-column OR, non-equality OR, and AND/OR combinations return None so
-        // the caller falls back to a full scan (over-inclusive but correct).
-        if Self::find_keyword_outside_literals(predicate, " OR ").is_some() {
-            return Self::try_fold_or_as_in(predicate).map(|p| vec![p]);
-        }
-
-        let mut predicates = Vec::new();
-        for part in Self::split_and_predicates(predicate) {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            predicates.push(Self::parse_select_predicate(part)?);
-        }
-
-        Some(predicates)
-    }
-
-    fn extract_legacy_select_predicates(query: &str) -> anyhow::Result<Vec<SelectPredicate>> {
-        let not_delimiter = |ch: char| {
-            ch.is_whitespace()
-                || (ch.is_ascii()
-                    && !crate::core::utils::is_identifier_byte(ch as u8)
-                    && !matches!(ch, '.' | '`' | '"' | '\''))
-        };
-        let mut search_from = 0usize;
-        let mut needs_full_validation = true;
-        let aware_where = loop {
-            let found = if needs_full_validation {
-                needs_full_validation = false;
-                crate::core::utils::find_ascii_ci_at_top_level_checked(query, "WHERE")
-                    .map_err(|reason| anyhow::anyhow!("malformed SELECT structure: {reason}"))?
-            } else {
-                crate::core::utils::find_ascii_ci_at_top_level(&query[search_from..], "WHERE")
-                    .map(|relative| search_from + relative)
-            };
-            let Some(position) = found else {
-                break None;
-            };
-            let end = position + "WHERE".len();
-            if query[..position]
-                .chars()
-                .next_back()
-                .is_none_or(not_delimiter)
-                && query[end..].chars().next().is_none_or(not_delimiter)
-            {
-                break Some(position);
-            }
-            search_from = end;
-        };
-        if Self::extract_select_where_clause(query).is_some() {
-            Self::extract_select_where_predicates(query)
-                .ok_or_else(|| anyhow::anyhow!("unsupported or malformed WHERE predicate"))
-        } else if aware_where.is_some() {
-            Err(anyhow::anyhow!("unsupported or malformed WHERE clause"))
-        } else {
-            Ok(Vec::new())
-        }
-    }
-
-    fn split_or_predicates(predicate: &str) -> Vec<&str> {
-        let mut parts = Vec::new();
-        let mut remaining = predicate;
-        loop {
-            let Some(index) = Self::find_keyword_outside_literals(remaining, " OR ") else {
-                parts.push(remaining);
-                break;
-            };
-            parts.push(&remaining[..index]);
-            remaining = &remaining[index + " OR ".len()..];
-        }
-        parts
-    }
-
-    /// Fold `col = v1 OR col = v2 OR ...` into `col IN (v1, v2, ...)`.
-    ///
-    /// Returns `None` for: multi-column OR, non-equality OR, compound branches
-    /// with AND, or empty input. Caller falls back to full scan on `None`.
-    fn try_fold_or_as_in(predicate: &str) -> Option<SelectPredicate> {
-        let parts = Self::split_or_predicates(predicate);
-        if parts.is_empty() {
-            return None;
-        }
-        let mut column_name: Option<String> = None;
-        let mut literals: Vec<String> = Vec::with_capacity(parts.len());
-        for part in parts {
-            let part = part.trim();
-            // Compound branch (AND inside OR) is not folded
-            if Self::find_keyword_outside_literals(part, " AND ").is_some() {
-                return None;
-            }
-            let (left, operator, right) = Self::split_comparison_predicate(part)?;
-            if operator != SelectPredicateOperator::Equal {
-                return None;
-            }
-            let col = Self::predicate_column_name(left)?;
-            match &column_name {
-                None => column_name = Some(col),
-                Some(existing) if existing.eq_ignore_ascii_case(&col) => {}
-                _ => return None,
-            }
-            literals.push(Self::strip_sql_literal(right));
-        }
-        Some(SelectPredicate {
-            column_name: column_name?,
-            condition: SelectPredicateCondition::In {
-                literals,
-                negated: false,
-            },
-        })
-    }
-
-    fn parse_select_predicate(predicate: &str) -> Option<SelectPredicate> {
-        if let Some((left, right)) = Self::split_keyword_predicate(predicate, " IS NOT NULL") {
-            if !right.trim().is_empty() {
-                return None;
-            }
-            return Some(SelectPredicate {
-                column_name: Self::predicate_column_name(left)?,
-                condition: SelectPredicateCondition::IsNull { negated: true },
-            });
-        }
-        if let Some((left, right)) = Self::split_keyword_predicate(predicate, " IS NULL") {
-            if !right.trim().is_empty() {
-                return None;
-            }
-            return Some(SelectPredicate {
-                column_name: Self::predicate_column_name(left)?,
-                condition: SelectPredicateCondition::IsNull { negated: false },
-            });
-        }
-        if let Some((left, right)) = Self::split_keyword_predicate(predicate, " NOT LIKE ") {
-            return Some(SelectPredicate {
-                column_name: Self::predicate_column_name(left)?,
-                condition: SelectPredicateCondition::Like {
-                    pattern: Self::strip_sql_literal(right),
-                    negated: true,
-                },
-            });
-        }
-        if let Some((left, right)) = Self::split_keyword_predicate(predicate, " LIKE ") {
-            return Some(SelectPredicate {
-                column_name: Self::predicate_column_name(left)?,
-                condition: SelectPredicateCondition::Like {
-                    pattern: Self::strip_sql_literal(right),
-                    negated: false,
-                },
-            });
-        }
-        if let Some((left, right)) = Self::split_keyword_predicate(predicate, " NOT IN ") {
-            return Some(SelectPredicate {
-                column_name: Self::predicate_column_name(left)?,
-                condition: SelectPredicateCondition::In {
-                    literals: Self::parse_sql_literal_list(right)?,
-                    negated: true,
-                },
-            });
-        }
-        if let Some((left, right)) = Self::split_keyword_predicate(predicate, " IN ") {
-            return Some(SelectPredicate {
-                column_name: Self::predicate_column_name(left)?,
-                condition: SelectPredicateCondition::In {
-                    literals: Self::parse_sql_literal_list(right)?,
-                    negated: false,
-                },
-            });
-        }
-
-        let (left, operator, right) = Self::split_comparison_predicate(predicate)?;
-        Some(SelectPredicate {
-            column_name: Self::predicate_column_name(left)?,
-            condition: SelectPredicateCondition::Comparison {
-                operator,
-                literal: Self::strip_sql_literal(right),
-            },
-        })
-    }
-
-    fn predicate_column_name(left: &str) -> Option<String> {
-        let column_name = Self::clean_identifier(left);
-        if column_name.is_empty() {
-            None
-        } else {
-            Some(column_name)
-        }
-    }
-
-    fn extract_select_where_clause(query: &str) -> Option<&str> {
-        // WHERE locate via the crate's TOP-LEVEL scanner (depth- and
-        // quote-aware). The boundary check excludes identifier bytes,
-        // '.', AND quote/delimiter bytes — a backtick-quoted column
-        // NAMED `where` passed the old check and gutted the predicate
-        // into a silent unfiltered scan.
-        let not_delimiter = |ch: char| {
-            ch.is_whitespace()
-                || (ch.is_ascii()
-                    && !crate::core::utils::is_identifier_byte(ch as u8)
-                    && !matches!(ch, '.' | '`' | '"' | '\''))
-        };
-        let mut predicate = {
-            let mut found = None;
-            let mut search_from = 0usize;
-            while let Some(rel) =
-                crate::core::utils::find_ascii_ci_at_top_level(&query[search_from..], "WHERE")
-            {
-                let pos = search_from + rel;
-                let end = pos + 5;
-                let boundary = query[..pos].chars().next_back().is_none_or(not_delimiter)
-                    && query[end..].chars().next().is_none_or(not_delimiter);
-                if boundary {
-                    found = Some(&query[end..]);
-                    break;
-                }
-                search_from = end;
-            }
-            found?.trim()
-        };
-        for terminator in ["ORDER BY", "GROUP BY", "LIMIT", "OFFSET"] {
-            // Iterate ALL occurrences until one passes the boundary test —
-            // a first match inside `limit_val` must not hide a later real
-            // terminator; the shared not_delimiter class also rejects
-            // qualified ('t.limit') and backtick-quoted (`limit`) names.
-            let mut search_from = 0usize;
-            while let Some(rel) = crate::core::utils::find_ascii_ci_at_top_level(
-                &predicate[search_from..],
-                terminator,
-            ) {
-                let pos = search_from + rel;
-                let end = pos + terminator.len();
-                let boundary = predicate[..pos]
-                    .chars()
-                    .next_back()
-                    .is_none_or(not_delimiter)
-                    && predicate[end..].chars().next().is_none_or(not_delimiter);
-                if boundary {
-                    predicate = predicate[..pos].trim();
-                    break;
-                }
-                search_from = pos + terminator.len();
-            }
-        }
-        Some(predicate.trim_end_matches(';').trim())
-    }
-
-    fn split_and_predicates(predicate: &str) -> Vec<&str> {
-        let mut parts = Vec::new();
-        let mut remaining = predicate;
-        loop {
-            let Some(index) = Self::find_keyword_outside_literals(remaining, " AND ") else {
-                parts.push(remaining);
-                break;
-            };
-            parts.push(&remaining[..index]);
-            remaining = &remaining[index + " AND ".len()..];
-        }
-        parts
-    }
-
-    fn split_keyword_predicate<'a>(
-        predicate: &'a str,
-        keyword: &str,
-    ) -> Option<(&'a str, &'a str)> {
-        let index = Self::find_keyword_outside_literals(predicate, keyword)?;
-        let left = predicate[..index].trim();
-        let right = predicate[index + keyword.len()..].trim();
-        if left.is_empty() {
-            return None;
-        }
-        Some((left, right))
-    }
-
     fn find_keyword_outside_literals(haystack: &str, keyword: &str) -> Option<usize> {
         let mut in_single_quote = false;
         let mut chars = haystack.char_indices().peekable();
@@ -5957,72 +5687,12 @@ impl PostgresProtocol {
         None
     }
 
-    fn split_comparison_predicate(
-        predicate: &str,
-    ) -> Option<(&str, SelectPredicateOperator, &str)> {
-        for (token, operator) in [
-            ("<>", SelectPredicateOperator::NotEqual),
-            ("!=", SelectPredicateOperator::NotEqual),
-            (">=", SelectPredicateOperator::GreaterThanOrEqual),
-            ("<=", SelectPredicateOperator::LessThanOrEqual),
-            ("=", SelectPredicateOperator::Equal),
-            (">", SelectPredicateOperator::GreaterThan),
-            ("<", SelectPredicateOperator::LessThan),
-        ] {
-            if let Some(index) = predicate.find(token) {
-                let left = predicate[..index].trim();
-                let right = predicate[index + token.len()..].trim();
-                if !left.is_empty() && !right.is_empty() {
-                    return Some((left, operator, right));
-                }
-            }
-        }
-        None
-    }
-
     fn strip_sql_literal(literal: &str) -> String {
         let literal = literal.trim().trim_end_matches(';').trim();
         if literal.len() >= 2 && literal.starts_with('\'') && literal.ends_with('\'') {
             return literal[1..literal.len() - 1].replace("''", "'");
         }
         literal.trim_matches('"').to_string()
-    }
-
-    fn parse_sql_literal_list(literal_list: &str) -> Option<Vec<String>> {
-        let literal_list = literal_list
-            .trim()
-            .trim_end_matches(';')
-            .trim()
-            .strip_prefix('(')?
-            .strip_suffix(')')?;
-        let mut literals = Vec::new();
-        let mut part_start = 0usize;
-        let mut in_single_quote = false;
-        let mut chars = literal_list.char_indices().peekable();
-        while let Some((index, ch)) = chars.next() {
-            if ch == '\'' {
-                if in_single_quote && chars.peek().is_some_and(|(_, next)| *next == '\'') {
-                    chars.next();
-                } else {
-                    in_single_quote = !in_single_quote;
-                }
-                continue;
-            }
-            if ch == ',' && !in_single_quote {
-                let literal = literal_list[part_start..index].trim();
-                if literal.is_empty() {
-                    return None;
-                }
-                literals.push(Self::strip_sql_literal(literal));
-                part_start = index + ch.len_utf8();
-            }
-        }
-        let literal = literal_list[part_start..].trim();
-        if literal.is_empty() || in_single_quote {
-            return None;
-        }
-        literals.push(Self::strip_sql_literal(literal));
-        Some(literals)
     }
 
     fn clean_identifier(identifier: &str) -> String {
@@ -6106,8 +5776,7 @@ impl PostgresProtocol {
         // ORDER BY the planner keeps the limit pushdown.
         let scan_limit = limit.filter(|&limit| limit == 0 || order_by.is_empty());
 
-        // Resolve the boolean WHERE tree through the record reader. A
-        // fallback predicate must still be parsed before it can narrow a scan.
+        // Resolve the boolean WHERE tree through the record reader.
         // TD-ABAC-10c (ADR-087): this LEGACY fallback has no row-filter wiring,
         // so under an armed enforcer + a client subject it would serve
         // unenforced rows — the bypass this closes. It fails CLOSED instead of
@@ -6143,36 +5812,19 @@ impl PostgresProtocol {
                     )
                     .await?
             }
-            Err(error) if legacy.requires_where_ast => {
-                // Constant arithmetic that overflows or divides by zero is
-                // PostgreSQL's 22003 / 22012, not an unsupported predicate.
+            // Constant arithmetic that overflows or divides by zero is
+            // PostgreSQL's 22003 / 22012, not an unsupported predicate.
+            Err(error)
                 if proximadb_catalog::relational::find_relational_constraint_violation(&error)
-                    .is_some()
-                {
-                    return Err(error);
-                }
-                return Err(LegacySelectUnsupported("this WHERE predicate").into());
+                    .is_some() =>
+            {
+                return Err(error);
             }
-            Err(_) => {
-                if !legacy.quoted_predicate_columns.is_empty() {
-                    return Err(LegacySelectUnsupported("this quoted WHERE predicate").into());
-                }
-                // The aware gate distinguishes a WHERE-less query from a
-                // present but unsupported predicate. The latter must fail
-                // closed instead of becoming an unfiltered legacy scan.
-                let mut predicates = Self::extract_legacy_select_predicates(query)?;
-                for predicate in &mut predicates {
-                    predicate.column_name.make_ascii_lowercase();
-                }
-                dml_service
-                    .select_table_records_with_projection(
-                        table_name,
-                        projection_column_names,
-                        scan_limit,
-                        &predicates,
-                        read_tenant_ctx.as_ref(),
-                    )
-                    .await?
+            // One reader reads a WHERE, for a SELECT as for an UPDATE and a
+            // DELETE: what it cannot read is refused, never read another way.
+            Err(error) => {
+                debug!("WHERE predicate refused: {error:#}");
+                return Err(LegacySelectUnsupported("this WHERE predicate").into());
             }
         };
         if !legacy.resolves_exact_quotes(
@@ -6197,7 +5849,7 @@ impl PostgresProtocol {
 
         // Apply ORDER BY if present (ADR-018 Phase 2: multi-column +
         // NULLS handling). Each key compares by value
-        // (`relational_pipeline::order_of`), the first key that differs
+        // (`proximadb_data_model::value_order::order_of`), the first key that differs
         // deciding the row. It used to compare the cells' text, which is
         // not the numbers' order: `ORDER BY id` answered 1, 2, 20, 3, 30.
         if !order_by.is_empty() {
@@ -6273,7 +5925,7 @@ impl PostgresProtocol {
                         let (Some(av), Some(bv)) = (a_val, b_val) else {
                             continue;
                         };
-                        let cmp = super::relational_pipeline::order_of(av, bv);
+                        let cmp = proximadb_data_model::value_order::order_of(av, bv);
                         let cmp = if *desc { cmp.reverse() } else { cmp };
                         if cmp != std::cmp::Ordering::Equal {
                             return cmp;
@@ -8275,6 +7927,10 @@ impl PostgresProtocol {
                 .filter_map(|column| match column {
                     crate::network::postgres::describe::PipelineColumn::Column {
                         source, ..
+                    }
+                    | crate::network::postgres::describe::PipelineColumn::Aggregate {
+                        source,
+                        ..
                     } => Some(source.clone()),
                     crate::network::postgres::describe::PipelineColumn::Count { .. } => None,
                 })
@@ -8316,6 +7972,22 @@ impl PostgresProtocol {
                     crate::network::postgres::describe::PipelineColumn::Count { name } => {
                         (name, PgType::Int8)
                     }
+                    crate::network::postgres::describe::PipelineColumn::Aggregate {
+                        name,
+                        function,
+                        ..
+                    } => {
+                        // The argument's type, resolved from the table as a
+                        // projected column's is, decides the result's.
+                        let Some(catalog) = resolved.next() else {
+                            return DescribedShape::Unknown;
+                        };
+                        let argument = super::relational_pipeline::pg_type_for(&catalog.data_type);
+                        let Some(ty) = function.result_pg_type(&argument) else {
+                            return DescribedShape::Unknown;
+                        };
+                        (name, ty)
+                    }
                 };
                 fields.push((FieldDescription::new(&name, ty.clone()), ty));
             }
@@ -8337,7 +8009,16 @@ impl PostgresProtocol {
             Err(error) if error.is::<LegacySelectUnsupported>() => {
                 return DescribedShape::Declined(format!("0A000: {error}"));
             }
-            Err(_) => return DescribedShape::Unknown,
+            Err(error) => {
+                return match proximadb_catalog::relational::find_relational_constraint_violation(
+                    &error,
+                ) {
+                    Some(violation) => {
+                        DescribedShape::Declined(format!("{}: {error}", violation.kind.sqlstate()))
+                    }
+                    None => DescribedShape::Unknown,
+                };
+            }
         };
         match dml_service
             .describe_select_columns(&table_name, &legacy.columns, tenant)
@@ -8590,7 +8271,8 @@ impl PostgresProtocol {
 
         for _ in 0..param_count {
             let oid = cursor.get_i32();
-            declared.push(oid);
+            // `unknown` declares nothing, as in PostgreSQL.
+            declared.push(if oid == 705 { 0 } else { oid });
         }
 
         // Lex and count statements: tokenizer errors (unterminated string,
@@ -8721,6 +8403,7 @@ impl PostgresProtocol {
                         fields: parsed_fields,
                         field_types: parsed_field_types,
                         describe_error,
+                        declared,
                     },
                 );
 
@@ -8823,6 +8506,7 @@ impl PostgresProtocol {
                 s.query.clone(),
                 s.translated.clone(),
                 s.param_types.clone(),
+                s.declared.clone(),
                 s.no_result,
                 s.published,
                 (
@@ -8837,6 +8521,7 @@ impl PostgresProtocol {
             stmt_query,
             stmt_translated,
             stmt_param_types,
+            stmt_declared,
             stmt_no_result,
             published,
             (stmt_fields, stmt_field_types, stmt_describe_error),
@@ -8918,6 +8603,23 @@ impl PostgresProtocol {
                         bind_shape::integer_param_error(&stmt_param_types[i], text)
                     {
                         let reason: String = reason;
+                        return self.send_error("ERROR", &code, &reason).await;
+                    }
+                    None
+                }
+                // A float-typed parameter is read by its input function too
+                // (`float4in` / `float8in`): `1e400` is 22003, `x` is 22P02,
+                // never an infinity or a silent zero compared against a row.
+                Ok(text)
+                    if *format == 0
+                        && matches!(
+                            stmt_param_types.get(i),
+                            Some(PgType::Float4 | PgType::Float8)
+                        ) =>
+                {
+                    if let Some((code, reason)) =
+                        bind_shape::float_param_error(&stmt_param_types[i], text)
+                    {
                         return self.send_error("ERROR", &code, &reason).await;
                     }
                     None
@@ -9007,6 +8709,7 @@ impl PostgresProtocol {
                 &param_values,
                 &param_formats,
                 &stmt_param_types,
+                &stmt_declared,
             )
         };
         let bound_query = match bound {
@@ -9014,6 +8717,8 @@ impl PostgresProtocol {
             Err(e) => {
                 let code = if e.is::<InvalidIntegerText>() {
                     "22P02"
+                } else if let Some(count) = e.downcast_ref::<RowCountError>() {
+                    count.sqlstate()
                 } else {
                     e.downcast_ref::<SqlAdmissionError>()
                         .map_or("22P03", SqlAdmissionError::sqlstate)
@@ -9129,6 +8834,7 @@ impl PostgresProtocol {
         param_values: &[Option<Vec<u8>>],
         param_formats: &[i16],
         param_types: &[PgType],
+        declared: &[i32],
     ) -> Result<String> {
         let mut rendered = self.render_parameters(param_values, param_formats, param_types)?;
         let row_counts = row_counts_rounded(query, &mut rendered, param_types)?;
@@ -9151,29 +8857,90 @@ impl PostgresProtocol {
         // 2147483648, not an int4 overflow; `$1 + $1` with $1 = 32767 smallint
         // is smallint out of range; `$1::bigint + 1` with $1 = the bigint
         // minimum is not `- (9223372036854775808::bigint)`).
+        // A numeric-typed parameter under an arithmetic operator in a WHERE
+        // is NUMERIC there (PostgreSQL's numeric arithmetic), not a bare int4
+        // token; a text-typed one in a predicate operand is typed text —
+        // `integer = text` has no operator (42883) where the untyped `'1'` is
+        // read as integer. Both stay the tokens develop wrote outside a
+        // WHERE (an `ON CONFLICT DO UPDATE SET` expression is lowered by the
+        // relational frontend, which reads no `CAST(… AS NUMERIC)`).
         let width_sensitive = if param_types
             .iter()
-            .any(|ty| matches!(ty, PgType::Int2 | PgType::Int8))
-        {
+            .zip(&rendered)
+            .any(|(ty, value)| match ty {
+                PgType::Int2 | PgType::Int8 | PgType::Numeric => true,
+                PgType::Int4 => is_int4_minimum(value.as_deref()),
+                _ => false,
+            }) {
             super::param_inference::width_sensitive_locations(query)
         } else {
             Vec::new()
         };
+        // The record reader alone reads the NUMERIC cast: a statement the
+        // relational engine serves (an aggregate, a join) is lowered by the
+        // frontend, which declines `CAST(… AS NUMERIC)` and would fall back
+        // to the record reader.
+        let numeric_cast = !super::relational_pipeline::select_engages_relational_engine(query)
+            && !super::param_inference::updates_on_conflict(query);
+        // A boolean or number written as its literal states its type itself.
+        let compared: Vec<Option<&'static str>> = param_types
+            .iter()
+            .zip(declared.iter().chain(std::iter::repeat(&0)))
+            .zip(plain.iter().zip(&rendered))
+            .map(|((ty, declared), (plain, value))| {
+                // A NULL has no digits to lose: the engine reads it typed.
+                let numeric = numeric_cast || value.is_none();
+                compared_type(ty, *declared)
+                    .filter(|stated| !plain && (numeric || *stated != "NUMERIC"))
+            })
+            .collect();
+        // The catalog views read `table_name = 'x'` from the statement's
+        // text and no cast: a name written as one lost the filter, and the
+        // query answered every table.
+        let operands = if (compared.iter().any(Option::is_some)
+            || param_types.contains(&PgType::Numeric))
+            && !super::relational_pipeline::is_catalog_read(query)
+        {
+            super::param_inference::predicate_operand_locations(query, numeric_cast)
+        } else {
+            Vec::new()
+        };
+        let uuids = if param_types.contains(&PgType::Uuid)
+            && super::relational_pipeline::select_engages_relational_engine(query)
+            && !super::relational_pipeline::is_catalog_read(query)
+        {
+            super::param_inference::query_parameter_locations(query)
+        } else {
+            Vec::new()
+        };
+        let assigned = if operands.is_empty() {
+            Vec::new()
+        } else {
+            super::param_inference::conflict_assignment_locations(query)
+        };
         let casts: Vec<Option<&'static str>> = (0..rendered.len())
             .map(|index| {
-                if row_counts.contains(&(index + 1)) || !plain[index] {
+                if row_counts.bare.contains(&(index + 1)) || !plain[index] {
                     return None;
                 }
                 typed_literal_cast(&param_types[index])
             })
             .collect();
-        Ok(substitute_placeholders_with(
+        Ok(substitute_placeholders_counts(
             query,
             &rendered,
             &casts,
             &plain,
             param_types,
-            &width_sensitive,
+            &ParameterSites {
+                width_sensitive: &width_sensitive,
+                operands: &operands,
+                uuids: &uuids,
+                assigned: &assigned,
+                compared: &compared,
+                numeric_cast,
+                rounded: &row_counts.rounded,
+            },
         )?)
     }
 
@@ -9195,7 +8962,7 @@ impl PostgresProtocol {
         published: bool,
     ) -> Result<String> {
         let mut rendered = self.render_parameters(param_values, param_formats, param_types)?;
-        let rounded = row_counts_rounded(query, &mut rendered, param_types)?;
+        let row_counts = row_counts_rounded(query, &mut rendered, param_types)?;
         let mut exact = Vec::with_capacity(rendered.len());
         for (ty, value) in param_types.iter().zip(&rendered) {
             exact.push(if *ty == PgType::Numeric {
@@ -9214,7 +8981,7 @@ impl PostgresProtocol {
             .zip(&exact)
             .enumerate()
             .map(|(index, (ty, decimal))| {
-                if rounded.contains(&(index + 1)) {
+                if row_counts.bare.contains(&(index + 1)) {
                     Some("BIGINT")
                 } else if published && *ty == PgType::Varchar {
                     Some("VARCHAR")
@@ -9223,7 +8990,19 @@ impl PostgresProtocol {
                 }
             })
             .collect::<Vec<_>>();
-        Ok(substitute_placeholders(query, &rendered, &casts)?)
+        // A FROM-less SELECT has no predicate; its row counts are still
+        // written as the rounded integer at their own uses.
+        Ok(substitute_placeholders_counts(
+            query,
+            &rendered,
+            &casts,
+            &[],
+            param_types,
+            &ParameterSites {
+                rounded: &row_counts.rounded,
+                ..ParameterSites::default()
+            },
+        )?)
     }
 
     /// The SQL type the engine has for a parameter of this PostgreSQL type.
@@ -9289,6 +9068,36 @@ impl PostgresProtocol {
                                 _ => text,
                             }
                         }
+                        // A numeric parameter is written as the token its input
+                        // function read (` 2.5 ` is `2.5`), exact otherwise.
+                        Some(PgType::Numeric) => text.trim().to_string(),
+                        // A float parameter is written as the number its input
+                        // function read (` 1.5 ` is `1.5`, `0x10` is `16`);
+                        // a non-finite spelling is written as it came.
+                        Some(ty @ (PgType::Float4 | PgType::Float8)) => {
+                            match bind_shape::pg_float_input(ty, &text) {
+                                Ok(Some(value)) => match ty {
+                                    PgType::Float4 => (value as f32).to_string(),
+                                    _ => value.to_string(),
+                                },
+                                _ => text,
+                            }
+                        }
+                        // A date, timestamp or uuid parameter is written as the
+                        // value its input function read: the zone of a
+                        // timestamptz counts whatever column takes it, that
+                        // of a timestamp never does. Text not read here is
+                        // written as it came, and refused where it is used.
+                        Some(PgType::Date) => canonical_parameter_text(ProximaType::Date, text),
+                        Some(PgType::Uuid) => canonical_parameter_text(ProximaType::Uuid, text),
+                        Some(PgType::Timestamp) => canonical_parameter_text(
+                            ProximaType::Timestamp(proximadb_data_model::TimeUnit::Microsecond),
+                            text,
+                        ),
+                        Some(PgType::Timestamptz) => canonical_parameter_text(
+                            ProximaType::TimestampTz(proximadb_data_model::TimeUnit::Microsecond),
+                            text,
+                        ),
                         _ => text,
                     };
                     rendered.push(Some(text));
@@ -10204,6 +10013,7 @@ impl PostgresProtocol {
 /// containing apostrophes), and inside double-quoted identifiers (`"$1"`) is
 /// never mistaken for a placeholder, and substituted values are never
 /// re-scanned. An out-of-range or unparsable `$N` is passed through verbatim.
+#[cfg(test)]
 fn substitute_placeholders(
     query: &str,
     rendered: &[Option<String>],
@@ -10221,6 +10031,41 @@ struct InvalidIntegerText {
     text: String,
 }
 
+/// A row-count parameter's refusal at Bind: text its integer type cannot read
+/// (22P02), or a negative count — PostgreSQL's 2201W `LIMIT must not be
+/// negative`, 2201X `OFFSET must not be negative`.
+#[derive(Debug, thiserror::Error)]
+enum RowCountError {
+    #[error(transparent)]
+    IntegerText(#[from] InvalidIntegerText),
+    #[error("{0} must not be negative")]
+    Negative(&'static str),
+}
+
+impl RowCountError {
+    fn sqlstate(&self) -> &'static str {
+        match self {
+            Self::IntegerText(_) => "22P02",
+            Self::Negative("OFFSET") => "2201X",
+            Self::Negative(_) => "2201W",
+        }
+    }
+}
+
+/// How a statement's row-count parameters are written.
+#[derive(Debug, Default)]
+struct RowCounts {
+    /// The parameters written as a bare integer at EVERY occurrence — an
+    /// integer-typed one anywhere (an integer reads the same in a WHERE), or
+    /// a float-typed one used as a count alone: Bind keeps them out of a
+    /// typed `CAST`.
+    bare: Vec<usize>,
+    /// The rounded integer text of a float-typed count parameter, at the
+    /// token of each of its count uses: there it is written bare, where its
+    /// other occurrences keep the value in its typed `CAST`.
+    rounded: Vec<(sqlparser::tokenizer::Location, String)>,
+}
+
 /// A row-count parameter (`LIMIT $n`, `OFFSET +$n`, `FETCH FIRST $n ROWS`) is
 /// written at Bind as the bare integer the reader accepts, whatever type the
 /// driver declared. An integer-typed count is validated as the integer input
@@ -10228,26 +10073,27 @@ struct InvalidIntegerText {
 /// its canonical form (`+2`, `002`, ` 2 ` are `2`) — wherever else the
 /// parameter appears too, since an integer reads the same in a WHERE. A real
 /// or double precision count is rounded as PostgreSQL rounds it when it
-/// coerces the count to bigint (`rint`: half to even, 2.5 → 2) only when the
-/// parameter is used as a count alone; a fraction elsewhere keeps its value.
-/// Written as the fraction, it read as a numeric literal, which rounds half
-/// away from zero (`LIMIT 2.5` → 3). Returns the parameters written as bare
-/// counts, which [`bind_parameters`] keeps out of a typed `CAST`.
+/// coerces the count to bigint (`rint`: half to even, 2.5 → 2) at each of its
+/// count uses; a fraction elsewhere keeps its value (written as the fraction,
+/// the count read as a numeric literal, which rounds half away from zero:
+/// `LIMIT 2.5` let 3 rows through). A negative count is 2201W, a negative OFFSET 2201X.
 fn row_counts_rounded(
     query: &str,
     rendered: &mut [Option<String>],
     param_types: &[PgType],
-) -> std::result::Result<Vec<usize>, InvalidIntegerText> {
-    use super::param_inference::{row_count_parameter_uses, row_count_parameters};
+) -> std::result::Result<RowCounts, RowCountError> {
+    use super::param_inference::{row_count_parameters, row_count_uses};
     let alone = row_count_parameters(query);
-    let mut rounded = Vec::new();
-    for parameter in row_count_parameter_uses(query) {
+    let mut counts = RowCounts::default();
+    for used in row_count_uses(query) {
+        let parameter = used.parameter;
         let Some(index) = parameter.checked_sub(1) else {
             continue;
         };
         let Some(Some(text)) = rendered.get(index) else {
             continue;
         };
+        let clause = if used.offset { "OFFSET" } else { "LIMIT" };
         match param_types.get(index) {
             Some(PgType::Int2 | PgType::Int4 | PgType::Int8) => {
                 let type_name = match &param_types[index] {
@@ -10261,17 +10107,20 @@ fn row_counts_rounded(
                     return Err(InvalidIntegerText {
                         type_name,
                         text: text.clone(),
-                    });
+                    }
+                    .into());
                 }
                 // A magnitude past i64 was refused at Bind for a declared
                 // integer type; anything else is left for the engine.
                 if let Ok(value) = text.trim().parse::<i64>() {
+                    if value < 0 {
+                        return Err(RowCountError::Negative(clause));
+                    }
                     rendered[index] = Some(value.to_string());
                 }
-                rounded.push(parameter);
+                counts.bare.push(parameter);
             }
-            // The count alone: a float used elsewhere keeps its value.
-            Some(PgType::Float4 | PgType::Float8) if alone.contains(&parameter) => {
+            Some(PgType::Float4 | PgType::Float8) => {
                 let Ok(value) = text.trim().parse::<f64>() else {
                     continue;
                 };
@@ -10281,16 +10130,27 @@ fn row_counts_rounded(
                 if !whole.is_finite() || whole < i64::MIN as f64 || whole >= i64::MAX as f64 {
                     continue;
                 }
-                rendered[index] = Some(format!("{}", whole as i64));
-                rounded.push(parameter);
+                let whole = whole as i64;
+                if whole < 0 {
+                    return Err(RowCountError::Negative(clause));
+                }
+                // The count alone: the parameter is the rounded integer
+                // everywhere. Used elsewhere too: the rounded integer is
+                // written at this count's token alone.
+                if alone.contains(&parameter) {
+                    rendered[index] = Some(whole.to_string());
+                    counts.bare.push(parameter);
+                } else {
+                    counts.rounded.push((used.location, whole.to_string()));
+                }
             }
             _ => {}
         }
     }
-    // Once per use above; the callers only ask whether a parameter is in it.
-    rounded.sort_unstable();
-    rounded.dedup();
-    Ok(rounded)
+    // Once per parameter above; the callers only ask whether a parameter is in it.
+    counts.bare.sort_unstable();
+    counts.bare.dedup();
+    Ok(counts)
 }
 
 /// A bound value the SQL layer reads as a literal of its own type, written
@@ -10326,6 +10186,68 @@ fn typed_literal_cast(ty: &PgType) -> Option<&'static str> {
         PgType::Float8 => Some("DOUBLE PRECISION"),
         _ => None,
     }
+}
+
+/// The type a parameter is written with where a WHERE compares it, so that a
+/// column of another type finds no operator (42883): a bare string would be
+/// read as the column's own type. `declared` is the OID the client gave, 0
+/// where it left the parameter open. A type the WHERE's reader has no value for
+/// is still written, and refused there. `None` for a text the client did not
+/// declare, which PostgreSQL types by the column.
+fn compared_type(ty: &PgType, declared: i32) -> Option<&'static str> {
+    Some(match (ty, declared) {
+        (PgType::Text | PgType::Varchar, 25 | 1043) | (PgType::Unknown, 19) => "TEXT",
+        (PgType::Bool, _) => "BOOLEAN",
+        (PgType::Int2, _) => "SMALLINT",
+        (PgType::Int4, _) => "INTEGER",
+        (PgType::Int8, _) => "BIGINT",
+        (PgType::Float4, _) => "REAL",
+        (PgType::Float8, _) => "DOUBLE PRECISION",
+        (PgType::Numeric, _) => "NUMERIC",
+        (PgType::Date, _) => "DATE",
+        (PgType::Timestamp, _) => "TIMESTAMP",
+        (PgType::Timestamptz, _) => "TIMESTAMP WITH TIME ZONE",
+        (PgType::Uuid, _) => "UUID",
+        (PgType::Json, _) => "JSON",
+        (PgType::Jsonb, _) => "JSONB",
+        (PgType::Bytea, _) => "BYTEA",
+        (PgType::Unknown, 1083) => "TIME",
+        (PgType::Unknown, 1266) => "TIME WITH TIME ZONE",
+        (PgType::Unknown, 1186) => "INTERVAL",
+        (PgType::Unknown, 790) => "MONEY",
+        (PgType::Unknown, 26) => "OID",
+        // `bpchar`, at the greatest length PostgreSQL gives a CHAR.
+        (PgType::Unknown, 1042) => "CHAR(10485760)",
+        (_, 0) => return None,
+        // Any other type a client declares (an array, `xml`, `inet`, an enum):
+        // a name no reader knows, so the comparison is refused.
+        _ => "UNSUPPORTED_PARAMETER_TYPE",
+    })
+}
+
+/// Whether the relational engine has a cast from text to the type `stated`. A
+/// value `ON CONFLICT DO UPDATE` assigns stays a quoted text for any other
+/// type, and the column reads it; a compared one, in the SET or the WHERE, is
+/// refused, since a text would be compared as one.
+fn engine_reads_text_as(stated: &str) -> bool {
+    matches!(
+        stated,
+        "TEXT"
+            | "BOOLEAN"
+            | "SMALLINT"
+            | "INTEGER"
+            | "BIGINT"
+            | "REAL"
+            | "DOUBLE PRECISION"
+            | "UUID"
+    )
+}
+
+/// Whether an int4 parameter is the one value a bare token does not keep at
+/// its width: under a written minus, `- -2147483648` is the bigint constant
+/// 2147483648, where negating the int4 is 22003.
+fn is_int4_minimum(value: Option<&str>) -> bool {
+    value == Some("-2147483648")
 }
 
 /// `12`, `-12`, `12.5`, `12.5e-3`, `1E5`: digits with an optional sign, a
@@ -10382,6 +10304,7 @@ fn reported_oids_follow_rewritten_types(oids: &mut [i32], at_parse: &[PgType], a
 
 /// [`substitute_placeholders`] where a `plain[i]` value is written as its
 /// text instead of a quoted string literal (see [`plain_literal`]).
+#[cfg(test)]
 fn substitute_placeholders_with(
     query: &str,
     rendered: &[Option<String>],
@@ -10390,6 +10313,62 @@ fn substitute_placeholders_with(
     param_types: &[PgType],
     width_sensitive: &[sqlparser::tokenizer::Location],
 ) -> std::result::Result<String, SqlAdmissionError> {
+    substitute_placeholders_counts(
+        query,
+        rendered,
+        casts,
+        plain,
+        param_types,
+        &ParameterSites {
+            width_sensitive,
+            ..ParameterSites::default()
+        },
+    )
+}
+
+/// Where a placeholder is written otherwise than its parameter's default.
+#[derive(Default)]
+struct ParameterSites<'a> {
+    /// Tokens under a unary sign, an arithmetic operator or a cast, where an
+    /// int2 / int8 / numeric-typed parameter keeps its declared type.
+    width_sensitive: &'a [sqlparser::tokenizer::Location],
+    /// Tokens that are predicate operands.
+    operands: &'a [sqlparser::tokenizer::Location],
+    /// Tokens where a uuid-typed parameter is written as one.
+    uuids: &'a [sqlparser::tokenizer::Location],
+    /// Tokens in the values an `ON CONFLICT DO UPDATE` assigns.
+    assigned: &'a [sqlparser::tokenizer::Location],
+    /// Per parameter, the type it is written with there ([`compared_type`]).
+    compared: &'a [Option<&'static str>],
+    /// Whether a numeric-typed parameter under WHERE arithmetic is written
+    /// as `CAST(… AS NUMERIC)` (the record reader reads it; the relational
+    /// engine's lowering does not).
+    numeric_cast: bool,
+    /// Row-count uses: each token's location and the bare integer written
+    /// there.
+    rounded: &'a [(sqlparser::tokenizer::Location, String)],
+}
+
+/// [`substitute_placeholders`] with each placeholder written as its sites
+/// say: typed at a width-deciding or text-typed site, the rounded integer at
+/// a row-count use, else its parameter's default.
+fn substitute_placeholders_counts(
+    query: &str,
+    rendered: &[Option<String>],
+    casts: &[Option<&str>],
+    plain: &[bool],
+    param_types: &[PgType],
+    sites: &ParameterSites<'_>,
+) -> std::result::Result<String, SqlAdmissionError> {
+    let ParameterSites {
+        width_sensitive,
+        operands,
+        uuids,
+        assigned,
+        compared,
+        numeric_cast,
+        rounded,
+    } = *sites;
     use sqlparser::tokenizer::Token;
 
     let tokens = tokenize_admitted(query)?;
@@ -10420,16 +10399,40 @@ fn substitute_placeholders_with(
         if start < last || end > query.len() {
             continue;
         }
+        // A float-typed parameter at one of its row-count uses is the
+        // rounded integer, bare; its other occurrences are written below as
+        // the value in its typed CAST.
+        if let Some((_, text)) = rounded.iter().find(|(at, _)| *at == tok.span.start) {
+            if out.len() + start - last + text.len() > MAX_SQL_BYTES {
+                return Err(SqlAdmissionError::Bytes);
+            }
+            out.push_str(&query[last..start]);
+            out.push_str(text);
+            last = end;
+            continue;
+        }
         // Account for the copied prefix, doubled quotes, and CAST wrapper
         // before expanding a value. A parameter can occur many times.
         // A single slot may serve both arithmetic and LIMIT. Only wrap the
         // occurrence whose operator needs the declared integer width.
-        let cast = if plain.get(num - 1) == Some(&true)
+        let is_operand = operands.binary_search(&tok.span.start).is_ok()
+            || (param_types.get(num - 1) == Some(&PgType::Uuid)
+                && uuids.binary_search(&tok.span.start).is_ok());
+        let cast = if let Some(stated) = compared.get(num - 1).copied().flatten()
+            && is_operand
+            && (engine_reads_text_as(stated) || !assigned.contains(&tok.span.start))
+        {
+            Some(stated)
+        } else if plain.get(num - 1) == Some(&true)
             && width_sensitive.binary_search(&tok.span.start).is_ok()
         {
             match param_types.get(num - 1) {
                 Some(PgType::Int2) => Some("SMALLINT"),
                 Some(PgType::Int8) => Some("BIGINT"),
+                Some(PgType::Int4) if is_int4_minimum(rendered[num - 1].as_deref()) => {
+                    Some("INTEGER")
+                }
+                Some(PgType::Numeric) if numeric_cast && is_operand => Some("NUMERIC"),
                 _ => casts.get(num - 1).copied().flatten(),
             }
         } else {
@@ -10622,6 +10625,14 @@ fn decode_binary_param(bytes: &[u8], ty: &PgType) -> std::result::Result<String,
             "binary format for parameter type '{}' is not supported",
             other.name()
         )),
+    }
+}
+
+/// A date, timestamp or uuid parameter's text in its type's output form.
+fn canonical_parameter_text(data_type: ProximaType, text: String) -> String {
+    match crate::services::dml::input_text::canonical_text(&data_type, &text) {
+        Ok(Some(canonical)) => canonical,
+        _ => text,
     }
 }
 

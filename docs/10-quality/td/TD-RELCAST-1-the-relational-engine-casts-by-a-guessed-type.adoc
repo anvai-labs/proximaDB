@@ -1,0 +1,40 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-RELCAST-1: the relational engine casts by a guessed type
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (filed 2026-12-24).** Three attempts at its first symptom in PR #2761 were each found wrong in review and taken out again.
+| Priority | **HIGH.** A count or a join on `VARCHAR(n)` casts gives a wrong answer with a success code.
+| Component | `cast_to` in `crates/query/proximadb-relational-frontend/src/lib.rs`; `Expr::result_type` and `cast_value` in `crates/foundation/proximadb-relational-types/src/lib.rs`
+| Relates to | link:TD-PGWIRE-PARITY-2-constant-select-differences-from-postgresql.adoc[TD-PGWIRE-PARITY-2], link:TD-OLAPINF-1-an-infinite-value-hides-the-rows-of-a-materialized-file.adoc[TD-OLAPINF-1]
+|===
+
+== Findings
+
+The engine that serves aggregates, joins and upserts. All of it is the same before PR #2761.
+
+. The length of a cast to `VARCHAR(n)` is ignored unless it is applied to a constant:
+  `count(*) … WHERE t::varchar(1) = 'a'` misses `ab`, and `max(t::varchar(2))` answers the whole text.
+. `Expr::result_type` calls a `CASE`, `COALESCE` or `NULLIF` what its first value is, and a NULL is a
+  text there. So `CASE WHEN … THEN NULL ELSE i END` is called a text and holds integers, and so does a
+  derived table's column of it. A cast to text of such a value is dropped.
+. `cast_value` has no cast to text from NUMERIC, DATE or TIMESTAMP, none from NUMERIC to a float or an
+  integer, and none from SMALLINT to a float. Infinity becomes `inf`; PostgreSQL writes `Infinity`.
+. Over a table that `ALTER TABLE … MATERIALIZE` published, `count(*) … WHERE i::text >= '1'` answers 0
+  where every row matches, a timestamp's text has a `T`, and `left`, called in a `WHERE`, is an
+  internal error: the registry function is wrapped without a signature.
+
+== Order of work
+
+Cutting the text first is what failed: it needs a value that is a text, which needs 2 and 3, and over
+a published table 4. So: the missing casts, with the server's own text output (`src/core/float_text.rs`);
+then a type for NULL that gives way to the others in `result_type`, with set operations resolving
+their columns the same way; then the length.
+
+== Acceptance
+
+* The statements above answer as PostgreSQL's, before and after `MATERIALIZE`.
+* The recorded corpus holds every column type in a `CASE` whose first value is NULL, cast to text, to
+  `VARCHAR(n)` that cuts, and to the number types.

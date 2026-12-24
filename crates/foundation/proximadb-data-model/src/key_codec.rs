@@ -226,13 +226,7 @@ fn encode_value(buf: &mut Vec<u8>, v: &ProximaValue) -> Result<()> {
 }
 
 fn to_nanos(x: i64, u: TimeUnit) -> Result<i64> {
-    let factor: i64 = match u {
-        TimeUnit::Second => 1_000_000_000,
-        TimeUnit::Millisecond => 1_000_000,
-        TimeUnit::Microsecond => 1_000,
-        TimeUnit::Nanosecond => 1,
-    };
-    x.checked_mul(factor)
+    x.checked_mul(u.nanoseconds())
         .ok_or_else(|| anyhow::anyhow!("key_codec: temporal value overflows i64 nanoseconds"))
 }
 
