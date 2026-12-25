@@ -1,0 +1,35 @@
+= TD-OBSXTRACT-1: move the I/O trace, metering and route-explain modules out of the frozen observability crate
+:status: Open
+:filed: 2026-12-24
+:priority: P3
+
+== Problem
+
+`crates/modalities/proximadb-observability-engine` is on the freeze list (ADR-105 D3; the
+support contract, "Frozen surfaces"). The same crate holds modules that are not frozen and that
+the co-design rules require every new reader and writer to extend: the query-scoped I/O trace
+(`io_trace.rs`, `object_store_trace.rs`, `search_plan_trace*.rs`, `trace_*.rs`), metering
+(`metering_event.rs`, `metering_otlp.rs`) and `route_explain.rs`. The root features `io-trace` and
+`otlp-metering` forward into this crate. The owner ruled on 2026-12-24 (ADR-105 §3.2) that the
+freeze does not cover these modules. Today that boundary is a sentence in the support contract; a
+reviewer has to remember it.
+
+== Done when
+
+* Those modules live in a crate that is not on the freeze list, and the frozen crate depends on
+  it, not the reverse.
+* The `io-trace` and `otlp-metering` features forward to the new crate.
+* The support contract's "Frozen surfaces" row names the frozen crate without the exemption
+  sentence.
+* The server binary and the feature lanes that use the two features build.
+
+== Notes
+
+This is a move, not a rewrite: no behaviour changes, and the layering guards
+(`scripts/check-layering.sh`, `scripts/check_workspace_boundaries.py`) decide where the new crate
+may sit. It is not corridor work; it is scheduled when the second half of TD-SHAPE-1 S2 (the test
+lanes of frozen surfaces) needs the crate boundary.
+
+== Related
+
+ADR-105 D3 and §3.2, TD-SHAPE-1 S2, the co-design mandate (query-scoped I/O trace; metering).

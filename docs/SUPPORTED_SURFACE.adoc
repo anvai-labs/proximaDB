@@ -205,7 +205,7 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
 | Declarative graph query — supported openCypher subset (single-node patterns
   and linear traversal chains with equality property constraints) on v2 (TD-124).
 | Now on v2 `ProximaGraphService`. GREMLIN reserved/unbacked.
-| Beta (subset). The subset does not grow until the graph modality's corridor gate decides it (ADR-105 D8).
+| Beta (subset). The subset does not grow before roadmap gate G2 decides it, under the row "Documents and graph as projections" (ADR-105 D8).
 
 | *Legacy graph `ExecuteHybridQuery` / `CreateGraphWithEngine` / `GetPulsarStats` names*
 | Cross-modality hybrid query; engine-typed graph create; PULSAR stats
@@ -238,7 +238,9 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
 ====
 * SQL is the query language that gains features now (ADR-105 D8). UQL and the federated SQL
   extensions take no new features, AQL is not started, and the openCypher subset and PromQL keep
-  their current subsets; whether either grows is decided with its modality's corridor gate.
+  their current subsets. Whether openCypher grows is decided at roadmap gate G2 (the row
+  "Documents and graph as projections"); whether PromQL grows is decided after G4, where the
+  roadmap places observability.
 * pgwire is *SQL-only* and cannot serve UQL/AQL/Cypher; those non-SQL languages require the
   unified query port (`/api/v2/query`) or the graph service — they are not replaceable by pgwire.
 * SQL is served by *three adapters over one execution authority* (TD-121/TD-135).
@@ -394,7 +396,7 @@ main paths of each surface and is not exhaustive.
 | "Distributed cluster execution" (Experimental), in the matrix and in the Experimental list
 
 | Observability engine
-| `crates/modalities/proximadb-observability-engine` (the crate D3 names), with `src/observability`, `crates/modalities/proximadb-observability` and `crates/query/proximadb-observability-query`. The engine crate also holds the query-scoped I/O trace, metering and route-explain modules, which the co-design rules require every new reader and writer to extend; this list does not cover them (the author's reading of D3, not ruled).
+| `crates/modalities/proximadb-observability-engine` (the crate D3 names), with `src/observability`, `crates/modalities/proximadb-observability` and `crates/query/proximadb-observability-query`. The engine crate also holds the query-scoped I/O trace, metering and route-explain modules, which the co-design rules require every new reader and writer to extend; the owner ruled on 2026-12-24 that the freeze does not cover them (ADR-105 §3.2). Moving them out of this crate is TD-OBSXTRACT-1.
 | "Observability ingestion and query" (Beta)
 
 | Legacy federated path (TD-FEDPATH-1)
@@ -432,7 +434,9 @@ main paths of each surface and is not exhaustive.
 
 The DuckDB _connector_ is frozen; DuckDB as a local compute route (ADR-059) is a different thing
 and is not on this list. Moving the tests of these surfaces out of the default lanes is not done
-yet (TD-SHAPE-1 S2).
+yet (TD-SHAPE-1 S2). The owner ruled on 2026-12-24 (ADR-105 §3.2) where they go: the tests of
+frozen surfaces run in the qa→main lane only, because the code still ships and is tested before a
+release, and they leave the feat→develop and develop→qa lanes.
 
 
 == Current Matrix
@@ -536,14 +540,14 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 | Do not reference in new code or docs except as removed. Columnar analytics: NOVA; warehouse analytics: the DataFusion/Parquet path.
 
 | HELIX
-| Beta
+| Experimental
 | `Helix` variant, factory-reachable, ungated. Spatial-locality vector storage (Hilbert-curve clustering, zone maps).
-| Same Beta cap as NOVA; see also TD-HELIX-1. ADR-105 D3 asked that HELIX be fixed or demoted. The 2% recall defect of TD-HELIX-3 is recorded as fixed on 2026-12-22. Open: that TD's follow-ups (in the default mode above 100,000 records or 64 MiB of vectors, low recall of a pruned search on data without clusters, and a superseded copy that can be returned), TD-HELIX-1 and TD-HELIX-2. Whether that counts as fixed under D3 is not ruled; the tier stays Beta until it is.
+| Demoted from Beta by the owner on 2026-12-24 (ADR-105 §3.2; D3 asked that HELIX be fixed or demoted). The 2% recall defect of TD-HELIX-3 is recorded as fixed on 2026-12-22. Open, and the reason for the demotion: in the default mode above 100,000 records or 64 MiB of vectors a superseded copy can be returned and a pruned search has low recall on data without clusters (TD-HELIX-3, "Still open"); TD-HELIX-1; TD-HELIX-2. HELIX returns to Beta when the superseded-copy case and TD-HELIX-2 are fixed, each shown by a test that failed before the fix. The factory still builds it. No recall figure is claimed.
 
 | NOVA
 | Beta
 | `Nova` variant, factory-reachable, ungated. Columnar analytics engine with hierarchical statistics and integrated quantization.
-| Same Beta cap as HELIX/NOVA.
+| Beta: implemented, with known gaps; no recall figure is claimed.
 
 | TST (TimeSeries)
 | Beta
@@ -662,6 +666,7 @@ If a release note or SDK doc implies any of the above works, file a doc fix befo
 
 == Experimental in the current release (do not market as implemented)
 
+* HELIX storage engine — demoted from Beta on 2026-12-24 (ADR-105 §3.2); see its row in the storage engine matrix for what is open and the condition for its return.
 These surfaces have code foundations but are not part of the current product story. Release collateral
 must not list them under "supported", "production", or "ready":
 

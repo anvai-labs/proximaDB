@@ -21,12 +21,12 @@ WHAT IT DOES NOT DO:
   raise the number, but a change to `PARTIAL_TD_CEILING.json` that raises it
   is for the reviewer to refuse; ADR-105 grants no exception.
 
-A count below the ceiling passes and prints a note. The ceiling is lowered by
-whoever next runs `--mode baseline`; it is deliberately not required in the
-same change, because two changes that each lowered it by one would merge
-cleanly into a ceiling one too high or too low.
+A count below the ceiling fails too (owner, 2026-12-24): the change that
+resolves a Partial TD lowers the ceiling with `--mode baseline`, so a later
+rise cannot hide in the slack. Two changes that each lower it conflict on the
+one line of the ceiling file, and the second is rebased.
 
-Modes: `no-regression` (default) fails when the count is above the ceiling;
+Modes: `no-regression` (default) fails when the count differs from the ceiling;
 `baseline` writes the current count; `report` prints the files.
 """
 
@@ -74,9 +74,9 @@ def check(count: int, ceiling: int) -> tuple[int, str]:
             "  Run with --mode report to list the Partial TDs."
         )
     if count < ceiling:
-        return 0, (
-            f"Partial TD count is {count}, below the ceiling of {ceiling}. Lower it when "
-            "convenient: python3 scripts/check_partial_td_ceiling.py --mode baseline"
+        return 1, (
+            f"Partial TD count is {count}, below the ceiling of {ceiling}. Lower the ceiling "
+            "in this change: python3 scripts/check_partial_td_ceiling.py --mode baseline"
         )
     return 0, f"Partial TD ceiling holds at {ceiling}"
 

@@ -39,11 +39,12 @@ class StatusParsing(unittest.TestCase):
 
 
 class Ratchet(unittest.TestCase):
-    def test_a_rise_fails_and_level_or_lower_passes(self):
+    def test_a_rise_fails_level_passes_and_a_fall_fails_until_the_ceiling_is_lowered(self):
         self.assertEqual(guard.check(3, 2)[0], 1)
         self.assertEqual(guard.check(2, 2)[0], 0)
-        self.assertEqual(guard.check(1, 2)[0], 0)
+        self.assertEqual(guard.check(1, 2)[0], 1)
         self.assertIn("below the ceiling", guard.check(1, 2)[1])
+        self.assertIn("--mode baseline", guard.check(1, 2)[1])
 
     def test_one_more_partial_td_turns_the_count_red(self):
         with tempfile.TemporaryDirectory() as tmp:

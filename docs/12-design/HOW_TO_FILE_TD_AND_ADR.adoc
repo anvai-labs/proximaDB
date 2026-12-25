@@ -74,8 +74,10 @@ textual merge conflict. The convention below removes both failure modes.
    * TDs that were Partial before the ruling keep their status. A tracker TD that
      lists slices is not covered: it stays Open and says what is done so far.
    * `scripts/check_partial_td_ceiling.py` fails when the number of Partial TDs in
-     `docs/10-quality/td/` is above the ceiling in
-     `docs/10-quality/PARTIAL_TD_CEILING.json`. It counts Partial only (owner,
+     `docs/10-quality/td/` differs from the ceiling in
+     `docs/10-quality/PARTIAL_TD_CEILING.json`: above it is a rise, and below it the
+     change that resolved a Partial TD lowers the file with `--mode baseline` (owner,
+     2026-12-24). It counts Partial only (owner,
      2026-12-24), so it does not see "In Progress", and it does not read the legacy
      table in `TECHNICAL_DEBT.adoc` or the archive. A change that raises the number
      in the ceiling file is refused in review; no exception is granted.
