@@ -2306,16 +2306,7 @@ mod tests {
             CollectionModelScope, cluster_plan_ivf_probe,
         };
         use proximadb_distance_kernel::engine::DistanceMetric;
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                // SAFETY: serialized with the tests that read it.
-                unsafe { std::env::remove_var("PROXIMADB_IVF_K") };
-            }
-        }
-        let _restore = Restore;
-        // SAFETY: as above.
-        unsafe { std::env::set_var("PROXIMADB_IVF_K", "32") };
+        let _cells = crate::storage::engines::sst::block_cluster::FixedCellCount::set(32);
         // More rows than one comparison step, so the last, partial one counts.
         // Values without a pattern: the neighbours of a row lie in many cells.
         let records = || {

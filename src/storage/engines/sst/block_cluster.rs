@@ -1707,6 +1707,28 @@ fn sign_gray_key(v: &[f32], mean: &[f64]) -> Vec<u8> {
     key
 }
 
+/// Fixes the number of coarse cells for one test. Tests that hold it or read the
+/// variable are `#[serial]`.
+#[cfg(test)]
+pub(crate) struct FixedCellCount;
+
+#[cfg(test)]
+impl FixedCellCount {
+    pub(crate) fn set(cells: usize) -> Self {
+        // SAFETY: serialized with the tests that read it.
+        unsafe { std::env::set_var("PROXIMADB_IVF_K", cells.to_string()) };
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for FixedCellCount {
+    fn drop(&mut self) {
+        // SAFETY: serialized with the tests that read it.
+        unsafe { std::env::remove_var("PROXIMADB_IVF_K") };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2353,16 +2375,7 @@ pub(crate) mod shared_model_tests {
     fn the_calibration_counts_the_cells_that_hold_the_true_neighbours() {
         use proximadb_distance_kernel::engine::DistanceMetric;
         use proximadb_storage_common::coarse_directory::project_with_model;
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                // SAFETY: serialized with the tests that read it.
-                unsafe { std::env::remove_var("PROXIMADB_IVF_K") };
-            }
-        }
-        let _restore = Restore;
-        // SAFETY: as above.
-        unsafe { std::env::set_var("PROXIMADB_IVF_K", "16") };
+        let _cells = super::FixedCellCount::set(16);
         // Under 256 rows every row is a query.
         let mut input = rows(240, 0.0);
         for (i, record) in input.iter_mut().enumerate() {
