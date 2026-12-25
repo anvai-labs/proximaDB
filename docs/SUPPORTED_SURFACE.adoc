@@ -192,7 +192,7 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
 | *REST `POST /api/v2/query`* (unified query port)
 | *UQL* (unified multi-modal), *Federated* SQL extensions, *AQL*
 | ProximaDB-native cross-modal queries (vector + graph + relational) that SQL cannot express.
-| UQL/Federated Beta; AQL Planned. Frozen (ADR-105 D8): UQL and the federated SQL extensions take no new features, and AQL is not started.
+| UQL/Federated Beta; AQL Planned. Frozen (ADR-105 D8; <<frozen-surfaces>>): UQL and the federated SQL extensions take no new features, and AQL is not started.
 
 | *gRPC `proximadb.v2.ProximaGraphService`*
 | Node/edge/query/traversal/shortest-path/stats + analytic
@@ -380,20 +380,21 @@ for evidence/provenance, and event/history records for temporal state. The v1
 The owner accepted this list on 2026-12-23 (ADR-105 D3). _Frozen_ means the code is compiled and
 kept, takes no new features, and is to run outside the default test lanes. It is not deletion: a
 frozen surface is removed only with product sign-off. A fix for wrong results, lost rows or a
-broken transaction invariant is still made on a frozen surface (ADR-105 §3.2 R6). A frozen
+broken transaction invariant is not blocked by the freeze or by the stop rule (ADR-105 §3.2 R6). A frozen
 surface keeps the tier it has in the tables of this document; the word _Frozen_ is added to its
-row where it has one. This section is the one place the list is kept.
+row where it has one. This section is the one place the list is kept. The code column names the
+main paths of each surface and is not exhaustive.
 
 [cols="2,3,3", options="header"]
 |===
-| Surface | Code | Row in this document
+| Surface | Main code paths | Row in this document
 
-| Cluster and distributed execution (frozen since ADR-084 D2)
-| `src/cluster`
-| "Distributed cluster execution" (Experimental)
+| `src/cluster` and the `cluster` feature (frozen since ADR-084 D2, which makes multi-node distribution a commercial and operations capability)
+| `src/cluster`, `crates/platform/proximadb-runtime/src/cluster`. D3 does not name `src/query/distributed`, and it is not listed here.
+| "Distributed cluster execution" (Experimental), in the matrix and in the Experimental list
 
 | Observability engine
-| `crates/modalities/proximadb-observability-engine`
+| `crates/modalities/proximadb-observability-engine` (the crate D3 names), with `src/observability`, `crates/modalities/proximadb-observability` and `crates/query/proximadb-observability-query`. The engine crate also holds the query-scoped I/O trace, metering and route-explain modules, which the co-design rules require every new reader and writer to extend; this list does not cover them (the author's reading of D3, not ruled).
 | "Observability ingestion and query" (Beta)
 
 | Legacy federated path (TD-FEDPATH-1)
@@ -405,23 +406,23 @@ row where it has one. This section is the one place the list is kept.
 | none
 
 | Ledger modality
-| `crates/modalities/proximadb-ledger`
+| `crates/modalities/proximadb-ledger`, `src/network/grpc/v2/ledger_service.rs`
 | none
 
 | MLflow wire and UI
-| `src/network/rest/mlflow`
+| `src/network/rest/mlflow`, `src/services/mlflow_run_store.rs`, `third_party/mlflow-ui`
 | "MLflow wire", "MLflow UI" (OSS-bundled, opt-in)
 
 | Spark, Trino, Hadoop and DuckDB connectors
-| `src/connectors`, `crates/binding/proximadb-spark-jni`
+| `src/connectors`, `crates/binding/proximadb-spark-jni`, `crates/binding/proximadb-embedded/src/spark.rs`, `clients/jvm/spark-connector`
 | the three connector items under "Experimental in the current release"
 
 | Embedded bindings other than Python
-| `clients/go-embedded`, `clients/java-embedded`, `clients/nodejs-embedded`
+| `clients/go-embedded`, `clients/java-embedded`, `clients/nodejs-embedded`, and their Rust side in `crates/binding/proximadb-embedded/src` (`java.rs`, `nodejs.rs`, `c_ffi.rs`); `python.rs` in that crate is not frozen
 | none
 
 | Query languages other than SQL (ADR-105 D8)
-| UQL and the federated SQL extensions; AQL is not started
+| `crates/query/proximadb-uql`, `src/query/unified/uql.rs`, `src/query/aql`. UQL and the federated SQL extensions take no new features and AQL is not taken further; the openCypher subset and PromQL keep their current subsets
 | "UQL, Federated SQL extensions, AQL" under Query Surfaces
 
 | Distribution design (ADR-102 D5, ADR-103), until the scorecard's three-workload trigger
@@ -537,7 +538,7 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 | HELIX
 | Beta
 | `Helix` variant, factory-reachable, ungated. Spatial-locality vector storage (Hilbert-curve clustering, zone maps).
-| Same Beta cap as NOVA; see also TD-HELIX-1. ADR-105 D3 asked that HELIX be fixed or demoted: its recall defect is recorded as fixed on 2026-12-22 (TD-HELIX-3), so the tier stays Beta; TD-HELIX-1 and TD-HELIX-2 are open.
+| Same Beta cap as NOVA; see also TD-HELIX-1. ADR-105 D3 asked that HELIX be fixed or demoted. The 2% recall defect of TD-HELIX-3 is recorded as fixed on 2026-12-22. Open: that TD's follow-ups (in the default mode above 100,000 records or 64 MiB of vectors, low recall of a pruned search on data without clusters, and a superseded copy that can be returned), TD-HELIX-1 and TD-HELIX-2. Whether that counts as fixed under D3 is not ruled; the tier stays Beta until it is.
 
 | NOVA
 | Beta
@@ -664,7 +665,7 @@ If a release note or SDK doc implies any of the above works, file a doc fix befo
 These surfaces have code foundations but are not part of the current product story. Release collateral
 must not list them under "supported", "production", or "ready":
 
-* Distributed cluster execution (Raft transport / remote execution placeholders).
+* Distributed cluster execution (Raft transport / remote execution placeholders). Frozen (ADR-105 D3; <<frozen-surfaces>>).
 * PULSAR and QUASAR graph engines (retired; use ORION).
 * Full SQL parity (ADR-018 Phase 2/3 — Postgres parity).
 * PostgreSQL-style OLTP/HTAP parity: full MVCC transactions, FK/PK/unique/check enforcement,
