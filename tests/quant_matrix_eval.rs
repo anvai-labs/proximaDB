@@ -523,6 +523,11 @@ async fn measure_shortlist(
     if compacted.is_some() {
         multipliers.splice(1..1, [Some(500), Some(100), Some(50)]);
     }
+    // `RUST_LOG=proximadb=info` prints what the compaction logs, the seconds a
+    // calibration took among them.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
     let ground_truth = corpus.ground_truth(top_k, metric)?;
     harness::set_gate("PROXIMADB_PAX_RERANK_QUANT", Some("sq8"));
     harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);

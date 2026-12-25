@@ -702,7 +702,7 @@ fn cp_cfg(mult: f32) -> crate::core::config::CoarseProbeConfig {
 /// TD-RDSTRAT-15: the per-segment probe reads the segment's own count, and at
 /// least the count by the rule where the calibration did not measure: under a
 /// filter and above 100 neighbours. The target comes from the environment, then
-/// the file; a value out of range is ignored there and refused at boot here.
+/// the file; a value out of range is ignored.
 #[test]
 #[serial_test::serial]
 fn a_calibrated_segment_is_probed_by_its_own_count() {
@@ -729,7 +729,12 @@ fn a_calibrated_segment_is_probed_by_its_own_count() {
         algorithm: "calibrated".to_string(),
         ..Default::default()
     };
-    init_coarse_probe_settings(Some(&calibrated));
+    // Equal settings are no re-seed, and only a re-seed reads the environment.
+    let seed = || {
+        init_coarse_probe_settings(Some(&CoarseProbeConfig::default()));
+        init_coarse_probe_settings(Some(&calibrated));
+    };
+    seed();
     // Of 1,000 neighbours, all but 20 lie in the five nearest cells.
     let ranks = |far: u32| [vec![4; 980], vec![far; 20]].concat();
     let segment = |far: u32| CoarseDirectory {
@@ -754,21 +759,27 @@ fn a_calibrated_segment_is_probed_by_its_own_count() {
     assert_eq!(read(39, 101, false), 16, "more neighbours than measured");
     // SAFETY: as above.
     unsafe { std::env::set_var(TARGET, "0.97") };
-    init_coarse_probe_settings(Some(&calibrated));
+    seed();
     assert_eq!(read(39, 10, false), 40, "0.985 of them");
     assert_eq!(read(39, 10, true), 40, "a filter keeps a larger count");
     // SAFETY: as above.
     unsafe { std::env::set_var(TARGET, "0.999") };
-    init_coarse_probe_settings(Some(&calibrated));
+    seed();
     assert_eq!(read(39, 10, false), 5, "out of range: the file's 0.95");
-    for algorithm in ["sqrt", "calibrated"] {
-        let refused = CoarseProbeConfig {
-            algorithm: algorithm.to_string(),
-            target_recall: 0.999,
-            ..Default::default()
-        };
-        assert!(refused.validate("s").unwrap_err().contains("target_recall"));
-    }
+}
+
+/// The target is checked at boot under every algorithm: the environment can
+/// select `calibrated` over the file.
+#[test]
+#[serial_test::serial]
+fn a_target_recall_out_of_range_is_refused_at_boot() {
+    use crate::core::config::CoarseProbeConfig;
+    let refused = CoarseProbeConfig {
+        target_recall: 0.999,
+        ..Default::default()
+    };
+    assert!(refused.validate("s").unwrap_err().contains("target_recall"));
+    assert!(CoarseProbeConfig::default().validate("s").is_ok());
 }
 
 #[test]

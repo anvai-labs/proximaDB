@@ -739,6 +739,30 @@ mod tests {
             .collect()
     }
 
+    /// A segment reads its own count. Where the calibration did not measure, under
+    /// a filter or above 100 neighbours, the rule's count is the least.
+    #[test]
+    fn a_calibrated_count_stands_where_it_was_measured() {
+        let policy = ProbePolicy {
+            algorithm: ProbeAlgorithm::Calibrated,
+            ..Default::default()
+        };
+        let needs = |cells: u32| {
+            ProbeCalibration::from_ranks(1, [vec![cells - 1; 10], vec![cells - 1; 100]])
+        };
+        let read = |c: &Option<ProbeCalibration>, k, filtered| {
+            policy.calibrated_cells(c.as_ref(), k, 64, filtered)
+        };
+        assert_eq!(read(&None, 10, false), 16, "the rule, 2 * sqrt(64)");
+        assert_eq!(read(&needs(5), 10, false), 5);
+        assert_eq!(read(&needs(5), 100, false), 5);
+        assert_eq!(read(&needs(5), 10, true), 16, "a filter");
+        assert_eq!(read(&needs(5), 101, false), 16, "more than measured");
+        assert_eq!(read(&needs(40), 10, true), 40, "a larger count stands");
+        assert_eq!(read(&needs(1), 10, false), 3, "the floor");
+        assert_eq!(read(&needs(90), 10, false), 64, "the cells there are");
+    }
+
     #[test]
     fn sqrt_policy_reproduces_the_historical_formula_exactly() {
         // Regression: the default policy must equal the old geometric_nprobe
