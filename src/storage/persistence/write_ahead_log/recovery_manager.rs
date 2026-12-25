@@ -651,8 +651,16 @@ impl RecoveryManager {
                 // materialized so they continue suppressing values in older segments.
                 latest_by_oid.insert(record.oid.clone(), (order, record.clone()));
                 #[cfg(feature = "cold-deletion-vectors")]
-                if let Some(lsn) = object.manifest_lsn {
-                    oid_to_lsn.insert(record.oid.clone(), lsn);
+                if let Some(lsn) = object.manifest_lsn.filter(|&lsn| lsn > 0) {
+                    // Earliest non-zero durable replayed LSN wins (matches DV
+                    // earliest-generation-wins semantics when an OID is mutated
+                    // more than once inside the same recovery window, even if
+                    // async manifest_lsn allocation is non-monotonic relative
+                    // to RecoveryToken order).
+                    oid_to_lsn
+                        .entry(record.oid.clone())
+                        .and_modify(|cur| *cur = (*cur).min(lsn))
+                        .or_insert(lsn);
                 }
                 order = order.saturating_add(1);
             }
@@ -663,9 +671,19 @@ impl RecoveryManager {
             .into_iter()
             .map(|(_, record)| record)
             .collect::<Vec<_>>();
-        // TD-DELVEC-1 WI-5 P1: collect the recovery tombstones (with their durable
-        // manifest_lsn) so the post-flush pass can re-mark any DV bits a crash
-        // stranded between the WAL append and mark_deleted.
+        // TD-DELVEC-1 WI-5 P1 + TD-DELVEC-2 Step 1: collect every replayed
+        // mutation's `(oid, manifest_lsn)` — both tombstones AND superseding
+        // live upserts — so the post-flush pass marks DV bits in older flushed
+        // segments at the replayed record's durable LSN. `result.file_paths` is
+        // passed as `exclude_segments` so freshly materialized `L0_recovery_*`
+        // segments are NEVER marked deleted. Keep the tombstone-only subset as
+        // a defensive fallback if a storage engine ever returns empty
+        // `file_paths`.
+        #[cfg(feature = "cold-deletion-vectors")]
+        let recovery_dv_entries: Vec<(String, u64)> = vectors
+            .iter()
+            .filter_map(|r| oid_to_lsn.get(&r.oid).map(|&lsn| (r.oid.clone(), lsn)))
+            .collect();
         #[cfg(feature = "cold-deletion-vectors")]
         let recovery_tombstones: Vec<(String, u64)> = vectors
             .iter()
@@ -699,20 +717,38 @@ impl RecoveryManager {
             anyhow::bail!("recovery materialization failed for collection {collection_id}");
         }
 
-        // TD-DELVEC-1 WI-5 P1: re-mark deletion-vector bits for the recovery
-        // tombstones (a crash may have stranded them between the WAL append and
-        // mark_deleted). The just-flushed `L0_recovery_*` segments now exist on
-        // disk, so resolve_oid_positions can find the target rows. Disk-authoritative:
-        // the recovery engine's marks persist to `{segment}.dv`, which the canonical
-        // serving engine reads. Best-effort — failure logs + continues.
+        // TD-DELVEC-1 WI-5 P1 + TD-DELVEC-2 Step 1: re-mark deletion-vector
+        // bits for replayed tombstones AND superseding live upserts (a crash
+        // may have stranded them between WAL append and mark_deleted).
+        //
+        // CRITICAL SAFETY INVARIANT: pass `&result.file_paths` as
+        // `exclude_segments` so freshly materialized `L0_recovery_*` segment(s)
+        // holding recovered live upserts are STRICTLY EXCLUDED and can never be
+        // self-deleted. If `result.file_paths` is unexpectedly empty, fall back
+        // to tombstones only so no live recovered segment can be touched.
         #[cfg(feature = "cold-deletion-vectors")]
-        if !recovery_tombstones.is_empty()
-            && let Some(engine) = storage_engines.read().await.get(collection_id).cloned()
-            && let Err(e) = engine
-                .reconcile_deletion_vectors(collection_id, &recovery_tombstones)
-                .await
-        {
-            tracing::warn!("recovery DV reconcile failed for {collection_id}: {e:?}");
+        if let Some(engine) = storage_engines.read().await.get(collection_id).cloned() {
+            let (entries, exclude_segments): (&[(String, u64)], &[String]) = if !result
+                .file_paths
+                .is_empty()
+            {
+                (&recovery_dv_entries, &result.file_paths)
+            } else {
+                if !recovery_dv_entries.is_empty() {
+                    tracing::warn!(
+                        collection = %collection_id,
+                        "recovery flush returned empty file_paths; limiting DV reconciliation to tombstones to prevent self-deletion"
+                    );
+                }
+                (&recovery_tombstones, &[])
+            };
+            if !entries.is_empty()
+                && let Err(e) = engine
+                    .reconcile_deletion_vectors(collection_id, entries, exclude_segments)
+                    .await
+            {
+                tracing::warn!("recovery DV reconcile failed for {collection_id}: {e:?}");
+            }
         }
 
         // Test-only crash-point seam (default unset ⇒ normal retirement, no runtime cost

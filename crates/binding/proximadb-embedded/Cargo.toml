@@ -114,6 +114,10 @@ cloud-full = ["aws", "azure", "gcp"]
 axis = ["proximadb/axis"]
 # Engine matrix for the embedded integration tests and engine benchmarks.
 experimental-engines = ["axis", "proximadb/experimental-engines"]
+# TD-DELVEC-1/2: per-segment cold deletion vectors (default-OFF, forwarded so
+# embedded integration tests such as `engine_ttl_conformance_test` can run with
+# the feature enabled).
+cold-deletion-vectors = ["proximadb/cold-deletion-vectors"]
 # FA-b: mirrors root's `abac-policy`. OFF by default — embedded mode is
 # in-process and the host application owns authorization, so ABAC (a server-side
 # multi-tenant concern) does not apply. The feature exists so the abac

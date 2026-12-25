@@ -75,6 +75,27 @@ pub fn rec(oid: &str, i: usize, dim: usize) -> ProximaRecord {
     r
 }
 
+/// Build synchronous, compaction-disabled `FlushParameters` for cold-tier DV tests.
+pub fn flush_params(
+    collection: &Collection,
+    vector_records: Vec<ProximaRecord>,
+    hints: HashMap<String, serde_json::Value>,
+) -> crate::storage::traits::FlushParameters {
+    crate::storage::traits::FlushParameters {
+        collection_id: Some(collection.id.clone()),
+        vector_records,
+        force: true,
+        synchronous: true,
+        hints,
+        timeout_ms: None,
+        trigger_compaction: false,
+        batch_ids: vec![],
+        collection_config: Some(collection.clone()),
+        estimated_size: 0,
+        collection_properties: None,
+    }
+}
+
 /// An SST engine on a local filesystem rooted at `base_path`.
 pub async fn make_engine(base_path: &str) -> SstEngine {
     let fs_config = FilesystemConfig {

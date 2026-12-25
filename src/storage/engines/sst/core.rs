@@ -510,6 +510,18 @@ impl SstEngine {
         // compaction completes (re-arming the flush path's training trigger).
         // It MUST be linked before start_workers, which clones the handle into
         // each worker task.
+        // TD-DELVEC-1 WI-3a-remaining-A + TD-DELVEC-2 Step 1: per-engine
+        // deletion-vector store. Created before `compaction.start_workers` so
+        // the compaction manager shares the SAME `Arc<DeletionVectorStore>` —
+        // compaction reads live DVs and evicts retired segment entries from
+        // this in-memory store on input retirement instead of leaving orphans.
+        #[cfg(feature = "cold-deletion-vectors")]
+        let deletion_vector_store = Some(std::sync::Arc::new(
+            crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore::new(
+                filesystem.clone(),
+            ),
+        ));
+
         let training_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
             Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         // TD-COMPACT-6 D1: construct via with_atomic_coordinator so the
@@ -522,6 +534,10 @@ impl SstEngine {
                     SstError::Internal(format!("Failed to create compaction manager: {}", e))
                 })?;
         compaction.set_training_in_flight(training_in_flight.clone());
+        #[cfg(feature = "cold-deletion-vectors")]
+        if let Some(ref dv_store) = deletion_vector_store {
+            compaction.set_deletion_vector_store(dv_store.clone());
+        }
         // Wrap in Arc BEFORE start_workers: start_workers takes `self: &Arc<Self>`
         // so each worker can clone the Arc and reuse THIS persistent instance
         // (warmed reader/compactor/factory) instead of building a cold
@@ -740,17 +756,6 @@ impl SstEngine {
                 })
             })
             .clone();
-
-        // TD-DELVEC-1 WI-3a-remaining-A: per-engine deletion-vector store. Not a
-        // process-global singleton (unlike the resolver cache): the DV store is
-        // authoritative owned state for this engine's segments, so per-engine
-        // ownership is the natural model + avoids the OnceLock test hazard.
-        #[cfg(feature = "cold-deletion-vectors")]
-        let deletion_vector_store = Some(std::sync::Arc::new(
-            crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore::new(
-                filesystem.clone(),
-            ),
-        ));
 
         Ok(Self {
             config,
