@@ -1239,4 +1239,109 @@ mod tests {
             "server path: LIST, probed cells, top-k blocks ({snap:?})"
         );
     }
+
+    /// TD-RDSTRAT-15, through the engine: a full compaction calibrates its output
+    /// only when the policy reads calibrations, and a search of the collection
+    /// then reads the cells that output recorded for the target instead of the
+    /// count by the rule.
+    #[tokio::test]
+    #[serial]
+    async fn a_compaction_under_the_calibrated_policy_sets_the_cells_a_search_reads() {
+        use crate::bench::io_cost::Corpus;
+        use crate::storage::engines::sst::centroid_directory_publisher::load_newest_directory;
+        use crate::storage::engines::sst::segment_format::{
+            centroid_directory_nprobe_for, init_coarse_probe_settings,
+        };
+        use proximadb_storage_common::centroid_directory::LiveSegment;
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: serialized with the tests that read these.
+                unsafe {
+                    std::env::remove_var("PROXIMADB_PAX_READ_PROBE_ALGORITHM");
+                    std::env::remove_var("PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL");
+                    std::env::remove_var("PROXIMADB_IVF_K");
+                }
+                init_coarse_probe_settings(None);
+            }
+        }
+        enable_env();
+        let _restore = Restore;
+        let base = corpus();
+        let corpus = Corpus {
+            name: "calibrated".into(),
+            ids: (0..base.len()).map(|i| format!("v{i}")).collect(),
+            queries: vec![base[7].clone()],
+            base,
+            provided: None,
+            partitions: None,
+            filterable: Vec::new(),
+        };
+        // SAFETY: serialized, and restored by the guard above.
+        unsafe {
+            std::env::set_var("PROXIMADB_IVF_K", "64");
+            std::env::set_var("PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL", "1");
+        }
+        let mut counts = Vec::new();
+        for algorithm in ["sqrt", "calibrated"] {
+            // SAFETY: as above; the re-seed makes the policy read it again.
+            unsafe { std::env::set_var("PROXIMADB_PAX_READ_PROBE_ALGORITHM", algorithm) };
+            init_coarse_probe_settings(None);
+            let temp = TempDir::new().unwrap();
+            let flushed = corpus
+                .flush_and_compact(
+                    DistanceMetric::Euclidean,
+                    format!("file://{}", temp.path().display()),
+                    2_000,
+                    1,
+                )
+                .await
+                .unwrap();
+            let url = StorageQueryContext::new(
+                Arc::new(SearchParams::default()),
+                Arc::new(flushed.collection.clone()),
+            )
+            .collection_storage_path()
+            .unwrap();
+            let factory = FilesystemFactory::create(FilesystemConfig::default())
+                .await
+                .unwrap();
+            let dir = load_newest_directory(factory.get_filesystem(&url).unwrap().as_ref(), &url)
+                .await
+                .expect("the compaction published a directory");
+            assert_eq!(dir.segments.len(), 1);
+            let segment = &dir.segments[0];
+            let asked = std::cell::Cell::new(0);
+            let live = [LiveSegment {
+                name: segment.name.clone(),
+                size_bytes: segment.size_bytes,
+            }];
+            dir.plan_probe(
+                &corpus.queries[0],
+                &live,
+                |usable| {
+                    asked.set(centroid_directory_nprobe_for(&url, usable, TOP_K));
+                    asked.get()
+                },
+                |_| 0,
+            )
+            .unwrap();
+            counts.push((segment.calibration, asked.get()));
+        }
+        let (without, by_rule) = counts[0];
+        assert_eq!(without, None, "the default policy measures nothing");
+        assert_eq!(by_rule, 16, "2 * sqrt(64)");
+        let (calibration, read) = counts[1];
+        let recorded = calibration
+            .expect("the calibrated policy measures")
+            .cells_for(TOP_K, 0.975)
+            .unwrap();
+        assert_eq!(
+            read,
+            recorded.max(3),
+            "the recorded count, at least the floor"
+        );
+        assert_ne!(read, by_rule, "a count the rule would not give");
+    }
 }
