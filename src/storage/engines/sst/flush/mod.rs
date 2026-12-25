@@ -2836,16 +2836,15 @@ mod tests {
             engine.filesystem(),
             storage_url,
         );
-        assert_eq!(
+        let no_properties = std::collections::HashMap::new();
+        let due_threshold = async || {
             engine
-                .should_trigger_compaction(
-                    storage_url,
-                    &tags,
-                    Some(&std::collections::HashMap::new()),
-                    None,
-                )
+                .should_trigger_compaction(storage_url, &tags, Some(&no_properties), None)
                 .await
-                .unwrap(),
+                .unwrap()
+        };
+        assert_eq!(
+            due_threshold().await,
             Some(1),
             "the training arm must win over the all-levels count arm"
         );
@@ -2862,15 +2861,7 @@ mod tests {
             storage_url,
         );
         assert_eq!(
-            engine
-                .should_trigger_compaction(
-                    storage_url,
-                    &tags,
-                    Some(&std::collections::HashMap::new()),
-                    None,
-                )
-                .await
-                .unwrap(),
+            due_threshold().await,
             Some(L0_COMPACTION_THRESHOLD),
             "untrained L1+ files alone fall back to the count arm"
         );
@@ -2888,18 +2879,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(storage_url.to_string());
-        assert_eq!(
-            engine
-                .should_trigger_compaction(
-                    storage_url,
-                    &tags,
-                    Some(&std::collections::HashMap::new()),
-                    None,
-                )
-                .await
-                .unwrap(),
-            Some(L0_COMPACTION_THRESHOLD)
-        );
+        assert_eq!(due_threshold().await, Some(L0_COMPACTION_THRESHOLD));
         unsafe {
             std::env::remove_var("PROXIMADB_PAX_WRITE_A0_TRAIN");
             std::env::remove_var("PROXIMADB_TRAINING_COMPACTION_MIN_MB");
@@ -3194,6 +3174,21 @@ mod tests {
         assert!(rg_layout_enabled());
     }
 
+    /// An SST engine whose `s3://` is `store`.
+    async fn engine_over(
+        store: Arc<crate::storage::persistence::filesystem::test_object_store::TestObjectStore>,
+    ) -> SstEngine {
+        let mut fs = FilesystemFactory::create(Default::default()).await.unwrap();
+        fs.register_test_backend("s3", store);
+        SstEngine::new_with_config(
+            SstConfig::default(),
+            Arc::new(fs),
+            Arc::new(UnifiedDistanceCompute::default()),
+        )
+        .await
+        .unwrap()
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn ownerless_flush_skips_publication_before_listing() {
@@ -3202,15 +3197,7 @@ mod tests {
             RequestKind, TestObjectStore,
         };
         let store = TestObjectStore::new();
-        let mut fs = FilesystemFactory::create(Default::default()).await.unwrap();
-        fs.register_test_backend("s3", store.clone());
-        let engine = SstEngine::new_with_config(
-            SstConfig::default(),
-            Arc::new(fs),
-            Arc::new(UnifiedDistanceCompute::default()),
-        )
-        .await
-        .unwrap();
+        let engine = engine_over(store.clone()).await;
         let publish = || engine.refresh_directory_after_flush("s3://bucket/segments/test.pax");
         with_collection_scope(None, "bg:flush", publish()).await;
         assert!(store.requests().is_empty(), "no owner, no directory I/O");
@@ -3236,15 +3223,7 @@ mod tests {
         let store =
             crate::storage::persistence::filesystem::test_object_store::TestObjectStore::new();
         store.put_unrecorded(&handover_segment(1), vec![7; 64]);
-        let mut fs = FilesystemFactory::create(Default::default()).await.unwrap();
-        fs.register_test_backend("s3", store.clone());
-        let engine = SstEngine::new_with_config(
-            SstConfig::default(),
-            Arc::new(fs),
-            Arc::new(UnifiedDistanceCompute::default()),
-        )
-        .await
-        .unwrap();
+        let engine = engine_over(store.clone()).await;
         (store, Arc::new(engine))
     }
 
