@@ -24,7 +24,7 @@ def load():
     return mod
 
 
-class Register(unittest.TestCase):
+class RegisterFixture(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)
@@ -54,6 +54,8 @@ class Register(unittest.TestCase):
                 code = self.mod.main()
         return code, err.getvalue()
 
+
+class Register(RegisterFixture):
     def test_clean_register_passes(self) -> None:
         self.td("TD-NEW-1-x.adoc", "= TD-NEW-1: fine")
         self.assertEqual(self.run_main()[0], 0)
@@ -106,6 +108,88 @@ class Register(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("TD-OLD-1", err)
         self.assertIn("archive/TD-OLD-1-closed.adoc", err)
+
+
+class GateRow(RegisterFixture):
+    def adr(self, number: str, header: str) -> None:
+        (self.adr_dir / f"ADR-{number}-x.adoc").write_text(
+            f"= ADR-{number}: x\n\n|===\n| Status | Proposed\n{header}|===\n\nbody\n", encoding="utf-8"
+        )
+
+    def test_adrs_up_to_105_need_no_gate_row(self) -> None:
+        self.adr("105", "")
+        self.adr("031a", "")
+        self.assertEqual(self.run_main()[0], 0)
+
+    def test_a_new_adr_without_a_gate_row_fails(self) -> None:
+        self.adr("106", "")
+        code, err = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("ADR-106-x.adoc has no `Gate` row", err)
+
+    def test_a_gate_row_naming_a_roadmap_gate_or_frozen_work_passes(self) -> None:
+        self.adr("106", "| Gate | G1 (correct and durable)\n")
+        self.adr("107", "| Gate | G4\n")
+        self.adr("108", "| Gate | Frozen work\n")
+        self.adr("109", "| *Gate*\n| G2\n")
+        self.adr("110a", "|Gate|G3\n")
+        self.adr("111", "  | Gate | `G2`, then G3\n")
+        self.adr("112", "| Gate | **frozen work** (ADR-105 D3)\n")
+        self.adr("0113", "| Gate | G1.\n")
+        self.assertEqual(self.run_main(), (0, ""))
+
+    def test_a_gate_row_with_another_value_fails(self) -> None:
+        values = (
+            "G5", "the corridor gate", "", "G12", "not G1", "after G4", "G1\u2013G4", "G1.5",
+            "Frozen", "not frozen work", "TBD (maybe G2)",
+        )
+        for offset, value in enumerate(values):
+            self.adr(str(106 + offset), f"| Gate | {value}\n")
+        code, err = self.run_main()
+        self.assertEqual(code, 1)
+        for offset in range(len(values)):
+            self.assertIn(f"ADR-{106 + offset}-x.adoc: the `Gate` row says", err)
+
+    def test_an_empty_gate_cell_does_not_borrow_the_next_row(self) -> None:
+        self.adr("106", "| Gate |\n| Date | targets G1 soon\n")
+        self.adr("107", "| Gate\n| Date | G1\n")
+        code, err = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("ADR-106-x.adoc: the `Gate` row says ''", err)
+        self.assertIn("ADR-107-x.adoc: the `Gate` row says 'Date'", err)
+
+    def test_the_gate_label_is_exact(self) -> None:
+        for number, row in (("106", "| gate | G1"), ("107", "| Corridor gate | G1"), ("108", "| Gate (rule 9) | G1")):
+            self.adr(number, row + "\n")
+        code, err = self.run_main()
+        self.assertEqual(code, 1)
+        for number in ("106", "107", "108"):
+            self.assertIn(f"ADR-{number}-x.adoc has no `Gate` row", err)
+
+    def test_a_misnamed_adr_file_is_an_error(self) -> None:
+        for name in ("ADR-106.adoc", "ADR-106A-x.adoc", "ADR-SHAPE-1-x.adoc"):
+            (self.adr_dir / name).write_text("= ADR: x\n", encoding="utf-8")
+        code, err = self.run_main()
+        self.assertEqual(code, 1)
+        for name in ("ADR-106.adoc", "ADR-106A-x.adoc", "ADR-SHAPE-1-x.adoc"):
+            self.assertIn(f"{name} is not named", err)
+
+    def test_a_gate_row_outside_the_header_table_or_a_gateway_row_does_not_count(self) -> None:
+        self.adr("106", "| Gateway | G1\n")
+        self.adr("107", "")
+        with (self.adr_dir / "ADR-107-x.adoc").open("a", encoding="utf-8") as f:
+            f.write("\n|===\n| Gate | G1\n|===\n")
+        (self.adr_dir / "ADR-108-x.adoc").write_text(
+            "= ADR-108: x\n\n== Status\n\nProposed\n\n|===\n| Gate | G1\n|===\n", encoding="utf-8"
+        )
+        code, err = self.run_main()
+        self.assertEqual(code, 1)
+        for number in ("106", "107", "108"):
+            self.assertIn(f"ADR-{number}-x.adoc has no `Gate` row", err)
+
+    def test_a_long_header_table_is_read_to_its_end(self) -> None:
+        self.adr("106", "".join(f"| Row{i} | x\n" for i in range(60)) + "| Gate | G3\n")
+        self.assertEqual(self.run_main(), (0, ""))
 
 
 import unittest.mock  # noqa: E402  (kept after the class for readability of the fixtures)
