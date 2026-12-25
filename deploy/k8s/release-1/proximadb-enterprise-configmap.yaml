@@ -75,7 +75,9 @@ data:
     # Multi-Tenant Storage Configuration
     tenant_isolation_enabled = true
     domain_specific_storage = true
-    encryption_at_rest = true
+    # ProximaDB does not encrypt its data files or WAL, and no setting turns that on (TD-ENC-1).
+    # Nothing reads this value. Encrypt the volume or the bucket instead.
+    encryption_at_rest = false
     backup_retention_days = 2555
     
     # Enhanced Storage Engine Configuration

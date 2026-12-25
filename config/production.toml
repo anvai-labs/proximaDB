@@ -159,5 +159,7 @@ ca_file = "/etc/proximadb/tls/ca.crt"
 [security.compliance]
 frameworks = ["SOC2", "GDPR", "HIPAA"]
 data_residency = "US"  # Configure based on requirements
-encryption_at_rest = true
+# ProximaDB does not encrypt its data files or WAL, and no setting turns that on (TD-ENC-1).
+# Nothing reads this value. Encrypt the volume or the bucket instead.
+encryption_at_rest = false
 encryption_in_transit = true

@@ -37,7 +37,7 @@ const SecurityTab: React.FC = () => {
           authentication_enabled: true,
           authorization_enabled: true,
           tls_enabled: true,
-          encryption_at_rest: true,
+          encryption_at_rest: false,
           audit_logging: true,
           failed_auth_attempts_last_hour: 3,
           active_sessions: 45,
@@ -282,8 +282,7 @@ const SecurityTab: React.FC = () => {
             <h4>Data Protection</h4>
             <ul>
               <li>✅ TLS 1.3 encryption in transit</li>
-              <li>✅ AES-256 encryption at rest</li>
-              <li>✅ Secure key management</li>
+              <li>❌ Encryption at rest (not available yet)</li>
               <li>✅ Data anonymization</li>
             </ul>
           </div>

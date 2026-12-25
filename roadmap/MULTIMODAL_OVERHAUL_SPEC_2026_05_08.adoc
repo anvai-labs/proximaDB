@@ -1398,7 +1398,7 @@ wrapper cannot be ingested into another tenant's space.
 
 * **In transit**: mTLS for inter-node (TD-006 resolved); TLS 1.3 for client; per-collection
   cert-CN-mapped access.
-* **At rest**: AES-256-GCM (TD-016 resolved). The unified buffer pool decrypts on load,
+* **At rest** (target; no server setting turns it on today, TD-ENC-1): AES-256-GCM. The unified buffer pool decrypts on load,
   encrypts on flush; key rotation per file.
 * **Field-level** (P3): per-column AES-256-GCM with column-master-key wrapping.
 
