@@ -150,6 +150,17 @@ Results are in link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc
 * The calibration runs inside the compaction worker, as the training of the cells does, and compares
   256 rows with every row, so its time grows with the rows.
 
+== Open question: fewer than `k` rows after a widened search
+
+Found by reading on 2026-12-25; not reproduced. When deleted or superseded copies leave fewer
+than `k` rows, the SST search runs again and asks for more. The number of cells a calibrated
+search reads does not grow with that request up to 100 neighbours, so the second pass can run
+out of rows in the cells it read while other cells hold more. `develop` widens once; the search of
+PR #2810 widens further, and stops when a pass offers fewer rows than it asked for. In both
+cases the answer could be short. It is never an old copy. The default rule takes no `k` at all
+(`geometric_nprobe_with` in `segment_format.rs`), so by reading it has the same limit, and a
+calibration that reads fewer cells than the rule meets it sooner.
+
 == Done when
 
 * Default OFF, on held-out queries: the calibrated choice reaches a target of 0.95 and of 0.97
@@ -159,4 +170,6 @@ Results are in link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc
   three segments: 0.974 at 32.1 MB, and today 0.974 at 30.8 MB.)
 * The time it adds to compaction is measured and in the ledger.
 * EXPLAIN shows the cells, the shortlist and that they came from the calibration.
+* A test deletes or replaces enough near rows to force a widened search with the calibration on,
+  asks for `k`, and counts `k` rows.
 * Turning it on by default is the owner's decision.
