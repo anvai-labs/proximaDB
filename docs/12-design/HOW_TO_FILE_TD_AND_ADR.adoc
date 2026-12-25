@@ -93,8 +93,9 @@ textual merge conflict. The convention below removes both failure modes.
      this on 2026-12-24 (ADR-105 §3.2). Frozen work is recorded, not scheduled.
 
 +
-`scripts/check_td_adr_unique.py` fails an ADR numbered above 105 whose header has no `Gate` row
-or whose `Gate` row names neither G1 to G4 nor `frozen work`. No guard checks the P-level yet:
+`scripts/check_td_adr_unique.py` fails an ADR numbered above 105 whose header table has no
+`Gate` row or whose `Gate` value does not start with G1 to G4 or `frozen work`. It checks the
+form; whether the named gate is the right one is for review. No guard checks the P-level yet:
 which TDs are on a Supported surface is not recorded in a form a script can read; review does.
 
 == Premise verification (required before implementing a TD or ADR)
@@ -175,6 +176,7 @@ is a separate, batched, post-merge effort — not something to do incidentally.
 == Verification
 
 `python3 scripts/check_td_adr_unique.py` — exits 0 when all ADR numbers and TD ids
-are unique; exits 1 (with a specific message) on a duplicate. Add `--strict` to
+are unique and every ADR numbered above 105 has its `Gate` row (rule 9); exits 1 (with a
+specific message) on a duplicate or on a missing or wrong `Gate` row. Add `--strict` to
 also fail on the unindexed-ADR warnings. The CI **Docs Validation** job runs it on
 every PR.

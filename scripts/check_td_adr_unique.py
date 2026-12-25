@@ -16,14 +16,18 @@ What it checks (all hard errors):
      new per-file TD can't reuse a legacy id. Non-numeric topic-scoped ids
      (`TD-CAT-1`, `TD-SC-2`) and variants (`TD-162a-2`) compare as full tokens.
 
-  3. An ADR numbered above 105 has a `Gate` row in its header that names a
-     roadmap gate (G1 to G4) or says `frozen work` (filing rule 9; ADR-105 D3,
-     ruled 2026-12-24). ADRs up to 105 were filed before the rule and are not read.
+  3. An ADR numbered above 105 has a `Gate` row in its header table whose value
+     starts with a roadmap gate (G1 to G4) or with `frozen work` (filing rule 9;
+     ADR-105 D3, ruled 2026-12-24). ADRs up to 105 were filed before the rule and
+     are not read; a free number at or below 105, or a lettered variant of one,
+     is not read either, and review refuses it. An `ADR-*.adoc` file that is not
+     named `ADR-<NNN>-<slug>.adoc` is an error.
 
 What it warns (does not fail — the README index drift is a tracked backlog):
   4. An ADR file not listed in the ADR README index.
 
-Exit 0 = unique; 1 = a duplicate (or, with --strict, any warning).
+Exit 0 = unique and every new ADR has its `Gate` row; 1 = a duplicate or a missing
+or wrong `Gate` row (or, with --strict, any warning).
 
 Filing convention: see `docs/12-design/HOW_TO_FILE_TD_AND_ADR.adoc`.
 """
@@ -52,26 +56,40 @@ TD_ROW_RE = re.compile(r"^\|\s*(TD-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\b")
 
 # The last ADR filed before filing rule 9 asked for a `Gate` row.
 LAST_ADR_WITHOUT_GATE_ROW = 105
-# How far into an ADR its header table may reach.
-ADR_HEADER_LINES = 40
-GATE_ROW_RE = re.compile(r"^\|\s*\**Gate\**\s*(?:\|(.*))?$")
-GATE_VALUE_RE = re.compile(r"\bG[1-4]\b|\bfrozen work\b", re.I)
+GATE_LABEL_RE = re.compile(r"^\|\s*\**Gate\**\s*(?:\||$)")
+# The value starts with the gate: `G1 (correct and durable)` passes, `not G1`,
+# `G1–G4` and `G1.5` do not.
+GATE_VALUE_RE = re.compile(r"^[`*_]*(?:G[1-4](?![\w\u2013-])(?!\.\d)|frozen work\b)", re.I)
+
+
+def adr_header(text: str) -> list[str]:
+    """The lines of an ADR up to the end of its first table or its first section."""
+    header: list[str] = []
+    delimiters = 0
+    for line in text.splitlines():
+        if line.startswith("== "):
+            break
+        header.append(line)
+        if line.strip().startswith("|==="):
+            delimiters += 1
+            if delimiters == 2:
+                break
+    return header
 
 
 def adr_gate_row(text: str) -> str | None:
-    """The value of the header's `Gate` row, or None when there is no such row.
+    """The value cell of the header table's `Gate` row, or None when there is no such row.
 
-    Reads both `| Gate | value` and the form with the value cell on the next line.
+    Reads `| Gate | value` and the form with the value cell alone on the next line.
     """
-    lines = text.splitlines()[:ADR_HEADER_LINES]
+    lines = [line.strip() for line in adr_header(text)]
     for index, line in enumerate(lines):
-        match = GATE_ROW_RE.match(line.strip())
-        if match is None:
+        if GATE_LABEL_RE.match(line) is None:
             continue
-        value = (match.group(1) or "").strip()
-        if not value and index + 1 < len(lines) and lines[index + 1].lstrip().startswith("|"):
-            value = lines[index + 1].lstrip()[1:].strip()
-        return value
+        cells = line.split("|")[2:]
+        if not cells and index + 1 < len(lines) and lines[index + 1].startswith("|"):
+            cells = lines[index + 1].split("|")[1:]
+        return cells[0].strip() if cells else ""
     return None
 
 
@@ -81,18 +99,21 @@ def adr_gate_errors() -> list[str]:
         return errors
     for p in sorted(ADR_DIR.glob("ADR-*.adoc")):
         m = ADR_FILE_RE.match(p.name)
-        if m is None or int(re.match(r"\d+", m.group(1)).group(0)) <= LAST_ADR_WITHOUT_GATE_ROW:
+        if m is None:
+            errors.append(
+                f"{p.name} is not named `ADR-<NNN>-<slug>.adoc`, so neither its number nor "
+                "its `Gate` row can be checked — rename it."
+            )
+            continue
+        if int(re.match(r"\d+", m.group(1)).group(0)) <= LAST_ADR_WITHOUT_GATE_ROW:
             continue
         value = adr_gate_row(p.read_text(encoding="utf-8"))
+        accepted = "write it in the header table as `| Gate | G1` (or G2, G3, G4: the roadmap gate it advances) or `| Gate | frozen work` (filing rule 9)"
         if value is None:
+            errors.append(f"{p.name} has no `Gate` row in its header table — {accepted}.")
+        elif not GATE_VALUE_RE.match(value):
             errors.append(
-                f"{p.name} has no `Gate` row in its header — add `| Gate | G1` (or G2, G3, G4: "
-                "the roadmap gate it advances) or `| Gate | frozen work` (filing rule 9)."
-            )
-        elif not GATE_VALUE_RE.search(value):
-            errors.append(
-                f"{p.name}: the `Gate` row says {value!r}; it must name G1, G2, G3 or G4, "
-                "or say `frozen work` (filing rule 9)."
+                f"{p.name}: the `Gate` row says {value!r}; the value must start with the gate — {accepted}."
             )
     return errors
 
