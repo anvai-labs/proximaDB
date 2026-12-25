@@ -250,6 +250,17 @@ impl DataFusionLocalEngine {
                 ))
                 .into());
             }
+            // TD-SHAPE-1 S5 / ADR-105 D7: when the subject is unconditionally
+            // denied and the catalog Arrow schema is known, register a zero-I/O
+            // EmptyExec provider immediately without opening Parquet files or
+            // reading footers/WAL deltas on object storage.
+            if let Some(
+                crate::query::execution::engine::ParquetTableAbacPolicy::DeniedWithSchema(schema),
+            ) = abac_policy
+            {
+                register_denied_parquet_table(&ctx, name, schema.clone())?;
+                continue;
+            }
             // ADR-025 (relational cold path): a materialized table reads its cold
             // Parquet base reconciled with the authoritative post-snapshot WAL
             // delta (deletes/updates/inserts after the `MATERIALIZE` snapshot),
@@ -1630,6 +1641,20 @@ fn ordered_dv_base_enabled() -> bool {
 }
 
 #[cfg(feature = "datafusion-integration")]
+fn register_denied_parquet_table(
+    ctx: &datafusion::prelude::SessionContext,
+    name: &str,
+    schema: arrow_schema::SchemaRef,
+) -> Result<(), ExecutionError> {
+    let provider =
+        crate::datafusion::engine_adapters::AbacTableProvider::denied_with_schema(schema);
+    register_in_schema(ctx, name, provider).map_err(|e| {
+        ExecutionError::Context(format!("register denied parquet table {name}: {e}"))
+    })?;
+    Ok(())
+}
+
+#[cfg(feature = "datafusion-integration")]
 fn wrap_parquet_provider_with_abac(
     name: &str,
     provider: std::sync::Arc<dyn datafusion::datasource::TableProvider>,
@@ -1685,6 +1710,9 @@ async fn register_merged_olap_table(
 
     // 0. Denied subject: never read WAL delta or row groups; expose only schema
     //    wrapped in a zero-row EmptyExec provider.
+    if let Some(ParquetTableAbacPolicy::DeniedWithSchema(schema)) = abac_policy {
+        return register_denied_parquet_table(ctx, name, schema.clone());
+    }
     if let Some(policy @ ParquetTableAbacPolicy::Denied) = abac_policy {
         let base = crate::datafusion::open_object_store_parquet_location(
             name,
@@ -3262,5 +3290,27 @@ mod geometry_tests {
         assert_eq!(leaves, 2);
         assert_eq!(fanout, 2);
         assert_eq!(blocking, 0, "union streams; not a breaker in OpKind terms");
+    }
+
+    #[tokio::test]
+    async fn denied_parquet_table_registers_schema_qualified_name() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let schema = std::sync::Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new("dept", arrow_schema::DataType::Utf8, true),
+        ]));
+        super::register_denied_parquet_table(&ctx, "shop.orders", std::sync::Arc::clone(&schema))
+            .expect("schema-qualified denied parquet table must register cleanly");
+        let df = ctx
+            .sql("SELECT id, dept FROM shop.orders")
+            .await
+            .expect("plan select against denied schema-qualified table");
+        assert_eq!(df.schema().fields().len(), 2);
+        let batches = df.collect().await.expect("collect denied empty stream");
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            total_rows, 0,
+            "denied schema-qualified table returns 0 rows"
+        );
     }
 }

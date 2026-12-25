@@ -789,9 +789,9 @@ impl RecordOpsService {
             .await
     }
 
-    /// Paginated rich-record scan (TD-099(3d) push-down): resolves tenant +
-    /// collection id, then streams a single page from the deduped, time-ordered
-    /// scan index and returns `(page, next_cursor)`.
+    /// Paginated rich-record scan (TD-099(3d) push-down + TD-SHAPE-1 S5 ABAC):
+    /// resolves tenant + collection id, enforces ABAC pre-pagination via
+    /// `identity`, then streams a single page and returns `(page, next_cursor)`.
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_record_scan_paginated_for_tenant(
         &self,
@@ -800,20 +800,13 @@ impl RecordOpsService {
         limit: usize,
         include_vector: bool,
         include_props: bool,
-        tenant_id: Option<&str>,
+        identity: proximadb_runtime::PortIdentity<'_>,
         filter: Option<&FilterExpression>,
         now_ns: i64,
     ) -> Result<(Vec<ProximaRecord>, Option<ScanCursor>)> {
-        let tenant_context = self.collection_service.load_tenant_context(tenant_id)?;
-        let resolved_id = match self
-            .resolve_collection_id_internal(collection_id, tenant_context.as_ref(), tenant_id)
-            .await?
-        {
-            Some(id) => id,
-            None => {
-                return Err(anyhow!("Collection '{}' not found", collection_id));
-            }
-        };
+        let (tenant_context, resolved_id) = self
+            .resolve_read_collection_id(collection_id, &identity)
+            .await?;
 
         self.vector_operations_service
             .scan_records_paginated(
@@ -828,6 +821,7 @@ impl RecordOpsService {
                 tenant_context.as_ref(),
                 filter,
                 now_ns,
+                Some(identity),
             )
             .await
     }
@@ -973,16 +967,29 @@ impl proximadb_runtime::RecordRoutePort for RecordOpsService {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
+        let tenant_context = self.collection_service.load_tenant_context(tenant)?;
+        let resolved_id = match self
+            .resolve_collection_id_internal(collection_id, tenant_context.as_ref(), tenant)
+            .await?
+        {
+            Some(id) => id,
+            None => {
+                return Err(anyhow!("Collection '{}' not found", collection_id));
+            }
+        };
         let (records, _next_cursor) = self
-            .handle_record_scan_paginated_for_tenant(
+            .vector_operations_service
+            .scan_records_paginated(
+                &resolved_id,
                 collection_id,
                 None,
                 limit,
                 false,
                 true,
-                tenant,
+                tenant_context.as_ref(),
                 None,
                 now_ns,
+                tenant.map(proximadb_runtime::PortIdentity::for_tenant),
             )
             .await?;
         Ok(records)

@@ -463,6 +463,14 @@ pub struct UnifiedSearchParams {
     /// Unified metadata filter expression supporting AND, OR, NOT operators
     pub filter_expression: Option<FilterExpression>,
 
+    /// Optional ABAC row-security predicate evaluated with strict 3-valued
+    /// semantics (`evaluate_filter_proxima_type_strict`, UNKNOWN ⇒ deny)
+    /// during pre-candidate generation (WAL, PAX Stage F, exact scan), so
+    /// absent-field `Not`/`NotEquals` or cross-type rows never enter the
+    /// candidate pool or starve `top_k` (TD-SHAPE-1 S5 / ADR-105 D7).
+    #[serde(skip)]
+    pub strict_security_filter: Option<FilterExpression>,
+
     /// Legacy filters field for backward compatibility
     pub filters: Option<HashMap<String, serde_json::Value>>,
 
@@ -560,6 +568,7 @@ impl Default for UnifiedSearchParams {
             top_k: Some(10),
             distance_metric: Some(DistanceMetric::Cosine),
             filter_expression: None,
+            strict_security_filter: None,
             filters: None,
             accuracy_threshold: Some(0.95),
             include_expired: Some(false),

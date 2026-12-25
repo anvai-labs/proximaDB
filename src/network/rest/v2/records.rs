@@ -2163,9 +2163,11 @@ pub async fn get_record_v2(
         false
     });
 
-    match state
-        .record_ops
-        .handle_record_get_for_tenant(
+    match crate::observability::io_trace::instrument_with_stable_tenant(
+        Some(tenant.tenant_id.clone()),
+        tenant.tenant_stable_id,
+        "rest.v2.records.get",
+        state.record_ops.handle_record_get_for_tenant(
             RichRecordGetRequest {
                 collection_id: collection_id.clone(),
                 record_id: record_id.clone(),
@@ -2173,8 +2175,9 @@ pub async fn get_record_v2(
                 include_props: true,
             },
             proximadb_runtime::PortIdentity::from(&tenant),
-        )
-        .await
+        ),
+    )
+    .await
     {
         Ok(Some(record)) => {
             let props: HashMap<String, RestProximaValue> = record
@@ -2538,26 +2541,29 @@ pub async fn scan_records(
     // page today — the TD-099(3d) WAL push-down is NOT wired here (immutable
     // engines expose only read_all_records); restoring it is tracked in
     // TECHNICAL_DEBT.adoc under TD-099.
-    let (page, next_cursor) = state
-        .record_ops
-        .handle_record_scan_paginated_for_tenant(
+    let (page, next_cursor) = crate::observability::io_trace::instrument_with_stable_tenant(
+        Some(tenant.tenant_id.clone()),
+        tenant.tenant_stable_id,
+        "rest.v2.records.scan",
+        state.record_ops.handle_record_scan_paginated_for_tenant(
             &canonical_collection_id,
             inbound_cursor.as_ref(),
             effective_limit,
             include_vector,
             include_props,
-            Some(&tenant.tenant_id),
+            proximadb_runtime::PortIdentity::from(&tenant),
             metadata_filter.as_ref(),
             now_ns,
-        )
-        .await
-        .map_err(|e| {
-            if e.to_string().contains("not found") {
-                ApiError::NotFound(format!("Collection '{}' not found", collection_id))
-            } else {
-                ApiError::Internal(format!("scan_records failed: {}", e))
-            }
-        })?;
+        ),
+    )
+    .await
+    .map_err(|e| {
+        if e.to_string().contains("not found") {
+            ApiError::NotFound(format!("Collection '{}' not found", collection_id))
+        } else {
+            ApiError::Internal(format!("scan_records failed: {}", e))
+        }
+    })?;
 
     let scanned_count = page.len() as u64;
     let serialized: Vec<RecordV2Response> = page

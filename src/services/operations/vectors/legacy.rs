@@ -591,29 +591,18 @@ pub struct VectorOperationsService {
     affinity_registry: Option<Arc<crate::cluster::cache_affinity::CacheAffinityRegistry>>,
 }
 
-/// FA-2 (abac-policy): a `FilterExpression` is AXIS push-down-compatible iff it
-/// is a conjunction of comparisons — the only shape `flatten_filter_expression`
-/// (`hybrid/axis_builder.rs`) accepts; Or/Not cause that builder to error out.
-#[cfg(feature = "abac-policy")]
-fn abac_filter_is_conjunctive(expr: &crate::core::search::FilterExpression) -> bool {
+/// AXIS push-down compatibility: `flatten_filter_expression`
+/// (`hybrid/axis_builder.rs`) only accepts a conjunction of comparisons;
+/// `Or` and `Not` cannot flatten into an AXIS query and must skip AXIS Stage 2
+/// so SST Stage F / exact scan + WAL evaluate the full filter pre-candidate
+/// (TD-SHAPE-1 S5 / ADR-105 D7).
+pub(crate) fn filter_is_axis_conjunctive(expr: &crate::core::search::FilterExpression) -> bool {
     use crate::core::search::FilterExpression;
     match expr {
         FilterExpression::Comparison { .. } => true,
-        FilterExpression::And(parts) => parts.iter().all(abac_filter_is_conjunctive),
+        FilterExpression::And(parts) => parts.iter().all(filter_is_axis_conjunctive),
         FilterExpression::Or(_) | FilterExpression::Not(_) => false,
     }
-}
-
-/// FA-2 (abac-policy): push the security predicate DOWN into the ANN search iff
-/// BOTH the security expression and the user filter are conjunctive — so the
-/// ANDed combined filter still flattens into the AXIS query. Otherwise the
-/// caller post-filters the results (the non-conjunctive fallback).
-#[cfg(feature = "abac-policy")]
-fn abac_security_is_pushdown(
-    security: &crate::core::search::FilterExpression,
-    user_filter: Option<&crate::core::search::FilterExpression>,
-) -> bool {
-    abac_filter_is_conjunctive(security) && user_filter.is_none_or(abac_filter_is_conjunctive)
 }
 
 /// What an insert reports as written: each record's first vector at four bytes
@@ -1221,6 +1210,35 @@ impl VectorOperationsService {
         self.vector(&collection_id, record_id, true, true).await
     }
 
+    /// Resolve row-level ABAC authorization for a record read (`get` / `scan`)
+    /// BEFORE touching storage: `None` ⇒ unconditionally denied (caller returns
+    /// empty/not-found with 0 storage GETs); `Some(None)` ⇒ unrestricted /
+    /// passthrough; `Some(Some(expr))` ⇒ strict 3VL row predicate.
+    #[cfg(feature = "abac-policy")]
+    async fn resolve_abac_row_security(
+        &self,
+        identity: proximadb_runtime::PortIdentity<'_>,
+        collection_id: &str,
+    ) -> Option<Option<FilterExpression>> {
+        match self
+            .records_read_context(
+                identity.subject,
+                identity.tenant_stable_id,
+                identity.auth_class,
+                collection_id,
+            )
+            .await
+        {
+            None => None,
+            Some(proximadb_abac::ReadContext::System(_)) => Some(None),
+            Some(proximadb_abac::ReadContext::Client(ctx)) => Some(
+                self.abac_enforcer
+                    .as_ref()
+                    .and_then(|enforcer| enforcer.security_filter_for_context(&ctx)),
+            ),
+        }
+    }
+
     pub async fn get_record_with_tenant_context(
         &self,
         request: RichRecordGetRequest,
@@ -1232,80 +1250,56 @@ impl VectorOperationsService {
             .await?
             .to_string();
 
+        // TD-SHAPE-1 S5 / ADR-105 D7: resolve authorization BEFORE any storage
+        // point-lookup so an unconditionally `Denied` subject returns `Ok(None)`
+        // immediately with 0 storage GETs (eliminates the I/O side-channel).
+        #[cfg(feature = "abac-policy")]
+        let Some(abac_security) = self
+            .resolve_abac_row_security(identity, &collection_id)
+            .await
+        else {
+            return Ok(None);
+        };
+        #[cfg(not(feature = "abac-policy"))]
+        let _ = identity;
+
+        #[cfg(feature = "abac-policy")]
+        let fetch_props = request.include_props || abac_security.is_some();
+        #[cfg(not(feature = "abac-policy"))]
+        let fetch_props = request.include_props;
+
+        // Defense-in-depth: never return a dead (tombstone / TTL-expired)
+        // record from get-by-id, regardless of which backing store (WAL
+        // or SST point-lookup) produced it. The WAL memtable filters on
+        // its own, but the SST point-lookup path does not. Use the
+        // canonical is_visible_at(now_ns) on valid_to_ns.
+        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         let record = self
             .vector(
                 &collection_id,
                 &request.record_id,
                 request.include_vector,
-                request.include_props,
+                fetch_props,
             )
-            .await
-            .map(|record| {
-                // Defense-in-depth: never return a dead (tombstone / TTL-expired)
-                // record from get-by-id, regardless of which backing store (WAL
-                // or SST point-lookup) produced it. The WAL memtable filters on
-                // its own, but the SST point-lookup path does not. Use the
-                // canonical is_visible_at(now_ns) on valid_to_ns.
-                let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-                record
-                    .filter(|r| r.is_visible_at(now_ns))
-                    .map(|record| proxima_record_to_get_response(record, true, true))
-            })?;
+            .await?
+            .filter(|r| r.is_visible_at(now_ns));
 
         #[cfg(feature = "abac-policy")]
-        let record = self
-            .admit_record_abac(
-                record,
-                identity.subject,
-                identity.tenant_stable_id,
-                identity.auth_class,
-                &collection_id,
-            )
-            .await;
-        #[cfg(not(feature = "abac-policy"))]
-        let _ = identity;
+        let record = match &abac_security {
+            Some(security) => record.filter(|r| {
+                let props = proximadb_records::conversions::proxima_tree_to_value_map(&r.props);
+                crate::security::rls::filter_lattice::admits_with_security(
+                    None,
+                    Some(security),
+                    &|field: &str| crate::security::rls::resolve_proxima_value_map(&props, field),
+                )
+            }),
+            None => record,
+        };
 
-        Ok(record)
-    }
-
-    /// Admit-check a single fetched record against the subject's read context:
-    /// `None` (denied) ⇒ `None` (fail-closed); `System` ⇒ passthrough;
-    /// `Client(ctx)` ⇒ drop the record if it fails the ctx's security predicate.
-    /// (Point lookups have no filter slot to push into, so this is a post-check
-    /// on the one returned record.)
-    #[cfg(feature = "abac-policy")]
-    async fn admit_record_abac(
-        &self,
-        record: Option<RichSearchResult>,
-        subject: Option<&str>,
-        tenant_stable_id: Option<u64>,
-        auth_class: proximadb_tenant::AuthClass,
-        collection_id: &str,
-    ) -> Option<RichSearchResult> {
-        use crate::security::rls::filter_lattice::admits_with_security;
-
-        match self
-            .records_read_context(subject, tenant_stable_id, auth_class, collection_id)
-            .await
-        {
-            // Denied ⇒ fail-closed: the record is not returned.
-            None => None,
-            // No client subject / no enforcer ⇒ structural isolation only.
-            Some(proximadb_abac::ReadContext::System(_)) => record,
-            Some(proximadb_abac::ReadContext::Client(ctx)) => {
-                let security = self
-                    .abac_enforcer
-                    .as_ref()
-                    .and_then(|enforcer| enforcer.security_filter_for_context(&ctx));
-                record.filter(|r| match &security {
-                    Some(security) => admits_with_security(None, Some(security), &|field: &str| {
-                        r.props.get(field).map(proxima_value_to_filter_literal)
-                    }),
-                    // Admitted with no row predicate ⇒ the record is visible.
-                    None => true,
-                })
-            }
-        }
+        Ok(record.map(|r| {
+            proxima_record_to_get_response(r, request.include_vector, request.include_props)
+        }))
     }
 
     /// Point-get a single FULL record by id, tenant-scoped (TD-DOC-CONV-1).
@@ -1464,6 +1458,7 @@ impl VectorOperationsService {
         tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
         filter: Option<&crate::core::search::FilterExpression>,
         now_ns: i64,
+        identity: Option<proximadb_runtime::PortIdentity<'_>>,
     ) -> Result<(
         Vec<ProximaRecord>,
         Option<crate::services::scan_cursor::ScanCursor>,
@@ -1473,17 +1468,48 @@ impl VectorOperationsService {
             .await?
             .to_string();
 
+        // TD-SHAPE-1 S5 / ADR-105 D7: enforce ABAC before touching storage or
+        // paginating. `Denied` returns an empty page with 0 store reads;
+        // `Restricted` filters with strict 3-valued semantics BEFORE
+        // `apply_scan_cursor` so hidden rows never leak and never consume
+        // the caller's page `limit`.
+        #[cfg(feature = "abac-policy")]
+        let abac_security = if let Some(id) = identity {
+            match self.resolve_abac_row_security(id, &collection_id).await {
+                None => return Ok((Vec::new(), None)),
+                Some(sec) => sec,
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "abac-policy"))]
+        let _ = identity;
+
         let mut records = self
             .list_all_records_with_tenant_context(&collection_id, tenant_context)
             .await?;
         records.retain(|record| {
-            record.is_visible_at(now_ns)
-                && filter.as_ref().is_none_or(|filter| {
-                    crate::core::search::sql_value_filter::evaluate_filter_proxima(
-                        filter,
-                        &record.props,
-                    )
-                })
+            if !record.is_visible_at(now_ns) {
+                return false;
+            }
+            if let Some(filter) = filter
+                && !crate::core::search::sql_value_filter::evaluate_filter_proxima(
+                    filter,
+                    &record.props,
+                )
+            {
+                return false;
+            }
+            #[cfg(feature = "abac-policy")]
+            if let Some(security) = abac_security.as_ref()
+                && !crate::core::search::sql_value_filter::evaluate_filter_proxima_type_strict(
+                    security,
+                    &record.props,
+                )
+            {
+                return false;
+            }
+            true
         });
         let (mut page, next) = crate::services::scan_cursor::apply_scan_cursor(
             records,
@@ -2404,6 +2430,7 @@ impl VectorOperationsService {
         collection_id: &str,
         query_vector: &[f32],
         filter: Option<&FilterExpression>,
+        strict_security_filter: Option<&FilterExpression>,
         top_k: usize,
         freshness_mode: &crate::core::search::VectorFreshnessMode,
         distance_metric: crate::compute::distance_computation::DistanceMetric,
@@ -2457,6 +2484,7 @@ impl VectorOperationsService {
                         top_k,
                         distance_metric,
                         filter,
+                        strict_security_filter,
                         freshness_mode,
                     )
                     .await?;
@@ -2532,6 +2560,7 @@ impl VectorOperationsService {
     ///
     /// `Err(_)` means the WAL scan failed; the caller decides whether to
     /// fail the query or fall back to engine-only results.
+    #[allow(clippy::too_many_arguments)]
     pub async fn scan_wal_delta_if_needed(
         &self,
         collection_id: &str,
@@ -2539,6 +2568,7 @@ impl VectorOperationsService {
         top_k: usize,
         distance_metric: crate::compute::distance_computation::DistanceMetric,
         metadata_filters: Option<&crate::core::search::FilterExpression>,
+        strict_security_filter: Option<&crate::core::search::FilterExpression>,
         freshness_mode: &crate::core::search::VectorFreshnessMode,
     ) -> Result<(
         Option<u64>,
@@ -2584,6 +2614,7 @@ impl VectorOperationsService {
                 oversample,
                 distance_metric,
                 metadata_filters,
+                strict_security_filter,
                 /* include_vectors */ true,
                 /* include_metadata */ true,
             )
@@ -3491,15 +3522,13 @@ impl VectorOperationsService {
         Vec<crate::proto::proximadb_v1::SearchResult>,
         Option<crate::query::explain::VectorObjectEconomyExplain>,
     )> {
-        // ABAC seam (cache-safe — TD-ABAC-5/6): fold the subject's security
-        // predicate into `filter` BEFORE the cache key is derived below. The
-        // augmented filter becomes part of the cache key, so two subjects with
-        // different (conjunctive) policies never share an entry. The rare
-        // non-conjunctive case returns a `post_filter` AND makes us bypass the
-        // cache (re-bind `cache_hit` to None + skip the cache write), since its
-        // key can't distinguish subjects — see below. Denied ⇒ fail-closed empty.
+        // ABAC seam (cache-safe + pre-candidate — TD-SHAPE-1 S5 / ADR-105 D7):
+        // ALWAYS fold the subject's compiled security predicate into `filter`
+        // (for SST Stage F / exact scan / WAL pre-candidate generation) AND
+        // carry `strict_security` for strict 3-valued candidate admission and
+        // defense-in-depth refinement. Denied ⇒ fail-closed empty with 0 I/O.
         #[cfg(feature = "abac-policy")]
-        let (filter, post_filter) = match self
+        let (filter, strict_security) = match self
             .records_read_context(subject, tenant_stable_id, auth_class, collection_id)
             .await
         {
@@ -3509,7 +3538,7 @@ impl VectorOperationsService {
         #[cfg(not(feature = "abac-policy"))]
         let _ = (subject, tenant_stable_id, auth_class);
         #[cfg(not(feature = "abac-policy"))]
-        let post_filter: Option<FilterExpression> = None;
+        let strict_security: Option<FilterExpression> = None;
 
         // ADR-0083 D5: resolve the mutable name/alias once at the catalog
         // boundary. Every cache, WAL, AXIS, and storage lookup below is keyed
@@ -3546,8 +3575,16 @@ impl VectorOperationsService {
 
         // Metric is query semantics and therefore part of result identity. A
         // cosine cache entry must never satisfy an L2/IP request.
+        // ABAC: include the strict security predicate when active so governed
+        // reads never collide across subjects or with ungoverned System reads
+        // that pass an identical user filter. Keeping the suffix empty when
+        // `strict_security` is `None` preserves non-ABAC cache keys unchanged.
+        let abac_scope = match strict_security.as_ref() {
+            Some(sec) => format!(";abac={sec:?}"),
+            None => String::new(),
+        };
         let filter_str = Some(format!(
-            "filter={:?};metric={distance_metric:?}{}",
+            "filter={:?};metric={distance_metric:?}{}{abac_scope}",
             filter.as_ref(),
             request_scope(config.as_ref())
         ));
@@ -3589,16 +3626,6 @@ impl VectorOperationsService {
                 .await
         } else {
             self.query_cache.get_if_fresh_v1(&cache_key, 300).await
-        };
-        // ABAC: a non-conjunctive post-filter can't be cached safely (its key
-        // can't distinguish subjects), so bypass the cache and recompute each
-        // time. Conjunctive security is already baked into the augmented cache
-        // key above, so a hit there is subject-specific and safe.
-        #[cfg(feature = "abac-policy")]
-        let cache_hit = if post_filter.is_some() {
-            None
-        } else {
-            cache_hit
         };
         if let Some(cached_v1) = cache_hit {
             // Phase 7.2: a process-local cache hit is the strongest
@@ -3657,6 +3684,7 @@ impl VectorOperationsService {
                 query_vector,
                 k,
                 filter,
+                strict_security.clone(),
                 search_mode,
                 shortlist_multiplier,
                 distance_metric,
@@ -3671,6 +3699,7 @@ impl VectorOperationsService {
                 collection_id,
                 &delta_query_vector,
                 delta_filter.as_ref(),
+                strict_security.as_ref(),
                 k,
                 &freshness_mode,
                 distance_metric,
@@ -3679,12 +3708,11 @@ impl VectorOperationsService {
             )
             .await?;
 
-        // ABAC post-filter (non-conjunctive security predicates that couldn't be
-        // pushed into the ANN search): drop inadmissible rows from the merged
-        // result before conversion. Conjunctive security was already AND'd into
-        // the search filter above.
+        // Defense-in-depth strict 3VL refinement: pre-candidate filtering
+        // already applied `filter` and `strict_security` in WAL + SST Stage F /
+        // exact scan; this guarantees strict 3VL even if another engine served.
         #[cfg(feature = "abac-policy")]
-        let merged_results = match &post_filter {
+        let merged_results = match &strict_security {
             Some(security) => {
                 crate::security::rls::post_filter_search_results(merged_results, security)
             }
@@ -3710,21 +3738,18 @@ impl VectorOperationsService {
         // so this entry simply won't be served to a later Strong read (it will
         // recompute) — conservative, never a stale hit.
         //
-        // ABAC: skip caching when a non-conjunctive post-filter applied — that
-        // entry's key (user filter only) can't distinguish subjects, so caching
-        // it would leak across subjects. Conjunctive security is already in the
-        // augmented cache key, so caching there is subject-specific and safe.
-        if post_filter.is_none() {
-            self.query_cache
-                .cache_with_dependencies_v1_at_lsn(
-                    cache_key,
-                    v1_results.clone(),
-                    Vec::new(),
-                    query_lsn,
-                    min_valid_to_ns,
-                )
-                .await;
-        }
+        // ABAC: both `filter` and `strict_security` are baked into `cache_key`
+        // above (`abac_scope`), so cached entries are strictly subject-policy
+        // scoped and safe across both conjunctive and non-conjunctive policies.
+        self.query_cache
+            .cache_with_dependencies_v1_at_lsn(
+                cache_key,
+                v1_results.clone(),
+                Vec::new(),
+                query_lsn,
+                min_valid_to_ns,
+            )
+            .await;
 
         // Phase 7.2: record affinity on a successful v1 search.
         self.record_search_affinity(collection_id);
@@ -3783,17 +3808,13 @@ impl VectorOperationsService {
         .map_err(|e| super::input_validation::label_client_collection(e, collection_id))
     }
 
-    /// Native variant: returns optimized native records for internal callers.
-    /// Callers at API boundaries should use v1 adapters.
-    /// FA-2 (abac-policy): plan how to apply the subject's accessibility
-    /// predicate on the vector search path. Returns `(filter_for_search,
-    /// post_security)`: a conjunctive policy ANDs into the search filter
-    /// (push-down into ACORN / exact-scan — recall-preserving); a non-
-    /// conjunctive policy (Or/Not, which `flatten_filter_expression` rejects)
-    /// leaves the user filter for the search and returns the security
-    /// expression to post-filter the results. `None` enforcer or a `System`
-    /// context ⇒ passthrough (fail-open for unwired/trusted-internal, mirroring
-    /// `DmlService` when no enforcer is installed).
+    /// TD-SHAPE-1 S5 / ADR-105 D7: ALWAYS fold the subject's compiled ABAC
+    /// security predicate into `filter_for_search` (for pre-candidate
+    /// enforcement in SST Stage F, exact scan, and WAL — all of which evaluate
+    /// full `And`/`Or`/`Not`), and ALSO return `Some(security)` as the strict
+    /// 3-valued predicate for pre-candidate strict checks and defense-in-depth
+    /// refinement. Never defers an `Or`/`Not` security predicate to post-shortlist
+    /// truncation. `None` enforcer or a `System` context ⇒ passthrough.
     #[cfg(feature = "abac-policy")]
     fn apply_abac_vector_filter(
         &self,
@@ -3811,13 +3832,10 @@ impl VectorOperationsService {
         };
         match security {
             None => (user_filter, None),
-            Some(security) => {
-                if abac_security_is_pushdown(&security, user_filter.as_ref()) {
-                    (combine_filters(user_filter, Some(security)), None)
-                } else {
-                    (user_filter, Some(security))
-                }
-            }
+            Some(security) => (
+                combine_filters(user_filter, Some(security.clone())),
+                Some(security),
+            ),
         }
     }
 
@@ -3834,11 +3852,13 @@ impl VectorOperationsService {
         proximadb_search_types::top_k_limit::check_top_k(k as u64)?;
         use std::time::Instant;
         let total_start = Instant::now();
-        // FA-2 (abac-policy): push the subject's accessibility predicate into
-        // the search — conjunctive ⇒ AND into `filter` (push-down into the ANN
-        // traversal); non-conjunctive ⇒ defer to post-filter the results.
+        // TD-SHAPE-1 S5 / ADR-105 D7: ALWAYS push the subject's security
+        // predicate into pre-candidate search (`filter`) AND carry
+        // `strict_security` for pre-candidate strict 3VL + defense-in-depth.
         #[cfg(feature = "abac-policy")]
-        let (filter, abac_post_filter) = self.apply_abac_vector_filter(filter, _read_context);
+        let (filter, strict_security) = self.apply_abac_vector_filter(filter, _read_context);
+        #[cfg(not(feature = "abac-policy"))]
+        let strict_security: Option<FilterExpression> = None;
 
         // ADR-0083 D5: internal search state is keyed by the catalog's native
         // L1 object id. Names and aliases terminate at this boundary.
@@ -3909,16 +3929,16 @@ impl VectorOperationsService {
                 query_vector,
                 k,
                 filter,
+                strict_security.clone(),
                 search_mode.clone(),
                 shortlist_multiplier,
                 distance_metric,
             )
             .await?;
-        // FA-2 (abac-policy): a non-conjunctive security predicate (Or/Not) can't
-        // flatten into the AXIS query, so post-filter the results instead. The
-        // conjunctive case already pushed down into the search above.
+        // Defense-in-depth strict 3VL refinement (pre-candidate enforcement
+        // already applied both `filter` and `strict_security` in WAL + SST).
         #[cfg(feature = "abac-policy")]
-        let optimized_results = match abac_post_filter {
+        let optimized_results = match strict_security {
             Some(security) => {
                 crate::security::rls::post_filter_search_results(optimized_results, &security)
             }
@@ -4332,6 +4352,7 @@ impl VectorOperationsService {
                 query_vector,
                 top_k,
                 filter,
+                None,
                 crate::core::search::SearchMode::default(), // Default to Exact for legacy paths
                 None, // no request to name a shortlist multiplier
                 distance_metric,
@@ -4345,6 +4366,7 @@ impl VectorOperationsService {
                 collection_id,
                 &delta_query_vector,
                 delta_filter.as_ref(),
+                None,
                 top_k,
                 &freshness_mode,
                 distance_metric,
@@ -4460,6 +4482,7 @@ impl VectorOperationsService {
     }
 
     /// Execute unified plan - NEW capability for combined operations
+    #[allow(clippy::too_many_arguments)]
     async fn execute_unified_plan(
         &self,
         collection_id: &str,
@@ -4467,6 +4490,7 @@ impl VectorOperationsService {
         query_vector: Vec<f32>,
         top_k: usize,
         filter: Option<FilterExpression>,
+        strict_security: Option<FilterExpression>,
         search_mode: crate::core::search::SearchMode,
         shortlist_multiplier: Option<u32>,
         distance_metric: crate::compute::distance_computation::DistanceMetric,
@@ -4533,6 +4557,7 @@ impl VectorOperationsService {
                             top_k,
                             query_vector.clone(),
                             filter.clone(),
+                            strict_security.clone(),
                             search_mode.clone(),
                             shortlist_multiplier,
                             distance_metric,
@@ -4579,8 +4604,7 @@ impl VectorOperationsService {
                         candidates,
                         filter.is_some()
                     );
-
-                    let (search_results, wal_capture) = self
+                    let search_out = self
                         .execute_two_stage_search_with_mode(
                             collection_id,
                             execution_method,
@@ -4588,6 +4612,7 @@ impl VectorOperationsService {
                             candidates,
                             query_vector.clone(),
                             filter.clone(),
+                            strict_security.clone(),
                             search_mode.clone(),
                             shortlist_multiplier,
                             distance_metric,
@@ -4595,9 +4620,8 @@ impl VectorOperationsService {
                             ann_filtering_selectivity,
                         )
                         .await?;
-
-                    results = search_results;
-                    stage1_wal_delta = Some(wal_capture);
+                    results = search_out.0;
+                    stage1_wal_delta = Some(search_out.1);
                 }
 
                 // Index lookup optimization
@@ -4609,19 +4633,35 @@ impl VectorOperationsService {
                     index_type,
                     mut lookup_params,
                 } => {
-                    debug!("📚 Using index lookup ({:?})", index_type);
+                    // TD-SHAPE-1 S5 / ADR-105 D7: skip AXIS IndexLookup when
+                    // strict ABAC row-security is active or the combined filter
+                    // is non-conjunctive (`Or`/`Not`). `execute_index_lookup`
+                    // queries AXIS unfiltered over hidden rows and returns
+                    // empty-metadata hits.
+                    if strict_security.is_some()
+                        || filter
+                            .as_ref()
+                            .is_some_and(|f| !filter_is_axis_conjunctive(f))
+                    {
+                        debug!(
+                            "Skipping IndexLookup ({:?}) under strict ABAC or non-conjunctive filter",
+                            index_type
+                        );
+                    } else {
+                        debug!("📚 Using index lookup ({:?})", index_type);
 
-                    // CRITICAL FIX: Inject the query vector from the caller
-                    // The optimizer sets query_vector to None to be filled at execution time
-                    if lookup_params.query_vector.is_none() {
-                        lookup_params.query_vector = Some(query_vector.clone());
+                        // CRITICAL FIX: Inject the query vector from the caller
+                        // The optimizer sets query_vector to None to be filled at execution time
+                        if lookup_params.query_vector.is_none() {
+                            lookup_params.query_vector = Some(query_vector.clone());
+                        }
+
+                        let index_results = self
+                            .execute_index_lookup(collection_id, index_type, lookup_params)
+                            .await?;
+
+                        intermediate_results = Some(index_results);
                     }
-
-                    let index_results = self
-                        .execute_index_lookup(collection_id, index_type, lookup_params)
-                        .await?;
-
-                    intermediate_results = Some(index_results);
                 }
 
                 // Bloom filter pre-filtering
@@ -4658,7 +4698,7 @@ impl VectorOperationsService {
         // falling back to `intermediate_results` (e.g. IndexLookup-only) must still
         // run the delta merge so unflushed writes/tombstones are never missed.
         let (mut final_results, stage1_wal_delta) =
-            if results.is_empty() && intermediate_results.is_some() {
+            if strict_security.is_none() && results.is_empty() && intermediate_results.is_some() {
                 (intermediate_results.unwrap_or_default(), None)
             } else {
                 (results, stage1_wal_delta)
@@ -4769,6 +4809,7 @@ impl VectorOperationsService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(feature = "axis"), allow(unused_variables))]
     async fn execute_two_stage_search_with_mode(
         &self,
@@ -4778,6 +4819,7 @@ impl VectorOperationsService {
         candidates: usize,
         query_vector: Vec<f32>,
         filter: Option<FilterExpression>,
+        strict_security: Option<FilterExpression>,
         search_mode: crate::core::search::SearchMode,
         shortlist_multiplier: Option<u32>,
         distance_metric: crate::compute::distance_computation::DistanceMetric,
@@ -4812,6 +4854,7 @@ impl VectorOperationsService {
             top_k: Some(Self::optimizer_top_k_hint(candidates)),
             distance_metric: Some(distance_metric),
             filter_expression: filter.clone(), // Pass the same FilterExpression to storage engine
+            strict_security_filter: strict_security.clone(),
             include_expired: Some(false),
             enable_two_stage: Some(false), // Already doing two-stage at this level
             requires_ordering: Some(true),
@@ -4864,6 +4907,7 @@ impl VectorOperationsService {
                 candidates,
                 distance_metric,
                 filter.as_ref(),
+                strict_security.as_ref(),
                 true,
                 true,
             );
@@ -4886,10 +4930,19 @@ impl VectorOperationsService {
         // A0 coarse-probe) in the SST engine handles the search — the segment IS
         // the index. This avoids the 8.6GB RSS + minutes of IVF training for
         // cost-optimized, object-storage-backed collections.
+        // TD-SHAPE-1 S5 / ADR-105 D7: skip AXIS Stage 2 when the combined
+        // filter is non-conjunctive (`Or`/`Not`, which AXIS's
+        // `flatten_filter_expression` rejects) or when a strict ABAC row
+        // security predicate is active (so AXIS never runs a post-shortlist or
+        // permissive ANN pass over hidden rows). Stage 3 (SST PAX Stage F /
+        // exact scan) + Stage 1 (WAL) evaluate the full filter + strict 3VL
+        // predicate pre-candidate.
         #[cfg(feature = "axis")]
         let collection_has_axis_indexes =
             query_allows_axis(&search_mode, distance_metric, collection_distance_metric)
-                && collection_uses_axis_indexes(self.axis_runtime_enabled, &collection);
+                && collection_uses_axis_indexes(self.axis_runtime_enabled, &collection)
+                && filter.as_ref().is_none_or(filter_is_axis_conjunctive)
+                && strict_security.is_none();
         #[cfg(not(feature = "axis"))]
         let collection_has_axis_indexes = false;
 
@@ -8524,7 +8577,7 @@ mod axis_insert_gate_tests {
 
 #[cfg(all(test, feature = "abac-policy"))]
 mod abac_vector_pushdown_tests {
-    use super::{abac_filter_is_conjunctive, abac_security_is_pushdown};
+    use super::filter_is_axis_conjunctive;
     use crate::core::search::{ComparisonOperator, FilterExpression};
 
     fn eq(field: &str, val: &str) -> FilterExpression {
@@ -8536,42 +8589,26 @@ mod abac_vector_pushdown_tests {
     }
 
     #[test]
-    fn conjunctive_classifies_comparison_and_and_but_not_or_not() {
+    fn axis_conjunctive_classifies_comparison_and_and_but_not_or_not() {
         // Comparison + And-of-comparisons are AXIS push-down-compatible.
-        assert!(abac_filter_is_conjunctive(&eq("dept", "eng")));
-        assert!(abac_filter_is_conjunctive(&FilterExpression::And(vec![
+        assert!(filter_is_axis_conjunctive(&eq("dept", "eng")));
+        assert!(filter_is_axis_conjunctive(&FilterExpression::And(vec![
             eq("dept", "eng"),
             eq("level", "5"),
         ])));
-        // Or/Not are NOT — `flatten_filter_expression` rejects them, so they
-        // must take the post-filter fallback path.
-        assert!(!abac_filter_is_conjunctive(&FilterExpression::Or(vec![
+        // Or/Not are NOT — Stage 2 AXIS skips them so SST Stage F + WAL
+        // evaluate the full filter pre-candidate without shortlist starvation.
+        assert!(!filter_is_axis_conjunctive(&FilterExpression::Or(vec![
             eq("dept", "eng"),
             eq("dept", "sales"),
         ])));
-        assert!(!abac_filter_is_conjunctive(&FilterExpression::Not(
-            Box::new(eq("dept", "eng",))
+        assert!(!filter_is_axis_conjunctive(&FilterExpression::Not(
+            Box::new(eq("dept", "eng"))
         )));
-        // An And containing an Or is non-conjunctive (the Or would not flatten).
-        assert!(!abac_filter_is_conjunctive(&FilterExpression::And(vec![
+        // An And containing an Or is non-conjunctive.
+        assert!(!filter_is_axis_conjunctive(&FilterExpression::And(vec![
             eq("dept", "eng"),
             FilterExpression::Or(vec![eq("a", "1"), eq("b", "2")]),
         ])));
-    }
-
-    #[test]
-    fn pushdown_requires_both_security_and_user_conjunctive() {
-        let sec = eq("dept", "eng");
-        let user = eq("color", "red");
-        let or = FilterExpression::Or(vec![eq("a", "1"), eq("b", "2")]);
-        // Conjunctive security + (no user | conjunctive user) ⇒ push-down.
-        assert!(abac_security_is_pushdown(&sec, None));
-        assert!(abac_security_is_pushdown(&sec, Some(&user)));
-        // Non-conjunctive security ⇒ post-filter, regardless of user.
-        assert!(!abac_security_is_pushdown(&or, None));
-        assert!(!abac_security_is_pushdown(&or, Some(&user)));
-        // Conjunctive security + non-conjunctive user ⇒ post-filter (the ANDed
-        // combined filter would not flatten into the AXIS query either).
-        assert!(!abac_security_is_pushdown(&sec, Some(&or)));
     }
 }

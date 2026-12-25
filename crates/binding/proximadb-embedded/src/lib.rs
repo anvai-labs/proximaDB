@@ -2310,7 +2310,8 @@ impl EmbeddedProximaDB {
             // `insert_proxima_records`, so writes and reads agree on the
             // collection-id key. Embedded mode is single-tenant (no tenant
             // predicate); the optional `filter` rides the same predicate seam.
-            let (page, next) = self
+            let scan_identity = tenant_id.map(proximadb_runtime::PortIdentity::for_tenant);
+            let scan_res = self
                 .shared_services
                 .vector_operations_service
                 .scan_records_paginated(
@@ -2323,11 +2324,16 @@ impl EmbeddedProximaDB {
                     None,
                     filter,
                     now_ns,
+                    scan_identity,
                 )
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::other(e.to_string()))
-                })?;
+                .await;
+            let (page, next) = match scan_res {
+                Ok(res) => res,
+                Err(err) => {
+                    return Err(Box::new(std::io::Error::other(err.to_string()))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            };
 
             let revision_after = proximadb::catalog::CorpusVersionRegistry::global()
                 .content_snapshot(

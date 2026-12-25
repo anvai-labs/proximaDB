@@ -2261,7 +2261,59 @@ impl SstDirectReader {
     }
 }
 
+/// Request parameters for legacy `.sst` file search methods on [`UnifiedSstableReader`].
+pub struct SstFileSearchRequest<'a> {
+    pub file_path: &'a str,
+    pub query_vector: &'a [f32],
+    pub filter: Option<FilterExpression>,
+    pub strict_security_filter: Option<FilterExpression>,
+    pub k: usize,
+    pub distance_metric: proximadb_distance_kernel::DistanceMetric,
+    pub collection: Option<&'a crate::proto::proximadb_v1::Collection>,
+    pub block_prune: &'a crate::core::search::BlockPruneConfig,
+}
+
 impl UnifiedSstableReader {
+    #[inline]
+    fn record_matches_strict_security(
+        record: &ProximaRecord,
+        strict_security_filter: Option<&FilterExpression>,
+    ) -> bool {
+        strict_security_filter.is_none_or(|security_expr| {
+            crate::core::search::sql_value_filter::evaluate_filter_proxima_type_strict(
+                security_expr,
+                &record.props,
+            )
+        })
+    }
+
+    async fn load_modular_search_blocks(
+        &self,
+        req: &SstFileSearchRequest<'_>,
+    ) -> Result<Vec<ProximaDataBlock>> {
+        let context = SstQueryCollectionContext {
+            file_path: req.file_path.to_string(),
+            sstable_files: vec![req.file_path.to_string()],
+            total_vectors: 0,
+            metadata_columns: Vec::new(),
+            level: 0,
+            creation_time: chrono::Utc::now(),
+            io_optimization_hints: None,
+            collection: req.collection.map(|c| Arc::new(c.clone())),
+        };
+        let params = SearchParams {
+            vector: Some(req.query_vector.to_vec()),
+            filter_expression: req.filter.clone(),
+            strict_security_filter: req.strict_security_filter.clone(),
+            top_k: Some(proximadb_search_types::top_k_limit::u16_top_k_hint(req.k)),
+            distance_metric: Some(req.distance_metric),
+            block_prune: req.block_prune.clone(),
+            ..Default::default()
+        };
+        self.search_optimized_strategy_modular(&context, &params)
+            .await
+    }
+
     /// Search SSTable using SharedSstFormatReader for optimized I/O
     /// Delegates to shared infrastructure
     pub async fn search_with_filter(
@@ -2273,16 +2325,17 @@ impl UnifiedSstableReader {
         distance_metric: proximadb_distance_kernel::DistanceMetric,
         collection: Option<&crate::proto::proximadb_v1::Collection>,
     ) -> Result<Vec<crate::core::search::results::OptimizedSearchRecord>> {
-        // Delegate to the new version with default (sqrt) block pruning
-        self.search_with_filter_and_pruning(
+        let default_prune = crate::core::search::BlockPruneConfig::default();
+        self.search_with_filter_and_pruning(SstFileSearchRequest {
             file_path,
             query_vector,
             filter,
+            strict_security_filter: None,
             k,
             distance_metric,
             collection,
-            &crate::core::search::BlockPruneConfig::default(), // sqrt mode by default
-        )
+            block_prune: &default_prune,
+        })
         .await
     }
 
@@ -2292,45 +2345,22 @@ impl UnifiedSstableReader {
     /// based on Z-order spatial codes and centroid distances.
     pub async fn search_with_filter_and_pruning(
         &self,
-        file_path: &str,
-        query_vector: &[f32],
-        filter: Option<FilterExpression>,
-        k: usize,
-        distance_metric: proximadb_distance_kernel::DistanceMetric,
-        collection: Option<&crate::proto::proximadb_v1::Collection>,
-        block_prune: &crate::core::search::BlockPruneConfig,
+        req: SstFileSearchRequest<'_>,
     ) -> Result<Vec<crate::core::search::results::OptimizedSearchRecord>> {
         trace!(
             "SST Reader: search_with_filter_and_pruning called with file_path: {}, force_exact: {}",
-            file_path, block_prune.force_exact
+            req.file_path, req.block_prune.force_exact
         );
 
-        // Create search context
-        let context = SstQueryCollectionContext {
-            file_path: file_path.to_string(),
-            sstable_files: vec![file_path.to_string()],
-            total_vectors: 0,
-            metadata_columns: Vec::new(),
-            level: 0,
-            creation_time: chrono::Utc::now(),
-            io_optimization_hints: None,
-            collection: collection.map(|c| Arc::new(c.clone())),
-        };
-
-        let params = SearchParams {
-            vector: Some(query_vector.to_vec()),
-            filter_expression: filter.clone(),
-            top_k: Some(proximadb_search_types::top_k_limit::u16_top_k_hint(k)),
-            distance_metric: Some(distance_metric),
-            block_prune: block_prune.clone(),
-            ..Default::default()
-        };
-
-        // Use modular search with block pruning instead of FullScan
-        // This applies Z-order/centroid-based block selection
-        let blocks = self
-            .search_optimized_strategy_modular(&context, &params)
-            .await?;
+        let blocks = self.load_modular_search_blocks(&req).await?;
+        let SstFileSearchRequest {
+            query_vector,
+            filter,
+            strict_security_filter,
+            k,
+            distance_metric,
+            ..
+        } = req;
         trace!(
             "SST Reader: apply_strategy returned {} blocks",
             blocks.len()
@@ -2377,6 +2407,9 @@ impl UnifiedSstableReader {
                         // Record doesn't match filter, skip it
                         continue;
                     }
+                }
+                if !Self::record_matches_strict_security(&record, strict_security_filter.as_ref()) {
+                    continue;
                 }
 
                 let vector = record_vector(&record);
@@ -2428,44 +2461,22 @@ impl UnifiedSstableReader {
     /// - Applying selection vectors for late materialization
     pub async fn search_with_filter_vectorized(
         &self,
-        file_path: &str,
-        query_vector: &[f32],
-        filter: Option<FilterExpression>,
-        k: usize,
-        distance_metric: proximadb_distance_kernel::DistanceMetric,
-        collection: Option<&crate::proto::proximadb_v1::Collection>,
-        block_prune: &crate::core::search::BlockPruneConfig,
+        req: SstFileSearchRequest<'_>,
     ) -> Result<Vec<crate::core::search::results::OptimizedSearchRecord>> {
         trace!(
             "SST Reader: vectorized search called with file_path: {}",
-            file_path
+            req.file_path
         );
 
-        // Create search context (reuse existing logic)
-        let context = SstQueryCollectionContext {
-            file_path: file_path.to_string(),
-            sstable_files: vec![file_path.to_string()],
-            total_vectors: 0,
-            metadata_columns: Vec::new(),
-            level: 0,
-            creation_time: chrono::Utc::now(),
-            io_optimization_hints: None,
-            collection: collection.map(|c| Arc::new(c.clone())),
-        };
-
-        let params = SearchParams {
-            vector: Some(query_vector.to_vec()),
-            filter_expression: filter.clone(),
-            top_k: Some(proximadb_search_types::top_k_limit::u16_top_k_hint(k)),
-            distance_metric: Some(distance_metric),
-            block_prune: block_prune.clone(),
-            ..Default::default()
-        };
-
-        // Get blocks using existing modular search
-        let blocks = self
-            .search_optimized_strategy_modular(&context, &params)
-            .await?;
+        let blocks = self.load_modular_search_blocks(&req).await?;
+        let SstFileSearchRequest {
+            query_vector,
+            filter,
+            strict_security_filter,
+            k,
+            distance_metric,
+            ..
+        } = req;
 
         trace!("SST Reader: vectorized processing {} blocks", blocks.len());
 
@@ -2505,6 +2516,12 @@ impl UnifiedSstableReader {
             for idx in filtered_indices {
                 if idx < block.records.len() {
                     let record = &block.records[idx];
+                    if !Self::record_matches_strict_security(
+                        record,
+                        strict_security_filter.as_ref(),
+                    ) {
+                        continue;
+                    }
                     let vector = record_vector(record);
                     if vector.is_empty() {
                         continue;
@@ -2552,13 +2569,7 @@ impl UnifiedSstableReader {
     /// Best for: Large result sets (>10K records) with complex filters
     pub async fn search_with_filter_parallel_morsels(
         &self,
-        file_path: &str,
-        query_vector: &[f32],
-        filter: Option<FilterExpression>,
-        k: usize,
-        distance_metric: proximadb_distance_kernel::DistanceMetric,
-        collection: Option<&crate::proto::proximadb_v1::Collection>,
-        block_prune: &crate::core::search::BlockPruneConfig,
+        req: SstFileSearchRequest<'_>,
         max_workers: Option<usize>,
     ) -> Result<Vec<crate::core::search::results::OptimizedSearchRecord>> {
         use crate::storage::engines::sst::readers::morsel_scheduler::{
@@ -2567,34 +2578,10 @@ impl UnifiedSstableReader {
 
         trace!(
             "SST Reader: parallel morsel search called with file_path: {}",
-            file_path
+            req.file_path
         );
 
-        // Create search context
-        let context = SstQueryCollectionContext {
-            file_path: file_path.to_string(),
-            sstable_files: vec![file_path.to_string()],
-            total_vectors: 0,
-            metadata_columns: Vec::new(),
-            level: 0,
-            creation_time: chrono::Utc::now(),
-            io_optimization_hints: None,
-            collection: collection.map(|c| Arc::new(c.clone())),
-        };
-
-        let params = SearchParams {
-            vector: Some(query_vector.to_vec()),
-            filter_expression: filter.clone(),
-            top_k: Some(proximadb_search_types::top_k_limit::u16_top_k_hint(k)),
-            distance_metric: Some(distance_metric),
-            block_prune: block_prune.clone(),
-            ..Default::default()
-        };
-
-        // Get blocks using existing modular search
-        let blocks = self
-            .search_optimized_strategy_modular(&context, &params)
-            .await?;
+        let blocks = self.load_modular_search_blocks(&req).await?;
 
         trace!(
             "SST Reader: parallel morsel processing {} blocks",
@@ -2614,18 +2601,17 @@ impl UnifiedSstableReader {
                 total_records,
                 MORSEL_SIZE * 2
             );
-            return self
-                .search_with_filter_vectorized(
-                    file_path,
-                    query_vector,
-                    filter,
-                    k,
-                    distance_metric,
-                    collection,
-                    block_prune,
-                )
-                .await;
+            return self.search_with_filter_vectorized(req).await;
         }
+
+        let SstFileSearchRequest {
+            query_vector,
+            filter,
+            strict_security_filter,
+            k,
+            distance_metric,
+            ..
+        } = req;
 
         info!(
             "Using parallel morsel processing for {} records with {} workers",
@@ -2643,10 +2629,12 @@ impl UnifiedSstableReader {
 
         // Process morsels in parallel
         let filter_arc = filter.clone();
+        let strict_security_arc = strict_security_filter.clone();
         let query_vec_owned = query_vector.to_vec();
         let morsel_results = scheduler
             .process_morsels(all_records, move |morsel_records| {
                 let filter_clone = filter_arc.clone();
+                let strict_security_clone = strict_security_arc.clone();
                 let qv = query_vec_owned.clone();
                 async move {
                     // Create distance compute for this morsel
@@ -2664,6 +2652,12 @@ impl UnifiedSstableReader {
                             )
                         {
                             continue; // Skip filtered records
+                        }
+                        if !Self::record_matches_strict_security(
+                            &record,
+                            strict_security_clone.as_ref(),
+                        ) {
+                            continue;
                         }
 
                         let vector = record_vector(&record);
@@ -2720,44 +2714,22 @@ impl UnifiedSstableReader {
     /// Best for: Complex queries with multiple operations (filter + sort + top-k)
     pub async fn search_with_pipeline_execution(
         &self,
-        file_path: &str,
-        query_vector: &[f32],
-        filter: Option<FilterExpression>,
-        k: usize,
-        distance_metric: proximadb_distance_kernel::DistanceMetric,
-        collection: Option<&crate::proto::proximadb_v1::Collection>,
-        block_prune: &crate::core::search::BlockPruneConfig,
+        req: SstFileSearchRequest<'_>,
     ) -> Result<Vec<crate::core::search::results::OptimizedSearchRecord>> {
         trace!(
             "SST Reader: pipeline execution search called with file_path: {}",
-            file_path
+            req.file_path
         );
 
-        // Create search context
-        let context = SstQueryCollectionContext {
-            file_path: file_path.to_string(),
-            sstable_files: vec![file_path.to_string()],
-            total_vectors: 0,
-            metadata_columns: Vec::new(),
-            level: 0,
-            creation_time: chrono::Utc::now(),
-            io_optimization_hints: None,
-            collection: collection.map(|c| Arc::new(c.clone())),
-        };
-
-        let params = SearchParams {
-            vector: Some(query_vector.to_vec()),
-            filter_expression: filter.clone(),
-            top_k: Some(proximadb_search_types::top_k_limit::u16_top_k_hint(k)),
-            distance_metric: Some(distance_metric),
-            block_prune: block_prune.clone(),
-            ..Default::default()
-        };
-
-        // Get blocks using existing modular search
-        let blocks = self
-            .search_optimized_strategy_modular(&context, &params)
-            .await?;
+        let blocks = self.load_modular_search_blocks(&req).await?;
+        let SstFileSearchRequest {
+            query_vector,
+            filter,
+            strict_security_filter,
+            k,
+            distance_metric,
+            ..
+        } = req;
 
         trace!(
             "SST Reader: pipeline execution processing {} blocks",
@@ -2783,6 +2755,9 @@ impl UnifiedSstableReader {
                     &record.props,
                 )
             {
+                continue;
+            }
+            if !Self::record_matches_strict_security(record, strict_security_filter.as_ref()) {
                 continue;
             }
 
@@ -3634,6 +3609,7 @@ impl UnifiedSstableReader {
 
         // Extract filter expression for centralized type-safe filtering
         let filter_expr = params.filter_expression.as_ref();
+        let strict_security_expr = params.strict_security_filter.as_ref();
 
         // OPTIMIZED SEARCH LOOP: Use unified distance compute for semantic correctness
         for (block_idx, block) in blocks.iter().enumerate() {
@@ -3671,6 +3647,15 @@ impl UnifiedSstableReader {
                 {
                     filtered_out += 1;
                     continue; // Skip to next record immediately
+                }
+                if let Some(security) = strict_security_expr
+                    && !crate::core::search::sql_value_filter::evaluate_filter_proxima_type_strict(
+                        security,
+                        &record.props,
+                    )
+                {
+                    filtered_out += 1;
+                    continue;
                 }
 
                 let vector = record_vector(record);

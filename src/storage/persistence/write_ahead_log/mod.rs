@@ -2776,6 +2776,7 @@ impl WriteAheadLogManager {
     }
 
     /// Search the unflushed delta (one snapshot). See [`Self::score_unflushed`].
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_unflushed_vectors(
         &self,
         collection_id: &str,
@@ -2783,6 +2784,7 @@ impl WriteAheadLogManager {
         top_k: usize,
         distance_metric: DistanceMetric,
         metadata_filters: Option<&proximadb_filter_expression::FilterExpression>,
+        strict_security_filter: Option<&proximadb_filter_expression::FilterExpression>,
         include_vectors: bool,
         include_metadata: bool,
     ) -> Result<Vec<crate::core::search::results::OptimizedSearchRecord>> {
@@ -2795,6 +2797,7 @@ impl WriteAheadLogManager {
             top_k,
             distance_metric,
             metadata_filters,
+            strict_security_filter,
             include_vectors,
             include_metadata,
         ))
@@ -2823,6 +2826,7 @@ impl WriteAheadLogManager {
         top_k: usize,
         distance_metric: DistanceMetric,
         metadata_filters: Option<&proximadb_filter_expression::FilterExpression>,
+        strict_security_filter: Option<&proximadb_filter_expression::FilterExpression>,
         include_vectors: bool,
         include_metadata: bool,
     ) -> Vec<crate::core::search::results::OptimizedSearchRecord> {
@@ -2858,6 +2862,14 @@ impl WriteAheadLogManager {
             if let Some(filter_expr) = metadata_filters
                 && !crate::core::search::sql_value_filter::evaluate_filter_proxima(
                     filter_expr,
+                    &record.props,
+                )
+            {
+                continue;
+            }
+            if let Some(security_expr) = strict_security_filter
+                && !crate::core::search::sql_value_filter::evaluate_filter_proxima_type_strict(
+                    security_expr,
                     &record.props,
                 )
             {
@@ -2982,11 +2994,20 @@ impl WriteAheadLogManager {
                 field,
                 operator: ComparisonOperator::Equals,
                 value,
-            } => value
-                .as_str()
-                .filter(|_| !field.contains('.'))
-                .map(|v| vec![(field.clone(), v.to_string())])
-                .unwrap_or_default(),
+            } => {
+                // The WAL metadata bloom indexes top-level scalar `field=value`
+                // entries only — dotted paths into nested `Object` / `Json` /
+                // `Jsonb` values are not stored verbatim in the bloom, so they
+                // must fail open and let per-record evaluation decide.
+                if field.contains('.') {
+                    Vec::new()
+                } else {
+                    value
+                        .as_str()
+                        .map(|v| vec![(field.clone(), v.to_string())])
+                        .unwrap_or_default()
+                }
+            }
             FilterExpression::And(exprs) => exprs
                 .iter()
                 .flat_map(Self::extract_filter_conditions)
@@ -4586,6 +4607,7 @@ mod freshest_unflushed_tests {
             k,
             DistanceMetric::Cosine,
             filter,
+            None,
             false,
             true,
         )

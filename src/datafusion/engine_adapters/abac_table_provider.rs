@@ -497,11 +497,25 @@ pub struct AbacTableProvider {
 }
 
 impl AbacTableProvider {
+    /// Construct a zero-I/O denied provider directly from a known Arrow schema
+    /// (e.g., the catalog schema) so a `Denied` subject never opens or reads
+    /// Parquet files/footers on object storage (TD-SHAPE-1 S5 / ADR-105 D7).
+    pub fn denied_with_schema(schema: SchemaRef) -> Arc<dyn TableProvider> {
+        Arc::new(Self {
+            inner: Arc::new(datafusion::datasource::empty::EmptyTable::new(
+                schema.clone(),
+            )),
+            schema,
+            mode: AbacEnforcementMode::Denied,
+        })
+    }
+
     /// Wrap `inner` with `policy`.
     ///
     /// * [`ParquetTableAbacPolicy::Unrestricted`] returns `inner` unchanged.
-    /// * [`ParquetTableAbacPolicy::Denied`] returns a provider whose `scan()`
-    ///   yields an `EmptyExec` (zero rows, zero row-group I/O).
+    /// * [`ParquetTableAbacPolicy::Denied`] / [`ParquetTableAbacPolicy::DeniedWithSchema`]
+    ///   returns a provider whose `scan()` yields an `EmptyExec` (zero rows, zero
+    ///   row-group I/O).
     /// * [`ParquetTableAbacPolicy::Restricted`] lowers the filter against
     ///   `inner.schema()` and fails closed with [`ABAC_PARQUET_DECLINE_MARKER`]
     ///   if lowering cannot guarantee exact 3-valued strict parity.
@@ -511,7 +525,7 @@ impl AbacTableProvider {
     ) -> DFResult<Arc<dyn TableProvider>> {
         match policy {
             ParquetTableAbacPolicy::Unrestricted => Ok(inner),
-            ParquetTableAbacPolicy::Denied => {
+            ParquetTableAbacPolicy::Denied | ParquetTableAbacPolicy::DeniedWithSchema(_) => {
                 let schema = inner.schema();
                 Ok(Arc::new(Self {
                     inner,

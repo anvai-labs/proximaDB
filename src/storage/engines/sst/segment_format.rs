@@ -1589,6 +1589,20 @@ pub(crate) async fn pax_filtered_row_allow(
     cache: Option<&SegmentInvariantsCache>,
     known_size: Option<u64>,
 ) -> Result<Option<(proximadb_block_format::RowAllow, FilteredRowAllowStats)>> {
+    pax_filtered_row_allow_with_security(fs, path, filter, None, cache, known_size).await
+}
+
+/// Variant of [`pax_filtered_row_allow`] that also enforces a strict 3-valued
+/// ABAC security predicate on every candidate row (both Region E and Region D)
+/// while building the pre-candidate allow-set (TD-SHAPE-1 S5 / ADR-105 D7).
+pub(crate) async fn pax_filtered_row_allow_with_security(
+    fs: &dyn proximadb_storage_filesystem_types::FileSystem,
+    path: &str,
+    filter: &proximadb_filter_expression::FilterExpression,
+    strict_security: Option<&proximadb_filter_expression::FilterExpression>,
+    cache: Option<&SegmentInvariantsCache>,
+    known_size: Option<u64>,
+) -> Result<Option<(proximadb_block_format::RowAllow, FilteredRowAllowStats)>> {
     use proximadb_block_format::{RowAllow, evaluate_block};
     use proximadb_storage_common::segment_layout::{SegmentFooterIndex, SegmentHeaderPrefix};
 
@@ -1664,6 +1678,7 @@ pub(crate) async fn pax_filtered_row_allow(
     let ctx = std::sync::Arc::new(StageFDecodeCtx {
         path: path.to_string(),
         filter: filter.clone(),
+        strict_security: strict_security.cloned(),
         field_map: footer
             .shred_field_map
             .iter()
@@ -1703,6 +1718,7 @@ pub(crate) async fn pax_filtered_row_allow(
                 fs,
                 path,
                 filter,
+                strict_security,
                 &footer,
                 header.footer_off,
                 n_rows,
@@ -1929,16 +1945,20 @@ struct RegionEAllow {
 /// evaluated once per dictionary entry (≤ 4096) and then looked up per row.
 /// Any inconsistency (a chunk overlapping the footer, a corrupt chunk, a
 /// row-count mismatch) is an `Err`, which sends the segment to the exact path.
+#[allow(clippy::too_many_arguments)]
 async fn stage_f_from_filter_region(
     fs: &dyn proximadb_storage_filesystem_types::FileSystem,
     path: &str,
     filter: &proximadb_filter_expression::FilterExpression,
+    strict_security: Option<&proximadb_filter_expression::FilterExpression>,
     footer: &proximadb_storage_common::segment_layout::SegmentFooterIndex,
     footer_off: u64,
     n_rows: usize,
     trace_on: bool,
 ) -> Result<Option<RegionEAllow>> {
-    use crate::core::search::sql_value_filter::{evaluate_filter_resolved, filter_fields};
+    use crate::core::search::sql_value_filter::{
+        evaluate_filter_resolved, evaluate_filter_resolved_type_strict, filter_fields,
+    };
     use proximadb_storage_common::filter_region::FilterColumn;
     let Some(region) = footer.filter_region.as_ref() else {
         return Ok(None);
@@ -1946,7 +1966,12 @@ async fn stage_f_from_filter_region(
     if !filter_region_read_enabled() {
         return Ok(None);
     }
-    let fields = filter_fields(filter);
+    let mut fields = filter_fields(filter);
+    if let Some(sec) = strict_security {
+        fields.extend(filter_fields(sec));
+        fields.sort_unstable();
+        fields.dedup();
+    }
     let mut ranges = Vec::with_capacity(fields.len());
     for field in &fields {
         let Some((off, len)) = region.column(field) else {
@@ -1997,14 +2022,22 @@ async fn stage_f_from_filter_region(
     let mut rows_matched = 0usize;
     match columns.as_slice() {
         [] => {
-            if evaluate_filter_resolved(filter, &|_| None) {
+            if evaluate_filter_resolved(filter, &|_| None)
+                && strict_security
+                    .is_none_or(|sec| evaluate_filter_resolved_type_strict(sec, &|_| None))
+            {
                 (0..n_rows).for_each(|row| allow.insert(row));
                 rows_matched = n_rows;
             }
         }
         [column] => {
             let matches: Vec<bool> = (0..column.dict_len())
-                .map(|code| evaluate_filter_resolved(filter, &|_| column.entry(code).cloned()))
+                .map(|code| {
+                    let resolve = |_: &str| column.entry(code).cloned();
+                    evaluate_filter_resolved(filter, &resolve)
+                        && strict_security
+                            .is_none_or(|sec| evaluate_filter_resolved_type_strict(sec, &resolve))
+                })
                 .collect();
             for row in 0..n_rows {
                 if matches.get(column.code(row)?).copied().unwrap_or(false) {
@@ -2023,7 +2056,10 @@ async fn stage_f_from_filter_region(
                     let i = fields.iter().position(|f| *f == field)?;
                     columns.get(i)?.entry(*codes.get(i)?).cloned()
                 };
-                if evaluate_filter_resolved(filter, &resolve) {
+                if evaluate_filter_resolved(filter, &resolve)
+                    && strict_security
+                        .is_none_or(|sec| evaluate_filter_resolved_type_strict(sec, &resolve))
+                {
                     allow.insert(row);
                     rows_matched += 1;
                 }
@@ -2099,6 +2135,7 @@ const STAGE_F_WAVE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 struct StageFDecodeCtx {
     path: String,
     filter: proximadb_filter_expression::FilterExpression,
+    strict_security: Option<proximadb_filter_expression::FilterExpression>,
     /// User shred columns only (R5): filter field name → PAX col-id.
     field_map: std::collections::HashMap<String, i32>,
 }
@@ -2147,7 +2184,13 @@ fn stage_f_decode_block(
         let props = flat
             .props_tree()
             .map_err(|e| anyhow::anyhow!("filtered stage-F props {path}: {e}"))?;
-        if crate::core::search::sql_value_filter::evaluate_filter_proxima(&ctx.filter, &props) {
+        if crate::core::search::sql_value_filter::evaluate_filter_proxima(&ctx.filter, &props)
+            && ctx.strict_security.as_ref().is_none_or(|sec| {
+                crate::core::search::sql_value_filter::evaluate_filter_proxima_type_strict(
+                    sec, &props,
+                )
+            })
+        {
             matched.push(job.start_ordinal + local);
         }
     }
