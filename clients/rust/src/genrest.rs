@@ -3990,6 +3990,13 @@ pub mod types {
     ///      "description": "Collection name",
     ///      "type": "string"
     ///    },
+    ///    "pax_vector_quant": {
+    ///      "description": "Resolved PAX vector base quantization strategy for this collection\n(TD-RESTQUANT-1): `\"rabitq\"` | `\"sq8\"` | `\"rawf32\"` | `\"auto\"`.\n\nResolved via the same precedence as SST PAX flushes\n(`resolve_pax_vector_quant`: kill-switch / `pax_vector_format:off` >\nper-collection `pax_vector_quant` > `PROXIMADB_PAX_VECTOR_QUANT` >\ndefault `\"rabitq\"`). Optional in the schema for wire compatibility with\nolder servers; always populated by this server.",
+    ///      "type": [
+    ///        "string",
+    ///        "null"
+    ///      ]
+    ///    },
     ///    "pool_id": {
     ///      "description": "Reservation pool the PERFORMANCE grant charges (TD-TIER-1 SC6);\nomitted when the default pool applies.",
     ///      "type": [
@@ -4061,6 +4068,16 @@ pub mod types {
         pub index_specs: ::std::vec::Vec<IndexSpecOutput>,
         ///Collection name
         pub name: ::std::string::String,
+        /// Resolved PAX vector base quantization strategy for this collection
+        /// (TD-RESTQUANT-1): `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+        ///
+        /// Resolved via the same precedence as SST PAX flushes
+        /// (`resolve_pax_vector_quant`: kill-switch / `pax_vector_format:off` >
+        /// per-collection `pax_vector_quant` > `PROXIMADB_PAX_VECTOR_QUANT` >
+        /// default `"rabitq"`). Optional in the schema for wire compatibility with
+        /// older servers; always populated by this server.
+        #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
+        pub pax_vector_quant: ::std::option::Option<::std::string::String>,
         /// Reservation pool the PERFORMANCE grant charges (TD-TIER-1 SC6);
         /// omitted when the default pool applies.
         #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
@@ -4119,6 +4136,13 @@ pub mod types {
     ///      "description": "Collection name",
     ///      "type": "string"
     ///    },
+    ///    "pax_vector_quant": {
+    ///      "description": "Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):\n`\"rabitq\"` | `\"sq8\"` | `\"rawf32\"` | `\"auto\"`.",
+    ///      "type": [
+    ///        "string",
+    ///        "null"
+    ///      ]
+    ///    },
     ///    "proxima_record_enabled": {
     ///      "description": "Whether ProximaRecord is enabled",
     ///      "type": "boolean"
@@ -4146,6 +4170,10 @@ pub mod types {
         pub engine: ::std::string::String,
         ///Collection name
         pub name: ::std::string::String,
+        /// Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+        /// `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+        #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
+        pub pax_vector_quant: ::std::option::Option<::std::string::String>,
         ///Whether ProximaRecord is enabled
         pub proxima_record_enabled: bool,
         ///Last recorded count when include_stats is true and a count is available.
@@ -4275,6 +4303,13 @@ pub mod types {
     ///      "type": "string",
     ///      "minLength": 1
     ///    },
+    ///    "pax_vector_quant": {
+    ///      "description": "Per-collection PAX vector base quantization strategy (TD-RESTQUANT-1).\n\nControls the base vector column encoding written by SST PAX flushes and\ncompaction (distinct from `quantization`, which configures legacy ANN\nindex quantization levels).\n\nAccepted values (case-insensitive):\n- `\"rabitq\"` (default when omitted): RaBitQ 1-bit codes + tier-2 rerank\n- `\"sq8\"`: 8-bit scalar quantization\n- `\"rawf32\"` (aliases: `\"raw_f32\"`, `\"raw\"`, `\"f32\"`): exact raw f32\n- `\"auto\"`: defer to the block writer's env-driven legacy selector\n\nUnrecognized values (including empty or whitespace-only strings) are\nrejected with 400.",
+    ///      "type": [
+    ///        "string",
+    ///        "null"
+    ///      ]
+    ///    },
     ///    "pool_id": {
     ///      "description": "TD-TIER-1 SC6 policy seam: the reservation pool this PERFORMANCE\ncollection's grant charges (\"pool_id\" in [storage.reservation_pools]);\nomitted ⇒ the configured default pool. Unknown ids are refused at\nadmission with the configured ids listed.",
     ///      "type": [
@@ -4392,6 +4427,22 @@ pub mod types {
         pub initial_capacity: ::std::option::Option<i64>,
         ///Collection name (required)
         pub name: CreateCollectionV2RequestName,
+        /// Per-collection PAX vector base quantization strategy (TD-RESTQUANT-1).
+        ///
+        /// Controls the base vector column encoding written by SST PAX flushes and
+        /// compaction (distinct from `quantization`, which configures legacy ANN
+        /// index quantization levels).
+        ///
+        /// Accepted values (case-insensitive):
+        /// - `"rabitq"` (default when omitted): RaBitQ 1-bit codes + tier-2 rerank
+        /// - `"sq8"`: 8-bit scalar quantization
+        /// - `"rawf32"` (aliases: `"raw_f32"`, `"raw"`, `"f32"`): exact raw f32
+        /// - `"auto"`: defer to the block writer's env-driven legacy selector
+        ///
+        /// Unrecognized values (including empty or whitespace-only strings) are
+        /// rejected with 400.
+        #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
+        pub pax_vector_quant: ::std::option::Option<::std::string::String>,
         /// TD-TIER-1 SC6 policy seam: the reservation pool this PERFORMANCE
         /// collection's grant charges ("pool_id" in [storage.reservation_pools]);
         /// omitted ⇒ the configured default pool. Unknown ids are refused at
@@ -4544,6 +4595,13 @@ pub mod types {
     ///      "description": "Collection name",
     ///      "type": "string"
     ///    },
+    ///    "pax_vector_quant": {
+    ///      "description": "Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):\n`\"rabitq\"` | `\"sq8\"` | `\"rawf32\"` | `\"auto\"`.",
+    ///      "type": [
+    ///        "string",
+    ///        "null"
+    ///      ]
+    ///    },
     ///    "proxima_record_enabled": {
     ///      "description": "Whether ProximaRecord is enabled",
     ///      "type": "boolean"
@@ -4571,6 +4629,10 @@ pub mod types {
         pub engine: ::std::string::String,
         ///Collection name
         pub name: ::std::string::String,
+        /// Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+        /// `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+        #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
+        pub pax_vector_quant: ::std::option::Option<::std::string::String>,
         ///Whether ProximaRecord is enabled
         pub proxima_record_enabled: bool,
         ///Schema ID (if schema was defined)
@@ -21377,6 +21439,10 @@ pub mod types {
                 ::std::string::String,
             >,
             name: ::std::result::Result<::std::string::String, ::std::string::String>,
+            pax_vector_quant: ::std::result::Result<
+                ::std::option::Option<::std::string::String>,
+                ::std::string::String,
+            >,
             pool_id: ::std::result::Result<
                 ::std::option::Option<::std::string::String>,
                 ::std::string::String,
@@ -21415,6 +21481,7 @@ pub mod types {
                     engine: Err("no value supplied for engine".to_string()),
                     index_specs: Err("no value supplied for index_specs".to_string()),
                     name: Err("no value supplied for name".to_string()),
+                    pax_vector_quant: Ok(Default::default()),
                     pool_id: Ok(Default::default()),
                     proxima_record_enabled: Err(
                         "no value supplied for proxima_record_enabled".to_string()
@@ -21543,6 +21610,16 @@ pub mod types {
                     .map_err(|e| format!("error converting supplied value for name: {e}"));
                 self
             }
+            pub fn pax_vector_quant<T>(mut self, value: T) -> Self
+            where
+                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T::Error: ::std::fmt::Display,
+            {
+                self.pax_vector_quant = value.try_into().map_err(|e| {
+                    format!("error converting supplied value for pax_vector_quant: {e}")
+                });
+                self
+            }
             pub fn pool_id<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
@@ -21641,6 +21718,7 @@ pub mod types {
                     engine: value.engine?,
                     index_specs: value.index_specs?,
                     name: value.name?,
+                    pax_vector_quant: value.pax_vector_quant?,
                     pool_id: value.pool_id?,
                     proxima_record_enabled: value.proxima_record_enabled?,
                     quantization: value.quantization?,
@@ -21666,6 +21744,7 @@ pub mod types {
                     engine: Ok(value.engine),
                     index_specs: Ok(value.index_specs),
                     name: Ok(value.name),
+                    pax_vector_quant: Ok(value.pax_vector_quant),
                     pool_id: Ok(value.pool_id),
                     proxima_record_enabled: Ok(value.proxima_record_enabled),
                     quantization: Ok(value.quantization),
@@ -21683,6 +21762,10 @@ pub mod types {
             dimension: ::std::result::Result<i32, ::std::string::String>,
             engine: ::std::result::Result<::std::string::String, ::std::string::String>,
             name: ::std::result::Result<::std::string::String, ::std::string::String>,
+            pax_vector_quant: ::std::result::Result<
+                ::std::option::Option<::std::string::String>,
+                ::std::string::String,
+            >,
             proxima_record_enabled: ::std::result::Result<bool, ::std::string::String>,
             record_count: ::std::result::Result<::std::option::Option<i64>, ::std::string::String>,
         }
@@ -21693,6 +21776,7 @@ pub mod types {
                     dimension: Err("no value supplied for dimension".to_string()),
                     engine: Err("no value supplied for engine".to_string()),
                     name: Err("no value supplied for name".to_string()),
+                    pax_vector_quant: Ok(Default::default()),
                     proxima_record_enabled: Err(
                         "no value supplied for proxima_record_enabled".to_string()
                     ),
@@ -21741,6 +21825,16 @@ pub mod types {
                     .map_err(|e| format!("error converting supplied value for name: {e}"));
                 self
             }
+            pub fn pax_vector_quant<T>(mut self, value: T) -> Self
+            where
+                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T::Error: ::std::fmt::Display,
+            {
+                self.pax_vector_quant = value.try_into().map_err(|e| {
+                    format!("error converting supplied value for pax_vector_quant: {e}")
+                });
+                self
+            }
             pub fn proxima_record_enabled<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<bool>,
@@ -21772,6 +21866,7 @@ pub mod types {
                     dimension: value.dimension?,
                     engine: value.engine?,
                     name: value.name?,
+                    pax_vector_quant: value.pax_vector_quant?,
                     proxima_record_enabled: value.proxima_record_enabled?,
                     record_count: value.record_count?,
                 })
@@ -21784,6 +21879,7 @@ pub mod types {
                     dimension: Ok(value.dimension),
                     engine: Ok(value.engine),
                     name: Ok(value.name),
+                    pax_vector_quant: Ok(value.pax_vector_quant),
                     proxima_record_enabled: Ok(value.proxima_record_enabled),
                     record_count: Ok(value.record_count),
                 }
@@ -21830,6 +21926,10 @@ pub mod types {
                 ::std::result::Result<::std::option::Option<i64>, ::std::string::String>,
             name:
                 ::std::result::Result<super::CreateCollectionV2RequestName, ::std::string::String>,
+            pax_vector_quant: ::std::result::Result<
+                ::std::option::Option<::std::string::String>,
+                ::std::string::String,
+            >,
             pool_id: ::std::result::Result<
                 ::std::option::Option<::std::string::String>,
                 ::std::string::String,
@@ -21872,6 +21972,7 @@ pub mod types {
                     index_type: Ok(Default::default()),
                     initial_capacity: Ok(Default::default()),
                     name: Err("no value supplied for name".to_string()),
+                    pax_vector_quant: Ok(Default::default()),
                     pool_id: Ok(Default::default()),
                     properties: Ok(Default::default()),
                     quantization: Ok(Default::default()),
@@ -22006,6 +22107,16 @@ pub mod types {
                     .map_err(|e| format!("error converting supplied value for name: {e}"));
                 self
             }
+            pub fn pax_vector_quant<T>(mut self, value: T) -> Self
+            where
+                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T::Error: ::std::fmt::Display,
+            {
+                self.pax_vector_quant = value.try_into().map_err(|e| {
+                    format!("error converting supplied value for pax_vector_quant: {e}")
+                });
+                self
+            }
             pub fn pool_id<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
@@ -22094,6 +22205,7 @@ pub mod types {
                     index_type: value.index_type?,
                     initial_capacity: value.initial_capacity?,
                     name: value.name?,
+                    pax_vector_quant: value.pax_vector_quant?,
                     pool_id: value.pool_id?,
                     properties: value.properties?,
                     quantization: value.quantization?,
@@ -22118,6 +22230,7 @@ pub mod types {
                     index_type: Ok(value.index_type),
                     initial_capacity: Ok(value.initial_capacity),
                     name: Ok(value.name),
+                    pax_vector_quant: Ok(value.pax_vector_quant),
                     pool_id: Ok(value.pool_id),
                     properties: Ok(value.properties),
                     quantization: Ok(value.quantization),
@@ -22134,6 +22247,10 @@ pub mod types {
             dimension: ::std::result::Result<i32, ::std::string::String>,
             engine: ::std::result::Result<::std::string::String, ::std::string::String>,
             name: ::std::result::Result<::std::string::String, ::std::string::String>,
+            pax_vector_quant: ::std::result::Result<
+                ::std::option::Option<::std::string::String>,
+                ::std::string::String,
+            >,
             proxima_record_enabled: ::std::result::Result<bool, ::std::string::String>,
             schema_id: ::std::result::Result<
                 ::std::option::Option<::std::string::String>,
@@ -22148,6 +22265,7 @@ pub mod types {
                     dimension: Err("no value supplied for dimension".to_string()),
                     engine: Err("no value supplied for engine".to_string()),
                     name: Err("no value supplied for name".to_string()),
+                    pax_vector_quant: Ok(Default::default()),
                     proxima_record_enabled: Err(
                         "no value supplied for proxima_record_enabled".to_string()
                     ),
@@ -22206,6 +22324,16 @@ pub mod types {
                     .map_err(|e| format!("error converting supplied value for name: {e}"));
                 self
             }
+            pub fn pax_vector_quant<T>(mut self, value: T) -> Self
+            where
+                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T::Error: ::std::fmt::Display,
+            {
+                self.pax_vector_quant = value.try_into().map_err(|e| {
+                    format!("error converting supplied value for pax_vector_quant: {e}")
+                });
+                self
+            }
             pub fn proxima_record_enabled<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<bool>,
@@ -22238,6 +22366,7 @@ pub mod types {
                     dimension: value.dimension?,
                     engine: value.engine?,
                     name: value.name?,
+                    pax_vector_quant: value.pax_vector_quant?,
                     proxima_record_enabled: value.proxima_record_enabled?,
                     schema_id: value.schema_id?,
                 })
@@ -22251,6 +22380,7 @@ pub mod types {
                     dimension: Ok(value.dimension),
                     engine: Ok(value.engine),
                     name: Ok(value.name),
+                    pax_vector_quant: Ok(value.pax_vector_quant),
                     proxima_record_enabled: Ok(value.proxima_record_enabled),
                     schema_id: Ok(value.schema_id),
                 }

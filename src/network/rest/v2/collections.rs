@@ -315,6 +315,22 @@ pub struct CreateCollectionV2Request {
     /// admission with the configured ids listed.
     #[serde(default)]
     pub pool_id: Option<String>,
+    /// Per-collection PAX vector base quantization strategy (TD-RESTQUANT-1).
+    ///
+    /// Controls the base vector column encoding written by SST PAX flushes and
+    /// compaction (distinct from `quantization`, which configures legacy ANN
+    /// index quantization levels).
+    ///
+    /// Accepted values (case-insensitive):
+    /// - `"rabitq"` (default when omitted): RaBitQ 1-bit codes + tier-2 rerank
+    /// - `"sq8"`: 8-bit scalar quantization
+    /// - `"rawf32"` (aliases: `"raw_f32"`, `"raw"`, `"f32"`): exact raw f32
+    /// - `"auto"`: defer to the block writer's env-driven legacy selector
+    ///
+    /// Unrecognized values (including empty or whitespace-only strings) are
+    /// rejected with 400.
+    #[serde(default)]
+    pub pax_vector_quant: Option<String>,
 }
 
 /// REST input for the per-collection index routing policy (mirrors proto
@@ -700,6 +716,10 @@ pub struct CreateCollectionV2Response {
     pub proxima_record_enabled: bool,
     /// Schema ID (if schema was defined)
     pub schema_id: Option<String>,
+    /// Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+    /// `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pax_vector_quant: Option<String>,
     /// Creation timestamp
     pub created_at: String,
 }
@@ -1076,6 +1096,25 @@ async fn create_collection_v2_checked(
     // refused there with the list; empty normalizes to the default pool).
     let pool_id = request.pool_id.take().filter(|raw| !raw.trim().is_empty());
 
+    // TD-RESTQUANT-1: parse + validate the per-collection PAX base quantization
+    // fail-closed (unrecognized strings — including empty or whitespace-only —
+    // are rejected with 400 rather than silently mapped to Auto/default).
+    let pax_vector_quant = match request.pax_vector_quant.take() {
+        None => None,
+        Some(raw) => {
+            let Some((canonical, _)) =
+                crate::storage::engines::sst::flush::parse_pax_vector_quant(&raw)
+            else {
+                return Err(ApiError::InvalidArgument(format!(
+                    "Invalid pax_vector_quant '{}'. Valid values: \"rabitq\", \"sq8\", \
+                     \"rawf32\" (aliases: \"raw_f32\", \"raw\", \"f32\"), \"auto\"",
+                    raw
+                )));
+            };
+            Some(canonical.to_string())
+        }
+    };
+
     // ADR-028: validate + map the optional index routing policy. Fail-closed on
     // nonsensical combinations (the mode×rehydrate/nprobe validity matrix) so a
     // bad policy is rejected at create rather than silently ignored at query time.
@@ -1096,6 +1135,7 @@ async fn create_collection_v2_checked(
         tags: request.tags.take().unwrap_or_default(),
         enable_proxima_record: Some(proxima_record_enabled),
         description: request.description.take(),
+        pax_vector_quant,
         storage_class,
         default_access_tier,
         pool_id,
@@ -1153,6 +1193,14 @@ async fn create_collection_v2_checked(
                 .map(|c| c.id.clone())
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| request.name.clone());
+            let resolved_pax_vector_quant = Some(
+                crate::storage::engines::sst::flush::pax_vector_quant_label(
+                    crate::storage::engines::sst::flush::resolve_pax_vector_quant(
+                        resp.collection.as_ref(),
+                    ),
+                )
+                .to_string(),
+            );
             let response = CreateCollectionV2Response {
                 collection_id: canonical_id,
                 name: request.name,
@@ -1160,6 +1208,7 @@ async fn create_collection_v2_checked(
                 engine: engine.to_string(),
                 proxima_record_enabled,
                 schema_id,
+                pax_vector_quant: resolved_pax_vector_quant,
                 created_at: chrono::Utc::now().to_rfc3339(),
             };
 
@@ -1195,6 +1244,16 @@ pub struct CollectionV2Response {
     /// (e.g. "EMBEDDING_PRECISION_FP16"). `None` when the collection didn't
     /// set a non-default (Unspecified/Fp32) precision.
     pub canonical_embedding_precision: Option<String>,
+    /// Resolved PAX vector base quantization strategy for this collection
+    /// (TD-RESTQUANT-1): `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+    ///
+    /// Resolved via the same precedence as SST PAX flushes
+    /// (`resolve_pax_vector_quant`: kill-switch / `pax_vector_format:off` >
+    /// per-collection `pax_vector_quant` > `PROXIMADB_PAX_VECTOR_QUANT` >
+    /// default `"rabitq"`). Optional in the schema for wire compatibility with
+    /// older servers; always populated by this server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pax_vector_quant: Option<String>,
     /// Resolved desired storage class (TD-TIER-1 SC1):
     /// "economy" | "balanced" (default) | "performance".
     pub storage_class: String,
@@ -1383,6 +1442,14 @@ pub async fn get_collection_v2(
             let Some(collection) = resp.collection else {
                 return Err(ApiError::CollectionNotFound(collection_id));
             };
+            let resolved_pax_vector_quant = Some(
+                crate::storage::engines::sst::flush::pax_vector_quant_label(
+                    crate::storage::engines::sst::flush::resolve_pax_vector_quant(Some(
+                        &collection,
+                    )),
+                )
+                .to_string(),
+            );
             let config = collection.config.unwrap_or_default();
             let record_count = record_count_for_wire(collection.stats.as_ref());
             let stats = collection.stats.unwrap_or_default();
@@ -1504,6 +1571,7 @@ pub async fn get_collection_v2(
                 canonical_embedding_precision: collection_embedding_precision_label(
                     config.canonical_embedding_precision,
                 ),
+                pax_vector_quant: resolved_pax_vector_quant,
                 // TD-TIER-1 SC1: echo the resolved desired class and the
                 // observed status (the handler's projection is authoritative;
                 // fall back to computing it from the config for callers whose
@@ -1600,6 +1668,10 @@ pub struct CollectionV2Summary {
     pub proxima_record_enabled: bool,
     /// Last recorded count when include_stats is true and a count is available.
     pub record_count: Option<u64>,
+    /// Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+    /// `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pax_vector_quant: Option<String>,
 }
 
 /// GET /api/v2/collections
@@ -1691,6 +1763,14 @@ pub async fn list_collections_v2(
                         } else {
                             None
                         },
+                        pax_vector_quant: Some(
+                            crate::storage::engines::sst::flush::pax_vector_quant_label(
+                                crate::storage::engines::sst::flush::resolve_pax_vector_quant(
+                                    Some(c),
+                                ),
+                            )
+                            .to_string(),
+                        ),
                     }
                 })
                 .collect();
@@ -4030,6 +4110,44 @@ mod tests {
         assert!(serde_json::from_str::<CreateCollectionV2Request>(unknown_field).is_err());
     }
 
+    /// TD-RESTQUANT-1: `pax_vector_quant` deserializes cleanly on the strict
+    /// create DTO, stays `None` when omitted, and its fail-closed parser
+    /// accepts canonical names + aliases while rejecting unknown/empty values.
+    #[test]
+    fn test_create_request_pax_vector_quant_deserialization() {
+        let with_quant = r#"{
+            "name": "vectors",
+            "dimension": 128,
+            "pax_vector_quant": "raw_f32"
+        }"#;
+        let request: CreateCollectionV2Request = serde_json::from_str(with_quant).unwrap();
+        assert_eq!(request.pax_vector_quant, Some("raw_f32".to_string()));
+
+        let without_quant = r#"{ "name": "vectors", "dimension": 128 }"#;
+        let request: CreateCollectionV2Request = serde_json::from_str(without_quant).unwrap();
+        assert_eq!(request.pax_vector_quant, None);
+
+        assert_eq!(
+            crate::storage::engines::sst::flush::parse_pax_vector_quant("raw_f32"),
+            Some(("rawf32", proximadb_block_format::VectorQuant::RawF32))
+        );
+        assert_eq!(
+            crate::storage::engines::sst::flush::parse_pax_vector_quant("nonsense"),
+            None
+        );
+        assert_eq!(
+            crate::storage::engines::sst::flush::parse_pax_vector_quant(""),
+            None
+        );
+        assert_eq!(
+            crate::storage::engines::sst::flush::parse_pax_vector_quant("   "),
+            None
+        );
+
+        let unknown_field = r#"{ "name": "t", "dimension": 8, "pax_vector_quantz": "sq8" }"#;
+        assert!(serde_json::from_str::<CreateCollectionV2Request>(unknown_field).is_err());
+    }
+
     #[test]
     fn test_schema_definition_serialization() {
         let schema = SchemaDefinition {
@@ -5459,6 +5577,7 @@ mod tests {
             distance_metric: "cosine".into(),
             proxima_record_enabled: false,
             canonical_embedding_precision: None,
+            pax_vector_quant: Some("rabitq".into()),
             schema: None,
             stats: CollectionStatsV2 {
                 // Some(0), not 0: the field is Option<u64> now so "unknown" and

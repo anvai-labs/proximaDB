@@ -2,9 +2,21 @@
 
 == Overview
 
-This runbook guides the operational arming of PAX RaBitQ→SQ8 quantization as the
-default segment format for new collections. All code is merged to `develop`; this
-is a per-deployment env flip, not a code change.
+[NOTE]
+====
+**Post-ADR-049 M1-3 / TD-RESTQUANT-1 status:** PAX is now the **only** vector
+write format — the legacy `.sst` streaming write path and the Phase F arming
+env flags (`PROXIMADB_PAX_DEFAULT_ON`, `PROXIMADB_PAX_VECTOR_SEGMENTS`,
+`PROXIMADB_PAX_VECTOR_SEGMENTS_DISABLE`) have been retired. Every SST flush
+writes `.pax` segments with `RaBitQ` as the default base quantization. Use the
+typed `pax_vector_quant` field on REST v2 / gRPC collection creation (or the
+`PROXIMADB_PAX_QUANT_DISABLE=1` global kill-switch) to select `rawf32` or `sq8`
+instead of the legacy `pax_vector_format:off` tag.
+====
+
+This runbook originally guided the Phase F rollout of PAX RaBitQ→SQ8
+quantization and is updated below to reflect the current ADR-049 M1-3 +
+TD-RESTQUANT-1 controls.
 
 == Prerequisites (all met)
 
@@ -19,48 +31,41 @@ is a per-deployment env flip, not a code change.
 * **Escape hatches:** global kill-switch + per-collection opt-out + configurable f32
   tier.
 
-== How to arm
+== Current default (no arming flag needed)
 
-Set ONE environment variable on the target deployment:
+Since ADR-049 M1-3, PAX (`RaBitQ` hot + `SQ8` rerank) is unconditionally the
+**only** vector write format for new SST flushes — no arming environment
+variable is required. Existing legacy `.sst` / `.arrow` segments continue to
+read back unchanged (mixed-format-safe). AXIS in-memory indexes are unaffected
+(they index the vectors, not the segment format).
 
+== Escape hatches & per-collection quantization selection
+
+=== Global kill-switch (immediate recall-exact fallback)
 [source,bash]
 ----
-export PROXIMADB_PAX_DEFAULT_ON=1
+export PROXIMADB_PAX_QUANT_DISABLE=1
 ----
+Forces recall-exact **`RawF32` PAX** segments for ALL collections (replaces the
+retired legacy `.sst` write path). Existing RaBitQ/SQ8 `.pax` segments and
+legacy `.sst` segments already on disk still read back (mixed-format-safe).
 
-This makes PAX (RaBitQ hot + SQ8 rerank) the **default segment format** for every
-newly flushed collection. Existing `.sst` / `.arrow` segments continue to read
-back unchanged (mixed-format-safe). AXIS in-memory indexes are unaffected (they
-index the vectors, not the segment format).
-
-=== Recommended arming sequence
-
-1. **qa/staging:** Set `PROXIMADB_PAX_DEFAULT_ON=1` on the qa deployment. Run
-   production-like workloads. Verify recall + latency.
-2. **Canary production:** Arm on one production pod (or one collection via the
-   `pax_vector_format:on` tag — no global flip). Monitor.
-3. **Full production:** Set `PROXIMADB_PAX_DEFAULT_ON=1` globally.
-
-== Escape hatches (rollback)
-
-=== Global kill-switch (immediate)
-[source,bash]
-----
-export PROXIMADB_PAX_VECTOR_SEGMENTS_DISABLE=1
-----
-Forces **legacy `.sst`** for ALL collections — every flush writes ProximaBlocks
-again. New `.pax` segments already on disk still read back (mixed-format-safe).
-The system returns to pre-PAX behavior immediately.
-
-=== Per-collection opt-out (granular)
-Tag the collection:
+=== Per-collection base quantization (typed field — recommended)
+Set `pax_vector_quant` on `POST /api/v2/collections` (or v1 gRPC
+`CollectionConfig.pax_vector_quant`):
 [source,json]
 ----
-{"tags": ["pax_vector_format:off"]}
+{"name": "exact_vectors", "dimension": 128, "pax_vector_quant": "rawf32"}
 ----
-That collection writes legacy `.sst` regardless of the global default. Use this
-for collections that can't tolerate quantization or need exact-vector return
-without the f32 tier.
+Accepted values (case-insensitive): `"rabitq"` (default when omitted), `"sq8"`,
+`"rawf32"` (aliases: `"raw_f32"`, `"raw"`, `"f32"`), or `"auto"`. Use
+`"rawf32"` for collections that cannot tolerate quantization or need exact
+vectors as their base column.
+
+NOTE: The legacy tag `{"tags": ["pax_vector_format:off"]}` is retained only for
+backward compatibility until TD-TBL-3 retires it; it resolves to `RawF32` PAX
+(not legacy `.sst`) and currently outranks `pax_vector_quant`. `pax_vector_format:on`
+is a no-op. Do not prescribe either tag for new collections.
 
 === Exact-vector fidelity (f32 tier; on by default for RaBitQ since 2026-10-30)
 For collections that need exact `include_vectors` returns alongside PAX:
@@ -96,10 +101,8 @@ or exact final rerank). Storage cost: +260 bytes/vector.
 |===
 | Env var | Default | Effect
 
-| `PROXIMADB_PAX_DEFAULT_ON` | OFF (0) | **The Phase F arm.** Makes PAX the default segment format for all new flushes.
-| `PROXIMADB_PAX_VECTOR_SEGMENTS` | OFF | Explicit opt-in (pre-Phase-F mechanism; `PROXIMADB_PAX_DEFAULT_ON=1` supersedes).
-| `PROXIMADB_PAX_VECTOR_SEGMENTS_DISABLE` | unset | **Kill-switch.** Forces legacy `.sst` for ALL collections.
-| `PROXIMADB_PAX_VECTOR_QUANT` | rabitq | Quantization strategy (`rabitq` / `sq8` / `auto`).
+| `PROXIMADB_PAX_QUANT_DISABLE` | unset | **Global kill-switch.** Forces recall-exact `RawF32` PAX segments for ALL collections (outranks `pax_vector_quant` and `PROXIMADB_PAX_VECTOR_QUANT`).
+| `PROXIMADB_PAX_VECTOR_QUANT` | rabitq | Deployment default base quantization strategy (`rabitq` / `sq8` / `rawf32` with aliases `raw_f32`, `raw`, `f32`); overridden by per-collection `pax_vector_quant`.
 | `PROXIMADB_PAX_F32_TIER` | ON for RaBitQ (since 2026-10-30) | Global f32-tier override; `=0` opts out, `=1` also unlocks the small-collection exact route (per-collection: `pax_f32_tier:on|off` tag).
 | `PROXIMADB_PAX_RABITQ_POOL_MULT` | 100 | Stage-1 candidate pool multiplier (pool = max(k × mult, min)).
 | `PROXIMADB_PAX_RABITQ_POOL_MIN` | 1000 | Stage-1 pool minimum.

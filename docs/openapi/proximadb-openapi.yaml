@@ -5275,6 +5275,19 @@ components:
             Stable string matching the proto `EmbeddingPrecision::as_str_name()`
             (e.g. "EMBEDDING_PRECISION_FP16"). `None` when the collection didn't
             set a non-default (Unspecified/Fp32) precision.
+        pax_vector_quant:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Resolved PAX vector base quantization strategy for this collection
+            (TD-RESTQUANT-1): `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+
+            Resolved via the same precedence as SST PAX flushes
+            (`resolve_pax_vector_quant`: kill-switch / `pax_vector_format:off` >
+            per-collection `pax_vector_quant` > `PROXIMADB_PAX_VECTOR_QUANT` >
+            default `"rabitq"`). Optional in the schema for wire compatibility with
+            older servers; always populated by this server.
         storage_class:
           type: string
           description: |-
@@ -5371,6 +5384,13 @@ components:
           format: int64
           description: Last recorded count when include_stats is true and a count is available.
           minimum: 0
+        pax_vector_quant:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+            `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
     CreateCollectionV2Request:
       type: object
       description: |-
@@ -5576,6 +5596,25 @@ components:
             collection's grant charges ("pool_id" in [storage.reservation_pools]);
             omitted ⇒ the configured default pool. Unknown ids are refused at
             admission with the configured ids listed.
+        pax_vector_quant:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Per-collection PAX vector base quantization strategy (TD-RESTQUANT-1).
+
+            Controls the base vector column encoding written by SST PAX flushes and
+            compaction (distinct from `quantization`, which configures legacy ANN
+            index quantization levels).
+
+            Accepted values (case-insensitive):
+            - `"rabitq"` (default when omitted): RaBitQ 1-bit codes + tier-2 rerank
+            - `"sq8"`: 8-bit scalar quantization
+            - `"rawf32"` (aliases: `"raw_f32"`, `"raw"`, `"f32"`): exact raw f32
+            - `"auto"`: defer to the block writer's env-driven legacy selector
+
+            Unrecognized values (including empty or whitespace-only strings) are
+            rejected with 400.
       additionalProperties: false
     CreateCollectionV2Response:
       type: object
@@ -5610,6 +5649,13 @@ components:
           - string
           - 'null'
           description: Schema ID (if schema was defined)
+        pax_vector_quant:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+            `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
         created_at:
           type: string
           description: Creation timestamp

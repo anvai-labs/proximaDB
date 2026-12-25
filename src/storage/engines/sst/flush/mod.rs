@@ -1622,6 +1622,46 @@ fn collection_pax_format_tag(
         .and_then(pax_vector_format_tag)
 }
 
+/// Parse and normalize a user-supplied `pax_vector_quant` string into its
+/// canonical lowercase spelling and [`proximadb_block_format::VectorQuant`].
+///
+/// Single source of truth shared by REST v2 admission (`TD-RESTQUANT-1`) and
+/// SST flush resolution (`resolve_pax_vector_quant`). Accepted values
+/// (case-insensitive, trimmed):
+/// - `"rabitq"` → `("rabitq", VectorQuant::RaBitQ)`
+/// - `"sq8"` → `("sq8", VectorQuant::Sq8)`
+/// - `"rawf32"` | `"raw_f32"` | `"raw"` | `"f32"` → `("rawf32", VectorQuant::RawF32)`
+/// - `"auto"` → `("auto", VectorQuant::Auto)`
+///
+/// Unrecognized values (including empty or whitespace-only strings) return
+/// `None` so API boundaries fail closed instead of silently mapping to a
+/// default.
+pub(crate) fn parse_pax_vector_quant(
+    raw: &str,
+) -> Option<(&'static str, proximadb_block_format::VectorQuant)> {
+    use proximadb_block_format::VectorQuant;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rabitq" => Some(("rabitq", VectorQuant::RaBitQ)),
+        "sq8" => Some(("sq8", VectorQuant::Sq8)),
+        "rawf32" | "raw_f32" | "raw" | "f32" => Some(("rawf32", VectorQuant::RawF32)),
+        "auto" => Some(("auto", VectorQuant::Auto)),
+        _ => None,
+    }
+}
+
+/// Canonical lowercase wire label for a resolved
+/// [`proximadb_block_format::VectorQuant`].
+pub(crate) fn pax_vector_quant_label(quant: proximadb_block_format::VectorQuant) -> &'static str {
+    use proximadb_block_format::VectorQuant;
+    match quant {
+        VectorQuant::RaBitQ => "rabitq",
+        VectorQuant::Sq8 => "sq8",
+        VectorQuant::RawF32 => "rawf32",
+        VectorQuant::Auto => "auto",
+        VectorQuant::Fp16 => "fp16",
+    }
+}
+
 /// Resolve the PAX vector-quantization strategy. M1-3 (ADR-049): the global
 /// kill-switch `PROXIMADB_PAX_QUANT_DISABLE` and the per-collection
 /// `pax_vector_format:off` tag are no longer FORMAT escapes (flush always writes
@@ -1631,9 +1671,11 @@ fn collection_pax_format_tag(
 /// (catalog config) > env `PROXIMADB_PAX_VECTOR_QUANT` > default `RaBitQ` (Phase
 /// F: the cascade's stage-1 ranks RaBitQ-coded segments, so the default quant is
 /// RaBitQ, not `Auto`). An unrecognized per-collection value falls back to `Auto`
-/// (defensive against a typo'd config); only the deployment default (no config,
-/// no env) is RaBitQ. The kill-switch / opt-out are mirrored here (not just at
-/// the flush call site) so the precedence is unit-testable.
+/// (defensive against a legacy/hand-built proto config; REST v2 rejects
+/// unrecognized values fail-closed via [`parse_pax_vector_quant`]); only the
+/// deployment default (no config, no env) is RaBitQ. The kill-switch / opt-out
+/// are mirrored here (not just at the flush call site) so the precedence is
+/// unit-testable.
 pub(crate) fn resolve_pax_vector_quant(
     collection_config: Option<&crate::proto::proximadb_v1::Collection>,
 ) -> proximadb_block_format::VectorQuant {
@@ -1650,14 +1692,10 @@ pub(crate) fn resolve_pax_vector_quant(
         .as_ref()
         .and_then(|c| c.config.as_ref())
         .and_then(|cfg| cfg.pax_vector_quant.as_deref())
-        .map(|s| s.to_ascii_lowercase())
     {
-        Some(s) => match s.as_str() {
-            "rabitq" => VectorQuant::RaBitQ,
-            "sq8" => VectorQuant::Sq8,
-            "rawf32" | "raw_f32" | "raw" | "f32" => VectorQuant::RawF32,
-            _ => VectorQuant::Auto,
-        },
+        Some(s) => parse_pax_vector_quant(s)
+            .map(|(_, quant)| quant)
+            .unwrap_or(VectorQuant::Auto),
         None => match std::env::var(ENV)
             .unwrap_or_default()
             .to_ascii_lowercase()
@@ -3112,6 +3150,42 @@ mod tests {
             resolve_pax_vector_quant(Some(&coll_optout)),
             VectorQuant::RawF32
         );
+    }
+
+    #[test]
+    fn parse_pax_vector_quant_accepts_canonical_aliases_and_rejects_unknown() {
+        use proximadb_block_format::VectorQuant;
+
+        for (raw, expected_label, expected_quant) in [
+            ("rabitq", "rabitq", VectorQuant::RaBitQ),
+            ("RaBitQ", "rabitq", VectorQuant::RaBitQ),
+            ("  rabitq  ", "rabitq", VectorQuant::RaBitQ),
+            ("sq8", "sq8", VectorQuant::Sq8),
+            ("SQ8", "sq8", VectorQuant::Sq8),
+            ("rawf32", "rawf32", VectorQuant::RawF32),
+            ("raw_f32", "rawf32", VectorQuant::RawF32),
+            ("raw", "rawf32", VectorQuant::RawF32),
+            ("f32", "rawf32", VectorQuant::RawF32),
+            ("RAW_F32", "rawf32", VectorQuant::RawF32),
+            ("auto", "auto", VectorQuant::Auto),
+            ("AUTO", "auto", VectorQuant::Auto),
+        ] {
+            let parsed = parse_pax_vector_quant(raw);
+            assert_eq!(
+                parsed,
+                Some((expected_label, expected_quant)),
+                "input '{raw}' should parse to ({expected_label}, {expected_quant:?})"
+            );
+            assert_eq!(pax_vector_quant_label(expected_quant), expected_label);
+        }
+
+        for invalid in ["", "   ", "fp16", "pq8", "rabitq2", "invalid"] {
+            assert_eq!(
+                parse_pax_vector_quant(invalid),
+                None,
+                "unrecognized value '{invalid}' must be rejected fail-closed"
+            );
+        }
     }
 
     /// Tier-2 rerank quant default is SQ8 (the validated tier-2). Precedence:

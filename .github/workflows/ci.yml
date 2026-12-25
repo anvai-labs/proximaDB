@@ -4077,6 +4077,7 @@ jobs:
               --test pgwire_newest_version_wins_e2e \
               --test pgwire_upsert_constraints_e2e \
               --test release_smoke_v2 \
+              --test rest_pax_vector_quant_e2e \
               --test search_top_k_cap_e2e \
               --test streaming_integration_test \
               --test v2_records_metadata_alias_roundtrip_test \

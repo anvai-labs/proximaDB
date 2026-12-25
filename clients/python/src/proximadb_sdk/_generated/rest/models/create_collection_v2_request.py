@@ -129,6 +129,20 @@ class CreateCollectionV2Request:
                 collection's grant charges ("pool_id" in [storage.reservation_pools]);
                 omitted ⇒ the configured default pool. Unknown ids are refused at
                 admission with the configured ids listed.
+            pax_vector_quant (None | str | Unset): Per-collection PAX vector base quantization strategy (TD-RESTQUANT-1).
+
+                Controls the base vector column encoding written by SST PAX flushes and
+                compaction (distinct from `quantization`, which configures legacy ANN
+                index quantization levels).
+
+                Accepted values (case-insensitive):
+                - `"rabitq"` (default when omitted): RaBitQ 1-bit codes + tier-2 rerank
+                - `"sq8"`: 8-bit scalar quantization
+                - `"rawf32"` (aliases: `"raw_f32"`, `"raw"`, `"f32"`): exact raw f32
+                - `"auto"`: defer to the block writer's env-driven legacy selector
+
+                Unrecognized values (including empty or whitespace-only strings) are
+                rejected with 400.
     """
 
     name: str
@@ -149,6 +163,7 @@ class CreateCollectionV2Request:
     storage_class: None | str | Unset = UNSET
     default_access_tier: None | str | Unset = UNSET
     pool_id: None | str | Unset = UNSET
+    pax_vector_quant: None | str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.create_collection_v2_request_properties_type_0 import (  # noqa: PLC0415
@@ -278,6 +293,12 @@ class CreateCollectionV2Request:
         else:
             pool_id = self.pool_id
 
+        pax_vector_quant: None | str | Unset
+        if isinstance(self.pax_vector_quant, Unset):
+            pax_vector_quant = UNSET
+        else:
+            pax_vector_quant = self.pax_vector_quant
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -318,6 +339,8 @@ class CreateCollectionV2Request:
             field_dict["default_access_tier"] = default_access_tier
         if pool_id is not UNSET:
             field_dict["pool_id"] = pool_id
+        if pax_vector_quant is not UNSET:
+            field_dict["pax_vector_quant"] = pax_vector_quant
 
         return field_dict
 
@@ -547,6 +570,15 @@ class CreateCollectionV2Request:
 
         pool_id = _parse_pool_id(d.pop("pool_id", UNSET))
 
+        def _parse_pax_vector_quant(data: object) -> None | str | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(None | str | Unset, data)
+
+        pax_vector_quant = _parse_pax_vector_quant(d.pop("pax_vector_quant", UNSET))
+
         create_collection_v2_request = cls(
             name=name,
             dimension=dimension,
@@ -566,6 +598,7 @@ class CreateCollectionV2Request:
             storage_class=storage_class,
             default_access_tier=default_access_tier,
             pool_id=pool_id,
+            pax_vector_quant=pax_vector_quant,
         )
 
         return create_collection_v2_request
