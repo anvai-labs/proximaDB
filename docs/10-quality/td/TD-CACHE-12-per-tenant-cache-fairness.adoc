@@ -28,6 +28,28 @@
 Cross-tenant interference on cache hit rate (each miss is an object-store round trip), a
 worst-case multi-GB centroid cache, and an unbounded map in a long-running pod.
 
+== The persistent local-disk store (done, 2026-12-25)
+
+The store behind `cache_local_disk_path` had one least-recently-used order for all tenants, and two
+more faults that showed only when it was full:
+
+* **A full store took in nothing new.** A new entry ranks below every entry that was ever read, so
+  a full store whose entries had all been read evicted each newcomer at once: 0 hits in 1,000 reads
+  of a new 50-key working set. A key written again soon after its eviction now enters as if just
+  read (`a_full_cache_adapts_to_a_new_working_set`).
+* **Each eviction scanned the whole index for one entry.** One scan now frees 1/64 of the budget
+  (`eviction_does_not_scan_the_index_for_every_write`).
+* **Fair share.** Under pressure an owner loses entries only while it holds more than an equal share
+  of the unpinned bytes, and what an owner leaves unused goes to the others
+  (`a_busy_owner_cannot_take_anothers_share`). The owner is the `tenants/{tenant}` or
+  `accounts/{account}` part of the entry's location; collections of the default tenant are one
+  owner.
+
+Limits: a share is equal, not weighted by tier; an idle tenant's entries keep its share until the
+others stop needing room or its collections are dropped; survivor ranges still yield to
+invariants of the same owner, whatever their age. The criteria below are about the DRAM caches and
+stay open.
+
 == Acceptance criteria
 
 1. Each cache is byte-weighted and bounded, with LRU (or ring-sampled, as TD-CAT-5) eviction

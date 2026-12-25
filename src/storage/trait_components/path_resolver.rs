@@ -502,6 +502,27 @@ pub(crate) fn is_typed_triple([account, namespace, collection]: [&str; 3]) -> bo
         })
 }
 
+/// Whose bytes a storage location holds, for sharing a cache fairly: the
+/// `tenants/{tenant}` or, without one, the `accounts/{account}` part of it;
+/// empty for a location that names neither (the default tenant's
+/// `{base}/{collection}`). Not an isolation boundary, so it does not validate.
+pub(crate) fn storage_owner(location: &str) -> &str {
+    ["tenants", "accounts"]
+        .into_iter()
+        .find_map(|kind| {
+            let start = location.match_indices(kind).find_map(|(at, _)| {
+                let after = at + kind.len();
+                let whole_segment = (at == 0 || location[..at].ends_with('/'))
+                    && location[after..].starts_with('/');
+                whole_segment.then_some(at)
+            })?;
+            let id = start + kind.len() + 1;
+            let len = location[id..].find('/').filter(|len| *len > 0)?;
+            Some(&location[start..id + len])
+        })
+        .unwrap_or("")
+}
+
 /// `true` when `key` has an empty segment: it starts with `/` or contains
 /// `//`. No builder here emits one, and no inverse reads a key that has it.
 pub(crate) fn has_empty_segment(key: &str) -> bool {
@@ -1907,6 +1928,27 @@ mod tests {
             path.snapshots_subprefix(),
             "accounts/acct_acme/tnt_acme/ns_01HX7Q8K2N5R9P3M1B2C3D4E5F/col_orders/snapshots/"
         );
+    }
+
+    #[test]
+    fn the_storage_owner_is_the_tenant_then_the_account() {
+        for (location, owner) in [
+            ("s3://b/base/tenants/acme/7/data/L1.pax", "tenants/acme"),
+            (
+                "/d/tenants/acme/accounts/000001/001/000002/data/L1.pax",
+                "tenants/acme",
+            ),
+            (
+                "az://c/accounts/000001/001/000002/data/L1.pax",
+                "accounts/000001",
+            ),
+            ("tenants/acme/x", "tenants/acme"),
+            ("s3://b/my-tenants/acme/7/data/L1.pax", ""),
+            ("s3://b/base/7/data/L1.pax", ""),
+            ("s3://b/tenants//x", ""),
+        ] {
+            assert_eq!(super::storage_owner(location), owner, "{location}");
+        }
     }
 
     #[test]
