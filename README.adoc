@@ -124,7 +124,11 @@ transactions over pgwire work today at Beta._
 | Beta
 | Canonical-record convergence and recovery parity are still in progress (TD-WAL-2).
 
-| HELIX / NOVA engines
+| HELIX engine
+| Experimental
+| Demoted from Beta on 2026-12-24 until the superseded-copy case of TD-HELIX-3 and TD-HELIX-2 are fixed; see the support contract.
+
+| NOVA engine
 | Beta
 | VIPER was **removed** (ADR-093 stage 3). The wire value is retained; creation is rejected.
 

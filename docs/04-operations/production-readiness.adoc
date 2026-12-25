@@ -326,7 +326,8 @@ does not acquire a support tier merely by appearing in the repository.
 
 === Beta
 
-* **HELIX / NOVA** - 🟡 Beta alternate vector engines.
+* **NOVA** - 🟡 Beta alternate vector engine.
+* **HELIX** - Experimental (demoted from Beta on 2026-12-24; see the support contract's storage engine matrix).
 * **ORION graph operations** - 🟡 Beta; ORION is a rebuildable projection,
   and graph creation/DDL is REST-only.
 * **Federated SQL** - 🟡 Beta; full PostgreSQL/OLTP/HTAP parity is not

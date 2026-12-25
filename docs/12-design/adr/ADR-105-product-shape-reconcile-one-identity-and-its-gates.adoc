@@ -196,9 +196,10 @@ _Accepted 2026-12-23, with the freeze list as proposed below._
   connectors, the non-Python embedded bindings, the non-SQL query
   languages (D8), and distribution design (ADR-102 D5, ADR-103)
   until the scorecard's three-workload trigger.
-* **Decided deletions are executed:** RAPTOR (ledger row TD-152). **HELIX** is fixed or demoted
+* **Decided deletions are executed:** RAPTOR (ledger row TD-152). **HELIX** (_demoted to Experimental, 2026-12-24, §3.2_) is fixed or demoted
   now, not at v0.6.
-* **Work-in-progress ratchet.** The count of Partial TDs only goes down, like every other ratchet.
+* **Work-in-progress ratchet.** The count of Partial TDs only goes down, like every other ratchet
+  (_since 2026-12-24 the guard fails when the count differs from the ceiling in either direction, §3.2_).
   _Ruled 2026-12-24 (§3.2 R5): a fix does not move a TD from Open to Partial; the fixed part is
   resolved and the remainder is filed as its own Open TD._
   A new ADR names the corridor gate it advances or says it is frozen work.
@@ -285,7 +286,9 @@ _Accepted 2026-12-23, with the ruling on the native published path at the end of
 * `PolarsLocal` leaves `ComputeBackend`. DuckDB stays evidence-only (ADR-059 D4).
 * UQL and the federated SQL extensions take no new features, and AQL (Planned in the support
   contract) is not started. The openCypher subset and PromQL keep their current subsets; whether
-  either grows is decided with its modality's corridor gate (S6 records all of this). ADR-097
+  either grows is decided at a roadmap gate — G2 for openCypher (the row "Documents and graph as
+  projections"), after G4 for PromQL (_reworded 2026-12-24, after §3.2 ruled that a corridor gate
+  is one of G1 to G4_; S6 records all of this). ADR-097
   leaves open "Whether `MultiModelPlan` and UQL are lowered or deleted; each is decided in its P3
   slice", and no TD holds that decision today: S6 brings it to one, with the legacy federated
   path under TD-FEDPATH-1. _Ruled 2026-12-24: both are lowered into the one logical plan, not
@@ -468,6 +471,44 @@ latency and recall figures that have no ledger entry, is replaced by a short rea
 index factory builds; the old text is kept under `docs/history/planning/`. _The five format-tag
 conditions_ recorded under R3 (in TD-PAXRG-1, TD-PAXPREC-1, TD-QTIER-1 and TD-TBL-3) are
 confirmed as written.
+
+Eight points ruled by the owner on 2026-12-24 (fourth ruling).
+
+. _HELIX is demoted to Experimental._ D3 asked that it be fixed or demoted. Its 2% recall defect
+  is recorded as fixed, but TD-HELIX-3 still lists a superseded copy that can be returned and low
+  recall of a pruned search on data without clusters, both in the default mode above 100,000
+  records or 64 MiB of vectors, and TD-HELIX-1 and TD-HELIX-2 are open. A wrong result is not a
+  Beta gap. It returns to Beta when the superseded-copy case and TD-HELIX-2 are fixed, each shown
+  by a test that failed before the fix. The factory still builds it.
+. _The tests of frozen surfaces run in the qa→main lane only._ The code ships, so it is tested
+  before a release; it does not take runner time or block merges on every feature change. Moving
+  them is the open half of TD-SHAPE-1 S2.
+. _The freeze of the observability engine does not cover the query-scoped I/O trace, metering and
+  route-explain modules_ in the same crate, which the co-design rules require every new reader and
+  writer to extend. Moving them out of that crate, so the boundary is in the code, is
+  link:../../10-quality/td/TD-OBSXTRACT-1-move-io-trace-metering-explain-out-of-the-frozen-crate.adoc[TD-OBSXTRACT-1].
+. _Two defects found on 2026-12-24 are P1, the SST one first._ Default SST search returns a
+  superseded row after an UPDATE and a second flush; NOVA refuses to start after one unflushed
+  DELETE (both as that session reports them; this change does not re-verify either). The SQL-read
+  session found both and files a TD for each with its fix; the TDs are on its
+  branch and not yet on `develop`, so this ADR does not cite their ids. Under R6 neither fix is
+  held by the stop rule.
+. _The default-path fix for the SST defect is a read-time lookup now and deletion vectors later._ The
+  lookup lands first, once its read cost is reduced and reported as a per-query trace. Deletion
+  vectors (TD-DELVEC-2, #2789) become the default after a recall and round-trip gate at roadmap
+  gate G1, and the lookup is removed in that same change, so one mechanism owns the rule at a time.
+. _#2789 is merged by the session that owns it_, under the green-and-clean rule; the coordinating
+  session does not merge it.
+. _The Partial-TD guard fails when the count differs from the ceiling in either direction._ The
+  change that resolves a Partial TD lowers the ceiling file with it. This replaces the note-only
+  behaviour below the ceiling. Two changes that lower it to different numbers conflict on that
+  line; two that write the same number merge cleanly and leave the ceiling one too high, which the
+  guard then reports on `develop` and the next change corrects with `--mode baseline`.
+. _Four follow-ups get an owner:_ the typed quantization field reachable over REST
+  (link:../../10-quality/td/TD-RESTQUANT-1-typed-vector-quantization-is-not-settable-over-rest.adoc[TD-RESTQUANT-1]);
+  TD-OBSXTRACT-1 above; the "modality's corridor gate" wording, reworded in this change here and
+  in the support contract; and the AsciiDoc table errors in the env-gate registry, the support
+  contract and TD-QTIER-1, to be fixed in a change of their own.
 
 Coordination that needed no ruling, as the sessions reported it: the SQL-read slice
 (TD-SQLCOLL-1 with TD-USUB-2, TD-USUB-3 and TD-XMODAL-4) has one owner, on branch

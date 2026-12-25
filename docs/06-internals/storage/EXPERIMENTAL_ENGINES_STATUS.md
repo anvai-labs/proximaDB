@@ -38,7 +38,7 @@ before removal and is kept as history only.
 4. No tenant isolation enforcement
 5. Inefficient metadata serialization
 
-**Recommended Use**: None - use SST (supported), or HELIX / NOVA (Beta)
+**Recommended Use**: None - use SST (supported) or NOVA (Beta)
 
 ### RAPTOR (Row-Aligned Predicated Tensor Optimized Repository)
 
@@ -63,7 +63,7 @@ before removal and is kept as history only.
 4. Limited matrix compression
 5. Experimental clustering algorithms
 
-**Recommended Use**: None - use SST (supported), or HELIX / NOVA (Beta)
+**Recommended Use**: None - use SST (supported) or NOVA (Beta)
 
 ## Production Alternatives
 
@@ -155,7 +155,7 @@ If you want to help complete these engines:
 
 ### For Users:
 1. **Do not use** SWIFT or RAPTOR in production
-2. **Use** SST (supported), or HELIX / NOVA (Beta) instead
+2. **Use** SST (supported) or NOVA (Beta) instead
 3. **Monitor** this document for completion status updates
 4. **Test** production engines for your specific workload
 

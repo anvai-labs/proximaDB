@@ -14,7 +14,7 @@ For up-to-date REST/Graph endpoints and example requests, refer to:
 [WARNING]
 ====
 **Engine inventory out of date (reviewed 2026-12-22, ADR-105).** This page describes six storage
-engines. Today SST is the only Supported engine, HELIX and NOVA are Beta, RAPTOR is experimental,
+engines. Today SST is the only Supported engine, NOVA is Beta, HELIX and RAPTOR are experimental,
 and VIPER and SWIFT are removed. The authoritative inventory is the Storage Engine Matrix in
 link:../../SUPPORTED_SURFACE.adoc[the support contract]; read the sections below as design history
 for the removed engines.
