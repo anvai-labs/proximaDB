@@ -58,7 +58,7 @@ Unlike traditional approaches that require integrating disparate vector database
 | Production Ready
 
 | **Compliance Framework**
-| SOC 2, GDPR, and HIPAA compliance capabilities with comprehensive audit logging
+| SOC 2 and GDPR compliance capabilities with comprehensive audit logging
 | Production Ready
 
 | **Production Deployment Automation**
@@ -182,7 +182,6 @@ ProximaDB provides comprehensive enterprise security capabilities aligned with i
 
 * **SOC 2**: Security controls aligned with SOC 2 Type II requirements
 * **GDPR**: Data privacy controls including right-to-deletion and data portability
-* **HIPAA**: Healthcare compliance capabilities for protected health information
 * **PCI DSS**: Payment card data security controls for financial services
 
 **Security Operations:**

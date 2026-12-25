@@ -6,7 +6,7 @@
 |===
 | Field | Value
 | Status | **Open (filed 2026-12-25).** The documents and configuration files that claimed encryption are corrected. The feature is not wired. The owner put it on the back burner on 2026-12-25: encryption at rest is optional.
-| Priority | **P1.** The shipped production configuration said `encryption_at_rest = true` while nothing encrypted, so an operator could rely on protection that was not there.
+| Priority | **P3** (lowered from P1 by the owner on 2026-12-25). It was P1 because the shipped production configuration said `encryption_at_rest = true` while nothing encrypted; that claim is corrected, and the feature is optional.
 | Component | `crates/storage/proximadb-storage-encryption`, `src/storage/persistence/filesystem/mod.rs`, the WAL disk manager, server configuration
 | Relates to | TD-016 (closed March 2026 as "Encryption at rest"), link:archive/TD-ENCFS-1-encryption-wrapper-list-is-not-transparent.adoc[TD-ENCFS-1]
 |===

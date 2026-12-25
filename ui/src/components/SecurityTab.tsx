@@ -291,7 +291,6 @@ const SecurityTab: React.FC = () => {
             <ul>
               <li>✅ SOC 2 Type II ready</li>
               <li>✅ GDPR compliant</li>
-              <li>✅ HIPAA ready</li>
               <li>✅ Audit trail maintained</li>
             </ul>
           </div>
