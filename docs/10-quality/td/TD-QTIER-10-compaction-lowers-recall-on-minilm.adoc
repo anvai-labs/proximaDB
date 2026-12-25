@@ -13,7 +13,7 @@
 | Status | **Open, narrowed.** Since 2026-12-24 the default ranks cells in 64 dimensions (TD-IVF-3), which recovers part of the loss. The rest is TD-RDSTRAT-15's: its calibrated cells reach 0.975 on this corpus, but they are default OFF.
 | Priority | **P1** (link:../../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] §3.2, ruling R1). The SST engine is Supported and the loss appears at its defaults, with no error and nothing in the answer to show it.
 | Component | `src/storage/engines/sst/block_cluster.rs` (`ivf_fine_cell_count`, `ivf_projection_dims`); the probe policy in `crates/storage/proximadb-storage-common/src/probe_policy.rs`
-| Relates to | link:TD-RDSTRAT-15-calibrated-probe-and-shortlist-per-segment.adoc[TD-RDSTRAT-15] (the proposed fix); link:TD-QTIER-9-stage-one-ranks-cosine-and-inner-product-by-the-metric.adoc[TD-QTIER-9] (where it was found); link:TD-IVF-3-coarse-pca-projection-width-miscalibrated.adoc[TD-IVF-3]
+| Relates to | link:TD-RDSTRAT-15-calibrated-probe-and-shortlist-per-segment.adoc[TD-RDSTRAT-15] (the fix; its cells part exists, default OFF); link:TD-QTIER-9-stage-one-ranks-cosine-and-inner-product-by-the-metric.adoc[TD-QTIER-9] (where it was found); link:TD-IVF-3-coarse-pca-projection-width-miscalibrated.adoc[TD-IVF-3]
 |===
 
 == Who it is for, and the rule it rests on

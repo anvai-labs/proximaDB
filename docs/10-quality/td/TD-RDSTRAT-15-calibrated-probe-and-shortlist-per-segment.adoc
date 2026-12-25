@@ -114,7 +114,7 @@ cascade does not read it.
 
 * Under `algorithm = "calibrated"`, compaction records in the segment's coarse directory, and in the
   collection's centroid directory, how many cells hold 80% to 99.5% of the true 10 and 100 nearest
-  rows. A segment without a calibration is read by `sqrt`.
+  rows. Segments without a calibration are read by `sqrt`.
 * `target_recall` (0.5 to 0.99, default 0.95) picks the count. Half of the allowed loss is left to
   the codes.
 * The collection tag `recall_target:` is not read yet, because of its other effects.
@@ -126,12 +126,14 @@ Results are in link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc
   0.95 recall came out 0.015 to 0.020 above the target with one segment and k = 10.
 * The cost follows the data. SIFT reads 31% fewer bytes at 0.95. NYTimes reads 3.4 times as many,
   and goes from 0.815 to 0.965.
-* Splitting the loss in half reads more cells than needed. The re-ranked rows are 65% to 80% of the
-  bytes in these runs, so calibrating the shortlist is the next and larger saving.
+* Splitting the loss in half reads more cells than needed. Calibrating the shortlist comes next. How
+  many of the bytes read are re-ranked rows was not recorded in these runs, so the size of that saving
+  is still to be measured.
 * Every calibrated segment reads its own count of its own nearest non-empty cells. One count for the
   collection would under-read when segments that share a cell space fill different cells, or when one
   of them has no calibration. The segments without a calibration share the default count over their
-  own cells, as before.
+  own cells. Beside calibrated neighbours that can be fewer cells than such a segment got before, when
+  a query near it could spend the whole collection's count there. The effect on recall is not measured.
 * `nprobe_min` and `nprobe_max` hold for each calibrated segment, so a search reads at least
   `nprobe_min` cells in every one of them and skips none.
 * A search planned on the collection's directory still adds the nearest other cells until the chosen
@@ -148,7 +150,8 @@ Results are in link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc
 * Default OFF, on held-out queries: the calibrated choice reaches a target of 0.95 and of 0.97
   within 0.01 on all three corpora and on one corpus that was not used to design it. (The targets are
   reached; at 0.95 they are passed by more than 0.01.)
-* At equal recall it reads no more bytes than today's default on any of them.
+* At equal recall it reads no more bytes than today's default on any of them. (Not met on arXiv with
+  three segments: 0.974 at 32.1 MB, and today 0.974 at 30.8 MB.)
 * The time it adds to compaction is measured and in the ledger.
 * EXPLAIN shows the cells, the shortlist and that they came from the calibration.
 * Turning it on by default is the owner's decision.
