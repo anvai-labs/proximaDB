@@ -2300,15 +2300,38 @@ mod tests {
     /// TD-RDSTRAT-15: the spill executor sees its rows one at a time and records
     /// the calibration the in-memory writer records for the same rows.
     #[test]
+    #[serial_test::serial]
     fn external_ivf_records_the_in_memory_calibration() {
         use crate::storage::engines::sst::block_cluster::{
             CollectionModelScope, cluster_plan_ivf_probe,
         };
         use proximadb_distance_kernel::engine::DistanceMetric;
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: serialized with the tests that read it.
+                unsafe { std::env::remove_var("PROXIMADB_IVF_K") };
+            }
+        }
+        let _restore = Restore;
+        // SAFETY: as above.
+        unsafe { std::env::set_var("PROXIMADB_IVF_K", "32") };
         // More rows than one comparison step, so the last, partial one counts.
+        // Values without a pattern: the neighbours of a row lie in many cells.
         let records = || {
-            (0..2_500)
-                .map(|index| vector_record(&format!("oid-{index:04}"), index))
+            (0..2_500usize)
+                .map(|index| {
+                    let mut record = vector_record(&format!("oid-{index:04}"), index);
+                    if let Some(proximadb_records::EmbeddingValues::Fp32(values)) =
+                        record.embeddings.first_mut().map(|e| &mut e.values)
+                    {
+                        for (d, value) in values.iter_mut().enumerate() {
+                            *value = crate::storage::engines::sst::block_cluster::
+                                shared_model_tests::noise(index, d);
+                        }
+                    }
+                    record
+                })
                 .collect::<Vec<_>>()
         };
         let _scope = CollectionModelScope::enter(None, Some(DistanceMetric::Cosine));

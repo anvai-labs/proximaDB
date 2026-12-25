@@ -2299,7 +2299,7 @@ mod ncomp_floor_tests {
 }
 
 #[cfg(test)]
-mod shared_model_tests {
+pub(crate) mod shared_model_tests {
     use super::*;
     use proximadb_records::EmbeddingCell;
     use proximadb_storage_common::centroid_directory::SharedCellSpace;
@@ -2323,6 +2323,12 @@ mod shared_model_tests {
             .collect()
     }
 
+    /// A value in (-1, 1) that follows no pattern over rows or dimensions.
+    pub(crate) fn noise(row: usize, dimension: usize) -> f32 {
+        let x = ((row as f64) * 12.9898 + (dimension as f64) * 78.233).sin() * 43_758.5453;
+        ((x - x.trunc()).abs() * 2.0 - 1.0) as f32
+    }
+
     fn space(
         model: proximadb_storage_common::coarse_directory::CoarseModel,
     ) -> Arc<SharedCellSpace> {
@@ -2343,11 +2349,26 @@ mod shared_model_tests {
     /// fewest that hold it, by a separate brute-force count over the same rows;
     /// a write that names no metric records nothing.
     #[test]
+    #[serial]
     fn the_calibration_counts_the_cells_that_hold_the_true_neighbours() {
         use proximadb_distance_kernel::engine::DistanceMetric;
         use proximadb_storage_common::coarse_directory::project_with_model;
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: serialized with the tests that read it.
+                unsafe { std::env::remove_var("PROXIMADB_IVF_K") };
+            }
+        }
+        let _restore = Restore;
+        // SAFETY: as above.
+        unsafe { std::env::set_var("PROXIMADB_IVF_K", "16") };
         // Under 256 rows every row is a query.
-        let input = rows(240, 0.0);
+        let mut input = rows(240, 0.0);
+        for (i, record) in input.iter_mut().enumerate() {
+            let values = (0..16).map(|d| noise(i, d)).collect();
+            record.embeddings = vec![EmbeddingCell::new_fp32("", "dense", 16, values)];
+        }
         assert_eq!(train(&input).calibration, None);
         let plan = {
             let _scope = CollectionModelScope::enter(None, Some(DistanceMetric::Euclidean));
@@ -2399,7 +2420,8 @@ mod shared_model_tests {
                 .sum();
             hits as f64 / (10 * input.len()) as f64
         };
-        for share in [0.80, 0.95, 0.99] {
+        assert!(calibration.cells_for(10, 0.80) < calibration.cells_for(10, 0.99));
+        for share in [0.80, 0.90, 0.95, 0.99] {
             let cells = calibration.cells_for(10, share).unwrap();
             assert!(held(cells) >= share, "{cells} cells hold {}", held(cells));
             assert!(

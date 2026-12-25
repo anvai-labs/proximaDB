@@ -1248,6 +1248,7 @@ mod tests {
     #[serial]
     async fn a_compaction_under_the_calibrated_policy_sets_the_cells_a_search_reads() {
         use crate::bench::io_cost::Corpus;
+        use crate::core::config::CoarseProbeConfig;
         use crate::storage::engines::sst::centroid_directory_publisher::load_newest_directory;
         use crate::storage::engines::sst::segment_format::{
             centroid_directory_nprobe_for, init_coarse_probe_settings,
@@ -1259,11 +1260,10 @@ mod tests {
             fn drop(&mut self) {
                 // SAFETY: serialized with the tests that read these.
                 unsafe {
-                    std::env::remove_var("PROXIMADB_PAX_READ_PROBE_ALGORITHM");
                     std::env::remove_var("PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL");
                     std::env::remove_var("PROXIMADB_IVF_K");
                 }
-                init_coarse_probe_settings(None);
+                init_coarse_probe_settings(Some(&CoarseProbeConfig::default()));
             }
         }
         enable_env();
@@ -1285,9 +1285,10 @@ mod tests {
         }
         let mut counts = Vec::new();
         for algorithm in ["sqrt", "calibrated"] {
-            // SAFETY: as above; the re-seed makes the policy read it again.
-            unsafe { std::env::set_var("PROXIMADB_PAX_READ_PROBE_ALGORITHM", algorithm) };
-            init_coarse_probe_settings(None);
+            init_coarse_probe_settings(Some(&CoarseProbeConfig {
+                algorithm: algorithm.to_string(),
+                ..Default::default()
+            }));
             let temp = TempDir::new().unwrap();
             let flushed = corpus
                 .flush_and_compact(
