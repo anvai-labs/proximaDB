@@ -65,17 +65,16 @@ before removal and is kept as history only.
 
 **Recommended Use**: None - use SST (supported) or NOVA (Beta)
 
-## Supported Alternatives
+## Alternatives
 
 ### For Hierarchical Use Cases (SWIFT alternative):
 - **SST**: Sorted String Table with efficient range queries
-- **NOVA**: Columnar analytics with zone maps and predicate pushdown
+- **NOVA** (Beta): Columnar analytics with zone maps and predicate pushdown
 - **Custom application-level hierarchy**: Build hierarchy using multiple collections
 
 ### For Adaptive Workloads (RAPTOR alternative):
 - **SST**: the supported default; start here
 - **NOVA** (Beta): compare recall and per-query I/O against SST on your own data first
-- **SST**: Efficient for static workloads with good performance
 
 ## Migration Guide
 

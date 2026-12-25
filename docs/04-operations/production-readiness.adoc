@@ -114,7 +114,7 @@ All production-ready features must meet documented performance benchmarks:
 
 | Memory usage
 | <2GB for 1M vectors (768d)
-| `cargo test --lib -- --test-threads=1 \| grep memory`
+| `+cargo test --lib -- --test-threads=1 \| grep memory+`
 |===
 
 **Acceptance**: All benchmarks meet or exceed targets in CI

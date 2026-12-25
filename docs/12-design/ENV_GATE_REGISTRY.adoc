@@ -424,9 +424,9 @@ prefix-harvest stubs, template-emitted names, or vars whose own tests assert
 they are unwired). Listed so the guard passes while the strings remain in
 source; each S3 prune PR deletes the source reference AND its row here.
 
-[cols="3,7", options="header"]
+[cols="3,4,2,2,3", options="header"]
 |===
-| Name | Detail
+| Variable | Semantic | Default | Tier; Owner | Declared in
 
 | `PROXIMADB_API_GRPC_PORT` | DEAD (no rust reader): only set in a test that asserts it is IGNORED; no production override wiring exists. | intended config-mirror of `api.grpc_port` (5679) but not wired | config-mirror; — | src/core/config_loader_tests.rs
 | `PROXIMADB_DESCRIPTION` | DEAD (no runtime env reader): a Rust `const` bound to `env!("CARGO_PKG_DESCRIPTION")` at compile time, not a runtime env var. | n/a (build constant) | config-mirror; — | src/version.rs
