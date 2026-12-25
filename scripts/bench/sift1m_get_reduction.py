@@ -841,6 +841,17 @@ def materialize_footer_geometry(fetch_range, inventory: dict) -> dict:
     }
 
 
+def live_pax_objects(objects: list[dict]) -> list[dict]:
+    """The PAX segments in a listing. A segment below a `__` directory
+    (`__compact/`, `__flush/`) is an unpublished copy that no search reads, so
+    the layout is not settled while one exists: the caller waits."""
+    segments = [item for item in objects if str(item.get("name", "")).endswith(".pax")]
+    staged = [item["name"] for item in segments if "/__" in item["name"]]
+    if staged:
+        raise RuntimeError(f"unpublished segment present: {staged[0]}")
+    return segments
+
+
 class AzureCliPaxGeometry:
     """Read final PAX geometry from Azure/Azurite without touching server metrics.
 
@@ -966,10 +977,8 @@ class AzureCliPaxGeometry:
 
     def inventory(self) -> dict:
         segments = []
-        for blob in self._list_blobs():
-            name = str(blob.get("name", ""))
-            if not name.endswith(".pax"):
-                continue
+        for blob in live_pax_objects(self._list_blobs()):
+            name = str(blob["name"])
             properties = blob.get("properties") or {}
             size = properties.get("contentLength", blob.get("contentLength"))
             if size is None:
@@ -1156,8 +1165,7 @@ class S3PaxGeometry:
                 "bytes": item["size"],
                 "etag": item["etag"],
             }
-            for item in self._list_objects()
-            if item["name"].endswith(".pax")
+            for item in live_pax_objects(self._list_objects())
         ]
         segments.sort(key=lambda item: item["path"])
         return {
