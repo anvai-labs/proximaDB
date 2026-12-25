@@ -286,15 +286,18 @@ mod tests {
 
     #[tokio::test]
     async fn many_older_copies_near_the_query_leave_a_full_answer() {
-        let first = (0..100).map(|i| row(&format!("x{i}"), Some(1.0 + i as f32 / 100.0), 1));
-        let mut second = others(2);
-        second.extend((0..100).map(|i| row(&format!("x{i}"), Some(FAR + i as f32), 2)));
-        let segments = Segments::write(&[first.collect(), second], None).await;
-        let mut found = segments.search().await;
-        found.sort();
         let mut want: Vec<String> = (0..10).map(|i| format!("other{i}")).collect();
         want.sort();
-        assert_eq!(found, want);
+        for copies in [100, 300] {
+            let near = |i| Some(1.0 + i as f32 / copies as f32);
+            let first = (0..copies).map(|i| row(&format!("x{i}"), near(i), 1));
+            let mut second = others(2);
+            second.extend((0..copies).map(|i| row(&format!("x{i}"), Some(FAR + i as f32), 2)));
+            let segments = Segments::write(&[first.collect(), second], None).await;
+            let mut found = segments.search().await;
+            found.sort();
+            assert_eq!(found, want, "{copies} older copies");
+        }
     }
 
     /// Reads of a cold and a warm search, printed for TD-SST-2.

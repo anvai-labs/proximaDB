@@ -507,8 +507,8 @@ fn version_key_from_hit(hit: &OptimizedSearchRecord) -> proximadb_records::Versi
     }
 }
 
-/// Upper bound on a single bounded overfetch retry when cross-segment
-/// tombstone/MVCC suppression shrinks a search below `k`.
+/// How many candidates a search asks for at most when cross-segment
+/// tombstone/MVCC suppression leaves it fewer than `k` rows.
 const MAX_MVCC_OVERFETCH_K: usize = 4096;
 
 /// Select the top `capacity` candidates by descending score (matching
@@ -2023,7 +2023,7 @@ impl SstEngine {
             // dropped candidates and left fewer than `top_k` live results, search
             // again for more, four times as many each time and past the known
             // dead OIDs, or as many as the bound allows, while the segments have
-            // more to offer: at most five more passes. The first widening runs even when
+            // more to offer: at most six more passes. The first widening runs even when
             // the segments seemed exhausted, because a larger `k` also widens the
             // approximate shortlist (zero extra work with no suppressions).
             if outcome.suppressed_any
@@ -2033,7 +2033,6 @@ impl SstEngine {
                 let target = top_k
                     .saturating_add(outcome.dead_oid_count.max(top_k))
                     .max(fetch_k.saturating_mul(4))
-                    .min(top_k.saturating_mul(16).max(top_k.saturating_add(256)))
                     .min(MAX_MVCC_OVERFETCH_K);
                 if target > fetch_k {
                     fetch_k = target;

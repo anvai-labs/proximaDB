@@ -44,8 +44,8 @@ two flushes had the same effect inside one segment.
   the collection's segment directory states. The segment that a hit came from is not asked about that
   row, because a segment holds one copy of it.
 * A flush or a bulk load writes one copy of each row, the newest and of equals the last, on every engine.
-* When dropped copies leave too few results, the search widens until it has enough, within the bound
-  that applied before.
+* When dropped copies leave too few results, the search widens until it has enough or has asked for 4096
+  candidates.
 
 == Cost
 
@@ -72,8 +72,8 @@ room for a filter, not the reverse, but for a short race when two are loaded at 
 while the filters fit, which is about 27 million rows. What a restart costs is TD-SST-3.
 
 A search that has to widen repeats the scan and the lookup with four times as many candidates, or
-enough to pass the known dead rows if that is more, up to max(16k, k + 256) and never more than 4096, at
-most five times. Before, it widened once.
+enough to pass the known dead rows if that is more, up to 4096, at most six times. Before, it widened
+once, to at most max(16k, k + 256).
 
 == Limits
 
@@ -85,6 +85,9 @@ most five times. Before, it widened once.
 * Compaction can drop a deleted row while an older copy remains in a segment that it did not read. The
   older copy then answers. That is TD-MVCCRES-3, not this entry.
 * Segments in the Arrow and the old `.sst` format have no id index and are not asked.
+* A search can return fewer rows than asked for, or none, until a compaction: when more than 4096 older or
+  deleted copies are nearer to the query than the live rows, or when the cells that it reads hold too few
+  live rows.
 * If a segment cannot be read, an approximate search logs it and goes on, as it does for the scan.
 * A segment that already holds two copies of a row, written before this change, can still answer with the
   older one. Compaction repairs it.
