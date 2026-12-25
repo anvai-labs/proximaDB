@@ -23,7 +23,7 @@ use super::block_cluster::CollectionModelScope;
 use super::block_format::BlockFormat;
 use super::compactor_impl::{SstCompactor, ZeroCopyCompactionStats};
 use super::retirement_ledger;
-use crate::core::search::mvcc_resolution::MvccResolver;
+use crate::core::search::mvcc_resolution::{DeadWinners, MvccResolver};
 use crate::core::{SstConfig, String}; // OPTIMIZED: VectorRecord imported above
 use crate::proto::proximadb_v1::VectorRecord; // OPTIMIZED: Added VectorRecord import
 use crate::storage::Result;
@@ -3026,6 +3026,8 @@ impl Compaction {
         let f32_tier = match task.resolved_vector_quant() {
             VectorQuant::RaBitQ => input_tiers.f32_tier,
             VectorQuant::RawF32 if input_tiers.f32_tier => true,
+            // Delete markers only: there is no vector to keep exact.
+            VectorQuant::RawF32 if !input_tiers.carries_vectors => false,
             VectorQuant::RawF32 => return Ok(Err(CompactionDeclineReason::SpillInputsNotExact)),
             _ => return Ok(Err(CompactionDeclineReason::SpillBaseQuantUnsupported)),
         };
@@ -3146,6 +3148,7 @@ impl Compaction {
             run_buffer_bytes,
             merge_fan_in,
             Self::current_time_ns(),
+            self.dead_winners(task).await,
             &[],
             &[],
             None,
@@ -3203,7 +3206,8 @@ impl Compaction {
 
         let use_ivf = crate::storage::engines::sst::block_cluster::block_cluster_enabled()
             && crate::storage::engines::sst::block_cluster::ivf_probe_enabled()
-            && mvcc_stats.output_records >= 64;
+            // Kept markers have no vector to train on.
+            && mvcc_stats.records_with_vector >= 64;
         let ordering = if use_ivf {
             task_scratch
                 .update_phase("ivf-ordering", None)
@@ -3366,6 +3370,7 @@ impl Compaction {
                             "local-spill output row count exceeds usize".to_string(),
                         )
                     })?,
+                    mvcc_stats.records_with_vector > 0,
                     shred_spec,
                     model,
                 )
@@ -3842,6 +3847,7 @@ impl Compaction {
         let mut prepared = Self::prepare_canonical_records(
             all_records,
             Self::current_time_ns(),
+            self.dead_winners(task).await,
             merged_vector_tracking,
         );
         memtrace.stage("mvcc_resolved_in_place", prepared.records.len());
@@ -4729,25 +4735,56 @@ impl Compaction {
         }
     }
 
+    /// What `task` does with an id whose newest copy is dead (TD-MVCCRES-3). Only a compaction of every
+    /// published segment may drop it. If the segments cannot be listed, it is kept.
+    async fn dead_winners(&self, task: &SstCompactionTask) -> DeadWinners {
+        use crate::storage::common::compaction_orchestrator::TieredFileRegistry;
+
+        let directory = task.output_file.parent().unwrap_or(Path::new(""));
+        let listed = TieredFileRegistry::new()
+            .published_segments(&self.filesystem_factory, &directory.to_string_lossy())
+            .await;
+        let read = |name: &String| {
+            task.input_files.iter().any(|input| {
+                input
+                    .file_name()
+                    .is_some_and(|input| input == name.as_str())
+            })
+        };
+        match listed {
+            // An object store lists a prefix that it does not know as empty.
+            Ok(names) if names.len() == task.input_files.len() && names.iter().all(read) => {
+                DeadWinners::Drop
+            }
+            Ok(_) => DeadWinners::Keep,
+            Err(error) => {
+                warn!("SST compaction keeps its delete markers: listing {directory:?}: {error}");
+                DeadWinners::Keep
+            }
+        }
+    }
+
     fn prepare_canonical_records(
         records: Vec<ProximaRecord>,
         current_time_ns: i64,
+        dead: DeadWinners,
         merged_vector_tracking: MergedVectorTracking,
     ) -> PreparedCompactionRecords {
+        use proximadb_records::is_record_dead;
         const TOMBSTONE_RETENTION_NS: i64 = 60 * 60 * 1_000_000_000;
 
         let mut expired_records_count = 0u64;
         let mut tombstones_removed_count = 0u64;
         let mut deleted_vector_ids = Vec::new();
         for record in &records {
-            let is_expired = record
-                .valid_to_ns
-                .is_some_and(|valid_to_ns| valid_to_ns < current_time_ns);
-            if !is_expired {
+            if !is_record_dead(record.valid_to_ns, current_time_ns) {
                 continue;
             }
 
             deleted_vector_ids.push(record.oid.clone());
+            if dead == DeadWinners::Keep {
+                continue;
+            }
             if record.embeddings.is_empty() {
                 let age_ns = current_time_ns.saturating_sub(record.created_at_ns);
                 if age_ns >= TOMBSTONE_RETENTION_NS {
@@ -4761,12 +4798,14 @@ impl Compaction {
         deleted_vector_ids.dedup();
 
         let resolver = MvccResolver::with_timestamp_ns(current_time_ns);
-        let records = resolver.resolve_sorted_batch(records);
+        let records = resolver.resolve_sorted_batch(records, dead);
         // An id whose newest copy is live was written again after it expired.
         deleted_vector_ids.retain(|oid| {
             records
                 .binary_search_by(|record| record.oid.as_str().cmp(oid))
-                .is_err()
+                .map_or(true, |index| {
+                    is_record_dead(records[index].valid_to_ns, current_time_ns)
+                })
         });
         let merged_vectors = match merged_vector_tracking {
             MergedVectorTracking::Disabled => Vec::new(),

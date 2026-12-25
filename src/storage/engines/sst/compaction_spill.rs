@@ -17,7 +17,7 @@ use proximadb_storage_common::segment_layout::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::core::search::mvcc_resolution::is_append_only_oid;
+use crate::core::search::mvcc_resolution::{DeadWinners, is_append_only_oid};
 use crate::storage::engines::sst::error::{Result, SstError};
 use crate::storage::persistence::filesystem::FilesystemFactory;
 
@@ -413,6 +413,8 @@ impl SpillRecord {
 pub(crate) struct ExternalMvccStats {
     pub(crate) input_records: u64,
     pub(crate) output_records: u64,
+    /// Output records with an f32 vector: what an IVF ordering can train on.
+    pub(crate) records_with_vector: u64,
     pub(crate) initial_run_count: usize,
     pub(crate) merge_pass_count: usize,
     pub(crate) max_open_runs: usize,
@@ -476,6 +478,7 @@ pub(crate) fn resolve_external_mvcc<I>(
     max_run_buffer_bytes: u64,
     max_merge_fan_in: usize,
     current_timestamp_ns: i64,
+    dead: DeadWinners,
 ) -> Result<ExternalMvccOutput>
 where
     I: IntoIterator<Item = Result<SpillRecord>>,
@@ -485,6 +488,7 @@ where
         max_run_buffer_bytes,
         max_merge_fan_in,
         current_timestamp_ns,
+        dead,
     )?;
     for record in records {
         builder.push(record?)?;
@@ -499,6 +503,7 @@ pub(crate) struct ExternalMvccBuilder {
     max_run_buffer_bytes: u64,
     max_merge_fan_in: usize,
     current_timestamp_ns: i64,
+    dead: DeadWinners,
     stats: ExternalMvccStats,
     runs: Vec<PathBuf>,
     buffer: Vec<SpillRecord>,
@@ -511,6 +516,7 @@ impl ExternalMvccBuilder {
         max_run_buffer_bytes: u64,
         max_merge_fan_in: usize,
         current_timestamp_ns: i64,
+        dead: DeadWinners,
     ) -> Result<Self> {
         if max_run_buffer_bytes == 0 {
             return Err(SstError::InvalidArgument(
@@ -530,6 +536,7 @@ impl ExternalMvccBuilder {
             max_run_buffer_bytes,
             max_merge_fan_in,
             current_timestamp_ns,
+            dead,
             stats: ExternalMvccStats::default(),
             runs: Vec::new(),
             buffer: Vec::new(),
@@ -598,13 +605,18 @@ impl ExternalMvccBuilder {
 
         let output_path = self.task_directory.path().join("mvcc-winners.pxrun");
         self.stats.max_open_runs = self.stats.max_open_runs.max(self.runs.len());
-        let (bytes_written, output_records) =
-            write_mvcc_winners(&self.runs, &output_path, self.current_timestamp_ns)?;
+        let (bytes_written, output_records, records_with_vector) = write_mvcc_winners(
+            &self.runs,
+            &output_path,
+            self.current_timestamp_ns,
+            self.dead,
+        )?;
         self.stats.scratch_bytes_written = self
             .stats
             .scratch_bytes_written
             .saturating_add(bytes_written);
         self.stats.output_records = output_records;
+        self.stats.records_with_vector = records_with_vector;
         for old_run in &self.runs {
             std::fs::remove_file(old_run)?;
         }
@@ -676,6 +688,7 @@ pub(crate) async fn resolve_external_mvcc_from_segments(
     max_run_buffer_bytes: u64,
     max_merge_fan_in: usize,
     current_timestamp_ns: i64,
+    dead: DeadWinners,
     embedding_model_ids: &[String],
     user_column_keys: &[String],
     tenant_ctx: Option<&str>,
@@ -686,6 +699,7 @@ pub(crate) async fn resolve_external_mvcc_from_segments(
         max_run_buffer_bytes,
         max_merge_fan_in,
         current_timestamp_ns,
+        dead,
     )?;
     let mut ordinal = 0u64;
     let mut stats = RangedInputStats {
@@ -1018,20 +1032,25 @@ fn merge_sorted_runs(paths: &[PathBuf], output: &Path) -> Result<u64> {
     writer.finish()
 }
 
+/// Writes the newest copy of each id. Returns the bytes, the records and those with a vector.
 fn write_mvcc_winners(
     paths: &[PathBuf],
     output: &Path,
     current_timestamp_ns: i64,
-) -> Result<(u64, u64)> {
+    dead: DeadWinners,
+) -> Result<(u64, u64, u64)> {
     let (mut readers, mut heap) = open_merge_heap(paths)?;
     let mut writer = FramedRunWriter::create(output)?;
     // Copies of one id arrive oldest first, so the last one is the newest.
     let mut newest: Option<SpillRecord> = None;
-    let mut output_records = 0u64;
-    let mut write_winner = |winner: &SpillRecord| -> Result<()> {
-        if !is_expired(&winner.record, current_timestamp_ns) {
-            writer.write_record(winner)?;
+    let (mut output_records, mut with_vector) = (0u64, 0u64);
+    let mut write_winner = |mut winner: SpillRecord| -> Result<()> {
+        if dead.settle(&mut winner.record, current_timestamp_ns) {
+            writer.write_record(&winner)?;
             output_records = output_records.saturating_add(1);
+            if first_f32_embedding(&winner.record).is_some() {
+                with_vector = with_vector.saturating_add(1);
+            }
         }
         Ok(())
     };
@@ -1043,22 +1062,16 @@ fn write_mvcc_winners(
             && (is_append_only_oid(&previous.record.oid)
                 || previous.record.oid != record.record.oid)
         {
-            write_winner(&previous)?;
+            write_winner(previous)?;
         }
         newest = Some(record);
         advance_run(&mut readers, &mut heap, run_index)?;
     }
 
     if let Some(winner) = newest {
-        write_winner(&winner)?;
+        write_winner(winner)?;
     }
-    Ok((writer.finish()?, output_records))
-}
-
-fn is_expired(record: &ProximaRecord, current_timestamp_ns: i64) -> bool {
-    record
-        .valid_to_ns
-        .is_some_and(|valid_to| valid_to < current_timestamp_ns)
+    Ok((writer.finish()?, output_records, with_vector))
 }
 
 /// Resource and physical-shape evidence for the external IVF ordering pass.
@@ -1768,6 +1781,25 @@ mod tests {
             .collect()
     }
 
+    /// The live newest copies of `records`, as a compaction of every segment writes them.
+    fn live_winners(
+        root: &Path,
+        records: Vec<ProximaRecord>,
+        run_buffer_bytes: u64,
+        fan_in: usize,
+    ) -> ExternalMvccOutput {
+        let rows = spill(records).into_iter().map(Ok);
+        resolve_external_mvcc(
+            root,
+            rows,
+            run_buffer_bytes,
+            fan_in,
+            10_000,
+            DeadWinners::Drop,
+        )
+        .expect("external MVCC")
+    }
+
     fn vector_record(oid: &str, seed: usize) -> ProximaRecord {
         let values = (0..8)
             .map(|dimension| (seed * 17 + dimension * 3) as f32 * 0.01)
@@ -1970,29 +2002,32 @@ mod tests {
             record("", 1, 41),
             record("b", 0, 50),
         ];
-        let expected =
-            MvccResolver::with_timestamp_ns(now_ns).resolve_sorted_batch(records.clone());
-        let scratch = tempfile::tempdir().expect("scratch tempdir");
+        for dead in [DeadWinners::Keep, DeadWinners::Drop] {
+            let expected =
+                MvccResolver::with_timestamp_ns(now_ns).resolve_sorted_batch(records.clone(), dead);
+            let scratch = tempfile::tempdir().expect("scratch tempdir");
 
-        let output = resolve_external_mvcc(
-            scratch.path(),
-            spill(records).into_iter().map(Ok),
-            600,
-            2,
-            now_ns,
-        )
-        .expect("external MVCC");
-        let actual: Vec<_> = output
-            .read_records()
-            .expect("read output")
-            .into_iter()
-            .map(|item| item.record)
-            .collect();
+            let output = resolve_external_mvcc(
+                scratch.path(),
+                spill(records.clone()).into_iter().map(Ok),
+                600,
+                2,
+                now_ns,
+                dead,
+            )
+            .expect("external MVCC");
+            let actual: Vec<_> = output
+                .read_records()
+                .expect("read output")
+                .into_iter()
+                .map(|item| item.record)
+                .collect();
 
-        assert_eq!(actual, expected);
-        assert!(output.stats().initial_run_count > 1);
-        assert!(output.stats().merge_pass_count > 0);
-        assert!(output.stats().max_open_runs <= 2);
+            assert_eq!(actual, expected);
+            assert!(output.stats().initial_run_count > 1);
+            assert!(output.stats().merge_pass_count > 0);
+            assert!(output.stats().max_open_runs <= 2);
+        }
     }
 
     #[test]
@@ -2004,22 +2039,8 @@ mod tests {
         let scratch_a = tempfile::tempdir().expect("scratch a");
         let scratch_b = tempfile::tempdir().expect("scratch b");
 
-        let a = resolve_external_mvcc(
-            scratch_a.path(),
-            spill(records.clone()).into_iter().map(Ok),
-            700,
-            2,
-            10_000,
-        )
-        .expect("external MVCC a");
-        let b = resolve_external_mvcc(
-            scratch_b.path(),
-            spill(records).into_iter().map(Ok),
-            2_000,
-            8,
-            10_000,
-        )
-        .expect("external MVCC b");
+        let a = live_winners(scratch_a.path(), records.clone(), 700, 2);
+        let b = live_winners(scratch_b.path(), records, 2_000, 8);
 
         assert_eq!(
             std::fs::read(a.output_path()).expect("read a"),
@@ -2030,14 +2051,7 @@ mod tests {
     #[test]
     fn checksum_corruption_fails_closed() {
         let scratch = tempfile::tempdir().expect("scratch tempdir");
-        let output = resolve_external_mvcc(
-            scratch.path(),
-            spill(vec![record("a", 1, 1)]).into_iter().map(Ok),
-            1_024,
-            2,
-            10_000,
-        )
-        .expect("external MVCC");
+        let output = live_winners(scratch.path(), vec![record("a", 1, 1)], 1_024, 2);
         let mut bytes = std::fs::read(output.output_path()).expect("read run");
         let last = bytes.len().checked_sub(1).expect("nonempty run");
         bytes[last] ^= 0xff;
@@ -2051,14 +2065,7 @@ mod tests {
     fn output_drop_reclaims_task_scratch() {
         let scratch = tempfile::tempdir().expect("scratch tempdir");
         let task_path = {
-            let output = resolve_external_mvcc(
-                scratch.path(),
-                spill(vec![record("a", 1, 1)]).into_iter().map(Ok),
-                1_024,
-                2,
-                10_000,
-            )
-            .expect("external MVCC");
+            let output = live_winners(scratch.path(), vec![record("a", 1, 1)], 1_024, 2);
             output.task_path().to_path_buf()
         };
         assert!(!task_path.exists());
@@ -2104,6 +2111,7 @@ mod tests {
             2_048,
             3,
             10_000,
+            DeadWinners::Drop,
             &["model_0".to_string()],
             &[],
             None,
@@ -2181,14 +2189,7 @@ mod tests {
         }
         canonical_writer.finish().expect("canonical segment");
 
-        let winners = resolve_external_mvcc(
-            root.path(),
-            spill(records).into_iter().map(Ok),
-            2_048,
-            2,
-            10_000,
-        )
-        .expect("MVCC winners");
+        let winners = live_winners(root.path(), records, 2_048, 2);
         let clustered =
             cluster_external_mvcc(winners, root.path(), 2_048, 2, 64 * 1024 * 1024, None)
                 .expect("external IVF");
@@ -2274,14 +2275,7 @@ mod tests {
         );
         let cluster = |input: Vec<ProximaRecord>| {
             let root = tempfile::tempdir().expect("test root");
-            let winners = resolve_external_mvcc(
-                root.path(),
-                spill(input).into_iter().map(Ok),
-                2_048,
-                2,
-                10_000,
-            )
-            .expect("MVCC winners");
+            let winners = live_winners(root.path(), input, 2_048, 2);
             let _scope = CollectionModelScope::enter(Some(std::sync::Arc::clone(&shared)), None);
             cluster_external_mvcc(winners, root.path(), 2_048, 2, 64 * 1024 * 1024, None)
                 .expect("cluster")
@@ -2332,14 +2326,7 @@ mod tests {
             .expect("in-memory plan")
             .model;
         let root = tempfile::tempdir().expect("test root");
-        let winners = resolve_external_mvcc(
-            root.path(),
-            spill(records()).into_iter().map(Ok),
-            64 * 1024,
-            4,
-            10_000,
-        )
-        .expect("MVCC winners");
+        let winners = live_winners(root.path(), records(), 64 * 1024, 4);
         let spilled =
             cluster_external_mvcc(winners, root.path(), 64 * 1024, 4, 64 * 1024 * 1024, None)
                 .expect("cluster");
@@ -2377,14 +2364,7 @@ mod tests {
         );
         let width_with = |working_memory: u64| {
             let root = tempfile::tempdir().expect("test root");
-            let winners = resolve_external_mvcc(
-                root.path(),
-                spill(records()).into_iter().map(Ok),
-                64 * 1024,
-                8,
-                10_000,
-            )
-            .expect("MVCC winners");
+            let winners = live_winners(root.path(), records(), 64 * 1024, 8);
             let _scope = CollectionModelScope::enter(Some(std::sync::Arc::clone(&shared)), None);
             cluster_external_mvcc(winners, root.path(), 64 * 1024, 8, working_memory, None)
                 .expect("cluster")
@@ -2395,20 +2375,49 @@ mod tests {
         assert_eq!(width_with(1024), 2, "training does not fit: model kept");
     }
 
+    /// Markers change neither the rows that the clustering counts and samples, nor its cells.
+    #[test]
+    fn kept_dead_winners_do_not_count_as_clustered_rows() {
+        let mut records: Vec<_> = (0..100)
+            .map(|index| vector_record(&format!("live-{index:03}"), index))
+            .collect();
+        records.extend((0..80).map(|index| ProximaRecord {
+            valid_to_ns: Some(5),
+            ..vector_record(&format!("dead-{index:03}"), 1_000 + index)
+        }));
+        let [kept, dropped] = [DeadWinners::Keep, DeadWinners::Drop].map(|dead| {
+            let root = tempfile::tempdir().expect("test root");
+            let rows = spill(records.clone()).into_iter().map(Ok);
+            let winners = resolve_external_mvcc(root.path(), rows, 64 * 1024, 4, 10_000, dead)
+                .expect("MVCC winners");
+            let stats = *winners.stats();
+            let clustered =
+                cluster_external_mvcc(winners, root.path(), 64 * 1024, 4, 64 * 1024 * 1024, None)
+                    .expect("cluster");
+            let sampled = clustered.stats().training_records;
+            (
+                stats,
+                clustered.stats().usable_records,
+                sampled,
+                clustered.model().clone(),
+            )
+        });
+        assert_eq!(
+            (kept.0.output_records, dropped.0.output_records),
+            (180, 100)
+        );
+        assert_eq!(kept.0.records_with_vector, 100);
+        assert_eq!((kept.1, kept.2), (dropped.1, dropped.2));
+        assert_eq!(format!("{:?}", kept.3), format!("{:?}", dropped.3));
+    }
+
     #[test]
     fn external_ivf_rejects_training_before_exceeding_working_memory() {
         let records = (0..64)
             .map(|index| vector_record(&format!("oid-{index:03}"), index))
             .collect::<Vec<_>>();
         let root = tempfile::tempdir().expect("test root");
-        let winners = resolve_external_mvcc(
-            root.path(),
-            spill(records).into_iter().map(Ok),
-            4_096,
-            4,
-            10_000,
-        )
-        .expect("MVCC winners");
+        let winners = live_winners(root.path(), records, 4_096, 4);
         let error = cluster_external_mvcc(winners, root.path(), 4_096, 4, 1024, None)
             .expect_err("tiny working set must reject PCA");
         assert!(error.to_string().contains("above the admitted"));
