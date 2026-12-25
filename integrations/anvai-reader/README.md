@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at c5cd26839545f2a8cc3a9a8b3c75104c17ba3192. It builds
+pins pgdatalake-core at 345f0db7b942d9243a17c36d2a2292e6349df359. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -203,6 +203,21 @@ See [physical read ownership](PHYSICAL_READS.md) for the existing local,
 mapped and cached filesystem paths, the conditional range contract and
 the proposed Azure Blob and GCS adapters.
 
+## Answers that changed with pin #624
+
+The step from #544 to #624 changes what a scan returns for two kinds of
+tables. Read in the reader's source on 2026-12-25; no test here has such a
+table yet ([TD-LAKEIO-6](../../docs/10-quality/td/TD-LAKEIO-6-reader-pin-624-untested-answers-and-hints.adoc)).
+
+- **Position deletes in a format v2 table partitioned by a date, by
+  `day()` or by a timestamp in microseconds.** A delete filed under another
+  day or moment than its data file no longer removes rows. The rows it used
+  to remove appear in scans and in `count_rows`. Integer and string
+  partitions already worked this way. (#604, #611)
+- **A partition value of type UUID or duration.** The reader refuses such a
+  manifest entry. Before, it could read the fields after it wrongly, the row
+  count included. A scan that answered can now stop with an error. (#619)
+
 ## Repeat a Reader pin change
 
 Use the accepted adapter and the candidate on the same generated files.
@@ -254,7 +269,7 @@ provider abort latency or safe replay of an already published result.
 
 ## Recovering a recorded S3 validator sidecar
 
-A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/c5cd26839545f2a8cc3a9a8b3c75104c17ba3192/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/345f0db7b942d9243a17c36d2a2292e6349df359/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
 on either REST or identified direct S3. On publication, persist the
 encoded bytes before committing their SHA-256 with the winning run and
 alias, principal, route, generation and policy in the trusted run store.
@@ -311,7 +326,7 @@ to a cache owner. Only an enrollment that enforces immutable keys can
 omit the requirement. Never infer that policy from an absent map.
 
 Use the reader's
-[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/c5cd26839545f2a8cc3a9a8b3c75104c17ba3192/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
+[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/345f0db7b942d9243a17c36d2a2292e6349df359/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
 The host authenticates the proof independently at publication, budgets
 its file map and keeps it across restarts. Never reconstruct it from a
 fresh HEAD or the cache. Bound acquisition and decoding before building
@@ -531,11 +546,14 @@ Close the pool before joining threads. Close signals all assigned jobs
 and rejects late starts. The adapter checks a parked token every 25 ms.
 In-flight reads and host callbacks still require cooperative cancellation.
 
-The two locked workspaces pin pgdatalake #544. The local #475 → #544 →
-#475 recovery check used ProximaDB `fd7a38c814b` as the rollback target.
-The Linux Iceberg fixture uses `ctrlstep-graph = "=0.0.3"` as a test-only
-dependency to release a join after both consumers accept EOF. Neither the
-workflow service nor a global thread pool is required.
+The two locked workspaces pin pgdatalake `345f0db7b94` (#624). The
+local #475 → #544 → #475 recovery check used ProximaDB `fd7a38c814b` as
+the rollback target. It has not been run for #544 → #624, and CI does
+not run it. The Linux Iceberg fixture uses `ctrlstep-graph = "=0.0.3"`
+to release a join after both consumers accept EOF. The reader itself
+also depends on that crate since #560, for a module this adapter does
+not call. Neither the workflow service nor a global thread pool is
+required.
 
 The default dedicated thread and an explicitly reserved host worker run
 the same pull loop. Reserve all simultaneous inputs before dispatch. A

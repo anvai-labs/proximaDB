@@ -466,7 +466,7 @@ publication. They are separate from the inventory, range and Arrow budgets.
 Larger deployments must budget their own publications and concurrency.
 
 Start from the shell used above after preparing both DS scales. Use the
-[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/c5cd26839545f2a8cc3a9a8b3c75104c17ba3192/scripts/perf/published_inventory)
+[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/345f0db7b942d9243a17c36d2a2292e6349df359/scripts/perf/published_inventory)
 at the locked revision. It requires Docker and a bridge outside
 `192.168.1.0/24`. Use a private directory and keep the credentials, raw
 host logs and server inputs local. Run inside a subshell so the disposable

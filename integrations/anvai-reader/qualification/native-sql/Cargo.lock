@@ -181,9 +181,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvai-io-contracts"
+version = "0.1.0"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=345f0db7b942d9243a17c36d2a2292e6349df359#345f0db7b942d9243a17c36d2a2292e6349df359"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "anvai-io-plan"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=c5cd26839545f2a8cc3a9a8b3c75104c17ba3192#c5cd26839545f2a8cc3a9a8b3c75104c17ba3192"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=345f0db7b942d9243a17c36d2a2292e6349df359#345f0db7b942d9243a17c36d2a2292e6349df359"
 
 [[package]]
 name = "anyhow"
@@ -1827,6 +1837,12 @@ checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
 dependencies = [
  "cipher",
 ]
+
+[[package]]
+name = "ctrlstep-graph"
+version = "0.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ba95a859edbead56f9d3a968558954111f888e15af2f4fab9f66c510cea08b0"
 
 [[package]]
 name = "ctutils"
@@ -4775,14 +4791,16 @@ dependencies = [
 [[package]]
 name = "pgdatalake-core"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=c5cd26839545f2a8cc3a9a8b3c75104c17ba3192#c5cd26839545f2a8cc3a9a8b3c75104c17ba3192"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=345f0db7b942d9243a17c36d2a2292e6349df359#345f0db7b942d9243a17c36d2a2292e6349df359"
 dependencies = [
+ "anvai-io-contracts",
  "anvai-io-plan",
  "apache-avro 0.17.0",
  "arrow",
  "arrow-schema",
  "async-trait",
  "bytes",
+ "ctrlstep-graph",
  "flate2",
  "futures-util",
  "http-body",

@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: Apache-2.0
+= TD-LAKEIO-6: the reader pin #624 changes answers no test of ours covers, and only integer conditions reach the reader
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | Open. Filed 2026-12-25 with the pin to pgdatalake `345f0db7b94` (#624).
+| Priority | P3. The native reader path is opt-in qualification; no deployment setting routes queries to it.
+| Component | `integrations/anvai-reader` (`src/pruning.rs`, `tests/fixture.py`, `tests/repin.py`)
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D4
+| Depends on | Part 3 only: the owner taking the embedded reader host off the frozen tracks of pgdatalake's roadmap.
+|===
+
+== Premise (read in source 2026-12-25)
+
+* Since pgdatalake #604 and #611 a position delete in a format v2 table partitioned by a date, `day()` or a
+  timestamp in microseconds applies only to data files of its own partition. Since #619 a manifest entry with a
+  UUID or duration partition value is refused. No table in our fixtures has such a partition.
+* The documented check of a pin change, old build, new build, old build over persisted assignments, was not run for
+  #544 to #624. It needs Linux, and CI does not run it. By reading, the persisted records have the same form.
+* The adapter can pass `IntegerPredicate` only, which restricts files and row groups. The reader decides dates,
+  timestamps, decimals and byte-ordered text for its PostgreSQL host, and filters rows by them, but takes none
+  of these from an embedded caller.
+
+== Work
+
+. Add a format v2 table partitioned by a date to the fixture, with a position delete filed under the same day and
+  one filed under another, and state the expected rows and `count_rows` in the fixture. PyIceberg is no oracle for
+  the second delete: 0.12.0 applies a delete whose two `file_path` bounds are equal in any partition (by reading).
+  Add a UUID partition and expect the refusal. The generator we call, pgdatalake's
+  `embedded_reader_fixture.py`, writes no partitioned v2 table, so this needs a generator here or a change there.
+. Run `tests/fixture.py --rollback-adapter` on Linux for this pin, and record it in the README.
+. When the track is open: let the reader take typed conditions from an embedded caller, then translate `DATE`,
+  `TIMESTAMP`, `DECIMAL` and text comparisons in `src/pruning.rs`. The native operator above keeps
+  evaluating the original expression. Text needs a byte-ordered comparison on our side.
+
+== Acceptance
+
+* Both tables of part 1 run in CI's reader lane.
+* The README states the result of the recovery check.
+* For part 3, a scan with a date condition opens fewer files than one without it, with equal rows, measured by
+  the requests the origin in `tests/cache_loopback.py` sees.

@@ -3,7 +3,7 @@
 **Decision, 13 December 2026.** Pay for optional reads only on the surviving
 objects and only for a predicate that can use them. Compare both requests
 and bytes with ordinary projected decoding. Keep one implementation in the
-[shared reader](https://github.com/anvai-labs/pgdatalake/blob/c5cd26839545f2a8cc3a9a8b3c75104c17ba3192/specs/lakehouse/modules/02g-predicate-evidence.md).
+[shared reader](https://github.com/anvai-labs/pgdatalake/blob/345f0db7b942d9243a17c36d2a2292e6349df359/specs/lakehouse/modules/02g-predicate-evidence.md).
 ProximaDB, PostgreSQL and embedded callers own binding, permission checks,
 a correct residual and their respective visibility contracts.
 
@@ -18,6 +18,18 @@ equality or list. It picks the first such conjunct. The current limits are
 at most a quarter of the compressed predicate column. Those are admission
 limits. They do not predict benefit. An offset without a length remains
 readable without probing.
+
+The shared reader itself decides more than this adapter can send. Since
+pgdatalake #604, #611 and #615 its PostgreSQL host sends comparisons of
+dates, timestamps and decimals, since #594 it orders text in every collation
+that compares by bytes, and since #592 the reader filters whole Arrow
+columns before it converts their rows. An embedded caller can pass `IntegerPredicate` only,
+and only to restrict coverage, so none of these comparisons reach a ProximaDB
+scan. They need a wider hint type in the reader before this adapter can
+translate more; pgdatalake's roadmap has that part of the reader among its
+frozen tracks. The native operator keeps evaluating the original expression
+in either case. #604 and #611 also alter which
+[position deletes apply](README.md#answers-that-changed-with-pin-624).
 
 The remaining strategies below are qualification requirements. The page
 and dictionary experiments use separate diagnostic readers. They do not
