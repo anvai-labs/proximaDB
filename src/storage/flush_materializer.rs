@@ -1152,6 +1152,37 @@ mod tests {
             .expect("test batch must enter the WAL");
     }
 
+    /// A real SST engine whose `s3://` is `backend`, registered with a
+    /// coordinator of `permits`.
+    async fn sst_engine_over_s3(
+        backend: Arc<dyn crate::storage::persistence::filesystem::FileSystem>,
+        permits: usize,
+    ) -> (
+        Arc<crate::storage::engines::sst::SstEngine>,
+        FlushExecutionCoordinator,
+    ) {
+        let mut filesystem = crate::storage::persistence::filesystem::FilesystemFactory::create(
+            crate::storage::persistence::filesystem::FilesystemConfig::default(),
+        )
+        .await
+        .expect("filesystem factory");
+        filesystem.register_test_backend("s3", backend);
+        let engine = Arc::new(
+            crate::storage::engines::sst::SstEngine::new_with_config(
+                crate::core::SstConfig::default(),
+                Arc::new(filesystem),
+                Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
+            )
+            .await
+            .expect("sst engine"),
+        );
+        let coordinator = FlushExecutionCoordinator::new(permits);
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+        (engine, coordinator)
+    }
+
     async fn add_batch(write_buffer: &WALBehaviorWrapper, collection_object_id: u64, oid: &str) {
         add_records_batch(write_buffer, collection_object_id, vec![record(oid)]).await;
     }
@@ -1689,25 +1720,7 @@ mod tests {
         };
 
         let store = TestObjectStore::new();
-        let mut filesystem = crate::storage::persistence::filesystem::FilesystemFactory::create(
-            crate::storage::persistence::filesystem::FilesystemConfig::default(),
-        )
-        .await
-        .expect("filesystem factory");
-        filesystem.register_test_backend("s3", store.clone());
-        let engine = Arc::new(
-            crate::storage::engines::sst::SstEngine::new_with_config(
-                crate::core::SstConfig::default(),
-                Arc::new(filesystem),
-                Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
-            )
-            .await
-            .expect("sst engine"),
-        );
-        let coordinator = FlushExecutionCoordinator::new(1);
-        coordinator
-            .register_engine(ProtoStorageEngine::Sst, engine.clone())
-            .await;
+        let (engine, coordinator) = sst_engine_over_s3(store.clone(), 1).await;
         let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
         let collection_object_id: u64 = 4242;
         let collection = collection_object_id.to_string();
@@ -1797,7 +1810,9 @@ mod tests {
 
     /// The object-store requests one SST flush costs, pinned per kind:
     /// 3 PUT (staging, final, centroid directory), 2 ranged GET (directory
-    /// build), 3 LIST, 1 DELETE (the staged object's own key), 0 HEAD.
+    /// build), 2 LIST (L0 admission, and one shared by the directory publish
+    /// and the compaction check), 1 DELETE (the staged object's own key), 0
+    /// HEAD.
     ///
     /// Four requests that bought nothing are gone (before: 3/0/2/2/4/2): a
     /// HEAD of the staged segment for a size the upload had just reported
@@ -1814,25 +1829,7 @@ mod tests {
         };
 
         let store = TestObjectStore::new();
-        let mut filesystem = crate::storage::persistence::filesystem::FilesystemFactory::create(
-            crate::storage::persistence::filesystem::FilesystemConfig::default(),
-        )
-        .await
-        .expect("filesystem factory");
-        filesystem.register_test_backend("s3", store.clone());
-        let engine = Arc::new(
-            crate::storage::engines::sst::SstEngine::new_with_config(
-                crate::core::SstConfig::default(),
-                Arc::new(filesystem),
-                Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
-            )
-            .await
-            .expect("sst engine"),
-        );
-        let coordinator = FlushExecutionCoordinator::new(1);
-        coordinator
-            .register_engine(ProtoStorageEngine::Sst, engine.clone())
-            .await;
+        let (_engine, coordinator) = sst_engine_over_s3(store.clone(), 1).await;
         let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
         let collection_object_id: u64 = 4343;
         let mut flush_plan = plan(collection_object_id);
@@ -1900,9 +1897,81 @@ mod tests {
                 count(RequestKind::List),
                 count(RequestKind::Delete),
             ),
-            (3, 0, 2, 0, 3, 1),
+            (3, 0, 2, 0, 2, 1),
             "requests per kind (PUT, GET, ranged GET, HEAD, LIST, DELETE): {ledger:#?}"
         );
+    }
+
+    /// The requests one small flush sends over HTTP, through the upload body the
+    /// S3 and Azure back-ends run: three PUTs (staging, final, centroid
+    /// directory), two LISTs (L0 admission, and one the directory publish and
+    /// the compaction check share), two ranged GETs and one DELETE. No
+    /// multipart upload: a segment that fits one part is one PUT.
+    ///
+    /// The shared LIST also serves the next query: discovery right after the
+    /// flush sends nothing, finds the new segment, and knows the directory the
+    /// flush just wrote.
+    #[tokio::test]
+    async fn a_small_flush_sends_three_puts_and_two_lists_and_the_next_discovery_none() {
+        use crate::storage::engines::sst::centroid_directory_reader::load_directory;
+        use crate::storage::persistence::filesystem::object_store_fs::test_support::over_store;
+        use proximadb_object_store::fake_provider::FakeProvider;
+
+        let fake = FakeProvider::new();
+        let store = crate::testing::fake_provider_store("flush-wire", &fake, None);
+        let backend = Arc::new(over_store(store));
+        let (engine, coordinator) = sst_engine_over_s3(backend.clone(), 1).await;
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        let collection_object_id: u64 = 4444;
+        let mut flush_plan = plan(collection_object_id);
+        flush_plan.base_location = "s3://flush-wire".to_string();
+        flush_plan.collection_identity = None;
+        add_batch(&write_buffer, collection_object_id, "v0").await;
+
+        materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &flush_plan,
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("flush succeeds")
+        .expect("a batch was published");
+
+        let mut sent: std::collections::BTreeMap<&str, usize> = Default::default();
+        let received = fake.received();
+        for request in &received {
+            let kind = match request.method.as_str() {
+                "GET" if request.query.contains("list-type") => "LIST",
+                "POST" if request.query == "delete" => "DELETE",
+                method => method,
+            };
+            *sent.entry(kind).or_default() += 1;
+        }
+        // The GETs: the retirement ledger, which a new collection does not have,
+        // and two ranges of the segment for the directory.
+        let expected = [("DELETE", 1), ("GET", 3), ("LIST", 2), ("PUT", 3)];
+        assert_eq!(
+            sent.into_iter().collect::<Vec<_>>(),
+            expected,
+            "{received:#?}"
+        );
+
+        fake.clear_received();
+        let directory = format!("s3://flush-wire/{collection_object_id}/data");
+        let segments = engine
+            .discover_sstable_files(&directory)
+            .await
+            .expect("discovery");
+        assert_eq!(segments.len(), 1, "the flushed segment is live");
+        assert_eq!(fake.received(), [], "discovery reuses the flush's listing");
+        let loaded = load_directory(backend.as_ref(), &directory)
+            .await
+            .expect("the directory the flush wrote is known without a LIST");
+        assert_eq!((loaded.generation, loaded.segments.len()), (1, 1));
     }
 
     /// ADR-100 D5, PR-2 acceptance: a flush on the fake provider. The
@@ -1925,25 +1994,7 @@ mod tests {
         let fake = FakeProvider::new();
         let store = fake_provider_store("flush-meter", &fake, Some(true));
         let leaf = MeteredObjectStoreFileSystem::new("flush-meter", store);
-        let mut filesystem = crate::storage::persistence::filesystem::FilesystemFactory::create(
-            crate::storage::persistence::filesystem::FilesystemConfig::default(),
-        )
-        .await
-        .expect("filesystem factory");
-        filesystem.register_test_backend("s3", Arc::new(leaf));
-        let engine = Arc::new(
-            crate::storage::engines::sst::SstEngine::new_with_config(
-                crate::core::SstConfig::default(),
-                Arc::new(filesystem),
-                Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
-            )
-            .await
-            .expect("sst engine"),
-        );
-        let coordinator = FlushExecutionCoordinator::new(2);
-        coordinator
-            .register_engine(ProtoStorageEngine::Sst, engine.clone())
-            .await;
+        let (engine, coordinator) = sst_engine_over_s3(Arc::new(leaf), 2).await;
 
         // Collection ids no other test flushes. `alpha` and `beta` are owned;
         // `gamma` records no owner (it belongs to the default tenant, which the

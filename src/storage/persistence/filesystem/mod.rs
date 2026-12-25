@@ -191,7 +191,9 @@ pub(crate) mod latency;
 /// The one `FileSystem` implementation the two `object_store` back-ends
 /// (`aws_s3`, `azure_blob`) share: path schemes, tier mapping, store builder
 /// and error words are the only things that differ between them.
-#[cfg(any(feature = "aws", feature = "azure"))]
+/// Tests build it too: the request counts below are those of this body over a
+/// fake provider, on the default lane.
+#[cfg(any(feature = "aws", feature = "azure", test))]
 pub mod object_store_fs;
 pub mod scheme_validation;
 /// Test-only in-memory object store for exercising a remote (`s3://`) target
@@ -2293,7 +2295,7 @@ mod range_coalesce_gate_tests {
 /// `scheme://bucket/key` → `(bucket, key)` for the object-store backends.
 /// `schemes` are the accepted prefixes; `(article, name)` names the backend
 /// in errors and `part` what follows the bucket.
-#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp", test))]
 pub(crate) fn split_object_url(
     path: &str,
     schemes: &[&str],
@@ -2318,7 +2320,7 @@ pub(crate) fn split_object_url(
 }
 
 /// Error mapping shared by the `object_store`-backed backends (S3, Azure).
-#[cfg(any(feature = "aws", feature = "azure"))]
+#[cfg(any(feature = "aws", feature = "azure", test))]
 pub(crate) mod object_store_errors {
     use super::{FilesystemError, FsResult};
 

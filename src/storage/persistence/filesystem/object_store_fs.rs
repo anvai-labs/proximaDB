@@ -32,8 +32,7 @@ use dashmap::DashMap;
 use futures::StreamExt;
 // Extension trait providing get/get_range/put/delete/head on the object_store
 // handle. Required in scope here or the bridge calls below fail to resolve
-// (E0599) — this file is feature-gated (`aws` / `azure`) and not built by the
-// default CI lane.
+// (E0599).
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjPath;
@@ -145,7 +144,7 @@ impl<B: ObjectStoreBackend> ObjectStoreFileSystem<B> {
     }
 
     /// How many stores are cached — one per bucket / container touched.
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "aws", feature = "azure")))]
     pub(crate) fn store_count(&self) -> usize {
         self.stores.len()
     }
@@ -280,6 +279,38 @@ where
         let attributes = fs.tier_attributes(options.as_ref());
         let mut file = tokio::fs::File::open(local_path).await?;
         let bytes = file.metadata().await?.len();
+        // A file that fits one part is one PUT. A multipart upload sends the same
+        // bytes in three requests on S3 (create, part, complete) and two on Azure,
+        // which has no create.
+        if bytes <= CHUNK_BYTES as u64 {
+            let mut data = Vec::with_capacity(bytes as usize);
+            // One byte more than one part shows a file that grew since its length
+            // was read, without reading all of it into memory.
+            file.take(CHUNK_BYTES as u64 + 1)
+                .read_to_end(&mut data)
+                .await?;
+            let written = data.len() as u64;
+            if written != bytes {
+                return Err(FilesystemError::InvalidOperation(format!(
+                    "{} changed while it was uploaded: {bytes} bytes, then {written}",
+                    local_path.display()
+                )));
+            }
+            store
+                .put_opts(
+                    &ObjPath::from(key),
+                    PutPayload::from(data),
+                    PutOptions {
+                        attributes,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|error| {
+                    super::object_store_errors::denied(&format!("{p} put local file"), error)
+                })?;
+            return Ok(written);
+        }
         let upload = store
             .put_multipart_opts(
                 &ObjPath::from(key),
@@ -289,13 +320,18 @@ where
                 },
             )
             .await
-            .map_err(|error| Self::net(format!("{p} multipart begin"), error))?;
+            .map_err(|error| {
+                super::object_store_errors::denied(&format!("{p} multipart begin"), error)
+            })?;
         let mut multipart = WriteMultipart::new_with_chunk_size(upload, CHUNK_BYTES);
         let mut buffer = vec![0u8; CHUNK_BYTES];
         loop {
             if let Err(error) = multipart.wait_for_capacity(MAX_IN_FLIGHT).await {
                 let _ = multipart.abort().await;
-                return Err(Self::net(format!("{p} multipart part"), error));
+                return Err(super::object_store_errors::denied(
+                    &format!("{p} multipart part"),
+                    error,
+                ));
             }
             let read = match file.read(&mut buffer).await {
                 Ok(read) => read,
@@ -309,10 +345,9 @@ where
             }
             multipart.write(&buffer[..read]);
         }
-        multipart
-            .finish()
-            .await
-            .map_err(|error| Self::net(format!("{p} multipart complete"), error))?;
+        multipart.finish().await.map_err(|error| {
+            super::object_store_errors::denied(&format!("{p} multipart complete"), error)
+        })?;
         Ok(bytes)
     }
 
@@ -585,6 +620,139 @@ where
             "streaming open_file is not supported on the {} backend",
             self.provider
         )))
+    }
+}
+
+/// The shared body over a caller's store, for tests that need its real request
+/// pattern without a cloud feature.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) struct Fixture;
+    impl private::Sealed for Fixture {}
+    impl ObjectStoreBackend for Fixture {
+        const TYPE_NAME: &'static str = "FixtureFileSystem";
+    }
+
+    /// `adls://` and `az://<any container>/…` served by `store`. LIST reports
+    /// `az://`, as the Azure back-end does.
+    pub(crate) fn azure_over_store(store: Arc<dyn ObjectStore>) -> ObjectStoreFileSystem<Fixture> {
+        ObjectStoreFileSystem::from_spec(ObjectStoreBackendSpec {
+            schemes: &["az://", "adls://"],
+            naming: ("an", "azure", "blob"),
+            provider: "Azure",
+            identity: ("azure", "az"),
+            append_error: "append is not supported",
+            storage_class: ObjectAccessTier::as_azure_access_tier,
+            build_store: Box::new(move |_| Ok(store.clone())),
+        })
+    }
+
+    /// `s3://<any bucket>/…` served by `store`.
+    pub(crate) fn over_store(store: Arc<dyn ObjectStore>) -> ObjectStoreFileSystem<Fixture> {
+        ObjectStoreFileSystem::from_spec(ObjectStoreBackendSpec {
+            schemes: &["s3://"],
+            naming: ("an", "s3", "key"),
+            provider: "S3",
+            identity: ("s3", "s3"),
+            append_error: "S3 objects do not support append",
+            storage_class: ObjectAccessTier::as_s3_storage_class,
+            build_store: Box::new(move |_| Ok(store.clone())),
+        })
+    }
+
+    /// A local file up to one part is one PUT on the wire; a larger one is a
+    /// multipart upload (create, one request per part, complete). Both leave
+    /// the file's exact bytes and report its length.
+    #[tokio::test]
+    async fn a_local_file_of_one_part_is_one_request() {
+        use proximadb_object_store::fake_provider::FakeProvider;
+        const PART: usize = 8 * 1024 * 1024;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes, methods) in [
+            ("empty", 0, vec!["PUT"]),
+            ("small", 1234, vec!["PUT"]),
+            ("one-part", PART, vec!["PUT"]),
+            ("two-parts", PART + 1, vec!["POST", "PUT", "PUT", "POST"]),
+        ] {
+            let fake = FakeProvider::new();
+            let fs = over_store(crate::testing::fake_provider_store("uploads", &fake, None));
+            let content: Vec<u8> = (0..bytes).map(|i| (i % 251) as u8).collect();
+            let local = dir.path().join(name);
+            std::fs::write(&local, &content).unwrap();
+
+            let written = fs
+                .write_local_file(&format!("s3://uploads/{name}"), &local, None)
+                .await
+                .unwrap();
+
+            assert_eq!(written, bytes as u64, "{name}");
+            let received = fake.received();
+            let sent: Vec<&str> = received.iter().map(|r| r.method.as_str()).collect();
+            assert_eq!(sent, methods, "{name}");
+            assert!(
+                fake.object(&format!("/uploads/{name}")).as_deref() == Some(content.as_slice()),
+                "{name}: the stored bytes are the file's"
+            );
+        }
+    }
+
+    /// The access tier reaches the stored object whichever way the file is sent,
+    /// and a refused credential is not reported as a network fault.
+    #[tokio::test]
+    async fn an_uploaded_local_file_keeps_its_tier_and_reports_a_refusal() {
+        use proximadb_object_store::fake_provider::FakeProvider;
+        const PART: usize = 8 * 1024 * 1024;
+
+        let memory = Arc::new(object_store::memory::InMemory::new());
+        let fs = over_store(memory.clone());
+        let options = FileOptions::for_access_tier(Some(ObjectAccessTier::Cool));
+        let expected = fs.tier_attributes(options.as_ref());
+        assert_eq!(expected.len(), 1, "the tier is one attribute");
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("segment");
+        for bytes in [1234, PART + 1] {
+            std::fs::write(&local, vec![7u8; bytes]).unwrap();
+            fs.write_local_file("s3://uploads/segment", &local, options.clone())
+                .await
+                .unwrap();
+            let stored = memory.get(&ObjPath::from("segment")).await.unwrap();
+            assert_eq!(stored.attributes, expected, "{bytes} bytes");
+
+            let fake = FakeProvider::new();
+            let refused = over_store(crate::testing::fake_provider_store("uploads", &fake, None));
+            fake.fail_next(1, 403);
+            let error = refused
+                .write_local_file("s3://uploads/segment", &local, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, FilesystemError::PermissionDenied(_)),
+                "{bytes} bytes: {error:?}"
+            );
+        }
+    }
+
+    /// A file that is longer than its length said is refused, after at most one
+    /// part and one byte of it, and nothing is uploaded. `/dev/zero` reports
+    /// length 0 and never ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_file_that_grew_is_refused_without_reading_it_all() {
+        use proximadb_object_store::fake_provider::FakeProvider;
+        let fake = FakeProvider::new();
+        let fs = over_store(crate::testing::fake_provider_store("uploads", &fake, None));
+        let error = fs
+            .write_local_file("s3://uploads/x", std::path::Path::new("/dev/zero"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, FilesystemError::InvalidOperation(text) if text.contains("8388609")),
+            "{error:?}"
+        );
+        assert_eq!(fake.received(), []);
     }
 }
 

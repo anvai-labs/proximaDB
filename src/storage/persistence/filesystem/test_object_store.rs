@@ -75,8 +75,14 @@ struct State {
     ledger: Vec<Request>,
 }
 
+/// What another writer does while a LIST's answer is on its way back.
+type AfterList = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
+
 pub(crate) struct TestObjectStore {
     state: Mutex<State>,
+    after_lists: Mutex<std::collections::VecDeque<AfterList>>,
+    /// A whole-object read of a key with this suffix never answers.
+    hanging_read: Mutex<Option<&'static str>>,
     upload_count: AtomicUsize,
     failing_upload: AtomicUsize,
     fail_next_write: std::sync::atomic::AtomicBool,
@@ -86,6 +92,8 @@ impl TestObjectStore {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::default()),
+            after_lists: Default::default(),
+            hanging_read: Default::default(),
             upload_count: AtomicUsize::new(0),
             failing_upload: AtomicUsize::new(0),
             fail_next_write: std::sync::atomic::AtomicBool::new(false),
@@ -121,6 +129,31 @@ impl TestObjectStore {
             .take_while(|(key, _)| key.starts_with(prefix))
             .map(|(key, _)| key.clone())
             .collect()
+    }
+
+    /// Store an object as another writer would: no request is recorded.
+    pub(crate) fn put_unrecorded(&self, url: &str, data: Vec<u8>) {
+        self.state().objects.insert(url.to_string(), data);
+    }
+
+    /// Run `action` after the next LIST has read the store and before its caller
+    /// gets the answer. Each call queues one action for one LIST.
+    pub(crate) fn after_next_list<F>(&self, action: impl FnOnce() -> F + Send + 'static)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.after_lists
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(Box::new(move || Box::pin(action())));
+    }
+
+    /// Never answer a whole-object read of a key that ends with `suffix`.
+    pub(crate) fn hang_reads_of(&self, suffix: &'static str) {
+        *self
+            .hanging_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(suffix);
     }
 
     /// Reject one numbered bounded upload before any bytes become visible.
@@ -176,6 +209,13 @@ impl FileSystem for TestObjectStore {
     }
 
     async fn read(&self, path: &str) -> FsResult<Vec<u8>> {
+        let hanging = *self
+            .hanging_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if hanging.is_some_and(|suffix| path.ends_with(suffix)) {
+            std::future::pending::<()>().await;
+        }
         let data = self
             .state()
             .objects
@@ -304,29 +344,39 @@ impl FileSystem for TestObjectStore {
     /// returns them.
     async fn list(&self, path: &str) -> FsResult<Vec<DirEntry>> {
         let prefix = format!("{}/", path.trim_end_matches('/'));
-        let mut state = self.state();
         let mut entries = Vec::new();
-        for (key, data) in state
-            .objects
-            .range(prefix.clone()..)
-            .take_while(|(key, _)| key.starts_with(&prefix))
         {
-            let name = &key[prefix.len()..];
-            if name.contains('/') {
-                continue;
+            let mut state = self.state();
+            for (key, data) in state
+                .objects
+                .range(prefix.clone()..)
+                .take_while(|(key, _)| key.starts_with(&prefix))
+            {
+                let name = &key[prefix.len()..];
+                if name.contains('/') {
+                    continue;
+                }
+                entries.push(DirEntry {
+                    name: name.to_string(),
+                    metadata: FsFileMetadata {
+                        path: key.clone(),
+                        size: data.len() as u64,
+                        is_directory: false,
+                        ..Default::default()
+                    },
+                    url: key.clone(),
+                });
             }
-            entries.push(DirEntry {
-                name: name.to_string(),
-                metadata: FsFileMetadata {
-                    path: key.clone(),
-                    size: data.len() as u64,
-                    is_directory: false,
-                    ..Default::default()
-                },
-                url: key.clone(),
-            });
+            state.ledger.push(Request::new(RequestKind::List, path, 0));
         }
-        state.ledger.push(Request::new(RequestKind::List, path, 0));
+        let action = self
+            .after_lists
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front();
+        if let Some(action) = action {
+            action().await;
+        }
         Ok(entries)
     }
 

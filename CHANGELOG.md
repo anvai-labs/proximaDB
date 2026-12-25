@@ -4,6 +4,11 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Changed (cost):** on S3 and Azure a flushed segment of up to 8 MiB is uploaded
+with one PUT per copy in place of a multipart upload, and the check for a due
+compaction reuses the listing the flush already fetched. The first small flush of a
+collection on S3 sends five requests at the PUT price instead of ten (TD-METERDIR-1).
+
 **Added (experimental, off by default):** a compacted SST segment can record how
 many of its cells a search has to read for a recall target
 (`[storage.sst_config.coarse_probe] algorithm = "calibrated"`, `target_recall`),

@@ -106,6 +106,51 @@ fn segment_listing_cache() -> &'static std::sync::Mutex<SegmentListingCache> {
     SEGMENT_LISTING_CACHE.get_or_init(Default::default)
 }
 
+/// The listing cache's generation: read it before a LIST whose result is
+/// cached afterwards.
+pub(crate) fn segment_listing_generation() -> u64 {
+    segment_listing_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .generation
+}
+
+/// Cache one directory's live segments as of `listed_at`, the instant before
+/// their LIST was sent; the TTL runs from there. Skipped when an invalidation
+/// fired since `generation_at_read` (a publish retired the entry during the LIST
+/// and this snapshot is already stale), and when the cached entry is from a later
+/// LIST: another server's publish does not invalidate here, so an older listing
+/// could hide a segment this server has already served.
+fn cache_segment_listing(
+    cache_key: Option<crate::storage::persistence::filesystem::DirectoryCacheIdentity>,
+    generation_at_read: u64,
+    listed_at: std::time::Instant,
+    files: &[DiscoveredSstFile],
+) {
+    let Some(cache_key) = cache_key else { return };
+    if segment_listing_cache_ttl().is_none() {
+        return;
+    }
+    let mut guard = segment_listing_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.generation != generation_at_read
+        || guard
+            .entries
+            .get(&cache_key)
+            .is_some_and(|(cached_at, _)| *cached_at > listed_at)
+    {
+        return;
+    }
+    // Bounded: drop an arbitrary entry at the cap.
+    if guard.entries.len() >= MAX_CACHED_SEGMENT_LISTINGS
+        && let Some(key) = guard.entries.keys().next().cloned()
+    {
+        guard.entries.remove(&key);
+    }
+    guard.entries.insert(cache_key, (listed_at, files.to_vec()));
+}
+
 /// Invalidate a collection's cached segment listing (called by the flush and
 /// compaction publish paths). `storage_url` is the collection data directory.
 pub(crate) fn invalidate_segment_listing_cache(
@@ -3790,28 +3835,9 @@ impl SstEngine {
         let files = if let Some(files) = cached_files {
             files
         } else {
+            let listed_at = std::time::Instant::now();
             let files = self.discover_sstable_files_listed(storage_url).await?;
-            // Only insert if no invalidation fired during the LIST — a
-            // generation bump means a publish invalidated the entry and
-            // this snapshot is already stale (the re-poisoning race).
-            if segment_listing_cache_ttl().is_some()
-                && let Some(cache_key) = cache_key
-            {
-                let mut guard = segment_listing_cache()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.generation == generation_at_read {
-                    // Bounded: drop an arbitrary entry at the cap.
-                    if guard.entries.len() >= MAX_CACHED_SEGMENT_LISTINGS
-                        && let Some(key) = guard.entries.keys().next().cloned()
-                    {
-                        guard.entries.remove(&key);
-                    }
-                    guard
-                        .entries
-                        .insert(cache_key, (std::time::Instant::now(), files.clone()));
-                }
-            }
+            cache_segment_listing(cache_key, generation_at_read, listed_at, &files);
             files
         };
         if let Some(memo_key) = memo_key {
@@ -3870,6 +3896,44 @@ impl SstEngine {
             }
         };
 
+        files.extend(Self::live_segments_of_listing(fs.as_ref(), data_url, entries).await);
+
+        tracing::debug!(
+            "[SST] Discovered {} .sst files in {}",
+            files.len(),
+            data_url
+        );
+        Ok(files)
+    }
+
+    /// Take over a listing of `data_url` another step already fetched: record
+    /// what discovery records from one, and cache its live segments.
+    /// `generation_at_read` is [`segment_listing_generation`] from before that
+    /// LIST, so a publish that raced it keeps the listing out of the cache.
+    pub(crate) async fn adopt_segment_listing(
+        &self,
+        fs: &dyn crate::storage::persistence::filesystem::FileSystem,
+        data_url: &str,
+        listing: super::centroid_directory_publisher::DirectoryListing,
+        generation_at_read: u64,
+    ) -> Vec<DiscoveredSstFile> {
+        let files = Self::live_segments_of_listing(fs, data_url, listing.entries).await;
+        let cache_key = self
+            .filesystem()
+            .directory_cache_identity(data_url)
+            .ok()
+            .flatten();
+        cache_segment_listing(cache_key, generation_at_read, listing.listed_at, &files);
+        files
+    }
+
+    /// The live segments in one listing of `data_url`, after recording its
+    /// retirement sidecar and its newest centroid directory.
+    async fn live_segments_of_listing(
+        fs: &dyn crate::storage::persistence::filesystem::FileSystem,
+        data_url: &str,
+        entries: Vec<proximadb_storage_filesystem_types::DirEntry>,
+    ) -> Vec<DiscoveredSstFile> {
         // TD-COMPACT-13: the data dir is a reconciler-sweep target (its
         // retire-pending obligations drain on the worker), and any input whose
         // delete failed is filtered from the live set here — superseded
@@ -3882,15 +3946,11 @@ impl SstEngine {
             .iter()
             .any(|e| e.name == "retire-pending.json" || e.url.ends_with("/retire-pending.json"));
         if has_retire_sidecar {
-            crate::storage::engines::sst::retirement_ledger::refresh_pending_from_fs(
-                fs.as_ref(),
-                data_url,
-            )
-            .await;
+            crate::storage::engines::sst::retirement_ledger::refresh_pending_from_fs(fs, data_url)
+                .await;
         } else {
             crate::storage::engines::sst::retirement_ledger::register_collection_dir_with_fs(
-                fs.as_ref(),
-                data_url,
+                fs, data_url,
             )
             .await;
         }
@@ -3902,14 +3962,7 @@ impl SstEngine {
                 data_url, &entries,
             );
         }
-        files.extend(live_segment_files(data_url, entries, &pending));
-
-        tracing::debug!(
-            "[SST] Discovered {} .sst files in {}",
-            files.len(),
-            data_url
-        );
-        Ok(files)
+        live_segment_files(data_url, entries, &pending)
     }
 
     /// Parse storage URL to extract base URL and collection ID
