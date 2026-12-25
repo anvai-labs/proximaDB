@@ -1029,6 +1029,34 @@ impl NewestVersionIndex {
     }
 }
 
+/// Whether rows with this id are separate rows, not copies of one row.
+#[inline]
+pub fn is_append_only_oid(oid: &str) -> bool {
+    oid == "null" || oid == "none" || oid.trim().is_empty()
+}
+
+/// The newest copy of each row, and of equally new copies the last one. A segment must not hold
+/// an older one: an approximate search returns it when only that copy is near the query
+/// (TD-SST-2).
+pub fn newest_copies(mut records: Vec<ProximaRecord>) -> Vec<ProximaRecord> {
+    let mut newest: std::collections::HashMap<&str, (VersionKey, usize)> =
+        std::collections::HashMap::with_capacity(records.len());
+    let mut keep = vec![true; records.len()];
+    for (i, record) in records.iter().enumerate() {
+        if is_append_only_oid(&record.oid) {
+            continue;
+        }
+        let copy = (record.version_key(), i);
+        let known = newest.entry(&record.oid).or_insert(copy);
+        let older = copy.min(*known).1;
+        *known = copy.max(*known);
+        keep[older] = older == known.1;
+    }
+    let mut keep = keep.into_iter();
+    records.retain(|_| keep.next().unwrap_or(true));
+    records
+}
+
 /// Keep only each id's newest copy (the shared [`VersionKey`] order),
 /// preserving the input order of the survivors. Dead winners (tombstones,
 /// expired) are KEPT: a compaction rewriting its input must keep them so they
