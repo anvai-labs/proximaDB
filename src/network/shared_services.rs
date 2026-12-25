@@ -12,7 +12,6 @@
 
 use anyhow::{Context, Result};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 /// Bridge implementing [`proximadb_storage_ports::CorpusVersionPort`] by delegating
 /// to the catalog's `CorpusVersionRegistry`. Registered at bootstrap so the
@@ -43,7 +42,6 @@ use crate::query::federated::FederatedQueryContext;
 use crate::services::collection::manager::CollectionService;
 use crate::services::{DmlService, VectorOperationsService};
 use crate::storage::MultiModelStorageFacade;
-use crate::storage::StorageEngine;
 use crate::storage::document::DocumentService;
 use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
 use proximadb_graph_query::service::{GraphExecutionService, GraphQueryService};
