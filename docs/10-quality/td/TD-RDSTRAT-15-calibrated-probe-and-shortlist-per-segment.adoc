@@ -141,6 +141,11 @@ Results are in link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc
 * The calibration measured searches without a filter, for up to 100 neighbours. A filtered search,
   or one for more neighbours, reads at least as many cells as the rule gives. Filtered recall is not
   measured.
+* The calibration sees the rows that were live at the compaction. Rows deleted or replaced later still
+  count as neighbours until the next compaction, so a segment with many of them can fall short of the
+  target. The effect is not measured.
+* No test covers three paths: the metric handed to a background compaction, the metrics the calibration
+  leaves out, and a cell count from the environment winning over `calibrated`.
 * A segment written with the partitioned layout (opt-in) is not calibrated and is read by `sqrt`.
 * The calibration runs inside the compaction worker, as the training of the cells does, and compares
   256 rows with every row, so its time grows with the rows.

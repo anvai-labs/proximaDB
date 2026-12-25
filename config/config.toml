@@ -398,11 +398,11 @@ collection_affinity = true
 #                                            # 2026-09-03) -- do not copy it. Lower only behind
 #                                            # a representative recall gate.
 # nprobe_min = 3
+# nprobe_max = 0                             # 0 = unlimited (capped at ncells)
 # algorithm = "sqrt"                         # "calibrated": compaction measures how many cells a
 #                                            # recall target needs. Experimental, needs
 #                                            # PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL=1 (TD-RDSTRAT-15)
 # target_recall = 0.95                       # read by "calibrated" only (0.5 to 0.99)
-# nprobe_max = 0                             # 0 = unlimited (capped at ncells)
 # ncomp_floor = 64                           # 0 = the coarse-PCA width formula alone (TD-IVF-3)
 
 # [cache]

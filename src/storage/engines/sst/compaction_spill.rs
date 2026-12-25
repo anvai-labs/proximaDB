@@ -2143,6 +2143,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn external_ivf_and_disk_writer_match_in_memory_pax_bytes() {
         let records = (0..128)
             .rev()
@@ -2243,6 +2244,7 @@ mod tests {
     /// lands in the same cell space); data that drifted outside the model's
     /// trained radii retrains instead.
     #[test]
+    #[serial_test::serial]
     fn external_ivf_reuses_the_shared_model_and_retrains_on_drift() {
         use crate::storage::engines::sst::block_cluster::{
             CollectionModelScope, cluster_plan_ivf_probe,

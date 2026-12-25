@@ -2573,6 +2573,7 @@ pub(crate) mod shared_model_tests {
     }
 
     #[test]
+    #[serial]
     fn the_scope_is_restored_after_a_panic() {
         let shared = space(train(&rows(400, 0.0)));
         let caught = std::panic::catch_unwind(|| {
