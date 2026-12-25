@@ -3794,9 +3794,9 @@ impl CollectionService {
             match self.filesystem_factory.get_filesystem(base_location) {
                 Ok(filesystem) => {
                     // Every root is attempted (a failure on one never skips
-                    // the others), and only roots proven gone — deleted, or
-                    // absent — have their warm-tier entries purged. A root
-                    // whose existence check fails is left for a retry.
+                    // the others). The local cache entries of every root go,
+                    // also when the remote delete failed: the collection is
+                    // out of the catalog, so nothing reads them again.
                     let mut gone: Vec<&String> = Vec::new();
                     let mut failures: Vec<String> = Vec::new();
                     for collection_dir in &roots {
@@ -3827,7 +3827,7 @@ impl CollectionService {
                             ),
                         }
                     }
-                    for collection_dir in &gone {
+                    for collection_dir in &roots {
                         let purged = crate::storage::engines::sst::core::purge_warm_tier_prefix(
                             collection_dir,
                         )

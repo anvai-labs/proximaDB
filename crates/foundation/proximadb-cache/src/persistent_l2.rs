@@ -128,6 +128,47 @@ struct StoreInner {
     clock: AtomicU64,
     entries: DashMap<String, Arc<EntryMeta>>,
     mutation: tokio::sync::Mutex<()>,
+    /// Segments and directories whose bytes are gone for good
+    /// ([`PersistentByteStore::retire`]): a write that finishes afterwards is
+    /// dropped again, whichever writer it came from.
+    retired: std::sync::Mutex<RetiredLocations>,
+}
+
+/// How many retired segments, and how many retired directories, are remembered.
+/// It only has to outlast writes that were in flight at the retirement.
+const RETIRED_MEMORY: usize = 4096;
+
+/// Canonical locations retired recently (each list a bounded FIFO, so a burst
+/// of retired segments cannot push out a dropped collection).
+#[derive(Debug, Default)]
+struct RetiredLocations {
+    segments: std::collections::VecDeque<String>,
+    directories: std::collections::VecDeque<String>,
+}
+
+impl RetiredLocations {
+    /// Remember `location` once; a trailing `/` marks a directory.
+    fn remember(&mut self, location: &str) {
+        let list = if location.ends_with('/') {
+            &mut self.directories
+        } else {
+            &mut self.segments
+        };
+        if !list.iter().any(|known| known == location) {
+            if list.len() >= RETIRED_MEMORY {
+                list.pop_front();
+            }
+            list.push_back(location.to_string());
+        }
+    }
+
+    fn covers(&self, location: &str) -> bool {
+        self.segments.iter().any(|segment| segment == location)
+            || self
+                .directories
+                .iter()
+                .any(|directory| location.starts_with(directory))
+    }
 }
 
 impl std::fmt::Debug for StoreInner {
@@ -186,6 +227,7 @@ impl PersistentByteStore {
             clock: AtomicU64::new(1),
             entries: DashMap::new(),
             mutation: tokio::sync::Mutex::new(()),
+            retired: std::sync::Mutex::default(),
         });
         let store = Self { inner };
         store.rebuild_index()?;
@@ -933,8 +975,7 @@ impl PersistentByteStore {
                 self.inner.entries.insert(key, Arc::new(meta));
             }
         }
-        self.protect_on_admit(&admit_key);
-        self.evict_blocking();
+        self.finish_admission(&admit_key);
         Ok(())
     }
 
@@ -1019,8 +1060,7 @@ impl PersistentByteStore {
                 .fetch_add(meta.file_len, Ordering::Relaxed);
             self.inner.entries.insert(key, Arc::new(meta));
         }
-        self.protect_on_admit(&admit_key);
-        self.evict_blocking();
+        self.finish_admission(&admit_key);
         Ok(())
     }
 
@@ -1126,12 +1166,42 @@ impl PersistentByteStore {
         removed
     }
 
-    /// Remove every whole-object ([`object_key`]) and region ([`region_key`])
-    /// copy below `directory`, under any spelling of it.
-    pub async fn remove_under(&self, directory: &str) -> usize {
-        let directory = canonical_location(directory);
-        self.remove_where(|key| protection_prefix_matches(key, &directory))
-            .await
+    /// The bytes at `location` are gone for good: a segment, or, with a trailing
+    /// `/`, everything below a directory. Removes every entry made from them, in
+    /// every key family and under any scheme alias or absolute local spelling,
+    /// and drops writes that finish later. Returns how many entries it removed.
+    pub fn retire(&self, location: &str) -> usize {
+        let location = canonical_location(location);
+        // Remember first, then sweep: a write that lands after the sweep sees
+        // the retirement in `finish_admission`.
+        self.retired().remember(&location);
+        let mut only = RetiredLocations::default();
+        only.remember(&location);
+        self.keys_where(|key| only.covers(&canonical_location(entry_location(key))))
+            .into_iter()
+            .filter(|key| self.remove_indexed(key, true))
+            .count()
+    }
+
+    fn retired(&self) -> std::sync::MutexGuard<'_, RetiredLocations> {
+        self.inner
+            .retired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The last step of every write: drop the entry if its bytes were retired
+    /// meanwhile, otherwise pin it when a grant covers it; then make room.
+    fn finish_admission(&self, key: &str) {
+        let retired = self
+            .retired()
+            .covers(&canonical_location(entry_location(key)));
+        if retired {
+            self.remove_indexed(key, true);
+        } else {
+            self.protect_on_admit(key);
+        }
+        self.evict_blocking();
     }
 
     /// Recency tick for a READ or classification. Always >= 2: new entries
@@ -1843,6 +1913,51 @@ pub fn region_key(group: &str, path: &str) -> String {
 // objects. Never reuse those bytes under the corrected identity contract.
 const OBJECT_KEY_PREFIX: &str = "pax-object-v2/";
 
+/// The object an entry's bytes came from, for every key family the SST engine
+/// writes; a key of no known family is its own location.
+fn entry_location(key: &str) -> &str {
+    /// Drop the `:{offset}:{length}` of a byte-range key.
+    fn without_range(key: &str) -> &str {
+        key.rsplitn(3, ':').nth(2).unwrap_or(key)
+    }
+    if let Some(location) = [
+        OBJECT_KEY_PREFIX,
+        "invariants/control/",
+        "invariants/region-a/",
+    ]
+    .iter()
+    .find_map(|prefix| key.strip_prefix(prefix))
+    {
+        return location;
+    }
+    if let Some((_, location)) = key
+        .strip_prefix(REGION_KEY_PREFIX)
+        .and_then(|rest| rest.split_once('/'))
+    {
+        return location;
+    }
+    if let Some(rest) = key.strip_prefix("survivor-parent/") {
+        return without_range(rest);
+    }
+    // `survivor-exact/{scope}/{kind}:{location}:{offset}:{length}`
+    // (`CacheKey::persistent_key`); a named scope carries its name's length,
+    // because the name may itself contain `/`.
+    if let Some(rest) = key.strip_prefix("survivor-exact/") {
+        let after_name = rest.strip_prefix("n:").and_then(|named| {
+            let (len, name) = named.split_once(':')?;
+            name.get(len.parse::<usize>().ok()?..)
+        });
+        if let Some((_, location)) = after_name
+            .unwrap_or(rest)
+            .split_once('/')
+            .and_then(|(_, kind_and_range)| kind_and_range.split_once(':'))
+        {
+            return without_range(location);
+        }
+    }
+    key
+}
+
 fn protection_prefix_matches(key: &str, prefix: &str) -> bool {
     // Strip whichever key form this is, then prefix-match the remaining
     // canonical location path (TD-COMPACT-2b: region keys carry an extra
@@ -1970,30 +2085,93 @@ mod tests {
         assert_private(&base);
     }
 
-    /// A dropped collection leaves neither whole-object nor region copies,
-    /// under any spelling of its directory; a sibling whose name merely starts
-    /// the same keeps its own.
-    #[tokio::test]
-    async fn remove_under_drops_every_copy_below_the_directory_only() {
-        let dir = tempfile::tempdir().expect("test tempdir");
-        let store = PersistentByteStore::open(dir.path(), 1 << 20).expect("open");
-        let doomed = "adls://bucket/tenant/collection-12";
-        let sibling = "az://bucket/tenant/collection-123/data/L1.pax";
-        let value: Arc<[u8]> = Arc::from([1u8; 64].as_slice());
-        for key in [
-            object_key(&format!("{doomed}/data/L1.pax")),
-            super::region_key("index", &format!("{doomed}/data/L1.pax")),
-            object_key(sibling),
-            super::region_key("index", sibling),
-        ] {
+    /// Every key the SST engine derives from the segment at `path`.
+    fn every_key_of(path: &str) -> Vec<String> {
+        use crate::{CacheKey, CacheKind, CacheScope};
+        let exact = |scope| {
+            CacheKey::with_scope(scope, CacheKind::QuantizedCodes, format!("{path}:100:64"))
+                .persistent_key("survivor-exact")
+        };
+        vec![
+            object_key(path),
+            super::region_key("index", path),
+            format!("invariants/control/{path}"),
+            format!("invariants/region-a/{path}"),
+            format!("survivor-parent/{path}:100:64"),
+            exact(CacheScope::Shared),
+            exact(CacheScope::StableTenant(7)),
+            exact(CacheScope::Named("a/2:b".into())),
+        ]
+    }
+
+    async fn put_all(store: &PersistentByteStore, keys: &[String]) {
+        for key in keys {
             store
-                .put(&key, L2Class::Invariants, value.clone())
+                .put(key, L2Class::Invariants, Arc::from([1u8; 64].as_slice()))
                 .await
                 .expect("put");
         }
-        assert_eq!(store.remove_under(&format!("{doomed}/")).await, 2);
-        assert!(store.entry_len(&object_key(sibling)).is_some());
-        assert_eq!(store.entry_count(), 2);
+    }
+
+    /// A dropped collection leaves no entry of any key family, under any
+    /// spelling of its directory, also not from a write that finishes after
+    /// the drop. A sibling whose name merely starts the same keeps its own,
+    /// and may still write.
+    #[tokio::test]
+    async fn retiring_a_directory_drops_every_entry_below_it_for_good() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = PersistentByteStore::open(dir.path(), 1 << 20).expect("open");
+        let doomed = every_key_of("adls://bucket/tenant/collection-12/data/L1.pax");
+        let sibling = every_key_of("az://bucket/tenant/collection-123/data/L1.pax");
+        put_all(&store, &doomed).await;
+        put_all(&store, &sibling).await;
+        assert_eq!(store.entry_count(), doomed.len() + sibling.len());
+
+        assert_eq!(
+            store.retire("az://bucket/tenant/collection-12/"),
+            doomed.len()
+        );
+        put_all(&store, &doomed).await;
+        let source = dir.path().join("source");
+        std::fs::write(&source, [7u8; 64]).expect("source");
+        store
+            .put_file_range(doomed[0].clone(), L2Class::Invariants, &source, 0, 64)
+            .await
+            .expect("put file");
+        for key in &doomed {
+            assert_eq!(store.entry_len(key), None, "{key} came back");
+        }
+        let late_sibling = every_key_of("az://bucket/tenant/collection-123/data/L2.pax");
+        put_all(&store, &late_sibling).await;
+        assert_eq!(store.entry_count(), sibling.len() + late_sibling.len());
+    }
+
+    /// Retiring one segment leaves its neighbours, and a burst of retired
+    /// segments does not make the store forget a dropped collection.
+    #[tokio::test]
+    async fn retired_segments_do_not_push_out_a_retired_directory() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = PersistentByteStore::open(dir.path(), 1 << 20).expect("open");
+        let first = every_key_of("/data/c1/L1.pax");
+        let second = every_key_of("/data/c1/L1.pax2");
+        put_all(&store, &first).await;
+        put_all(&store, &second).await;
+        assert_eq!(store.retire("file:///data/c1/L1.pax"), first.len());
+        assert_eq!(store.entry_count(), second.len());
+
+        store.retire("/data/dropped/");
+        for i in 0..=super::RETIRED_MEMORY {
+            store.retire(&format!("/data/c2/L{i}.pax"));
+        }
+        let late = every_key_of("/data/dropped/L1.pax");
+        put_all(&store, &late).await;
+        assert_eq!(store.entry_count(), second.len(), "the drop is remembered");
+        store.retire("/data/dropped/");
+        assert_eq!(
+            store.retired().directories.len(),
+            1,
+            "a location retired twice is remembered once"
+        );
     }
 
     /// TD-IOBUDGET-3: a never-read entry sits at tick 1; classification
