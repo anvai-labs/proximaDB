@@ -93,7 +93,9 @@ textual merge conflict. The convention below removes both failure modes.
      this on 2026-12-24 (ADR-105 §3.2). Frozen work is recorded, not scheduled.
 
 +
-No guard checks these two fields yet; review does.
+`scripts/check_td_adr_unique.py` fails an ADR numbered above 105 whose header has no `Gate` row
+or whose `Gate` row names neither G1 to G4 nor `frozen work`. No guard checks the P-level yet:
+which TDs are on a Supported surface is not recorded in a form a script can read; review does.
 
 == Premise verification (required before implementing a TD or ADR)
 

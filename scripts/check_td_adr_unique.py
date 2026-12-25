@@ -16,8 +16,12 @@ What it checks (all hard errors):
      new per-file TD can't reuse a legacy id. Non-numeric topic-scoped ids
      (`TD-CAT-1`, `TD-SC-2`) and variants (`TD-162a-2`) compare as full tokens.
 
+  3. An ADR numbered above 105 has a `Gate` row in its header that names a
+     roadmap gate (G1 to G4) or says `frozen work` (filing rule 9; ADR-105 D3,
+     ruled 2026-12-24). ADRs up to 105 were filed before the rule and are not read.
+
 What it warns (does not fail — the README index drift is a tracked backlog):
-  3. An ADR file not listed in the ADR README index.
+  4. An ADR file not listed in the ADR README index.
 
 Exit 0 = unique; 1 = a duplicate (or, with --strict, any warning).
 
@@ -44,6 +48,53 @@ ADR_FILE_RE = re.compile(r"^ADR-(\d+[a-z]?)-.+\.adoc$")
 TD_ID_RE = re.compile(r"\bTD-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\b")
 # A TD id at the START of an AsciiDoc table cell: `| TD-... |` (the id column).
 TD_ROW_RE = re.compile(r"^\|\s*(TD-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\b")
+
+
+# The last ADR filed before filing rule 9 asked for a `Gate` row.
+LAST_ADR_WITHOUT_GATE_ROW = 105
+# How far into an ADR its header table may reach.
+ADR_HEADER_LINES = 40
+GATE_ROW_RE = re.compile(r"^\|\s*\**Gate\**\s*(?:\|(.*))?$")
+GATE_VALUE_RE = re.compile(r"\bG[1-4]\b|\bfrozen work\b", re.I)
+
+
+def adr_gate_row(text: str) -> str | None:
+    """The value of the header's `Gate` row, or None when there is no such row.
+
+    Reads both `| Gate | value` and the form with the value cell on the next line.
+    """
+    lines = text.splitlines()[:ADR_HEADER_LINES]
+    for index, line in enumerate(lines):
+        match = GATE_ROW_RE.match(line.strip())
+        if match is None:
+            continue
+        value = (match.group(1) or "").strip()
+        if not value and index + 1 < len(lines) and lines[index + 1].lstrip().startswith("|"):
+            value = lines[index + 1].lstrip()[1:].strip()
+        return value
+    return None
+
+
+def adr_gate_errors() -> list[str]:
+    errors: list[str] = []
+    if not ADR_DIR.is_dir():
+        return errors
+    for p in sorted(ADR_DIR.glob("ADR-*.adoc")):
+        m = ADR_FILE_RE.match(p.name)
+        if m is None or int(re.match(r"\d+", m.group(1)).group(0)) <= LAST_ADR_WITHOUT_GATE_ROW:
+            continue
+        value = adr_gate_row(p.read_text(encoding="utf-8"))
+        if value is None:
+            errors.append(
+                f"{p.name} has no `Gate` row in its header — add `| Gate | G1` (or G2, G3, G4: "
+                "the roadmap gate it advances) or `| Gate | frozen work` (filing rule 9)."
+            )
+        elif not GATE_VALUE_RE.search(value):
+            errors.append(
+                f"{p.name}: the `Gate` row says {value!r}; it must name G1, G2, G3 or G4, "
+                "or say `frozen work` (filing rule 9)."
+            )
+    return errors
 
 
 def adr_numbers() -> dict[str, list[str]]:
@@ -181,6 +232,8 @@ def main() -> int:
                 f"TD heading id {tid!r} in {', '.join(sources)} contains a filename slug — "
                 f"write the heading as `= TD-<ID>: <title>`."
             )
+
+    errors.extend(adr_gate_errors())
 
     indexed = indexed_adrs()
     if indexed:  # only warn when an index exists to compare against

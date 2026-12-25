@@ -108,6 +108,50 @@ class Register(unittest.TestCase):
         self.assertIn("archive/TD-OLD-1-closed.adoc", err)
 
 
+class GateRow(Register):
+    def adr(self, number: str, header: str) -> None:
+        (self.adr_dir / f"ADR-{number}-x.adoc").write_text(
+            f"= ADR-{number}: x\n\n|===\n| Status | Proposed\n{header}|===\n\nbody\n", encoding="utf-8"
+        )
+
+    def test_adrs_up_to_105_need_no_gate_row(self) -> None:
+        self.adr("105", "")
+        self.adr("031a", "")
+        self.assertEqual(self.run_main()[0], 0)
+
+    def test_a_new_adr_without_a_gate_row_fails(self) -> None:
+        self.adr("106", "")
+        code, err = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("ADR-106-x.adoc has no `Gate` row", err)
+
+    def test_a_gate_row_naming_a_roadmap_gate_or_frozen_work_passes(self) -> None:
+        self.adr("106", "| Gate | G1 (correct and durable)\n")
+        self.adr("107", "| Gate | G4\n")
+        self.adr("108", "| Gate | Frozen work\n")
+        self.adr("109", "| *Gate*\n| G2\n")
+        self.adr("110a", "|Gate|G3\n")
+        self.assertEqual(self.run_main(), (0, ""))
+
+    def test_a_gate_row_with_another_value_fails(self) -> None:
+        for number, value in (("106", "G5"), ("107", "the corridor gate"), ("108", ""), ("109", "G12")):
+            self.adr(number, f"| Gate | {value}\n")
+        code, err = self.run_main()
+        self.assertEqual(code, 1)
+        for number in ("106", "107", "108", "109"):
+            self.assertIn(f"ADR-{number}-x.adoc: the `Gate` row says", err)
+
+    def test_a_gate_row_below_the_header_or_a_gateway_row_does_not_count(self) -> None:
+        self.adr("106", "| Gateway | G1\n")
+        (self.adr_dir / "ADR-107-x.adoc").write_text(
+            "= ADR-107: x\n" + "filler\n" * 45 + "| Gate | G1\n", encoding="utf-8"
+        )
+        code, err = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("ADR-106-x.adoc has no `Gate` row", err)
+        self.assertIn("ADR-107-x.adoc has no `Gate` row", err)
+
+
 import unittest.mock  # noqa: E402  (kept after the class for readability of the fixtures)
 
 if __name__ == "__main__":
