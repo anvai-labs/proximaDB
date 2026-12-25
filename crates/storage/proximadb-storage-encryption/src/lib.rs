@@ -22,6 +22,8 @@
 pub mod file_encryption;
 pub mod filesystem;
 pub mod key_manager;
+pub mod key_ring;
+pub mod sealed_file;
 pub mod wal_encryption;
 
 use aes_gcm::{

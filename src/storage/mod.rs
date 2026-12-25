@@ -231,6 +231,8 @@ pub use proximadb_storage_encryption as encryption;
 // root-resident LocalFileSystem backend (see the module's header for rationale).
 #[cfg(test)]
 mod encryption_filesystem_tests;
+#[cfg(test)]
+mod encryption_key_ring_tests;
 
 // Unified atomic operations
 pub mod transaction_coordinator;
