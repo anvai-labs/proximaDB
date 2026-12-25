@@ -24,6 +24,8 @@ scan skips:
   deleted. The old copy can still resurface.
   (2026-12-23: observed on the default mode above its exact-scan limits; an
   explicit approximate HELIX search skips nothing over several files.)
+* **SST** looks up the hits of an approximate search by id in the other segments (TD-SST-2). That is
+  exact and costs reads. When deletion vectors are on by default, remove that lookup in the same change.
 * **NOVA** TD-040 vector-bounds pruning is **unreachable on the service path**:
   `StorageQueryContext` forces `force_exact` for NOVA (found in the #2521 review).
   Where pruning does run (direct-engine callers), stage 1 pays a key-only pass 1

@@ -1,0 +1,32 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SST-3: after a restart, the first search reads the id index of every later segment
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-25)
+| Priority | **P3**: a cost, not a wrong answer, and once per segment and process while the filters fit the cache (about 27 million rows in 64 MiB).
+| Component | `src/storage/engines/sst/search/newer_copies.rs`, `crates/storage/proximadb-storage-common/src/oid_resolver_cache.rs`
+| Relates to | TD-SST-2, TD-DELVEC-2
+|===
+
+== Problem
+
+An approximate search asks each segment written later than its hits whether it holds a newer copy
+(TD-SST-2). The filter that answers "no" cheaply is built in memory from the segment's id index, about 40
+bytes a row. So the first such search after a restart reads that index for every later segment: by
+calculation 40 MB for a segment of a million rows. Not measured at that size.
+
+A search that is planned on the collection's segment directory reads no header or footer of a segment.
+Its first search for a hit in an older segment now reads three things of each later one, in turn: the
+header, the footer and the id index, because the directory does not say where the index is. On the
+server's path that is six sequential waves in place of three; the next search takes three again
+(`centroid_directory_search_test::the_server_search_path_plans_on_the_directory`,
+`directory_block_prune_test::filtered_query_scans_without_a_footer_on_a_trained_collection`).
+
+== Fix
+
+Store the filter, about 2.4 MB for a million rows, with the segment or in the collection's segment
+directory, and read it instead of the index. When deletion vectors are the default (TD-DELVEC-2), the
+lookup is removed and this entry closes with it.

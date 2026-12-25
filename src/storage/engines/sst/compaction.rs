@@ -4868,7 +4868,6 @@ async fn purge_retired_segment_cache_entries(
     // segment — BEFORE the warm_caches guard, so it fires even when the warm-tier
     // pair is None (independent cache). Miss-safe (no-op if the resolver was never
     // loaded for this path).
-    #[cfg(feature = "cold-deletion-vectors")]
     if let Some(cache) = crate::storage::engines::sst::core::get_global_oid_resolver_cache() {
         cache.invalidate(path);
     }

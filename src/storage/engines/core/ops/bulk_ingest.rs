@@ -64,7 +64,7 @@ pub fn build_bulk_flush_parameters(
         synchronous: true,
         hints: std::collections::HashMap::new(),
         timeout_ms: None,
-        vector_records: records,
+        vector_records: proximadb_records::newest_copies(records),
         trigger_compaction: false,
         batch_ids: vec![],
         collection_config,
@@ -139,5 +139,29 @@ mod tests {
             vec![(42, 77)],
             "the collection's bytes at rest grew by what bulk ingest published"
         );
+    }
+
+    /// TD-SST-2: of two rows with one id in a load, the newer is written, and of equals the last.
+    #[test]
+    fn a_bulk_load_writes_one_copy_of_a_row() {
+        let row = |oid: &str, updated_at_ns, origin: &str| proximadb_records::ProximaRecord {
+            oid: oid.into(),
+            updated_at_ns,
+            origin: Some(origin.into()),
+            ..Default::default()
+        };
+        let rows = vec![
+            row("a", 2, "newer"),
+            row("b", 1, "first"),
+            row("a", 1, "older"),
+            row("b", 1, "last"),
+        ];
+        let params = build_bulk_flush_parameters("42", "/tmp", rows, "test").expect("parameters");
+        let written: Vec<_> = params
+            .vector_records
+            .iter()
+            .map(|row| (row.oid.as_str(), row.origin.as_deref()))
+            .collect();
+        assert_eq!(written, [("a", Some("newer")), ("b", Some("last"))]);
     }
 }

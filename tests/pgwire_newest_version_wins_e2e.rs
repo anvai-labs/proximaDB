@@ -306,3 +306,42 @@ async fn an_expired_unflushed_row_hides_the_stored_copy() {
         table.flush().await;
     }
 }
+
+/// A row whose vector moved away does not answer at its old place, in a collection made over REST
+/// (TD-SST-2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_row_does_not_answer_at_its_old_place() {
+    let server = TestPgServer::start().await.expect("start server");
+    let name = server.unique_name("moved");
+    let (http, base) = server.rest_client().expect("REST client");
+    http.post(format!("{base}/api/v2/collections"))
+        .header("X-Tenant-ID", TENANT)
+        .json(&serde_json::json!({"name": name, "dimension": 2, "engine": "sst"}))
+        .send()
+        .await
+        .and_then(|response| response.error_for_status())
+        .expect("create collection");
+    let table = Table { server, name };
+    table
+        .run("INSERT INTO {t} (oid, embedding) VALUES ('x', '[1,0]'), ('y', '[0,5]')")
+        .await;
+    assert!(table.rest_search().await.contains(&"x|?".to_string()));
+    table.flush().await;
+    table
+        .run("UPDATE {t} SET embedding = '[-900,0]' WHERE oid = 'x'")
+        .await;
+    // Nearer to the query than the row's new place, and enough to fill a segment's best rows.
+    let others: Vec<String> = (0..400)
+        .map(|i| format!("('n{i}', '[{},{}]')", 3 + i % 7, 1 + i / 7))
+        .collect();
+    table
+        .run(&format!(
+            "INSERT INTO {{t}} (oid, embedding) VALUES {}",
+            others.join(",")
+        ))
+        .await;
+    table.flush().await;
+    let found = table.rest_search().await;
+    assert!(!found.contains(&"x|?".to_string()), "found {found:?}");
+    assert!(found.len() > 8, "a full answer: {found:?}");
+}

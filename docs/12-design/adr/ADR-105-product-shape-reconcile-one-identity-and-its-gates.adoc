@@ -489,11 +489,11 @@ Eight points ruled by the owner on 2026-12-24 (fourth ruling).
   writer to extend. Moving them out of that crate, so the boundary is in the code, is
   link:../../10-quality/td/TD-OBSXTRACT-1-move-io-trace-metering-explain-out-of-the-frozen-crate.adoc[TD-OBSXTRACT-1].
 . _Two defects found on 2026-12-24 are P1, the SST one first._ Default SST search returns a
-  superseded row after an UPDATE and a second flush; NOVA refuses to start after one unflushed
-  DELETE (both as that session reports them; this change does not re-verify either). The SQL-read
-  session found both and files a TD for each with its fix; the TDs are on its
-  branch and not yet on `develop`, so this ADR does not cite their ids. Under R6 neither fix is
-  held by the stop rule.
+  superseded row after an UPDATE and a second flush
+  (link:../../10-quality/td/TD-SST-2-approximate-search-returns-a-superseded-copy.adoc[TD-SST-2]);
+  NOVA refuses to start after one unflushed DELETE
+  (link:../../10-quality/td/TD-NOVA-1-unflushed-delete-stops-the-server-from-starting.adoc[TD-NOVA-1]).
+  Under R6 neither fix is held by the stop rule.
 . _The default-path fix for the SST defect is a read-time lookup now and deletion vectors later._ The
   lookup lands first, once its read cost is reduced and reported as a per-query trace. Deletion
   vectors (TD-DELVEC-2, #2789) become the default after a recall and round-trip gate at roadmap
