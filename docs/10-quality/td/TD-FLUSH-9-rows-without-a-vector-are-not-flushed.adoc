@@ -1,0 +1,35 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-FLUSH-9: rows without a vector are not flushed, and block the rows beside them
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved** (filed 2026-12-24, fixed 2026-12-25)
+| Priority | **HIGH**: an ordinary INSERT stops the flush of its table.
+| Component | `src/storage/flush_materializer.rs`, `src/storage/memtable/specialized/wal_behavior.rs`, `src/storage/engines/helix/`
+| Relates to | TD-NOVA-1, TD-WAL-2
+|===
+
+== Problem
+
+`INSERT INTO t VALUES ('a', '[1,0]'), ('b', NULL)` wrote one batch with a row that has a vector and
+one that has none. The flush refused the whole table: "contains mixed vector/tombstone WAL batches".
+It refused again at every later flush, also after a restart.
+
+A batch of only such rows, or only deletes, was skipped: it stayed in memory and its log file stayed
+on disk, so a table whose vector column is mostly NULL grew in both with every write. By reading; the
+growth is not measured.
+
+== Fix
+
+A flush takes every batch whole, as recovery already did, and each engine stores the rows:
+
+* SST: its segment format already marks a missing vector. No change.
+* NOVA: a null in the vector column (TD-NOVA-1).
+* HELIX: a block needs one dimension for all of its rows, so the row gets a stand-in vector, and the
+  reserved property `__proximadb_no_vector` says so. The block format is unchanged. The one block
+  decoder removes both. A property of that name set by a user would hide the row's vector.
+
+Vector search skips these rows. Reads by key, scans and SQL return them, before a flush, after it, and
+after a restart in a new process: `tests/pgwire_flush_rows_without_a_vector_e2e.rs`, on each engine.

@@ -4,6 +4,14 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (flush, restart):** rows without a vector, and deletes, are flushed with the
+rows beside them. One INSERT with and without a vector blocked every later flush of
+its table (TD-FLUSH-9), and one unflushed DELETE on a NOVA table stopped the server
+from starting again (TD-NOVA-1).
+**Changed (NOVA segment format):** the vector column of a new segment allows nulls.
+Existing segments still open. Do not open new ones with an older server: it reads
+a row without a vector as a vector of zeros.
+
 **Changed (cost):** on S3 and Azure a flushed segment of up to 8 MiB is uploaded
 with one PUT per copy in place of a multipart upload, and the check for a due
 compaction reuses the listing the flush already fetched. The first small flush of a

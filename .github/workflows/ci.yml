@@ -4074,6 +4074,7 @@ jobs:
               --test helix_prune_debug_test \
               --test ident_case_fold_e2e \
               --test multimodal_integration_test \
+              --test pgwire_flush_rows_without_a_vector_e2e \
               --test pgwire_newest_version_wins_e2e \
               --test pgwire_upsert_constraints_e2e \
               --test release_smoke_v2 \

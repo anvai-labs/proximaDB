@@ -1,7 +1,7 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
 //! Rows without a vector beside rows with one: the table flushes, and no row is lost, undone or
-//! brought back by a flush or a restart (TD-FLUSH-9, TD-FLUSH-10, TD-NOVA-1).
+//! brought back by a flush or a restart (TD-FLUSH-9, TD-NOVA-1).
 //!
 //! The write buffer is shared by a process, so every restart is a new process.
 
