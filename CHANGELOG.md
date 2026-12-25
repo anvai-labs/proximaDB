@@ -4,6 +4,16 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (lost writes):** a write that carried an older time than the row's last
+write was accepted and then not returned: a gRPC upsert without `updated_at_ms`
+and `timestamp_ms`, or a SQL UPDATE that set a column named `timestamp`. By
+reading, also an Arrow Flight record with an old `updated_at_ns`, and a SQL
+INSERT with an old `timestamp` after a DELETE. The server now sets the time of
+the last write itself (TD-MVCCRES-4).
+**Changed:** a write's `updated_at_ms` (gRPC), `updated_at_ns` (Arrow Flight,
+embedded) is ignored, so record scans list rows in the order the server wrote
+them. The creation time still comes from the client.
+
 **Fixed (lost updates):** compaction could bring back an older copy of an updated
 row, and drop a row that was written again after it expired. It now keeps the
 copy with the latest `updated_at_ns`, as reads do (TD-MVCCRES-1). Rows that

@@ -209,24 +209,6 @@ async fn test_cleanup_for_tests() {
 }
 
 #[tokio::test]
-async fn test_recovered_collections_metadata_empty() {
-    let (storage_engine, _temp_dir) = create_basic_storage_engine().await;
-
-    // Test get recovered collections metadata from empty storage
-    let result = storage_engine.recovered_collections_metadata().await;
-    assert!(
-        result.is_ok(),
-        "Should successfully get recovered collections"
-    );
-
-    let collections = result.unwrap();
-    assert!(
-        collections.is_empty(),
-        "Should return empty collections for new storage"
-    );
-}
-
-#[tokio::test]
 async fn test_storage_engine_startup_shutdown() {
     let (mut storage_engine, _temp_dir) = create_basic_storage_engine().await;
 

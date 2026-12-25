@@ -1484,7 +1484,7 @@ mod tests {
         let (db, _td) = build_test_db();
         db.create_collection("scan_col", 4, None).expect("create");
 
-        // Insert 3 records OUT of (updated_at_ns, oid) order.
+        // The server dates the writes, so the client's times do not order the scan.
         let records = vec![
             make_test_record("c", 30),
             make_test_record("a", 10),
@@ -1494,11 +1494,8 @@ mod tests {
             .expect("insert");
 
         let (page, next_cursor) = db.scan_records("scan_col", None, 100).expect("scan call");
-        // Sort order is (updated_at_ns, oid): a(10), b(20), c(30).
-        assert_eq!(page.len(), 3, "all 3 records: {page:?}");
-        assert_eq!(page[0].oid, "a");
-        assert_eq!(page[1].oid, "b");
-        assert_eq!(page[2].oid, "c");
+        let oids: Vec<&str> = page.iter().map(|r| r.oid.as_str()).collect();
+        assert_eq!(oids, ["c", "a", "b"], "in the order of the writes");
         assert!(next_cursor.is_none(), "short page ⇒ no next cursor");
     }
 

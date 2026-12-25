@@ -43,7 +43,8 @@ UPDATE. Flushed rows carry no version number by default, so all copies tied and 
 
 The resolver and the spill merge now order copies by `VersionKey`, the order of every read, and
 drop an id only if its newest copy is dead. "Newest" means the latest `updated_at_ns`, which is
-not always the last write (TD-MVCCRES-4). No recall measurement was needed: the rule decides which
-copy of an id is kept, not how vectors are encoded or searched.
+the last write since TD-MVCCRES-4, except in the cases of TD-MVCCRES-6 and TD-MVCCRES-7. No recall
+measurement was needed: the rule decides which copy of an id is kept, not how vectors are encoded or
+searched.
 
 Test: `tests/pgwire_newest_version_wins_e2e.rs`, and the unit tests of the resolver.

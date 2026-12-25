@@ -12,7 +12,6 @@
 
 use anyhow::{Context, Result};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 /// Bridge implementing [`proximadb_storage_ports::CorpusVersionPort`] by delegating
 /// to the catalog's `CorpusVersionRegistry`. Registered at bootstrap so the
@@ -43,7 +42,6 @@ use crate::query::federated::FederatedQueryContext;
 use crate::services::collection::manager::CollectionService;
 use crate::services::{DmlService, VectorOperationsService};
 use crate::storage::MultiModelStorageFacade;
-use crate::storage::StorageEngine;
 use crate::storage::document::DocumentService;
 use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
 use proximadb_graph_query::service::{GraphExecutionService, GraphQueryService};
@@ -3580,107 +3578,6 @@ impl SharedServices {
         // port path (runtime handler / pgwire / embedded) reproduces ROOT's
         // EXPLAIN `<DML>` routing rather than a fresh DmlService-less adapter.
         self.query_adapter.clone()
-    }
-
-    /// Recover vectors from write buffer after StorageEngine has started
-    /// This should be called from ProximaDB::new after storage.start()
-    pub async fn recover_vectors_from_write_buffer(
-        &self,
-        storage: &Arc<RwLock<StorageEngine>>,
-    ) -> Result<()> {
-        info!("🔄 SharedServices: Starting vector recovery from write buffer");
-
-        // Get collections that need vector recovery
-        let storage_ref = storage.read().await;
-        let recovered_collections = storage_ref.recovered_collections_metadata().await?;
-
-        if recovered_collections.is_empty() {
-            info!("📋 SharedServices: No collections found for vector recovery");
-            return Ok(());
-        }
-
-        info!(
-            "📦 SharedServices: Found {} collections for potential vector recovery",
-            recovered_collections.len()
-        );
-
-        // Implement comprehensive vector recovery from WAL to VectorOperationsService
-        let mut total_vectors_recovered = 0u64;
-
-        for (collection_id, _collection) in &recovered_collections {
-            // 1. Check if write buffer has unflushed data for this collection
-            let unflushed_batches = match storage_ref
-                .write_ahead_log_manager()
-                .read_all_batches(collection_id, None)
-                .await
-            {
-                Ok(batches) => batches,
-                Err(e) => {
-                    warn!(
-                        "Failed to read unflushed batches for collection {}: {}",
-                        collection_id, e
-                    );
-                    continue;
-                }
-            };
-
-            if unflushed_batches.is_empty() {
-                debug!(
-                    "No unflushed vectors found for collection: {}",
-                    collection_id
-                );
-                continue;
-            }
-
-            // 2. Load vectors from write buffer into VectorOperationsService memtable
-            let mut collection_vectors_recovered = 0u64;
-
-            for batch in unflushed_batches {
-                let batch_size = batch.vector_records.len();
-
-                // Insert each vector into the VectorOperationsService memtable
-                for vector_record in batch.vector_records.iter() {
-                    match self
-                        .vector_operations_service
-                        .insert_vectors_direct(collection_id, Arc::new(vec![vector_record.clone()]))
-                        .await
-                    {
-                        Ok(_) => {
-                            collection_vectors_recovered += 1;
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to recover vector {} for collection {}: {}",
-                                &vector_record.oid, collection_id, e
-                            );
-                        }
-                    }
-                }
-
-                debug!(
-                    "Recovered batch {} with {} vectors for collection {}",
-                    batch.batch_id.to_base62(),
-                    batch_size,
-                    collection_id
-                );
-            }
-
-            total_vectors_recovered += collection_vectors_recovered;
-
-            // 3. Mark recovery complete for this collection
-            info!(
-                "✅ Collection '{}': Recovered {} vectors from WAL to memtable",
-                collection_id, collection_vectors_recovered
-            );
-        }
-
-        info!(
-            "✅ SharedServices: Vector recovery completed - {} vectors across {} collections",
-            total_vectors_recovered,
-            recovered_collections.len()
-        );
-
-        Ok(())
     }
 
     /// Convert TOML WALConfig to internal WALConfig

@@ -113,6 +113,7 @@ pub mod serialization; // New pure serialization layer // Slug codec for collect
 // Optimized WAL components (Phase 1 implementation) - now consolidated into WriteAheadLogManager
 pub mod simple_atomic_sync;
 pub mod wal_operations; // WAL operations for vector and graph
+mod write_time;
 
 // Embedding-precision rollout (PR 4 of EMBEDDING_PRECISION_LLD_2026_05_22).
 pub use proximadb_wal_segment_header::v2_segment_header;
@@ -1953,7 +1954,9 @@ impl WriteAheadLogManager {
             + (record.props.len() * 50)
             + 256;
 
-        let records = Arc::new(vec![record]);
+        let mut records = vec![record];
+        write_time::stamp(&mut records);
+        let records = Arc::new(records);
         let batch = WALVectorBatch {
             batch_id,
             vector_records: records.clone(),
@@ -2009,24 +2012,13 @@ impl WriteAheadLogManager {
         mut record: ProximaRecord,
     ) -> Result<u64> {
         record.record_version = record.record_version.saturating_add(1).max(1);
-        record.updated_at_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as i64)
-            .unwrap_or(record.updated_at_ns);
-
         self.insert_record(collection_id, record_id, record).await
     }
 
     /// Delete canonical record by identity (tombstone record).
     pub async fn delete_record(&self, collection_id: String, record_id: VectorId) -> Result<u64> {
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as i64)
-            .unwrap_or(0);
-
         let record = ProximaRecord {
             oid: record_id.clone(),
-            updated_at_ns: now_ns,
             valid_to_ns: Some(0),
             method: Some("delete".to_string()),
             ..ProximaRecord::default()
@@ -2087,15 +2079,6 @@ impl WriteAheadLogManager {
         // Compaction not directly available in shared WAL behavior
         // Return 0 for now as compaction is handled at storage layer
         Ok(0)
-    }
-
-    /// Get all vectors for a collection (modern batch approach)
-    pub async fn get_collection_entries(
-        &self,
-        collection_id: &str,
-    ) -> Result<Vec<proximadb_records::ProximaRecord>> {
-        let wal_behavior = self.default_wal_behavior();
-        wal_behavior.get_collection_vectors(collection_id).await
     }
 
     /// Get WAL statistics
@@ -2258,9 +2241,11 @@ impl WriteAheadLogManager {
     async fn write_vector_batch_native_arc_with_mode(
         &self,
         collection_id: &str,
-        native_vectors: Arc<Vec<proximadb_records::ProximaRecord>>,
+        mut native_vectors: Arc<Vec<proximadb_records::ProximaRecord>>,
         insert_only: bool,
     ) -> Result<Vec<u64>> {
+        // Copies the records only if the caller keeps a handle to them.
+        write_time::stamp(Arc::make_mut(&mut native_vectors).as_mut_slice());
         debug!(
             "WAL write: {} vectors to collection {}",
             native_vectors.len(),
@@ -2514,7 +2499,7 @@ impl WriteAheadLogManager {
     pub async fn insert_vectors(
         &self,
         collection_id: String,
-        records: Vec<proximadb_records::ProximaRecord>,
+        mut records: Vec<proximadb_records::ProximaRecord>,
     ) -> Result<Vec<u64>> {
         if records.is_empty() {
             return Ok(Vec::new());
@@ -2522,6 +2507,7 @@ impl WriteAheadLogManager {
 
         // ADR-069 S4: shed load at the critical watermark before appending.
         self.admit_write(&collection_id).await?;
+        write_time::stamp(&mut records);
 
         // Create batch
         use crate::storage::memtable::specialized::wal_behavior::WALVectorBatch;
@@ -3073,28 +3059,6 @@ impl WriteAheadLogManager {
         wal_behavior
             .stream_unflushed_records(collection_id, after, limit, predicate, now_ns)
             .await
-    }
-
-    /// Read all vector batches for a collection (modern API)
-    pub async fn read_all_batches(
-        &self,
-        collection_id: &str,
-        limit: Option<usize>,
-    ) -> Result<Vec<crate::storage::memtable::specialized::wal_behavior::WALVectorBatch>> {
-        {
-            let wal_behavior = self.default_wal_behavior();
-            // Get unflushed batches for the collection
-            let batches = wal_behavior.get_unflushed_batches(collection_id).await?;
-
-            // Apply limit if specified
-            let limited_batches = if let Some(lim) = limit {
-                batches.into_iter().take(lim).collect()
-            } else {
-                batches
-            };
-
-            Ok(limited_batches)
-        }
     }
 
     /// Register storage engine with the WAL strategy
@@ -3663,6 +3627,46 @@ mod wal_manager_infra_tests {
             after, expected,
             "working-set bytes must reflect the unflushed batch total_size_bytes"
         );
+    }
+
+    /// Every way into the log dates the write itself: the last one wins, whatever time it carries.
+    #[tokio::test]
+    async fn the_last_write_wins_through_every_entry_point() {
+        let mut config = WALConfig::default();
+        config.performance.sync_mode = config::SyncMode::MemoryOnly;
+        let name = "write_time_entry_points".to_string();
+        let manager = WriteAheadLogManager::new_for_collection(config, name.clone())
+            .await
+            .expect("manager");
+        // Each write carries an older time than the one before it.
+        let row = |entry_point: &str, updated_at_ns: i64| ProximaRecord {
+            oid: "a".to_string(),
+            origin: Some(entry_point.to_string()),
+            updated_at_ns,
+            ..Default::default()
+        };
+        let id = "a".to_string();
+        let last_write = || async {
+            let found = manager.search_record(&name, &id).await.expect("read");
+            found.and_then(|record| record.origin)
+        };
+
+        let first = row("batch", i64::MAX);
+        manager
+            .write_vector_batch_native_arc(&name, Arc::new(vec![first]))
+            .await
+            .expect("batch");
+        assert_eq!(last_write().await.as_deref(), Some("batch"));
+        manager
+            .insert_vectors(name.clone(), vec![row("vectors", 2)])
+            .await
+            .expect("vectors");
+        assert_eq!(last_write().await.as_deref(), Some("vectors"));
+        manager
+            .insert_record(name.clone(), id.clone(), row("record", 1))
+            .await
+            .expect("record");
+        assert_eq!(last_write().await.as_deref(), Some("record"));
     }
 
     #[tokio::test]

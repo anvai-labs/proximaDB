@@ -1,0 +1,24 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-MVCCRES-7: NOVA stores the time of the last write in milliseconds, so two copies of a row can tie
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-24)
+| Priority | **P2** — a write is not returned if the row was written twice within one millisecond, on NOVA.
+| Component | `crates/storage/proximadb-engine-core/src/parquet_write_engine/streaming_writer.rs`, `src/storage/engines/core/formats/columnar/columnar_query_engine/version_columns.rs`
+| Relates to | TD-MVCCRES-4, TD-MVCCNS-1
+|===
+
+== Problem
+
+The Parquet writer stores `updated_at_ns / 1_000_000`, and the readers multiply it back. Two writes of
+one row in the same millisecond have equal times after a flush. The order then prefers a tombstone, then
+the higher version: a row deleted and written again within a millisecond stays deleted, and of two
+writes without a version either can be returned. By reading, not reproduced.
+
+== Fix
+
+Store the time in nanoseconds, as the SST blocks do. Test it with a delete and an insert in one batch,
+flushed on NOVA.
