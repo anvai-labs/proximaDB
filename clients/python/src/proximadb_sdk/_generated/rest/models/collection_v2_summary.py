@@ -27,6 +27,8 @@ class CollectionV2Summary:
         engine (str): Storage engine
         proxima_record_enabled (bool): Whether ProximaRecord is enabled
         record_count (int | None | Unset): Last recorded count when include_stats is true and a count is available.
+        pax_vector_quant (None | str | Unset): Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+            `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
     """
 
     collection_id: str
@@ -35,6 +37,7 @@ class CollectionV2Summary:
     engine: str
     proxima_record_enabled: bool
     record_count: int | None | Unset = UNSET
+    pax_vector_quant: None | str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -54,6 +57,12 @@ class CollectionV2Summary:
         else:
             record_count = self.record_count
 
+        pax_vector_quant: None | str | Unset
+        if isinstance(self.pax_vector_quant, Unset):
+            pax_vector_quant = UNSET
+        else:
+            pax_vector_quant = self.pax_vector_quant
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -67,6 +76,8 @@ class CollectionV2Summary:
         )
         if record_count is not UNSET:
             field_dict["record_count"] = record_count
+        if pax_vector_quant is not UNSET:
+            field_dict["pax_vector_quant"] = pax_vector_quant
 
         return field_dict
 
@@ -92,6 +103,15 @@ class CollectionV2Summary:
 
         record_count = _parse_record_count(d.pop("record_count", UNSET))
 
+        def _parse_pax_vector_quant(data: object) -> None | str | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(None | str | Unset, data)
+
+        pax_vector_quant = _parse_pax_vector_quant(d.pop("pax_vector_quant", UNSET))
+
         collection_v2_summary = cls(
             collection_id=collection_id,
             name=name,
@@ -99,6 +119,7 @@ class CollectionV2Summary:
             engine=engine,
             proxima_record_enabled=proxima_record_enabled,
             record_count=record_count,
+            pax_vector_quant=pax_vector_quant,
         )
 
         collection_v2_summary.additional_properties = d

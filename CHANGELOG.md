@@ -9,6 +9,11 @@ with one PUT per copy in place of a multipart upload, and the check for a due
 compaction reuses the listing the flush already fetched. The first small flush of a
 collection on S3 sends five requests at the PUT price instead of ten (TD-METERDIR-1).
 
+**Fixed (local disk cache):** the cache's directories are open to the server's own user
+only (Unix); if their mode cannot be set, the cache stays off with a warning. Dropping
+a collection also removes the whole-segment and region copies kept for a pinned
+collection, including one whose write finishes after the drop (TD-CACHE-9).
+
 **Added (experimental, off by default):** a compacted SST segment can record how
 many of its cells a search has to read for a recall target
 (`[storage.sst_config.coarse_probe] algorithm = "calibrated"`, `target_recall`),
@@ -25,6 +30,11 @@ the last write itself (TD-MVCCRES-4).
 **Changed:** a write's `updated_at_ms` (gRPC), `updated_at_ns` (Arrow Flight,
 embedded) is ignored, so record scans list rows in the order the server wrote
 them. The creation time still comes from the client.
+
+**Fixed (wrong search results, SST):** after an UPDATE moved a row's vector and
+both copies were flushed, the default search could still return the row at its old
+place, until a compaction. The same held for a deleted row, or one that no longer
+matched the filter, whose newer copy was flushed with other rows (TD-SST-2).
 
 **Fixed (lost updates):** compaction could bring back an older copy of an updated
 row, and drop a row that was written again after it expired. It now keeps the

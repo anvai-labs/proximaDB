@@ -262,8 +262,12 @@ pub use proximadb_sst_engine::deletion_vector_store; // extracted TD-DECOMP-82; 
 #[cfg(all(test, feature = "cold-deletion-vectors"))]
 #[path = "tests/cold_delete_dv_test.rs"]
 mod cold_delete_dv_test;
-// Scaffolding shared by the cold_*_test targets (collection, record, engine).
-#[cfg(all(test, feature = "cold-deletion-vectors"))]
+// TD-SST-2: newer copies of a search's hits in other segments. In-crate, like the targets above.
+#[cfg(test)]
+#[path = "tests/newer_copies_test.rs"]
+mod newer_copies_test;
+// Scaffolding shared by the cold_*_test targets and newer_copies_test (collection, engine).
+#[cfg(test)]
 #[path = "tests/cold_support.rs"]
 mod cold_support;
 // TD-DELVEC-1 WI-4 (slice 1): merge-on-read integration test — a cold delete is
@@ -307,9 +311,7 @@ mod centroid_directory_search_test;
 #[path = "tests/directory_block_prune_test.rs"]
 mod directory_block_prune_test;
 pub mod flush;
-#[cfg(feature = "cold-deletion-vectors")]
 pub mod oid_resolve; // TD-DELVEC-1 WI-3c-1c: resolve_oid_positions + read_resolver lazy-load
-#[cfg(feature = "cold-deletion-vectors")]
 pub use proximadb_storage_common::oid_resolver_cache;
 pub mod cache_policy;
 pub mod exact_polish; // ADR-104 D7, mode 3: the exact final polish of the merged top c·k

@@ -24,7 +24,7 @@
 //! every failure. The `proximadb_pax_deferred_*` counters meter the same in
 //! production (candidates − winners = rows never rehydrated).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -130,6 +130,8 @@ pub(crate) struct DeferredRehydrate {
     /// entry, so a real record id is never mistaken for one.
     prefix: String,
     hits: Mutex<Vec<(String, u32)>>,
+    /// The ids, by segment, of the rows that [`Self::resolve_with_versions`] has read.
+    resolved: Mutex<HashMap<String, HashSet<String>>>,
     /// The query's exact final polish, when the collection names one.
     polish: Option<ExactPolish>,
 }
@@ -143,6 +145,7 @@ impl DeferredRehydrate {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ),
             hits: Mutex::new(Vec::new()),
+            resolved: Mutex::default(),
             polish: None,
         }
     }
@@ -151,6 +154,12 @@ impl DeferredRehydrate {
     /// `c·k` rows per segment instead of `k`.
     pub(crate) fn polish_factor(&self) -> Option<u32> {
         self.polish.as_ref().map(ExactPolish::factor)
+    }
+
+    /// Whether the resolved records carry this segment's copy of a row; a segment holds one.
+    pub(crate) fn has_resolved(&self, path: &str, id: &str) -> bool {
+        let resolved = self.resolved.lock().unwrap_or_else(|p| p.into_inner());
+        resolved.get(path).is_some_and(|ids| ids.contains(id))
     }
 
     /// A placeholder record for one cascade hit: the score the per-segment
@@ -390,6 +399,7 @@ impl DeferredRehydrate {
                     slots.len()
                 )));
             }
+            let mut ids = HashSet::with_capacity(slots.len());
             for ((slot, position), full) in slots.into_iter().zip(rehydrated) {
                 let full = full.ok_or_else(|| {
                     DeferredResolveError(format!("{path}: no record at position {position}"))
@@ -411,7 +421,12 @@ impl DeferredRehydrate {
                 record.vector_id = Some(full.oid.clone());
                 super::stamp_persisted_version(record, &full);
                 *version_key = Some(full.version_key());
+                ids.insert(full.oid);
             }
+            self.resolved
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(path, ids);
         }
         if let Some((left, _)) = records.iter().find(|(r, _)| r.id.starts_with(&self.prefix)) {
             return Err(DeferredResolveError(format!(

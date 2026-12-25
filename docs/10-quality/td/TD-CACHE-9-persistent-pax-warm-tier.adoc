@@ -52,7 +52,14 @@ retired.
 * survivor and invariant L2 promotion after a new DRAM-cache instance;
 * compaction-path purge removes DRAM, persistent exact/parent, and replay keys;
 * collection deletion purges DRAM and persistent entries without prefix
-  collision (`12` must not retire `123`);
+  collision (`12` must not retire `123`), including the whole-object and
+  region copies a grant pins, and also when a write finishes after the drop
+  (`a_dropped_collection_leaves_no_copy`,
+  `retiring_a_directory_drops_every_entry_below_it_for_good`);
+* on Unix, new entry files are 0600 and the cache's directories 0700, also a directory
+  an earlier version left open; a cache directory whose mode cannot be set leaves the
+  cache off, with a warning
+  (`cache_files_and_directories_are_private_to_the_server_user`);
 * publication-order test: failed/staged output is never installed;
 * env unset/config parsing and exact metric registration;
 * corrected SIFT1M run with quiescence/materialization/segment-geometry gates,

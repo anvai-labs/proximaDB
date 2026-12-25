@@ -24,6 +24,8 @@ scan skips:
   deleted. The old copy can still resurface.
   (2026-12-23: observed on the default mode above its exact-scan limits; an
   explicit approximate HELIX search skips nothing over several files.)
+* **SST** looks up the hits of an approximate search by id in the other segments (TD-SST-2). That is
+  exact and costs reads. When deletion vectors are on by default, remove that lookup in the same change.
 * **NOVA** TD-040 vector-bounds pruning is **unreachable on the service path**:
   `StorageQueryContext` forces `force_exact` for NOVA (found in the #2521 review).
   Where pruning does run (direct-engine callers), stage 1 pays a key-only pass 1
@@ -96,6 +98,21 @@ Each step ships default-OFF, mixed-read-safe and detected by a marker (#8).
   concurrent flush/compaction DV-carry safety (closing the window between
   `snapshot_pre_append_pax_segments` and `mark_superseded_flushed_positions` via
   segment-LSN watermarks or compaction DV re-check/carry) hold.
+
+== A cold query takes one more wave of reads with the feature on
+
+Observed on 2026-12-25 on `develop` `7e74b5be3`, with `--features cold-deletion-vectors`, in three
+tries out of three: two SST read-count tests find 4 waves of requests where they expect 3 (the
+LIST, the probed cells, the top-k blocks). Both count 13 GETs and 1 LIST. Without the feature both
+pass; CI's unit-test job runs them on pull requests that change Rust code.
+
+* `a_covered_segment_cold_query_takes_three_waves`
+* `the_server_search_path_plans_on_the_directory`
+
+Which read makes the fourth wave is not known; it needs a trace. The feature-matrix job of CI does
+not run these tests with the feature, so nothing reports the failure. Before the default-ON
+decision, the extra wave is removed, or accepted with its measured cost, and CI runs both tests
+with the feature on.
 
 == Acceptance
 

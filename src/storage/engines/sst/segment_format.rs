@@ -2334,7 +2334,7 @@ pub(crate) async fn segment_layout(
 }
 
 /// The first row ordinal in each block and the total rows accounted for.
-fn block_row_offsets(
+pub(crate) fn block_row_offsets(
     footer: &proximadb_storage_common::segment_layout::SegmentFooterIndex,
 ) -> (Vec<u64>, u64) {
     let mut starts = Vec::with_capacity(footer.blocks.len());

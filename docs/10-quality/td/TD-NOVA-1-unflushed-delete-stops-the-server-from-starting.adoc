@@ -1,0 +1,33 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-NOVA-1: one unflushed DELETE on a NOVA table stops the server from starting again
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-24)
+| Priority | **P1** (owner, 2026-12-24): the server does not start, so none of its tables can be read. NOVA is Beta.
+| Component | `crates/storage/proximadb-engine-core/src/parquet_write_engine/streaming_writer.rs`, `src/storage/persistence/write_ahead_log/recovery_manager.rs`
+| Relates to | TD-SST-1
+|===
+
+== Who it is for, and the rule it rests on
+
+Whoever runs a server with a NOVA table must be able to restart it. A log that was accepted can be
+replayed.
+
+== Problem
+
+Recovery writes the replayed rows to a segment. A tombstone has no vector, and the NOVA writer refuses
+such a row: "WAL recovery failed for 1 collection(s): 1: Vector dimension mismatch: expected 2, got 0".
+The server does not start.
+
+Observed on 6574433ab: create a NOVA collection over REST, insert three rows, flush, delete one, shut
+down, start in a new process. It failed on both restarts tried. That was a local
+probe; no test for it is committed yet. The same steps on SST and HELIX work.
+A row inserted without a vector takes the same path; it was tested only together with a delete.
+
+== Fix
+
+Store a row without a vector as a NULL in the vector column, and let every reader of the column accept
+it. Test with a restart in a new process, on every engine.

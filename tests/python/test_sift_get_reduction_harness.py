@@ -404,6 +404,37 @@ def test_azure_inventory_scopes_prefix_and_records_stable_identity(
     )
 
 
+STAGED = "run-1/data/t/n/c/__compact/L1_0002.pax"
+
+
+def test_an_unpublished_segment_means_the_layout_is_not_settled() -> None:
+    live = "runs/__mine/data/t/n/c/L1_0001.pax"
+
+    assert HARNESS.published_segments([live, "data/centroids.pcd"]) == [live]
+    for staged in (STAGED, "__flush/op/L0_0001.pax"):
+        with pytest.raises(HARNESS.UnsettledLayout, match="unpublished segment"):
+            HARNESS.published_segments([live, staged])
+
+
+def test_every_inventory_reports_an_unpublished_segment(tmp_path: Path) -> None:
+    azure = HARNESS.AzureCliPaxGeometry("adls://benchmarks/run-1", tmp_path)
+    listing = SimpleNamespace(stdout=json.dumps([{"name": STAGED}]))
+    with patch.object(HARNESS.subprocess, "run", return_value=listing):
+        with pytest.raises(HARNESS.UnsettledLayout):
+            azure.inventory()
+
+    s3 = object.__new__(HARNESS.S3PaxGeometry)
+    with patch.object(s3, "_list_objects", return_value=[{"name": STAGED}]):
+        with pytest.raises(HARNESS.UnsettledLayout):
+            s3.inventory()
+
+    local = tmp_path / STAGED
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"")
+    with pytest.raises(HARNESS.UnsettledLayout):
+        HARNESS.pax_geometry(tmp_path)
+
+
 def test_azure_inventory_forwards_explicit_connection_string(tmp_path: Path) -> None:
     completed = SimpleNamespace(stdout="[]")
     geometry = HARNESS.AzureCliPaxGeometry("az://benchmarks/run-1", tmp_path)
@@ -794,6 +825,57 @@ def test_explicit_flush_waits_for_stable_new_pax_epoch() -> None:
     assert wal_bytes is None
     assert geometry.calls == 2
     sleep.assert_called_once_with(0.5)
+
+
+class UnsettledAt:
+    """One new segment, with an unpublished one beside it at the calls named."""
+
+    after = {"segments": [{"path": "L0.pax", "bytes": 1, "etag": "e1"}]}
+
+    def __init__(self, *unsettled: int):
+        self.calls = 0
+        self.unsettled = unsettled
+
+    def inventory(self) -> dict:
+        self.calls += 1
+        if self.calls in self.unsettled:
+            raise HARNESS.UnsettledLayout(f"unpublished segment present: {STAGED}")
+        return self.after
+
+    stable_signature = staticmethod(lambda inventory: len(inventory["segments"]))
+
+
+def test_the_epoch_wait_starts_over_after_an_unpublished_segment() -> None:
+    geometry = UnsettledAt(2)
+    with (
+        patch.object(HARNESS, "scrape_text", return_value=""),
+        patch.object(HARNESS.time, "sleep"),
+    ):
+        HARNESS.wait_for_pax_epoch("http://server", "7", geometry, {"segments": []})
+
+    assert geometry.calls == 4, "seen, unsettled, then two equal sights"
+
+
+def test_an_unpublished_segment_that_stays_is_named_in_the_timeout() -> None:
+    for wait in (
+        lambda geometry: HARNESS.settled_inventory(geometry, 25),
+        lambda geometry: HARNESS.wait_for_pax_epoch(
+            "http://server", "7", geometry, {"segments": []}, 25
+        ),
+    ):
+        with (
+            patch.object(HARNESS.time, "sleep"),
+            patch.object(HARNESS.time, "monotonic", side_effect=range(0, 100, 10)),
+            pytest.raises(RuntimeError, match="__compact/L1_0002.pax"),
+        ):
+            wait(UnsettledAt(1, 2, 3))
+
+
+def test_the_inventory_before_a_flush_waits_for_a_settled_layout() -> None:
+    geometry = UnsettledAt(1)
+    with patch.object(HARNESS.time, "sleep"):
+        assert HARNESS.settled_inventory(geometry) == UnsettledAt.after
+    assert geometry.calls == 2
 
 
 def test_materialization_accepts_absent_wal_gauge_after_exact_azure_footer(
