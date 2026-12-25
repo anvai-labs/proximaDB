@@ -226,12 +226,12 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
 | *MLflow wire* (`/api/2.0/mlflow[-artifacts]/*`, `/api/3.0/mlflow/traces/*`)
 | OSS-bundled, opt-in
 | MLflow 2.x tracking/registry/artifacts plus the implemented MLflow 3.16 client paths for 3.x traces and logged models, as a compatibility wire over the tenant-scoped RunStore (registry lowers to xCatalog read-only; spans ride the artifacts proxy). Deferred 3.x endpoints are listed in TD-MLOPS-2. Real-client conformance is ratcheted per client generation (TD-MLOPS-1/2).
-| Unset `PROXIMADB_MLFLOW_COMPAT_ENABLE` ⇒ absent (platform 404). MLflow's REST is the external contract, NOT our OpenAPI.
+| Unset `PROXIMADB_MLFLOW_COMPAT_ENABLE` ⇒ absent (platform 404). MLflow's REST is the external contract, NOT our OpenAPI. Frozen (ADR-105 D3; <<frozen-surfaces>>).
 
 | *MLflow UI* (`/mlflow-ui`)
 | OSS-bundled, opt-in
 | Vendored stock MLflow 3.16.0 UI (Apache-2.0), same gate + non-default `mlflow-ui` cargo feature; statics and ajax-api aliases mount together before auth layers (mount-is-the-contract).
-| Solo-user posture today; a future OIDC middleware gates UI and API together (TD-MLOPS-3, TD-SSO-2 pointer).
+| Solo-user posture today; a future OIDC middleware gates UI and API together (TD-MLOPS-3, TD-SSO-2 pointer). Frozen (ADR-105 D3; <<frozen-surfaces>>).
 |===
 
 [NOTE]
@@ -374,6 +374,66 @@ for evidence/provenance, and event/history records for temporal state. The v1
 | Do not market as implemented.
 |===
 
+[[frozen-surfaces]]
+== Frozen surfaces
+
+The owner accepted this list on 2026-12-23 (ADR-105 D3). _Frozen_ means the code is compiled and
+kept, takes no new features, and is to run outside the default test lanes. It is not deletion: a
+frozen surface is removed only with product sign-off. A fix for wrong results, lost rows or a
+broken transaction invariant is still made on a frozen surface (ADR-105 §3.2 R6). A frozen
+surface keeps the tier it has in the tables of this document; the word _Frozen_ is added to its
+row where it has one. This section is the one place the list is kept.
+
+[cols="2,3,3", options="header"]
+|===
+| Surface | Code | Row in this document
+
+| Cluster and distributed execution (frozen since ADR-084 D2)
+| `src/cluster`
+| "Distributed cluster execution" (Experimental)
+
+| Observability engine
+| `crates/modalities/proximadb-observability-engine`
+| "Observability ingestion and query" (Beta)
+
+| Legacy federated path (TD-FEDPATH-1)
+| `src/query/federated`
+| "Federated SQL over function-backed sources" (Beta)
+
+| RL planner
+| `src/query/rl_planner`, `crates/query/proximadb-rl-reward`
+| none
+
+| Ledger modality
+| `crates/modalities/proximadb-ledger`
+| none
+
+| MLflow wire and UI
+| `src/network/rest/mlflow`
+| "MLflow wire", "MLflow UI" (OSS-bundled, opt-in)
+
+| Spark, Trino, Hadoop and DuckDB connectors
+| `src/connectors`, `crates/binding/proximadb-spark-jni`
+| the three connector items under "Experimental in the current release"
+
+| Embedded bindings other than Python
+| `clients/go-embedded`, `clients/java-embedded`, `clients/nodejs-embedded`
+| none
+
+| Query languages other than SQL (ADR-105 D8)
+| UQL and the federated SQL extensions; AQL is not started
+| "UQL, Federated SQL extensions, AQL" under Query Surfaces
+
+| Distribution design (ADR-102 D5, ADR-103), until the scorecard's three-workload trigger
+| design documents; no code path of its own
+| none
+|===
+
+The DuckDB _connector_ is frozen; DuckDB as a local compute route (ADR-059) is a different thing
+and is not on this list. Moving the tests of these surfaces out of the default lanes is not done
+yet (TD-SHAPE-1 S2).
+
+
 == Current Matrix
 
 |===
@@ -392,7 +452,7 @@ for evidence/provenance, and event/history records for temporal state. The v1
 | Federated SQL over function-backed sources
 | Beta
 | `VECTOR_SEARCH(...)`, `GRAPH_QUERY(...)`, `DOCUMENT_QUERY(...)`, `LOGS(...)`, and `METRICS(...)` run through the federated engine with cache support. Phase 2.5: pipeline-based execution, morsel-driven parallelism, Arrow-native cross-model format for LATERAL joins, batch SIMD distance.
-| Strongest on function-backed sources; generic relational scans and remote distributed execution are still incomplete.
+| Strongest on function-backed sources; generic relational scans and remote distributed execution are still incomplete. Frozen (ADR-105 D3; <<frozen-surfaces>>).
 
 | Operator compaction (`COMPACT TABLE ... [FULL]`, `POST /api/v2/collections/{id}/compact`, Flight `"compact_collection"` with `"full": true`)
 | Beta
@@ -412,7 +472,7 @@ for evidence/provenance, and event/history records for temporal state. The v1
 | Observability ingestion and query
 | Beta
 | Logs, metrics, and traces ingestion exist alongside full-text log search, PromQL execution, CHRONO integration, and canonical observability record mapping.
-| Canonical observability replay into shared record storage is not yet the default. Alerting, operator workflow depth, and some gRPC query mappings remain incomplete.
+| Canonical observability replay into shared record storage is not yet the default. Alerting, operator workflow depth, and some gRPC query mappings remain incomplete. Frozen (ADR-105 D3; <<frozen-surfaces>>).
 
 | Security runtime
 | Beta
@@ -432,7 +492,7 @@ for evidence/provenance, and event/history records for temporal state. The v1
 | Distributed cluster execution
 | Experimental
 | Raft internals, shard planning, and routing foundations exist.
-| RPC transport and remote execution still contain placeholder or partial implementations.
+| RPC transport and remote execution still contain placeholder or partial implementations. Frozen (ADR-105 D3; <<frozen-surfaces>>).
 
 | Time-series and event foundations
 | Beta
@@ -477,7 +537,7 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 | HELIX
 | Beta
 | `Helix` variant, factory-reachable, ungated. Spatial-locality vector storage (Hilbert-curve clustering, zone maps).
-| Same Beta cap as NOVA; see also TD-HELIX-1.
+| Same Beta cap as NOVA; see also TD-HELIX-1. ADR-105 D3 asked that HELIX be fixed or demoted: its recall defect is recorded as fixed on 2026-12-22 (TD-HELIX-3), so the tier stays Beta; TD-HELIX-1 and TD-HELIX-2 are open.
 
 | NOVA
 | Beta
@@ -640,9 +700,9 @@ must not list them under "supported", "production", or "ready":
   **AXIS HNSW/IVF** — in-memory indexes, opt-in
   through `index_configs` (ADR-070). No recall SLA is claimed for any experimental path.
 * Arrow Flight / gRPC service multiplexing as a customer-facing transport.
-* Trino / Spark compute adapters — _scaffolded_ (Spark JNI bridge per TD-097; Trino Flight per TD-098). Structural contract gates land in 2026-05-30 connector sprint (`tests/connectors_flight_contract.rs`); end-to-end wire impl deferred.
-* Hadoop InputFormat / OutputFormat — _write-side wire-true_ (`ProximaRecordWriter::flush_now` posts spec-true `/api/v2/.../records/batch`); read-side unblocked: the records-scan endpoint pages by cursor (TD-099; the cursor-identity 400 fixed 2026-08).
-* DuckDB connector — _Rust-side wire-true for bind / search / insert_ (`src/connectors/duckdb.rs`); DuckDB extension binary compilation + scan-via-Flight are separate follow-ups.
+* Trino / Spark compute adapters — _scaffolded_ (Spark JNI bridge per TD-097; Trino Flight per TD-098). Structural contract gates land in 2026-05-30 connector sprint (`tests/connectors_flight_contract.rs`); end-to-end wire impl deferred. Frozen (ADR-105 D3; <<frozen-surfaces>>).
+* Hadoop InputFormat / OutputFormat — _write-side wire-true_ (`ProximaRecordWriter::flush_now` posts spec-true `/api/v2/.../records/batch`); read-side unblocked: the records-scan endpoint pages by cursor (TD-099; the cursor-identity 400 fixed 2026-08). Frozen (ADR-105 D3; <<frozen-surfaces>>).
+* DuckDB connector — _Rust-side wire-true for bind / search / insert_ (`src/connectors/duckdb.rs`); DuckDB extension binary compilation + scan-via-Flight are separate follow-ups. Frozen (ADR-105 D3; <<frozen-surfaces>>).
 * All "Not Supported in the current release" items above.
 
 == Positioning Guidance
