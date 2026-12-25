@@ -4,6 +4,13 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (lost updates):** compaction could bring back an older copy of an updated
+row, and drop a row that was written again after it expired. It now keeps the
+copy with the latest `updated_at_ns`, as reads do (TD-MVCCRES-1). Rows that
+compaction already reverted cannot be recovered. A vector added by an update to a
+row inserted without one was hidden after a flush, and the next update lost it
+(TD-MVCCRES-2).
+
 **Fixed (lost rows and wrong results, SQL on collections):** `props`,
 `tenant_id`, `created_at_ns` and `updated_at_ns` of a collection (a table created
 through the vector API) read as NULL in SQL. `WHERE props->>'lang' = 'en'` found nothing, and

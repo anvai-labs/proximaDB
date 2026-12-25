@@ -1,0 +1,32 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-MVCCRES-4: the last-write time can come from the client, so an older time loses a newer write
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-24)
+| Priority | **P1** — a committed write is not returned after a flush. By reading, not reproduced.
+| Component | `crates/foundation/proximadb-records/src/proto_v2.rs`, `src/network/arrow_ipc/codec.rs`, `src/services/dml/mod.rs`
+| Relates to | TD-MVCCRES-1, TD-MVCC-ORDER-1
+|===
+
+== Problem
+
+Reads and compaction order the copies of a row by `updated_at_ns`. Some writes do not set it to the
+time of the write:
+
+* gRPC takes it from `updated_at_ms` or `timestamp_ms`, and stores 0 if the client sends neither.
+* Arrow Flight records take the client's value.
+* In SQL, a value for a column named `timestamp` replaces it, on INSERT and on UPDATE.
+
+If the stored copy has a later time, the new write is hidden once it is flushed, and compaction
+removes it. Two copies with equal times are resolved differently by the reads and by the two
+compaction routes.
+
+== Fix
+
+Set `updated_at_ns` on the server where a write enters, in full nanoseconds (REST rounds to
+milliseconds today), and use one rule for equal times in reads and compaction. Also keep the client's time in
+`created_at_ns` or in its own column. First reproduce it over gRPC: insert, flush, upsert without a
+time, flush, read.

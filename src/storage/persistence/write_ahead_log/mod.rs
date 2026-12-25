@@ -2724,28 +2724,22 @@ impl WriteAheadLogManager {
         index
     }
 
-    /// The reconciliation state of one OID in a snapshot: its freshest
-    /// unflushed version is live (authoritative over every other source — the
-    /// get-by-id rule) or dead (a persisted copy may still win, but only if it
-    /// is strictly newer, which is how a stale retained tombstone loses to a
-    /// flushed re-insert).
+    /// What an OID's freshest unflushed version says about its persisted copies.
     pub fn unflushed_oid_state(
         snapshot: &[crate::storage::memtable::specialized::wal_behavior::WALVectorBatch],
         index: &std::collections::HashMap<&str, (usize, usize)>,
         oid: &str,
-        now_ns: i64,
     ) -> Option<crate::core::search::merge::WalOidState> {
+        use crate::core::search::merge::WalOidState;
         let &(bi, ri) = index.get(oid)?;
         let record = &snapshot[bi].vector_records[ri];
-        Some(
-            if proximadb_records::is_record_dead(record.valid_to_ns, now_ns) {
-                crate::core::search::merge::WalOidState::Dead {
-                    updated_at_ms: record.updated_at_ns / 1_000_000,
-                }
-            } else {
-                crate::core::search::merge::WalOidState::Live
-            },
-        )
+        Some(if record.has_vector() {
+            WalOidState::Newest
+        } else {
+            WalOidState::MayBeOlder {
+                updated_at_ms: record.updated_at_ns / 1_000_000,
+            }
+        })
     }
 
     /// TD-WLP-8 (ADR-061 D4): current resident **working-set bytes** for a
@@ -4608,6 +4602,34 @@ mod freshest_unflushed_tests {
         );
     }
 
+    /// A version with a vector outranks the persisted copies whatever its time (a client can
+    /// send an old one), also when it has expired.
+    #[test]
+    fn a_version_with_a_vector_is_the_newest_copy() {
+        use crate::core::search::merge::WalOidState;
+        let mut without_vector = rec("bare", 7_000_000, 1, 3, 1.0);
+        without_vector.embeddings.clear();
+        let mut expired = rec("expired", 8_000_000, 1, 3, 1.0);
+        expired.valid_to_ns = Some(1);
+        let batches = vec![batch(
+            vec![
+                rec("live", 0, 1, 3, 1.0),
+                without_vector,
+                expired,
+                tombstone("dead", 9_000_000),
+            ],
+            1,
+        )];
+        let index = WriteAheadLogManager::freshest_unflushed_index(&batches);
+        let state = |oid| WriteAheadLogManager::unflushed_oid_state(&batches, &index, oid);
+        assert_eq!(state("live"), Some(WalOidState::Newest));
+        assert_eq!(state("expired"), Some(WalOidState::Newest));
+        for (oid, updated_at_ms) in [("bare", 7), ("dead", 9)] {
+            assert_eq!(state(oid), Some(WalOidState::MayBeOlder { updated_at_ms }));
+        }
+        assert_eq!(state("absent"), None);
+    }
+
     /// Mandate 16d with production shapes: a version-0 tombstone at the same
     /// instant as a version-2 live copy wins, in either batch order.
     #[test]
@@ -4621,13 +4643,11 @@ mod freshest_unflushed_tests {
                 batches.reverse();
             }
             let index = WriteAheadLogManager::freshest_unflushed_index(&batches);
-            let state = WriteAheadLogManager::unflushed_oid_state(&batches, &index, "x", 1_000);
-            assert!(
-                matches!(
-                    state,
-                    Some(crate::core::search::merge::WalOidState::Dead { .. })
-                ),
-                "order {order}: the same-instant delete must win, got {state:?}"
+            let &(bi, ri) = index.get("x").expect("indexed");
+            assert_eq!(
+                batches[bi].vector_records[ri].valid_to_ns,
+                Some(0),
+                "order {order}: the same-instant delete must win"
             );
             assert!(ids(&score(&batches, None, 10)).is_empty());
         }

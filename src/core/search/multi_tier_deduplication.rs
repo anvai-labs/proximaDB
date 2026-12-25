@@ -290,13 +290,7 @@ impl MultiTierDeduplicator {
         let mut tombstones_filtered = 0;
 
         for candidate in self.id_to_latest.into_values() {
-            // Tombstone: no embeddings + valid_to_ns in the past
-            let is_tombstone = candidate.record.embeddings.is_empty()
-                && candidate
-                    .record
-                    .valid_to_ns
-                    .is_some_and(|vt| vt <= current_time_ns);
-            if is_tombstone {
+            if candidate.record.is_dead(current_time_ns) {
                 tombstones_filtered += 1;
                 tracing::debug!("Filtering tombstone: '{}'", candidate.record.oid);
             } else {
@@ -305,12 +299,7 @@ impl MultiTierDeduplicator {
         }
 
         for candidate in self.results_without_id {
-            let is_tombstone = candidate.record.embeddings.is_empty()
-                && candidate
-                    .record
-                    .valid_to_ns
-                    .is_some_and(|vt| vt <= current_time_ns);
-            if is_tombstone {
+            if candidate.record.is_dead(current_time_ns) {
                 tombstones_filtered += 1;
             } else {
                 final_results.push(candidate);

@@ -6022,7 +6022,6 @@ name = "proximadb-mvcc-resolution"
 version = "0.7.0"
 dependencies = [
  "proximadb-records",
- "tracing",
 ]
 
 [[package]]

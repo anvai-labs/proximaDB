@@ -107,7 +107,7 @@ The bounded pipeline is:
 
 ----
 immutable PAX blocks
-  -> external runs sorted by (oid, effective_version, created_at, updated_at, ordinal)
+  -> external runs sorted by (oid, VersionKey, ordinal)
   -> k-way MVCC merge (one OID group resident)
   -> deterministic strided IVF training sample
   -> external runs sorted by (cell_rank, PC1, source_ordinal)
