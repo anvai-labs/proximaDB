@@ -159,7 +159,9 @@ out of rows in the cells it read while other cells hold more. `develop` widens o
 PR #2810 widens further, and stops when a pass offers fewer rows than it asked for. In both
 cases the answer could be short. It is never an old copy. The default rule takes no `k` at all
 (`geometric_nprobe_with` in `segment_format.rs`), so by reading it has the same limit, and a
-calibration that reads fewer cells than the rule meets it sooner.
+calibration that reads fewer cells than the rule meets it sooner. Above 100 neighbours a calibrated
+pass reads at least what the rule gives, so there a further pass could still find rows that the
+stop leaves unread.
 
 == Done when
 
@@ -170,6 +172,6 @@ calibration that reads fewer cells than the rule meets it sooner.
   three segments: 0.974 at 32.1 MB, and today 0.974 at 30.8 MB.)
 * The time it adds to compaction is measured and in the ledger.
 * EXPLAIN shows the cells, the shortlist and that they came from the calibration.
-* A test deletes or replaces enough near rows to force a widened search with the calibration on,
-  asks for `k`, and counts `k` rows.
+* Before `calibrated` can be a default, a widened pass that comes back short has to go on to other
+  cells, with a test that deletes the rows of the nearest cells, asks for `k` and counts the rows.
 * Turning it on by default is the owner's decision.
