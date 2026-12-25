@@ -6876,6 +6876,9 @@ impl SqlFrontendParser {
                         AlterTableOperation::AddColumn { column_def, .. } => {
                             let col = self.convert_column_def(column_def)?;
                             changes.push(AlterTableChange::AddColumn(col));
+                            for constraint in column_constraints(column_def) {
+                                changes.push(added_constraint(&constraint)?);
+                            }
                         }
                         AlterTableOperation::DropColumn { column_names, .. } => {
                             // Take the first column name (most ALTER DROP COLUMN has single column)
@@ -6938,69 +6941,7 @@ impl SqlFrontendParser {
                             }
                         }
                         AlterTableOperation::AddConstraint { constraint, .. } => {
-                            use sqlparser::ast::TableConstraint as SqlConstraint;
-                            match constraint {
-                                // 0.62 wraps each variant's fields in a named
-                                // struct; the field names are unchanged.
-                                SqlConstraint::Unique(u) => {
-                                    let (name, columns) = (&u.name, &u.columns);
-                                    let cols: Vec<String> = columns
-                                        .iter()
-                                        .map(|c| unquote_identifier_text(&c.to_string()))
-                                        .collect();
-                                    changes.push(AlterTableChange::AddConstraint {
-                                        constraint_name: name
-                                            .as_ref()
-                                            .map(|n| unquote_identifier_text(&n.to_string())),
-                                        constraint: TableConstraint::Unique { columns: cols },
-                                    });
-                                }
-                                SqlConstraint::Check(c) => {
-                                    let (name, expr) = (&c.name, &c.expr);
-                                    changes.push(AlterTableChange::AddConstraint {
-                                        constraint_name: name
-                                            .as_ref()
-                                            .map(|n| unquote_identifier_text(&n.to_string())),
-                                        constraint: TableConstraint::Check {
-                                            expression: format!("{}", expr),
-                                        },
-                                    });
-                                }
-                                SqlConstraint::ForeignKey(fk) => {
-                                    let (name, columns, foreign_table, referred_columns) = (
-                                        &fk.name,
-                                        &fk.columns,
-                                        &fk.foreign_table,
-                                        &fk.referred_columns,
-                                    );
-                                    let (on_delete, on_update) = (fk.on_delete, fk.on_update);
-                                    let cols: Vec<String> = columns
-                                        .iter()
-                                        .map(|c| unquote_identifier_text(&c.to_string()))
-                                        .collect();
-                                    let ref_cols: Vec<String> = referred_columns
-                                        .iter()
-                                        .map(|c| unquote_identifier_text(&c.to_string()))
-                                        .collect();
-                                    changes.push(AlterTableChange::AddConstraint {
-                                        constraint_name: name
-                                            .as_ref()
-                                            .map(|n| unquote_identifier_text(&n.to_string())),
-                                        constraint: TableConstraint::ForeignKey {
-                                            columns: cols,
-                                            references_table: unquote_object_name(
-                                                &foreign_table.to_string(),
-                                            ),
-                                            references_columns: ref_cols,
-                                            on_delete: on_delete.map(map_referential_action),
-                                            on_update: on_update.map(map_referential_action),
-                                        },
-                                    });
-                                }
-                                _ => {
-                                    return Err(anyhow!("Unsupported constraint type"));
-                                }
-                            }
+                            changes.push(added_constraint(constraint)?);
                         }
                         AlterTableOperation::DropConstraint { name, .. } => {
                             changes.push(AlterTableChange::DropConstraint {
@@ -7095,7 +7036,13 @@ impl SqlFrontendParser {
                     .iter()
                     .map(|col| self.convert_column_def(col))
                     .collect::<Result<Vec<_>>>()?;
-                let constraints = apply_table_constraints(&mut columns, &create_table.constraints)?;
+                let stated: Vec<_> = create_table
+                    .columns
+                    .iter()
+                    .flat_map(column_constraints)
+                    .chain(create_table.constraints.iter().cloned())
+                    .collect();
+                let constraints = apply_table_constraints(&mut columns, &stated)?;
                 let properties = table_options_to_properties(&create_table.table_options);
 
                 Ok(Some(DdlStatement::CreateTable {
@@ -7368,6 +7315,93 @@ fn map_referential_action(
     }
 }
 
+/// The UNIQUE, CHECK and REFERENCES a column definition states, as the table
+/// constraints over that column that they are.
+fn column_constraints(column: &sqlparser::ast::ColumnDef) -> Vec<sqlparser::ast::TableConstraint> {
+    use sqlparser::ast::{ColumnOption, TableConstraint as SqlConstraint};
+
+    column
+        .options
+        .iter()
+        .filter_map(|stated| {
+            // The parser keeps `CONSTRAINT name` beside the option.
+            let name = |own: &Option<sqlparser::ast::Ident>| own.clone().or(stated.name.clone());
+            match &stated.option {
+                ColumnOption::Unique(unique) => {
+                    let mut unique = unique.clone();
+                    unique.name = name(&unique.name);
+                    unique.columns = vec![column.name.clone().into()];
+                    Some(SqlConstraint::Unique(unique))
+                }
+                ColumnOption::Check(check) => {
+                    let mut check = check.clone();
+                    check.name = name(&check.name);
+                    Some(SqlConstraint::Check(check))
+                }
+                ColumnOption::ForeignKey(reference) => {
+                    let mut reference = reference.clone();
+                    reference.name = name(&reference.name);
+                    reference.columns = vec![column.name.clone()];
+                    Some(SqlConstraint::ForeignKey(reference))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// A UNIQUE, CHECK or FOREIGN KEY constraint of a CREATE or an ALTER TABLE;
+/// `None` for a constraint of another kind.
+fn lower_constraint(constraint: &sqlparser::ast::TableConstraint) -> Option<TableConstraint> {
+    use sqlparser::ast::TableConstraint as SqlConstraint;
+
+    let names = |idents: &[sqlparser::ast::Ident]| {
+        idents
+            .iter()
+            .map(|ident| unquote_identifier_text(&ident.to_string()))
+            .collect::<Vec<_>>()
+    };
+    match constraint {
+        SqlConstraint::Unique(unique) => Some(TableConstraint::Unique {
+            columns: unique
+                .columns
+                .iter()
+                .map(|column| unquote_identifier_text(&column.to_string()))
+                .collect(),
+        }),
+        SqlConstraint::Check(check) => Some(TableConstraint::Check {
+            expression: check.expr.to_string(),
+        }),
+        SqlConstraint::ForeignKey(key) => Some(TableConstraint::ForeignKey {
+            columns: names(&key.columns),
+            references_table: unquote_object_name(&key.foreign_table.to_string()),
+            references_columns: names(&key.referred_columns),
+            on_delete: key.on_delete.map(map_referential_action),
+            on_update: key.on_update.map(map_referential_action),
+        }),
+        _ => None,
+    }
+}
+
+/// The change an `ALTER TABLE … ADD CONSTRAINT` makes.
+fn added_constraint(constraint: &sqlparser::ast::TableConstraint) -> Result<AlterTableChange> {
+    use sqlparser::ast::TableConstraint as SqlConstraint;
+
+    let name = match constraint {
+        SqlConstraint::Unique(unique) => &unique.name,
+        SqlConstraint::Check(check) => &check.name,
+        SqlConstraint::ForeignKey(key) => &key.name,
+        _ => &None,
+    };
+    Ok(AlterTableChange::AddConstraint {
+        constraint_name: name
+            .as_ref()
+            .map(|name| unquote_identifier_text(&name.to_string())),
+        constraint: lower_constraint(constraint)
+            .ok_or_else(|| anyhow!("Unsupported constraint type"))?,
+    })
+}
+
 fn apply_table_constraints(
     columns: &mut [ColumnDefinition],
     constraints: &[sqlparser::ast::TableConstraint],
@@ -7395,58 +7429,26 @@ fn apply_table_constraints(
                     }
                 }
             }
-            SqlConstraint::Unique(u_c) => {
-                let unique_columns = u_c
-                    .columns
+            stated => {
+                let Some(lowered) = lower_constraint(stated) else {
+                    continue;
+                };
+                let (kind, named): (_, &[String]) = match &lowered {
+                    TableConstraint::Unique { columns } => ("UNIQUE", columns),
+                    TableConstraint::ForeignKey { columns, .. } => ("FOREIGN KEY", columns),
+                    TableConstraint::Check { .. } => ("CHECK", &[]),
+                };
+                if let Some(unknown) = named
                     .iter()
-                    .map(|ident| {
-                        let name = unquote_identifier_text(&ident.to_string());
-                        if columns.iter().any(|column| column.name == name) {
-                            Ok(name)
-                        } else {
-                            Err(anyhow!("UNIQUE references unknown column {}", name))
-                        }
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                table_constraints.push(TableConstraint::Unique {
-                    columns: unique_columns,
-                });
+                    .find(|name| !columns.iter().any(|column| column.name == **name))
+                {
+                    return Err(anyhow!("{kind} references unknown column {unknown}"));
+                }
+                // `a INT UNIQUE, UNIQUE (a)` states one constraint twice.
+                if !table_constraints.contains(&lowered) {
+                    table_constraints.push(lowered);
+                }
             }
-            SqlConstraint::Check(c_c) => {
-                table_constraints.push(TableConstraint::Check {
-                    expression: format!("{}", c_c.expr),
-                });
-            }
-            SqlConstraint::ForeignKey(fk_c) => {
-                let (foreign_table, referred_columns) =
-                    (&fk_c.foreign_table, &fk_c.referred_columns);
-                let (on_delete, on_update) = (fk_c.on_delete, fk_c.on_update);
-                let fk_columns = fk_c
-                    .columns
-                    .iter()
-                    .map(|ident| {
-                        let name = unquote_identifier_text(&ident.to_string());
-                        if columns.iter().any(|column| column.name == name) {
-                            Ok(name)
-                        } else {
-                            Err(anyhow!("FOREIGN KEY references unknown column {}", name))
-                        }
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let references_columns = referred_columns
-                    .iter()
-                    .map(|ident| unquote_identifier_text(&ident.to_string()))
-                    .collect::<Vec<_>>();
-
-                table_constraints.push(TableConstraint::ForeignKey {
-                    columns: fk_columns,
-                    references_table: unquote_object_name(&foreign_table.to_string()),
-                    references_columns,
-                    on_delete: on_delete.map(map_referential_action),
-                    on_update: on_update.map(map_referential_action),
-                });
-            }
-            _ => {}
         }
     }
 

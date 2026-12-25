@@ -1,0 +1,43 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-DDL-1: constraints stated on a column were accepted and dropped
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-25). UNIQUE, CHECK and REFERENCES on a column are enforced since the change that filed this; the column options under "Still dropped" are not.
+| Priority | **HIGH** for the part that is fixed: rows that break a declared constraint were stored, without an error or a warning. **MEDIUM** for the rest.
+| Component | `src/query/sql_frontend/parser.rs`: `convert_column_def`, `column_constraints`, `lower_constraint`; `src/services/ddl/mod.rs`: `complete_references`
+| Relates to | TD-110 (table constraints), TD-RELIDEQ-2 (what a FOREIGN KEY may reference), TD-PGOLTP-5 (sequences)
+|===
+
+== What was wrong
+
+`CREATE TABLE t (id INT PRIMARY KEY, a INT UNIQUE, b INT CHECK (b > 0), r INT REFERENCES p (id))`
+succeeded and kept none of the three: `convert_column_def` ignored each column option it did
+not know. The same constraints written after the columns were enforced. `ALTER TABLE … ADD
+COLUMN` read its column with the same function.
+
+== What changed
+
+A constraint stated on a column becomes the table constraint over that column, for `CREATE
+TABLE` and for `ALTER TABLE … ADD COLUMN`, through one lowering that `ADD CONSTRAINT` uses too.
+`REFERENCES p` without a column names p's primary key, read when the table is made: an unknown
+table is 42P01, and one without a primary key is 42704.
+
+A table made before this keeps no trace of the constraint, so nothing can restore it. Add it
+with `ALTER TABLE … ADD CONSTRAINT`.
+
+== Still dropped
+
+By reading, not run: `convert_column_def` accepts and ignores these, which PostgreSQL applies:
+
+* `GENERATED … AS IDENTITY` (TD-PGOLTP-5) and `GENERATED ALWAYS AS (…) STORED`.
+* `COLLATE`.
+
+Each is to be applied, or refused with 0A000.
+
+== Tests
+
+`tests/pgwire_upsert_constraints_e2e.rs`: `a_constraint_stated_on_a_column_is_enforced`,
+`a_constraint_on_an_added_column_is_enforced`.

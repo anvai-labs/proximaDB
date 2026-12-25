@@ -4,6 +4,12 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (integrity):** `UNIQUE`, `CHECK` and `REFERENCES` written on a column were
+accepted and dropped, in `CREATE TABLE` and in `ALTER TABLE … ADD COLUMN`, so rows that
+break them were stored. They are enforced now, for tables and columns made from here on;
+add them to an older table with `ALTER TABLE … ADD CONSTRAINT`. `REFERENCES parent`
+without a column names the parent's primary key (TD-DDL-1).
+
 **Fixed (SDK search filters):** the Go, Node and Rust SDKs sent a search filter
 under a key the REST search route does not read, so a filtered search returned
 unfiltered rows with no error. They now send the route's typed `filters` list,

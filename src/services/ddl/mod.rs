@@ -21,7 +21,8 @@ use proximadb_catalog::{
     CatalogProjection, CatalogProjectionKind, CatalogSchemaEvolution, CatalogStorageLayout,
     CatalogStorageLayoutKind, CatalogStorageSpecialization, CatalogTableSchema,
     CatalogWorkloadProfile, ColumnConstraint, ProjectionFreshness, RelationalCapabilities,
-    SchemaChange,
+    SchemaChange, TableIdentifier,
+    relational::{RelationalConstraintKind, RelationalConstraintViolation},
 };
 use proximadb_data_model::ProximaType;
 use tracing::{error, info};
@@ -363,7 +364,7 @@ pub enum ColumnPosition {
 }
 
 /// Table-level constraint for ALTER TABLE
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TableConstraint {
     /// UNIQUE constraint
     Unique {
@@ -1128,7 +1129,7 @@ impl DdlService {
         &self,
         table_name: &str,
         columns: Vec<DdlColumnDefinition>,
-        constraints: Vec<TableConstraint>,
+        mut constraints: Vec<TableConstraint>,
         if_not_exists: bool,
         properties: HashMap<String, String>,
         tenant: Option<&str>,
@@ -1167,6 +1168,14 @@ impl DdlService {
             }
         }
 
+        let own_key: Vec<String> = columns
+            .iter()
+            .filter(|column| column.primary_key)
+            .map(|column| column.name.clone())
+            .collect();
+        self.complete_references(constraints.iter_mut(), &table_id, &own_key, tenant)
+            .await?;
+
         // Build catalog schema
         let schema = self.build_catalog_schema(&table_id.name, columns, constraints, properties)?;
         let provision_backing_collection = !is_catalog_only_external_table(&schema);
@@ -1190,6 +1199,49 @@ impl DdlService {
         let mut result = DdlResult::success(format!("Created table '{}'", table_name));
         result.provision_backing_collection = provision_backing_collection;
         Ok(result)
+    }
+
+    /// `REFERENCES parent` without columns names the parent's primary key.
+    /// `own_key` is the key of the table being defined, which it may name.
+    async fn complete_references(
+        &self,
+        constraints: impl Iterator<Item = &mut TableConstraint> + Send,
+        table_id: &TableIdentifier,
+        own_key: &[String],
+        tenant: Option<&str>,
+    ) -> Result<()> {
+        for constraint in constraints {
+            let TableConstraint::ForeignKey {
+                references_table,
+                references_columns,
+                ..
+            } = constraint
+            else {
+                continue;
+            };
+            if !references_columns.is_empty() {
+                continue;
+            }
+            let (catalog, parent_id) = self
+                .catalog_manager
+                .resolve_table_scoped(references_table, tenant)
+                .await?;
+            *references_columns = if &parent_id == table_id {
+                own_key.to_vec()
+            } else if catalog.table_exists(&parent_id).await? {
+                catalog.get_table(&parent_id).await?.primary_key
+            } else {
+                return Err(anyhow!("Table '{references_table}' does not exist"));
+            };
+            if references_columns.is_empty() {
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::UndefinedConstraint,
+                    format!("there is no primary key for referenced table \"{references_table}\""),
+                )
+                .into());
+            }
+        }
+        Ok(())
     }
 
     /// Drop a table from the catalog, optionally purging its data.
@@ -1351,7 +1403,7 @@ impl DdlService {
     async fn alter_table(
         &self,
         table_name: &str,
-        changes: Vec<AlterTableChange>,
+        mut changes: Vec<AlterTableChange>,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
         let (catalog, table_id) = self
@@ -1371,6 +1423,14 @@ impl DdlService {
                 table_name
             ));
         }
+
+        let own_key = schema.primary_key.clone();
+        let constraints = changes.iter_mut().filter_map(|change| match change {
+            AlterTableChange::AddConstraint { constraint, .. } => Some(constraint),
+            _ => None,
+        });
+        self.complete_references(constraints, &table_id, &own_key, tenant)
+            .await?;
 
         // TD-DML-3: a dropped column's values must never come back. Rows keep
         // a column's value as a prop keyed by its name, so (a) before a column

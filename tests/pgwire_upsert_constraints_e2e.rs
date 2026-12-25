@@ -255,3 +255,95 @@ async fn pgwire_upsert_enforces_foreign_key_and_valid_upsert_updates() {
         "a valid UPSERT must update the existing row and insert the new one"
     );
 }
+
+/// A constraint a column definition states is the table constraint over that
+/// column: UNIQUE, CHECK and REFERENCES were accepted and dropped, so a row
+/// that broke one was stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constraint_stated_on_a_column_is_enforced() {
+    let server = TestPgServer::start().await.expect("server start");
+    let client = server.connect().await.expect("connect");
+    let (p, c) = (format!("inl_p_{}", suffix()), format!("inl_c_{}", suffix()));
+    for sql in [
+        format!("CREATE TABLE {p} (id INT PRIMARY KEY, code INT UNIQUE)"),
+        format!("INSERT INTO {p} VALUES (1, 10)"),
+        // `REFERENCES p` names p's primary key.
+        format!(
+            "CREATE TABLE {c} (id INT PRIMARY KEY, a INT UNIQUE, \
+             b INT CONSTRAINT positive CHECK (b > 0), r INT REFERENCES {p}, \
+             q INT REFERENCES {p} (code), up INT REFERENCES {c})"
+        ),
+        format!("INSERT INTO {c} VALUES (1, 5, 1, 1, 10, NULL)"),
+        format!("INSERT INTO {c} VALUES (2, NULL, NULL, NULL, NULL, 1)"),
+    ] {
+        client
+            .simple_query(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let columns = ["id", "a", "b", "r", "q", "up"];
+    let before = snapshot(&client, &c, &columns).await;
+    assert_eq!(before, vec!["1|5|1|1|10|∅", "2|∅|∅|∅|∅|1"]);
+    for (sql, code) in [
+        (format!("INSERT INTO {c} (id, a) VALUES (3, 5)"), "23505"),
+        (format!("INSERT INTO {c} (id, b) VALUES (3, -1)"), "23514"),
+        (format!("INSERT INTO {c} (id, r) VALUES (3, 99)"), "23503"),
+        (format!("INSERT INTO {c} (id, q) VALUES (3, 99)"), "23503"),
+        (format!("INSERT INTO {c} (id, up) VALUES (3, 99)"), "23503"),
+        (format!("UPDATE {c} SET a = 5 WHERE id = 2"), "23505"),
+        (format!("UPDATE {c} SET b = 0 WHERE id = 1"), "23514"),
+        (format!("UPDATE {c} SET r = 99 WHERE id = 1"), "23503"),
+        (format!("DELETE FROM {p} WHERE id = 1"), "23503"),
+    ] {
+        let (got, message) = expect_db_error(&client, &sql).await;
+        assert_eq!(got, code, "{sql}: {message}");
+    }
+    assert_eq!(snapshot(&client, &c, &columns).await, before);
+    assert_eq!(
+        snapshot(&client, &p, &["id", "code"]).await,
+        vec!["1|10"],
+        "the referenced row stays"
+    );
+
+    // An unknown table, and one without a primary key, cannot be named so.
+    let keyless = format!("inl_k_{}", suffix());
+    client
+        .simple_query(&format!("CREATE TABLE {keyless} (a INT)"))
+        .await
+        .expect("a table without a key");
+    for (parent, code) in [("inl_absent", "42P01"), (keyless.as_str(), "42704")] {
+        let sql = format!("CREATE TABLE inl_bad (id INT PRIMARY KEY, r INT REFERENCES {parent})");
+        let (got, message) = expect_db_error(&client, &sql).await;
+        assert_eq!(got, code, "{sql}: {message}");
+    }
+}
+
+/// `ALTER TABLE … ADD COLUMN` keeps the constraints its column states.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constraint_on_an_added_column_is_enforced() {
+    let server = TestPgServer::start().await.expect("server start");
+    let client = server.connect().await.expect("connect");
+    let (p, t) = (format!("add_p_{}", suffix()), format!("add_t_{}", suffix()));
+    for sql in [
+        format!("CREATE TABLE {p} (id INT PRIMARY KEY)"),
+        format!("CREATE TABLE {t} (id INT PRIMARY KEY)"),
+        format!("INSERT INTO {t} VALUES (1), (2)"),
+        format!("ALTER TABLE {t} ADD COLUMN a INT UNIQUE"),
+        format!("ALTER TABLE {t} ADD COLUMN b INT CHECK (b > 0)"),
+        format!("ALTER TABLE {t} ADD COLUMN r INT REFERENCES {p}"),
+        format!("UPDATE {t} SET a = 5, b = 1 WHERE id = 1"),
+    ] {
+        client
+            .simple_query(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let before = snapshot(&client, &t, &["id", "a", "b", "r"]).await;
+    assert_eq!(before, vec!["1|5|1|∅", "2|∅|∅|∅"]);
+    for (set, code) in [("a = 5", "23505"), ("b = 0", "23514"), ("r = 9", "23503")] {
+        let sql = format!("UPDATE {t} SET {set} WHERE id = 2");
+        let (got, message) = expect_db_error(&client, &sql).await;
+        assert_eq!(got, code, "{sql}: {message}");
+    }
+    assert_eq!(snapshot(&client, &t, &["id", "a", "b", "r"]).await, before);
+}
