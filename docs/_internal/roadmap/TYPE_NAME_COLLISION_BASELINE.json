@@ -144,7 +144,6 @@
     "EmbeddingService": 1,
     "EmbeddingStats": 1,
     "EncryptionAlgorithm": 1,
-    "EncryptionKey": 1,
     "EngineCapabilities": 3,
     "EngineComparison": 1,
     "EngineMetadata": 1,
