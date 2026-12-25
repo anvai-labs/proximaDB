@@ -481,7 +481,7 @@ observability, UQL/AQL and non-Python embedded-binding surfaces, which have not 
 
 | Operator compaction (`COMPACT TABLE ... [FULL]`, `POST /api/v2/collections/{id}/compact`, Flight `"compact_collection"` with `"full": true`)
 | Beta
-| Cross-level collapse toward `[storage.compaction_config] full_target_segments` (TD-COMPACT-14). Operator class like suspend/resume: tenant-scoped, `SystemAdmin | ConfigureSystem | MaintainCollections` when an authenticated context is present; the REST endpoint is not part of the published OpenAPI spec.
+| Cross-level collapse toward `[storage.compaction_config] full_target_segments` (TD-COMPACT-14). Operator class like suspend/resume: tenant-scoped, `SystemAdmin \| ConfigureSystem \| MaintainCollections` when an authenticated context is present; the REST endpoint is not part of the published OpenAPI spec.
 | Plain `COMPACT` runs one explicit policy pass (never disarmed by `compaction:off`); FULL is synchronous with a `full_timeout_ms` request budget.
 
 | Document CRUD, query, and aggregation
