@@ -764,6 +764,37 @@ fn update_and_delete_returning_report_the_affected_images() {
     });
 }
 
+/// A write with RETURNING reads a typed literal as one without it does: the
+/// cast of its text. `CHAR 'abc'` keeps all three letters, and `VARCHAR(3)` cuts
+/// the text to three.
+#[test]
+fn returning_reads_a_typed_literal_as_the_cast_of_its_text() {
+    run(async {
+        let server = TestPgServer::start().await.expect("server");
+        let mut a = connect(&server).await;
+        let t = server.unique_name("ret_lit");
+        table(&mut a, &t).await;
+
+        for (sql, returned) in [
+            (
+                format!("INSERT INTO {t} VALUES (5, CHAR 'abc') RETURNING label"),
+                "abc",
+            ),
+            (
+                format!("UPDATE {t} SET label = CHAR 'abd' WHERE id = INT '5' RETURNING label"),
+                "abd",
+            ),
+            (
+                format!("DELETE FROM {t} WHERE label = VARCHAR(3) 'abdx' RETURNING label"),
+                "abd",
+            ),
+        ] {
+            let messages = a.simple(&sql).await;
+            expect_result(&messages, &[("label", TEXT)], &[&[returned]]);
+        }
+    });
+}
+
 /// Describe(statement) at Parse time already knows the RETURNING columns.
 #[test]
 fn describe_statement_of_insert_returning_lists_the_columns() {
