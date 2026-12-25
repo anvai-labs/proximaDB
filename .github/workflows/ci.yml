@@ -179,6 +179,7 @@ jobs:
       docs_site: ${{ steps.filter.outputs.docs_site }}
       td_citations: ${{ steps.filter.outputs.td_citations }}
       doc_guards: ${{ steps.filter.outputs.doc_guards }}
+      contract_guards: ${{ steps.filter.outputs.contract_guards }}
       proto: ${{ steps.filter.outputs.proto }}
       panic_policy: ${{ steps.filter.outputs.panic_policy }}
       capability_facade: ${{ steps.filter.outputs.capability_facade }}
@@ -454,6 +455,14 @@ jobs:
               - 'tests/scripts/test_check_env_gate_exit_rules.py'
               - 'docs/10-quality/PARTIAL_TD_CEILING.json'
               - 'docs/_internal/roadmap/DOC_REFERENCES_BASELINE.json'
+            # TD-SHAPE-1 S8: contract-derived doc/perf/capability guards must
+            # run on script-only or guard-test-only PRs even with no doc diff.
+            contract_guards:
+              - 'scripts/support_contract.py'
+              - 'scripts/validate_capability_matrix.py'
+              - 'scripts/check_doc_authority.py'
+              - 'scripts/check_perf_claims.py'
+              - 'tests/scripts/test_s8_contract_derived_guards.py'
             proto:
               - 'proto/**'
             panic_policy:
@@ -1154,13 +1163,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15  # max 1 min over 14 runs, 2026-10-09..11
     needs: changes
-    if: needs.changes.outputs.sweep == 'true' || needs.changes.outputs.docs == 'true'
+    if: needs.changes.outputs.sweep == 'true' || needs.changes.outputs.docs == 'true' || needs.changes.outputs.contract_guards == 'true'
     steps:
       - uses: actions/checkout@v7
       - name: Lint customer-facing docs vs the support contract
         run: python3 scripts/check_doc_authority.py
       - name: Cross-check perf claims vs BENCHMARK_EVIDENCE.toml
         run: python3 scripts/check_perf_claims.py
+      - name: Test contract-derived guards and negative controls (TD-SHAPE-1 S8)
+        run: python3 -m unittest discover -s tests/scripts -p 'test_s8_contract_derived_guards.py' -v
 
   risk-coverage:
     name: Risk-Coverage Contract
@@ -1210,7 +1221,7 @@ jobs:
     # the validator now also guards the maturity-contract reconciliation in
     # SUPPORTED_SURFACE / TECHNICAL_DEBT / PRD / VISION, so a docs-only PR that
     # weakens those banners must trip this gate too.
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.docs == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.docs == 'true' || needs.changes.outputs.contract_guards == 'true'
     steps:
       - uses: actions/checkout@v7
       - name: Validate capability matrix

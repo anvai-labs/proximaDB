@@ -173,6 +173,7 @@ check: fmt clippy test hygiene-check
 capability-matrix-check:
 	@echo "🧭 Validating capability matrix..."
 	python3 scripts/validate_capability_matrix.py
+	python3 -m unittest discover -s tests/scripts -p 'test_s8_contract_derived_guards.py'
 
 mvp-contract-check:
 	@echo "🎯 Validating the MVP trust corridor..."

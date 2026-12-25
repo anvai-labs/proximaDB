@@ -25,7 +25,7 @@ recall benchmark: for recall on real data, see the quantization table below.
 |Insert throughput, one 10,000-vector batch|SST 187K to 213K vectors per second; NOVA 286K to 334K|`ingest_throughput`
 |===
 
-HELIX is not listed: the same run read its recall at 2.0%, a defect fixed on 2026-12-22
+HELIX is not listed: the same run (`vector_search_latency`) read its recall at 2.0%, a defect fixed on 2026-12-22
 (TD-HELIX-3) and not measured again here. These are indicative local figures at a small scale. They say nothing about a ten-million-vector
 collection, a streaming small-batch write path or an object store.
 

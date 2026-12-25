@@ -101,7 +101,7 @@ Matrix Trinity approach:
   3. P² Matrix: Within selected clusters, O(1) neighbor lookup
   4. Cost: O(10 × 1000) + O(boundary) + O(1) = O(10K)
 
-Speedup: 100x for typical queries
+Note: Illustrative operation-count sketch only (experimental; unmeasured in BENCHMARK_EVIDENCE.toml)
 ----
 
 === P² Matrix: Intra-RowGroup Distances
@@ -139,8 +139,7 @@ flowchart LR
 
 * Full precision: N × N × 4 bytes = 4MB for 1000 vectors
 * Quantized: N × N × 2 bytes = 2MB for 1000 vectors
-* Error: <0.1% for typical embedding distances
-* **50% storage reduction with negligible quality loss**
+* 16-bit storage halves the P² matrix footprint relative to 32-bit floats (distance-accuracy trade-off unmeasured in `BENCHMARK_EVIDENCE.toml`)
 
 === K² Matrix: Inter-Centroid Navigation
 
@@ -153,8 +152,7 @@ Dense storage (naive):
 
 Sparse storage (RAPTOR):
   Only store distances < 3× average
-  Result: ~30% non-zero entries
-  Savings: 70% memory reduction
+  Drops distant centroid pairs to reduce K² footprint (exact savings depend on corpus distribution; unmeasured)
 
 Example:
   avg_distance = 0.5
@@ -351,11 +349,11 @@ sequenceDiagram
     CPU->>CPU: Continue with K² navigation
 ----
 
-**Performance**:
+**Trade-off (unmeasured — RAPTOR is Experimental)**:
 
-* CPU (SIMD): 1000×1000 distances = 50ms
-* GPU (Metal): 1000×1000 distances = 8ms
-* **6x speedup for P² matrix building**
+* CPU (SIMD) avoids device transfer overhead for small batches.
+* GPU (Metal) parallelizes O(N²) pairwise distance work once batch size amortizes memory copy and kernel launch overhead.
+* No dated ledger measurement exists in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 
 === GPU Threshold
 
@@ -363,11 +361,9 @@ sequenceDiagram
 ----
 GPU Threshold Decision:
 
-GPU overhead: ~2ms for memory copy + kernel launch
-
-Breakeven analysis:
-  N < 100: CPU faster (overhead dominates)
-  N >= 100: GPU faster (parallelism wins)
+Breakeven rule:
+  N < gpu_min_batch_size:  CPU faster (copy + kernel launch overhead dominates)
+  N >= gpu_min_batch_size: GPU parallelism amortizes launch overhead
 
 Default: gpu_min_batch_size = 100
 ----
@@ -475,9 +471,9 @@ RUST_LOG=proximadb::storage::engines::impls::raptor::smart_rowgroup_sizing=debug
 
 1. **Matrix Trinity architecture** - P² (intra-cluster), K² (inter-cluster), P×K (adaptive) provide complete distance coverage
 2. **Adaptive row group sizing** - 500-5000 vectors based on expected k value
-3. **GPU acceleration** - Metal MPS for P² matrix building (6x speedup)
+3. **GPU acceleration** - Metal MPS offload for P² matrix building above `gpu_min_batch_size` (experimental; unmeasured)
 4. **Learned optimization** - P×K matrix adapts to query patterns over time
-5. **Sparse K² storage** - 70% memory reduction by skipping distant centroids
+5. **Sparse K² storage** - omits distant centroid pairs to reduce K² footprint (experimental; unmeasured)
 
 ---
 
