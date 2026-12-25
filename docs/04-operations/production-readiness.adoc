@@ -41,7 +41,7 @@ This document defines the production readiness criteria for ProximaDB features, 
 
 |**Archived**
 | Removed from active development. Moved to archive/ directory. Maintained for historical reference only.
-|===]
+|===
 
 === Core Criteria
 
@@ -66,7 +66,7 @@ This document defines the production readiness criteria for ProximaDB features, 
 | Documentation examples
 | 90%+
 | Code examples in docs must be accurate
-|===]
+|===
 
 **Measurement**:
 [source,bash]
@@ -114,8 +114,8 @@ All production-ready features must meet documented performance benchmarks:
 
 | Memory usage
 | <2GB for 1M vectors (768d)
-| `cargo test --lib -- --test-threads=1 | grep memory`
-|===]
+| `cargo test --lib -- --test-threads=1 \| grep memory`
+|===
 
 **Acceptance**: All benchmarks meet or exceed targets in CI
 
@@ -147,7 +147,7 @@ Production-ready features must pass security validation:
 
 | Encryption in transit
 | TLS 1.2+ required for all network traffic
-|===]
+|===
 
 **Acceptance**: Security audit passes with no critical findings
 
@@ -176,7 +176,7 @@ Production-ready features require comprehensive documentation:
 
 | Backward Compatibility
 | Documented breaking changes and migration paths
-|===]
+|===
 
 **Acceptance**: All documentation complete and reviewed
 
@@ -202,7 +202,7 @@ Production-ready features must handle errors gracefully:
 
 | Graceful degradation
 | Fail-safe behavior when possible
-|===**
+|===
 
 **Acceptance**: Error handling review passes
 
@@ -225,7 +225,7 @@ Production-ready features maintain backward compatibility:
 
 | Protocol compatibility
 | Old clients can talk to new servers (within major version)
-|===**
+|===
 
 **Acceptance**: Migration guide provided for any breaking changes
 
@@ -254,7 +254,7 @@ Production-ready features must be operable at scale:
 
 | Testing
 | Integration tests, load tests, chaos tests
-|===**
+|===
 
 **Acceptance**: Operations review passes
 
@@ -327,7 +327,6 @@ does not acquire a support tier merely by appearing in the repository.
 === Beta
 
 * **NOVA** - 🟡 Beta alternate vector engine.
-* **HELIX** - Experimental (demoted from Beta on 2026-12-24; see the support contract's storage engine matrix).
 * **ORION graph operations** - 🟡 Beta; ORION is a rebuildable projection,
   and graph creation/DDL is REST-only.
 * **Federated SQL** - 🟡 Beta; full PostgreSQL/OLTP/HTAP parity is not
@@ -361,6 +360,7 @@ does not acquire a support tier merely by appearing in the repository.
 
 * **Distributed cluster execution** - ⚠️ Experimental; transport and
   remote execution remain partial. Multi-region operation is not Beta.
+* **HELIX** - ⚠️ Experimental (demoted from Beta on 2026-12-24; see the support contract's storage engine matrix).
 * **RAPTOR** - ⚠️ Experimental, feature-gated engine; not a supported
   migration target.
 * **SWIFT** - ❌ Removed (2026-12-22, #2764, ADR-096 §3): the engine code is

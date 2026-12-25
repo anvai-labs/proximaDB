@@ -65,7 +65,7 @@ before removal and is kept as history only.
 
 **Recommended Use**: None - use SST (supported) or NOVA (Beta)
 
-## Production Alternatives
+## Supported Alternatives
 
 ### For Hierarchical Use Cases (SWIFT alternative):
 - **SST**: Sorted String Table with efficient range queries
@@ -74,7 +74,7 @@ before removal and is kept as history only.
 
 ### For Adaptive Workloads (RAPTOR alternative):
 - **SST**: the supported default; start here
-- **HELIX**: High-dimensional data with PCA dimension reduction
+- **NOVA** (Beta): compare recall and per-query I/O against SST on your own data first
 - **SST**: Efficient for static workloads with good performance
 
 ## Migration Guide
