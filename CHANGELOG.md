@@ -9,6 +9,11 @@ with one PUT per copy in place of a multipart upload, and the check for a due
 compaction reuses the listing the flush already fetched. The first small flush of a
 collection on S3 sends five requests at the PUT price instead of ten (TD-METERDIR-1).
 
+**Fixed (local disk cache):** with `PROXIMADB_CACHE_LOCAL_DISK_PATH` set, the cache's
+files and directories are readable by the server's own user only (Unix), and dropping
+a collection also removes the whole-segment copies kept for a pinned collection
+(TD-CACHE-9).
+
 **Added (experimental, off by default):** a compacted SST segment can record how
 many of its cells a search has to read for a recall target
 (`[storage.sst_config.coarse_probe] algorithm = "calibrated"`, `target_recall`),

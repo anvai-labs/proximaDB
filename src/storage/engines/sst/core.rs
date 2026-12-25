@@ -96,11 +96,13 @@ pub async fn purge_warm_tier_prefix(path_prefix: &str) -> usize {
     if let Some(cache) = get_global_oid_resolver_cache() {
         cache.invalidate_prefix(path_prefix);
     }
+    // Pinned copies live in the process store, with or without the pair below.
+    let pinned_copies = super::segment_io::forget_directory(path_prefix).await;
     let Some((invariants, survivor)) = get_warm_tier_caches() else {
-        return 0;
+        return pinned_copies;
     };
     let invariant_entries = invariants.invalidate_prefix_all(path_prefix).await;
-    invariant_entries + survivor.purge_prefix(path_prefix).await
+    pinned_copies + invariant_entries + survivor.purge_prefix(path_prefix).await
 }
 
 /// TD-DELVEC-1 WI-3c / C2: process-global OID resolver cache (sibling to

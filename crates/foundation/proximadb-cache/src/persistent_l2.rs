@@ -155,7 +155,7 @@ impl PersistentByteStore {
     /// Open or rebuild a store rooted at `base`, bounded by `max_bytes`.
     pub fn open(base: impl AsRef<Path>, max_bytes: u64) -> std::io::Result<Self> {
         let base = base.as_ref().to_path_buf();
-        std::fs::create_dir_all(&base)?;
+        create_private_dir(&base)?;
         // SC4-4: staging files a crash left behind are garbage (an entry is
         // only ever indexed from a completed write under a shard).
         // Best-effort: a cleanup failure must never disable the whole tier
@@ -166,7 +166,7 @@ impl PersistentByteStore {
             let _ = std::fs::remove_dir_all(&staging);
         }
         for shard in 0..SHARDS {
-            std::fs::create_dir_all(base.join(format!("shard_{shard:02}")))?;
+            create_private_dir(&base.join(format!("shard_{shard:02}")))?;
         }
         let inner = Arc::new(StoreInner {
             base,
@@ -271,7 +271,7 @@ impl PersistentByteStore {
     /// be RAM-backed).
     pub fn staging_dir(&self) -> std::io::Result<PathBuf> {
         let dir = self.inner.base.join("staging");
-        std::fs::create_dir_all(&dir)?;
+        create_private_dir(&dir)?;
         Ok(dir)
     }
 
@@ -1126,6 +1126,14 @@ impl PersistentByteStore {
         removed
     }
 
+    /// Remove every whole-object ([`object_key`]) and region ([`region_key`])
+    /// copy below `directory`, under any spelling of it.
+    pub async fn remove_under(&self, directory: &str) -> usize {
+        let directory = canonical_location(directory);
+        self.remove_where(|key| protection_prefix_matches(key, &directory))
+            .await
+    }
+
     /// Recency tick for a READ or classification. Always >= 2: new entries
     /// (and entries restored at open) sit at touch 1, so any entry that has
     /// been read or classified resident since outranks every never-read one
@@ -1303,10 +1311,7 @@ fn write_entry_file(
         )
     })?;
     let value_len = value.len() as u64;
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(temp_path)?;
+    let mut file = create_private_file(temp_path)?;
     let result = (|| {
         file.write_all(MAGIC)?;
         file.write_all(&[class as u8])?;
@@ -1404,11 +1409,7 @@ fn write_entry_file_range(
             "persistent cache entry length overflows u64",
         )
     })?;
-    let mut output = std::fs::OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .open(temp_path)?;
+    let mut output = create_private_file(temp_path)?;
     let result = (|| {
         output.write_all(MAGIC)?;
         output.write_all(&[class as u8])?;
@@ -1792,6 +1793,30 @@ pub fn object_key(path: &str) -> String {
     format!("{OBJECT_KEY_PREFIX}{}", canonical_location(path))
 }
 
+/// Create `path` readable by the server's own user only (entries are copies of
+/// stored rows), and close a directory an earlier version left open.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Create a new entry file readable by the server's own user only.
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// The on-disk size of an entry: what pins and the budget are charged.
 fn stored_len(key: &str, value_len: u64) -> u64 {
     HEADER_LEN
@@ -1905,6 +1930,71 @@ mod tests {
     };
     use std::io::{Seek, SeekFrom, Write};
     use std::sync::Arc;
+
+    /// The entries are copies of stored rows, so only the server's own user
+    /// may read them: also in a directory an earlier version left open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_files_and_directories_are_private_to_the_server_user() {
+        use std::os::unix::fs::PermissionsExt;
+        fn assert_private(path: &std::path::Path) {
+            let mode = std::fs::metadata(path).expect("stat").permissions().mode() & 0o777;
+            let expected = if path.is_dir() { 0o700 } else { 0o600 };
+            assert_eq!(mode, expected, "{} has mode {mode:o}", path.display());
+            if path.is_dir() {
+                for entry in std::fs::read_dir(path).expect("read dir") {
+                    assert_private(&entry.expect("entry").path());
+                }
+            }
+        }
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let base = dir.path().join("cache");
+        std::fs::create_dir_all(base.join("shard_00")).expect("earlier directory");
+        for open in [base.clone(), base.join("shard_00")] {
+            std::fs::set_permissions(open, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let source = dir.path().join("source");
+        std::fs::write(&source, [7u8; 256]).expect("source");
+
+        let store = PersistentByteStore::open(&base, 1 << 20).expect("open");
+        store
+            .put("a", L2Class::Survivor, Arc::from([1u8; 64].as_slice()))
+            .await
+            .expect("put");
+        store
+            .put_file_range("b".to_string(), L2Class::Invariants, &source, 0, 256)
+            .await
+            .expect("put file");
+        store.staging_dir().expect("staging");
+        assert_eq!(store.entry_count(), 2);
+        assert_private(&base);
+    }
+
+    /// A dropped collection leaves neither whole-object nor region copies,
+    /// under any spelling of its directory; a sibling whose name merely starts
+    /// the same keeps its own.
+    #[tokio::test]
+    async fn remove_under_drops_every_copy_below_the_directory_only() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = PersistentByteStore::open(dir.path(), 1 << 20).expect("open");
+        let doomed = "adls://bucket/tenant/collection-12";
+        let sibling = "az://bucket/tenant/collection-123/data/L1.pax";
+        let value: Arc<[u8]> = Arc::from([1u8; 64].as_slice());
+        for key in [
+            object_key(&format!("{doomed}/data/L1.pax")),
+            super::region_key("index", &format!("{doomed}/data/L1.pax")),
+            object_key(sibling),
+            super::region_key("index", sibling),
+        ] {
+            store
+                .put(&key, L2Class::Invariants, value.clone())
+                .await
+                .expect("put");
+        }
+        assert_eq!(store.remove_under(&format!("{doomed}/")).await, 2);
+        assert!(store.entry_len(&object_key(sibling)).is_some());
+        assert_eq!(store.entry_count(), 2);
+    }
 
     /// TD-IOBUDGET-3: a never-read entry sits at tick 1; classification
     /// (`touch_entry_len`) and reads tick strictly above it, even on a fresh

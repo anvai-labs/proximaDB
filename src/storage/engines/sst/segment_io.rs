@@ -382,7 +382,8 @@ fn warn_rate_limited(message: &str) {
 }
 
 /// Object keys retired recently (bounded FIFO): a backfill that listed a
-/// segment, then lost the race to its retirement, removes its late copy.
+/// segment, then lost the race to its retirement, removes its late copy. A key
+/// that ends in `/` is a dropped collection's directory and covers all below it.
 fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<String>> {
     static RETIRED: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<String>>> =
         std::sync::OnceLock::new();
@@ -394,7 +395,10 @@ fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<String
 
 /// After a put: if the object was retired meanwhile, drop the late copy.
 fn drop_if_retired(store: &PersistentByteStore, key: &str) -> bool {
-    if retired().iter().any(|retired| retired == key) {
+    if retired()
+        .iter()
+        .any(|retired| retired == key || (retired.ends_with('/') && key.starts_with(retired)))
+    {
         store.remove(key);
         return true;
     }
@@ -545,20 +549,34 @@ pub async fn seed_object_from_local_file(path: &str, local: &Path) -> anyhow::Re
 /// that raced this retirement drops its late copy too.
 pub fn forget_object(path: &str) {
     let key = object_key(path);
-    {
-        let mut recent = retired();
-        // A key retired twice (a directory generation dropped as g-1, then
-        // collected) is remembered once, so it does not double its share of
-        // the bounded set.
-        if !recent.iter().any(|retired| retired == &key) {
-            if recent.len() >= RETIRED_MEMORY {
-                recent.pop_front();
-            }
-            recent.push_back(key.clone());
-        }
-    }
+    remember_retired(&key);
     if let Some(store) = proximadb_cache::process_store() {
         store.remove(&key);
+    }
+}
+
+/// A dropped collection: remove every pinned copy below its `directory`, and
+/// remember the directory, so a warm that raced the drop removes its late copy.
+/// Returns how many copies were removed.
+pub(crate) async fn forget_directory(directory: &str) -> usize {
+    let directory = format!("{}/", directory.trim_end_matches('/'));
+    remember_retired(&object_key(&directory));
+    match proximadb_cache::process_store() {
+        Some(store) => store.remove_under(&directory).await,
+        None => 0,
+    }
+}
+
+fn remember_retired(key: &str) {
+    let mut recent = retired();
+    // A key retired twice (a directory generation dropped as g-1, then
+    // collected) is remembered once, so it does not double its share of
+    // the bounded set.
+    if !recent.iter().any(|retired| retired == key) {
+        if recent.len() >= RETIRED_MEMORY {
+            recent.pop_front();
+        }
+        recent.push_back(key.to_string());
     }
 }
 
@@ -1273,6 +1291,32 @@ mod tests {
         assert!(!warm_object(fs.as_ref(), &path, None).await.expect("warm"));
         assert_eq!(armed.store.entry_len(&object_key(&path)), None);
         assert_eq!(armed.store.covered_bytes("race"), 0, "nothing stays pinned");
+    }
+
+    /// Dropping a collection leaves none of its pinned copies on local disk,
+    /// also not from a warm that finishes after the drop; a sibling
+    /// collection keeps its copy.
+    #[tokio::test]
+    async fn a_dropped_collection_leaves_no_copy() {
+        let root = tempfile::tempdir().expect("root");
+        let (covered, _) = dirs(root.path());
+        let armed = arm(&covered, "drop", 32 << 20);
+        let (fs, _) = counting_local(root.path()).await;
+        let (path, _) = segment(&covered, "L1_d.pax", 2_048);
+        let (late, _) = segment(&covered, "L1_late.pax", 2_048);
+        assert!(warm_object(fs.as_ref(), &path, None).await.expect("warm"));
+        assert!(armed.store.covered_bytes("drop") > 0);
+
+        crate::storage::engines::sst::core::purge_warm_tier_prefix(&covered.to_string_lossy())
+            .await;
+        assert_eq!(
+            resident_len(&path),
+            None,
+            "the copy went with the collection"
+        );
+
+        assert!(!warm_object(fs.as_ref(), &late, None).await.expect("warm"));
+        assert_eq!(armed.store.covered_bytes("drop"), 0, "nothing stays pinned");
     }
 
     /// Review S5: an object the grant's budget cannot pin is not fetched at
