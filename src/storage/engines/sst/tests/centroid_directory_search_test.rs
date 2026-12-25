@@ -1247,13 +1247,11 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn a_compaction_under_the_calibrated_policy_sets_the_cells_a_search_reads() {
-        use crate::bench::io_cost::Corpus;
+        use crate::bench::io_cost::{Corpus, PARTITION_FIELD, QuerySpec, measured_search};
         use crate::core::config::CoarseProbeConfig;
         use crate::storage::engines::sst::centroid_directory_publisher::load_newest_directory;
-        use crate::storage::engines::sst::segment_format::{
-            centroid_directory_nprobe_for, init_coarse_probe_settings,
-        };
-        use proximadb_storage_common::centroid_directory::LiveSegment;
+        use crate::storage::engines::sst::segment_format::init_coarse_probe_settings;
+        use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
 
         struct Restore;
         impl Drop for Restore {
@@ -1275,7 +1273,7 @@ mod tests {
             queries: vec![base[7].clone()],
             base,
             provided: None,
-            partitions: None,
+            partitions: Some(1),
             filterable: Vec::new(),
         };
         // SAFETY: serialized, and restored by the guard above.
@@ -1312,37 +1310,45 @@ mod tests {
                 .await
                 .expect("the compaction published a directory");
             assert_eq!(dir.segments.len(), 1);
-            let segment = &dir.segments[0];
-            let live = [LiveSegment {
-                name: segment.name.clone(),
-                size_bytes: segment.size_bytes,
-            }];
-            let plan = dir
-                .plan_probe(
-                    &corpus.queries[0],
-                    &live,
-                    |usable| centroid_directory_nprobe_for(&url, usable, TOP_K),
-                    |_| 0,
+            let mut read = Vec::new();
+            // The collection's plan, the segment's own, and one under a filter
+            // that every row passes.
+            for (directory, filtered) in [(true, false), (false, false), (true, true)] {
+                set_directory_read(directory);
+                let spec = QuerySpec::new(
+                    corpus.queries[0].clone(),
+                    TOP_K,
+                    DistanceMetric::Euclidean,
+                    crate::core::search::SearchMode::Approximate { nprobe: None },
                 )
-                .unwrap();
-            counts.push((
-                segment.calibration,
-                plan.cells_by_segment[&segment.name].len(),
-            ));
+                .with_filter(filtered.then(|| FilterExpression::Comparison {
+                    field: PARTITION_FIELD.to_string(),
+                    operator: ComparisonOperator::Equals,
+                    value: serde_json::json!("p0"),
+                }));
+                let searched = measured_search(&flushed.engine, &flushed.collection, spec)
+                    .await
+                    .unwrap();
+                assert_eq!(searched.hits.len(), TOP_K);
+                read.push(searched.snapshot.ivf_cells_probed);
+            }
+            counts.push((dir.segments[0].calibration, read));
         }
-        let (without, by_rule) = counts[0];
-        assert_eq!(without, None, "the default policy measures nothing");
-        assert_eq!(by_rule, 16, "2 * sqrt(64)");
-        let (calibration, read) = counts[1];
+        eprintln!("cells read: {counts:?}");
+        assert_eq!(counts[0], (None, vec![16; 3]), "by the rule, 2 * sqrt(64)");
+        let (calibration, read) = &counts[1];
         let recorded = calibration
             .expect("the calibrated policy measures")
             .cells_for(TOP_K, 0.975)
-            .unwrap();
+            .unwrap() as u64;
+        assert!(
+            (3..16).contains(&recorded),
+            "a count the rule would not give"
+        );
         assert_eq!(
             read,
-            recorded.max(3),
-            "the recorded count, at least the floor"
+            &[recorded, recorded, 16],
+            "the recorded count; under a filter at least the rule's"
         );
-        assert_ne!(read, by_rule, "a count the rule would not give");
     }
 }

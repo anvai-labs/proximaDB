@@ -804,49 +804,70 @@ pub struct UsableCells<'a> {
 }
 
 /// How many cells a query's plan reads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CellCount {
-    /// This many distinct cells, the nearest of the whole collection.
-    Total(usize),
-    /// For every segment (by index), this many of its own nearest non-empty
-    /// cells. A calibration counts its segment's cells, and segments that share a
-    /// cell space can fill different ones, so the counts do not combine.
-    PerSegment(Vec<usize>),
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CellCount {
+    /// By segment index: how many of its own nearest non-empty cells a calibrated
+    /// segment reads. A calibration counts its segment's cells, and segments that
+    /// share a cell space can fill different ones, so the counts do not combine.
+    own: Vec<Option<usize>>,
+    /// Distinct cells, the nearest of all the segments without an own count.
+    shared: usize,
 }
 
 impl From<usize> for CellCount {
-    fn from(cells: usize) -> Self {
-        Self::Total(cells)
+    fn from(shared: usize) -> Self {
+        Self {
+            own: Vec::new(),
+            shared,
+        }
+    }
+}
+
+impl CellCount {
+    fn own(&self, segment_idx: u32) -> Option<usize> {
+        self.own.get(segment_idx as usize).copied().flatten()
     }
 }
 
 impl UsableCells<'_> {
-    /// Each usable segment's own count, from its calibration if it has one and the
-    /// number of its non-empty cells. `None` when no usable segment is calibrated.
-    pub fn per_segment(
+    /// Each calibrated segment's own count, from its calibration and the number
+    /// of its non-empty cells. The others share what `shared` gives for the cells
+    /// and rows they hold, which without a calibration is the whole collection.
+    pub fn calibrated(
         &self,
-        count: impl Fn(Option<&ProbeCalibration>, usize) -> usize,
-    ) -> Option<CellCount> {
-        let segments = || self.dir.segments.iter().zip(self.usable);
-        if !segments().any(|(s, usable)| *usable && s.calibration.is_some()) {
-            return None;
-        }
+        own: impl Fn(&ProbeCalibration, usize) -> usize,
+        shared: impl Fn(&UsableCells<'_>) -> usize,
+    ) -> CellCount {
         let mut non_empty = vec![0usize; self.usable.len()];
         for cell in self.dir.cells.iter().filter(|c| c.rows() > 0) {
             non_empty[cell.segment_idx as usize] += 1;
         }
-        Some(CellCount::PerSegment(
-            segments()
-                .zip(non_empty)
-                .map(|((segment, usable), cells)| {
-                    if *usable && cells > 0 {
-                        count(segment.calibration.as_ref(), cells)
-                    } else {
-                        0
-                    }
+        let own: Vec<Option<usize>> = self
+            .dir
+            .segments
+            .iter()
+            .zip(self.usable)
+            .zip(non_empty)
+            .map(|((segment, usable), cells)| {
+                let calibration = segment.calibration.as_ref().filter(|_| *usable)?;
+                Some(if cells > 0 {
+                    own(calibration, cells)
+                } else {
+                    0
                 })
-                .collect(),
-        ))
+            })
+            .collect();
+        let rest: Vec<bool> = self
+            .usable
+            .iter()
+            .zip(&own)
+            .map(|(usable, own)| *usable && own.is_none())
+            .collect();
+        let rest = self.dir.usable_cells(&rest);
+        CellCount {
+            own,
+            shared: if rest.cells > 0 { shared(&rest) } else { 0 },
+        }
     }
 }
 
@@ -1381,7 +1402,7 @@ impl PaxCentroidDirectory {
     /// that keeps recall when cells are small). `None` on a dimension
     /// mismatch.
     pub fn select_cells(&self, query: &[f32], nprobe: usize, min_rows: u64) -> Option<Vec<usize>> {
-        self.select_usable_cells(query, &CellCount::Total(nprobe), min_rows, |_| true)
+        self.select_usable_cells(query, &nprobe.into(), min_rows, |_| true)
     }
 
     /// [`Self::select_cells`] restricted to cells of segments `usable` accepts,
@@ -1390,6 +1411,9 @@ impl PaxCentroidDirectory {
     /// once each, so a selected cell is probed in every usable segment that
     /// holds it and counts once toward `nprobe`. With one model per segment
     /// every cell is distinct and this is the D2 behaviour.
+    ///
+    /// A segment with its own count takes its cells alone: they are not probed in
+    /// the segments that share them, and count toward its number only.
     fn select_usable_cells(
         &self,
         query: &[f32],
@@ -1398,28 +1422,43 @@ impl PaxCentroidDirectory {
         usable: impl Fn(u32) -> bool,
     ) -> Option<Vec<usize>> {
         let ranked = self.rank_cells(query)?;
-        let nprobe = match count {
-            CellCount::Total(cells) => *cells,
-            CellCount::PerSegment(cells) => {
-                return Some(self.select_per_segment(&ranked, cells, min_rows, usable));
-            }
-        };
         let spaces = self.cell_spaces();
-        let group = |c: &DirectoryCell| (spaces[c.segment_idx as usize], c.a0_cell);
+        let group = |c: &DirectoryCell| {
+            let alone = count.own(c.segment_idx).map(|_| c.segment_idx);
+            (spaces[c.segment_idx as usize], c.a0_cell, alone)
+        };
         let eligible = |c: &DirectoryCell| c.rows() > 0 && usable(c.segment_idx);
-        let mut group_rows: HashMap<(u64, u32), u64> = HashMap::new();
+        let mut group_rows: HashMap<(u64, u32, Option<u32>), u64> = HashMap::new();
         for cell in self.cells.iter().filter(|c| eligible(c)) {
             *group_rows.entry(group(cell)).or_default() += cell.rows();
         }
-        let mut chosen: HashSet<(u64, u32)> = HashSet::new();
+        let mut chosen: HashSet<(u64, u32, Option<u32>)> = HashSet::new();
         let mut rows = 0u64;
-        for scored in &ranked {
-            if chosen.len() >= nprobe && rows >= min_rows {
-                break;
-            }
-            let cell = &self.cells[scored.cell];
-            if eligible(cell) && chosen.insert(group(cell)) {
-                rows += group_rows[&group(cell)];
+        let mut own = count.own.clone();
+        let mut shared = count.shared;
+        // The counts first, then the nearest of the rest up to the row floor.
+        for floor in [false, true] {
+            for scored in &ranked {
+                let cell = &self.cells[scored.cell];
+                if !eligible(cell) || chosen.contains(&group(cell)) {
+                    continue;
+                }
+                if floor {
+                    if rows >= min_rows {
+                        break;
+                    }
+                } else {
+                    let left = match own.get_mut(cell.segment_idx as usize) {
+                        Some(Some(own)) => own,
+                        _ => &mut shared,
+                    };
+                    if *left == 0 {
+                        continue;
+                    }
+                    *left -= 1;
+                }
+                chosen.insert(group(cell));
+                rows = rows.saturating_add(group_rows[&group(cell)]);
             }
         }
         Some(
@@ -1431,39 +1470,6 @@ impl PaxCentroidDirectory {
                 .map(|(_, idx)| idx)
                 .collect(),
         )
-    }
-
-    /// Every usable segment's own `needed` nearest non-empty cells, then the
-    /// nearest of the rest until `min_rows` rows are selected; in rank order.
-    fn select_per_segment(
-        &self,
-        ranked: &[ScoredCell],
-        needed: &[usize],
-        min_rows: u64,
-        usable: impl Fn(u32) -> bool,
-    ) -> Vec<usize> {
-        let mut left = needed.to_vec();
-        let mut rows = 0u64;
-        let mut chosen = vec![false; ranked.len()];
-        for floor in [false, true] {
-            for (scored, chosen) in ranked.iter().zip(&mut chosen) {
-                let cell = &self.cells[scored.cell];
-                if *chosen || cell.rows() == 0 || !usable(cell.segment_idx) {
-                    continue;
-                }
-                let left = &mut left[cell.segment_idx as usize];
-                *chosen = if floor { rows < min_rows } else { *left > 0 };
-                if *chosen {
-                    *left = left.saturating_sub(1);
-                    rows = rows.saturating_add(cell.rows());
-                }
-            }
-        }
-        ranked
-            .iter()
-            .zip(chosen)
-            .filter_map(|(scored, chosen)| chosen.then_some(scored.cell))
-            .collect()
     }
 
     /// Per segment, the id of its **cell space**: its model plus its exact
@@ -1575,59 +1581,14 @@ impl PaxCentroidDirectory {
             .iter()
             .map(|s| s.is_covered() && live_sizes.get(s.name.as_str()) == Some(&s.size_bytes))
             .collect();
-        // Region-A bytes per GROUP, keyed exactly as the probe groups them.
-        // Probing one group reads every usable segment's entry for it, so the
-        // per-group cost is the SUM across those entries.
-        let mut bytes_by_group: HashMap<(u64, u32), u64> = HashMap::new();
-        for cell in self
-            .cells
-            .iter()
-            .filter(|c| usable[c.segment_idx as usize] && c.rows() > 0)
-        {
-            // saturating (mandate #4): a_len is file-derived and unbounded
-            // at parse; a corrupt/crafted directory must not panic (debug) or
-            // wrap (release) the per-group sum (#2419 review round 19).
-            let group = bytes_by_group
-                .entry((self.cell_spaces()[cell.segment_idx as usize], cell.a0_cell))
-                .or_insert(0);
-            *group = group.saturating_add(cell.entry.a_len);
-        }
-        let usable_cells = bytes_by_group.len();
-        if usable_cells == 0 {
+        let usable_cells = self.usable_cells(&usable);
+        if usable_cells.cells == 0 {
             return None;
         }
-        // Mean over NON-EMPTY groups only: a zero-byte group is never read,
-        // so averaging it in biased the estimate low and let a byte budget
-        // plan more cells than its cap affords.
-        let avg_group_bytes = {
-            let mut total = 0u64;
-            let mut counted = 0u64;
-            for bytes in bytes_by_group.values() {
-                if *bytes > 0 {
-                    total = total.saturating_add(*bytes);
-                    counted += 1;
-                }
-            }
-            total.checked_div(counted).unwrap_or(0)
-        };
-        let usable_rows: u64 = self
-            .segments
-            .iter()
-            .zip(&usable)
-            .filter(|(_, u)| **u)
-            .map(|(s, _)| s.rows_covered)
-            .sum();
         let selected = self.select_usable_cells(
             query,
-            &nprobe_for(&UsableCells {
-                cells: usable_cells,
-                rows: usable_rows,
-                avg_group_bytes,
-                dir: self,
-                usable: &usable,
-            })
-            .into(),
-            min_rows_for_rows(usable_rows),
+            &nprobe_for(&usable_cells).into(),
+            min_rows_for_rows(usable_cells.rows),
             |segment_idx| usable[segment_idx as usize],
         )?;
         let mut cells_by_segment: HashMap<String, Vec<u32>> = self
@@ -1647,8 +1608,58 @@ impl PaxCentroidDirectory {
         }
         Some(ProbePlan {
             cells_by_segment,
-            usable_cells,
+            usable_cells: usable_cells.cells,
         })
+    }
+
+    /// The cells and rows of the segments `usable` marks.
+    fn usable_cells<'a>(&'a self, usable: &'a [bool]) -> UsableCells<'a> {
+        // Region-A bytes per GROUP, keyed exactly as the probe groups them.
+        // Probing one group reads every usable segment's entry for it, so the
+        // per-group cost is the SUM across those entries.
+        let mut bytes_by_group: HashMap<(u64, u32), u64> = HashMap::new();
+        for cell in self
+            .cells
+            .iter()
+            .filter(|c| usable[c.segment_idx as usize] && c.rows() > 0)
+        {
+            // saturating (mandate #4): a_len is file-derived and unbounded
+            // at parse; a corrupt/crafted directory must not panic (debug) or
+            // wrap (release) the per-group sum (#2419 review round 19).
+            let group = bytes_by_group
+                .entry((self.cell_spaces()[cell.segment_idx as usize], cell.a0_cell))
+                .or_insert(0);
+            *group = group.saturating_add(cell.entry.a_len);
+        }
+        let usable_cells = bytes_by_group.len();
+        // Mean over NON-EMPTY groups only: a zero-byte group is never read,
+        // so averaging it in biased the estimate low and let a byte budget
+        // plan more cells than its cap affords.
+        let avg_group_bytes = {
+            let mut total = 0u64;
+            let mut counted = 0u64;
+            for bytes in bytes_by_group.values() {
+                if *bytes > 0 {
+                    total = total.saturating_add(*bytes);
+                    counted += 1;
+                }
+            }
+            total.checked_div(counted).unwrap_or(0)
+        };
+        let usable_rows: u64 = self
+            .segments
+            .iter()
+            .zip(usable)
+            .filter(|(_, u)| **u)
+            .map(|(s, _)| s.rows_covered)
+            .sum();
+        UsableCells {
+            cells: usable_cells,
+            rows: usable_rows,
+            avg_group_bytes,
+            dir: self,
+            usable,
+        }
     }
 
     /// Start a builder that keeps the segments `keep` accepts, carrying their
@@ -2120,6 +2131,7 @@ mod tests {
             ("sparse.pax", segment(&[1, 0, 0, 1, 0, 0, 1, 1], Some(3))),
             ("near.pax", segment(&[1; 8], Some(1))),
             ("plain.pax", segment(&[1; 8], None)),
+            ("plain2.pax", segment(&[1; 8], None)),
         ] {
             b.add_covered(name, 1, &dir).unwrap();
         }
@@ -2134,12 +2146,13 @@ mod tests {
                 })
                 .collect();
             let count = |usable: &UsableCells<'_>| {
-                usable
-                    .per_segment(|calibration, cells| match calibration {
-                        Some(c) => c.cells_for(10, 0.95).unwrap(),
-                        None => cells / 2,
-                    })
-                    .unwrap_or(CellCount::Total(7))
+                usable.calibrated(
+                    |calibration, _| calibration.cells_for(10, 0.95).unwrap(),
+                    |rest| {
+                        assert_eq!((rest.cells, rest.rows % 8), (8, 0));
+                        5
+                    },
+                )
             };
             let plan = dir
                 .plan_probe(&[0.0; 4], &live, count, |_| min_rows)
@@ -2149,13 +2162,15 @@ mod tests {
                 .map(|n| plan.cells_by_segment[*n].clone())
                 .collect::<Vec<_>>()
         };
+        let first = |n: u32| (0..n).collect::<Vec<u32>>();
         assert_eq!(
-            plan(&["sparse.pax", "near.pax", "plain.pax"], 0),
-            [vec![0, 3, 6], vec![0], vec![0, 1, 2, 3]]
+            plan(&["sparse.pax", "near.pax", "plain.pax", "plain2.pax"], 0),
+            [vec![0, 3, 6], vec![0], first(5), first(5)],
+            "the segments without a calibration share one count"
         );
         assert_eq!(
             plan(&["plain.pax"], 0),
-            [(0..7).collect::<Vec<u32>>()],
+            [first(5)],
             "no calibration in use: one count over the collection"
         );
         assert_eq!(

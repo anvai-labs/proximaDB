@@ -4618,7 +4618,9 @@ fn coarse_probe_nprobe(
 /// `PROXIMADB_PAX_READ_CENTROID_DIRECTORY_NPROBE` → else the same geometric
 /// default as the per-segment probe, applied to the **total** usable cells
 /// (`ceil(sqrt(cells) × multiplier)`), so S segments of k cells probe about
-/// `2·sqrt(S·k)` cells instead of `S · 2·sqrt(k)`.
+/// `2·sqrt(S·k)` cells instead of `S · 2·sqrt(k)`. Under `calibrated` a segment
+/// with a calibration reads its own count, within the configured floor and
+/// ceiling, and the default applies to the cells of the others.
 pub(crate) fn centroid_directory_nprobe_for(
     first_url: &str,
     usable: &proximadb_storage_common::centroid_directory::UsableCells<'_>,
@@ -4633,35 +4635,37 @@ pub(crate) fn centroid_directory_nprobe_for(
     // it, and this runs per directory-planned query (#2419 review
     // round 19; same rule as the per-segment path).
     let policy = cached_probe_policy();
-    if total.is_none()
-        && policy.algorithm == proximadb_storage_common::probe_policy::ProbeAlgorithm::Calibrated
-        && let Some(cells) = usable.per_segment(|calibration, cells| {
-            // Filtered queries are planned per segment, never here.
-            policy.calibrated_cells(calibration, k, cells, false)
-        })
-    {
-        return cells;
-    }
-    total
-        .unwrap_or_else(|| {
-            let rowgroup_bytes = if policy.algorithm
-                == proximadb_storage_common::probe_policy::ProbeAlgorithm::ByteBudget
-            {
-                proximadb_storage_common::iops_budget::IopsBudget::for_path(first_url)
-                    .target_block_bytes()
-            } else {
-                0
-            };
-            geometric_nprobe_with(
-                &policy,
-                usable.cells,
-                usable.rows,
-                rowgroup_bytes,
-                usable.avg_group_bytes,
-            )
-        })
+    let by_rule = |usable: &proximadb_storage_common::centroid_directory::UsableCells<'_>| {
+        let rowgroup_bytes = if policy.algorithm
+            == proximadb_storage_common::probe_policy::ProbeAlgorithm::ByteBudget
+        {
+            proximadb_storage_common::iops_budget::IopsBudget::for_path(first_url)
+                .target_block_bytes()
+        } else {
+            0
+        };
+        geometric_nprobe_with(
+            &policy,
+            usable.cells,
+            usable.rows,
+            rowgroup_bytes,
+            usable.avg_group_bytes,
+        )
         .min(usable.cells.max(1))
-        .into()
+    };
+    match total {
+        Some(total) => total.min(usable.cells.max(1)).into(),
+        None if policy.algorithm
+            == proximadb_storage_common::probe_policy::ProbeAlgorithm::Calibrated =>
+        {
+            usable.calibrated(
+                // Filtered queries are planned per segment, never here.
+                |calibration, cells| policy.calibrated_cells(Some(calibration), k, cells, false),
+                by_rule,
+            )
+        }
+        None => by_rule(usable).into(),
+    }
 }
 
 tokio::task_local! {

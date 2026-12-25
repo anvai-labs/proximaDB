@@ -1861,7 +1861,8 @@ pub struct CoarseProbeConfig {
     pub nprobe_multiplier: f32,
     /// Minimum nprobe (floor). Default 3.
     pub nprobe_min: usize,
-    /// Maximum nprobe (0 = unlimited; capped at ncells anyway). Default 0.
+    /// Maximum nprobe (0 = unlimited; capped at ncells anyway). Default 0. Under
+    /// `calibrated` the floor and the ceiling hold for each calibrated segment.
     pub nprobe_max: usize,
     /// WRITE gate (TD-IVF-3): floor on the coarse-PCA projection width used to
     /// train the A0 directory. **0 = disabled** (the legacy
