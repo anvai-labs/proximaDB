@@ -104,6 +104,26 @@ pub(crate) fn insert_only_lock_key(collection_id: &str, tenant_id: Option<&str>)
     }
 }
 
+fn wal_write_success(
+    vector_ids: Vec<String>,
+    vector_count: usize,
+    duration: std::time::Duration,
+) -> BatchOperationResult {
+    let duration_us = duration.as_micros() as i64;
+    BatchOperationResult::success(
+        vector_ids,
+        OperationMetrics {
+            total_processed: vector_count as i64,
+            successful_count: vector_count as i64,
+            failed_count: 0,
+            updated_count: 0,
+            processing_time_us: duration_us,
+            wal_write_time_us: duration_us,
+            index_update_time_us: 0,
+        },
+    )
+}
+
 /// Owns the handles needed to persist a record batch durably: the WAL manager
 /// and the bulk-vs-standard routing policy. Holds only `Arc`/cheap-`Clone`
 /// handles; constructed on demand by
@@ -145,18 +165,15 @@ impl VectorWriteCoordinator {
         }
     }
 
-    /// Insert a batch of canonical records with smart routing: validate against
-    /// the collection schema, then route to the bulk lane or the standard WAL
-    /// path per the router decision.
-    pub(crate) async fn insert_batch_internal(
+    /// Route an already-validated batch to the bulk lane or standard WAL path
+    /// and return per-record durable WAL LSNs. Callers must run
+    /// [`Self::validate_records_for_insert`] before snapshotting pre-existing
+    /// `.pax` segments and invoking this method.
+    pub(crate) async fn insert_batch_validated_returning_lsns(
         &self,
         collection_id: &str,
         vectors: Vec<ProximaRecord>,
-    ) -> Result<BatchOperationResult> {
-        self.validate_records_for_insert(collection_id, &vectors)
-            .await
-            .map_err(crate::services::record_store::rejected_before_append)?;
-
+    ) -> Result<(BatchOperationResult, Vec<u64>)> {
         let decision = self.bulk_write_router.route_records(&vectors);
 
         debug!(
@@ -177,25 +194,37 @@ impl VectorWriteCoordinator {
                 "🚀 Routing to bulk_write: {} (vectors: {}, size: {} bytes)",
                 decision.reason, decision.vector_count, decision.estimated_size_bytes
             );
-            self.bulk_write(collection_id, vectors).await
+            self.bulk_write_returning_lsns(collection_id, vectors).await
         } else {
             // Small batch: use standard WAL path (optimized for durability)
             debug!(
                 "📝 Routing to WAL path: {} (vectors: {}, size: {} bytes)",
                 decision.reason, decision.vector_count, decision.estimated_size_bytes
             );
-            self.insert_vectors_via_wal(collection_id, vectors).await
+            self.insert_vectors_via_wal_with_mode_returning_lsns(collection_id, vectors, false)
+                .await
         }
     }
 
+    #[cfg(not(feature = "cold-deletion-vectors"))]
     pub(crate) async fn bulk_write(
         &self,
         collection_id: &str,
         vectors: Vec<ProximaRecord>,
     ) -> Result<BatchOperationResult> {
+        let (result, _lsns) = self
+            .bulk_write_returning_lsns(collection_id, vectors)
+            .await?;
+        Ok(result)
+    }
+
+    pub(crate) async fn bulk_write_returning_lsns(
+        &self,
+        collection_id: &str,
+        vectors: Vec<ProximaRecord>,
+    ) -> Result<(BatchOperationResult, Vec<u64>)> {
         let start_time = std::time::Instant::now();
         let vector_count = vectors.len();
-        let vector_ids: Vec<String> = vectors.iter().map(|v| v.oid.clone()).collect();
         let decision = self.bulk_write_router.route_records(&vectors);
 
         info!(
@@ -216,7 +245,9 @@ impl VectorWriteCoordinator {
                 "📝 Batch below bulk threshold ({}), using standard WAL path",
                 decision.reason
             );
-            return self.insert_vectors_via_wal(collection_id, vectors).await;
+            return self
+                .insert_vectors_via_wal_with_mode_returning_lsns(collection_id, vectors, false)
+                .await;
         }
 
         // Large-batch path. It remains WAL-backed until direct segment commit
@@ -231,6 +262,7 @@ impl VectorWriteCoordinator {
         // replay or repair semantics, and idempotency.
         // `vectors` is not used after this point — move it into the Arc rather
         // than cloning. The non-bulk helper below already follows this pattern.
+        let vector_ids: Vec<String> = vectors.iter().map(|v| v.oid.clone()).collect();
         let vectors_arc = Arc::new(vectors);
 
         match self
@@ -238,7 +270,7 @@ impl VectorWriteCoordinator {
             .write_vector_batch_native_arc(collection_id, vectors_arc)
             .await
         {
-            Ok(_) => {
+            Ok(lsns) => {
                 let duration = start_time.elapsed();
                 let vectors_per_sec = if duration.as_secs_f64() > 0.0 {
                     (vector_count as f64 / duration.as_secs_f64()) as u64
@@ -251,18 +283,7 @@ impl VectorWriteCoordinator {
                     vector_count, duration, vectors_per_sec
                 );
 
-                Ok(BatchOperationResult::success(
-                    vector_ids,
-                    OperationMetrics {
-                        total_processed: vector_count as i64,
-                        successful_count: vector_count as i64,
-                        failed_count: 0,
-                        updated_count: 0,
-                        processing_time_us: duration.as_micros() as i64,
-                        wal_write_time_us: duration.as_micros() as i64,
-                        index_update_time_us: 0,
-                    },
-                ))
+                Ok((wal_write_success(vector_ids, vector_count, duration), lsns))
             }
             Err(e) => {
                 error!("❌ Bulk write failed: {}", e);
@@ -272,6 +293,7 @@ impl VectorWriteCoordinator {
     }
 
     /// Internal helper: insert records via standard WAL path
+    #[cfg(not(feature = "cold-deletion-vectors"))]
     pub(crate) async fn insert_vectors_via_wal(
         &self,
         collection_id: &str,
@@ -281,6 +303,7 @@ impl VectorWriteCoordinator {
             .await
     }
 
+    #[cfg(not(feature = "cold-deletion-vectors"))]
     pub(crate) async fn insert_vectors_via_wal_insert_only(
         &self,
         collection_id: &str,
@@ -290,6 +313,7 @@ impl VectorWriteCoordinator {
             .await
     }
 
+    #[cfg(not(feature = "cold-deletion-vectors"))]
     async fn insert_vectors_via_wal_with_mode(
         &self,
         collection_id: &str,
@@ -308,10 +332,10 @@ impl VectorWriteCoordinator {
     /// Insert records via the standard WAL path, returning the per-record WAL/MVCC
     /// LSNs alongside the batch result. TD-DELVEC-1 WI-3b / WI-5 P0: these are the
     /// durable per-batch manifest `global_lsn` (broadcast one-per-record, in input
-    /// order) when the batch is synced — the cold-delete path keys deletion-vector
-    /// bits on them so the generation shares the read side's `snapshot_lsn` number
-    /// space (correct MVCC). Falls back to ephemeral memtable sequences in
-    /// MemoryOnly mode (no durability to key on).
+    /// order) when the batch is synced — the cold-delete / supersede-on-upsert
+    /// path keys deletion-vector bits on them so the generation shares the read
+    /// side's `snapshot_lsn` number space (correct MVCC). Falls back to ephemeral
+    /// memtable sequences in MemoryOnly mode (no durability to key on).
     #[cfg(feature = "cold-deletion-vectors")]
     pub(crate) async fn insert_vectors_via_wal_returning_lsns(
         &self,
@@ -319,6 +343,16 @@ impl VectorWriteCoordinator {
         vectors: Vec<ProximaRecord>,
     ) -> Result<(BatchOperationResult, Vec<u64>)> {
         self.insert_vectors_via_wal_with_mode_returning_lsns(collection_id, vectors, false)
+            .await
+    }
+
+    #[cfg(feature = "cold-deletion-vectors")]
+    pub(crate) async fn insert_vectors_via_wal_insert_only_returning_lsns(
+        &self,
+        collection_id: &str,
+        vectors: Vec<ProximaRecord>,
+    ) -> Result<(BatchOperationResult, Vec<u64>)> {
+        self.insert_vectors_via_wal_with_mode_returning_lsns(collection_id, vectors, true)
             .await
     }
 
@@ -359,21 +393,7 @@ impl VectorWriteCoordinator {
                     vector_count, duration
                 );
 
-                Ok((
-                    BatchOperationResult::success(
-                        vector_ids,
-                        OperationMetrics {
-                            total_processed: vector_count as i64,
-                            successful_count: vector_count as i64,
-                            failed_count: 0,
-                            updated_count: 0,
-                            processing_time_us: duration.as_micros() as i64,
-                            wal_write_time_us: duration.as_micros() as i64,
-                            index_update_time_us: 0,
-                        },
-                    ),
-                    lsns,
-                ))
+                Ok((wal_write_success(vector_ids, vector_count, duration), lsns))
             }
             Err(e) => {
                 if insert_only && e.to_string().contains("INSERT_CONFLICT") {

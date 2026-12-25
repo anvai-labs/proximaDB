@@ -1801,13 +1801,13 @@ impl VectorOperationsService {
             ensure_tenant_on_records(&mut tombstones, &tenant_context.tenant_id)?;
         }
 
-        // TD-DELVEC-1 WI-3b / WI-5 P0: under `cold-deletion-vectors`, a delete that
-        // lands on a row already in an immutable cold segment sets a deletion-vector
-        // bit keyed by the delete's durable per-batch WAL `global_lsn` (returned by
-        // `insert_vectors_via_wal_returning_lsns`), in addition to the tombstone.
-        // The durable keying (WI-5 P0) puts the generation in the read side's
-        // `snapshot_lsn` number space for correct MVCC; WI-4 wires merge-on-read to
-        // consult the DV. The tombstone still provides read-after-write coherence.
+        // TD-DELVEC-1 WI-3b / WI-5 P0 + TD-DELVEC-2 Step 1: snapshot published
+        // `.pax` segments BEFORE the WAL append so post-append DV marking only
+        // touches segments that existed prior to the delete (shared helper with
+        // all upsert paths).
+        #[cfg(feature = "cold-deletion-vectors")]
+        let pre_existing_segments = self.snapshot_pre_append_pax_segments(&collection_id).await;
+
         #[cfg(feature = "cold-deletion-vectors")]
         let (result, lsns) = self
             .insert_vectors_via_wal_returning_lsns(&collection_id, tombstones)
@@ -1821,37 +1821,13 @@ impl VectorOperationsService {
         }
 
         #[cfg(feature = "cold-deletion-vectors")]
-        {
-            // Best-effort: a resolve / mark_deleted failure logs + continues — the
-            // tombstone already made the delete effective; the DV bit is for WI-4's
-            // merge-on-read. Failure policy hardens when the DV becomes load-bearing.
-            if let Some(dv_store) = self.storage_engine.deletion_vector_store.as_ref() {
-                for (oid, lsn) in record_ids.iter().zip(lsns.iter().copied()) {
-                    let hits = match self
-                        .storage_engine
-                        .resolve_oid_positions(&collection_id, oid)
-                        .await
-                    {
-                        Ok(h) => h,
-                        Err(e) => {
-                            warn!(
-                                "resolve_oid_positions failed for {}: {:?} (no DV bits set)",
-                                oid, e
-                            );
-                            continue;
-                        }
-                    };
-                    for (seg, pos) in hits {
-                        if let Err(e) = dv_store.mark_deleted(&seg, pos, lsn).await {
-                            warn!(
-                                "DV mark_deleted failed for {} @ {}:{} (gen {}): {:?} (tombstone still coherent)",
-                                oid, seg, pos, lsn, e
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        self.mark_superseded_flushed_positions(
+            &collection_id,
+            &record_ids,
+            &lsns,
+            &pre_existing_segments,
+        )
+        .await;
         // Read-after-write coherence: a deleted record must not resurface
         // from a stale cached query result. Await so the next search sees it.
         self.invalidate_query_cache(&collection_id).await;
@@ -2702,6 +2678,225 @@ impl VectorOperationsService {
         self.bulk_write_router.route_records(records)
     }
 
+    /// TD-DELVEC-2 Step 1: snapshot currently published `.pax` segment paths
+    /// BEFORE appending a delete or upsert batch to the WAL.
+    ///
+    /// Structural zero-self-deletion invariant: `.pax` segments are immutable
+    /// write-once objects with unique paths. Any segment materialized at or
+    /// after the WAL append (whether by `spawn_inline_flush`, `AutoFlushDriver`,
+    /// or a concurrent manual flush) cannot appear in this snapshot, so the
+    /// newly written v2 record can NEVER be marked deleted by
+    /// [`Self::mark_superseded_flushed_positions`].
+    #[cfg(feature = "cold-deletion-vectors")]
+    async fn snapshot_pre_append_pax_segments(&self, collection_id: &str) -> Vec<String> {
+        if self.storage_engine.deletion_vector_store.is_none() {
+            return Vec::new();
+        }
+        match self.storage_engine.list_pax_segments(collection_id).await {
+            Ok(segs) => segs,
+            Err(e) => {
+                warn!(
+                    "list_pax_segments failed for {}: {:?} (skipping DV supersede marking)",
+                    collection_id, e
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// TD-DELVEC-1 WI-3b + TD-DELVEC-2 Step 1: shared DV-marking helper for
+    /// both deletes and superseding upserts. Marks every matching position in
+    /// `pre_existing_segments` (snapshotted BEFORE the WAL append) at each
+    /// record's durable per-batch WAL `global_lsn`.
+    ///
+    /// Best-effort: resolve / mark failures log and continue — tombstones and
+    /// read-time MVCC remain coherent defense-in-depth.
+    #[cfg(feature = "cold-deletion-vectors")]
+    pub(crate) async fn mark_superseded_flushed_positions(
+        &self,
+        collection_id: &str,
+        oids: &[String],
+        lsns: &[u64],
+        pre_existing_segments: &[String],
+    ) {
+        if pre_existing_segments.is_empty() || oids.is_empty() || lsns.is_empty() {
+            return;
+        }
+        let Some(dv_store) = self.storage_engine.deletion_vector_store.as_ref() else {
+            return;
+        };
+        // Deduplicate repeated OIDs in a single batch (first/earliest LSN wins,
+        // matching `VersionedDeletionVector::mark_deleted`) to avoid redundant
+        // resolver probes and DV CAS writes.
+        let mut seen_oids = std::collections::HashSet::with_capacity(oids.len());
+        for (oid, lsn) in oids.iter().zip(lsns.iter().copied()) {
+            if !seen_oids.insert(oid.as_str()) {
+                continue;
+            }
+            let hits = match self
+                .storage_engine
+                .resolve_oid_positions_in_segments(pre_existing_segments, oid)
+                .await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    warn!(
+                        "resolve_oid_positions_in_segments failed for {} in {}: {:?} (no DV bits set)",
+                        oid, collection_id, e
+                    );
+                    continue;
+                }
+            };
+            for (seg, pos) in hits {
+                if let Err(e) = dv_store.mark_deleted(&seg, pos, lsn).await {
+                    warn!(
+                        "DV mark_deleted failed for {} @ {}:{} (gen {}): {:?} (read-time MVCC still coherent)",
+                        oid, seg, pos, lsn, e
+                    );
+                }
+            }
+        }
+    }
+
+    /// Post-commit coherence shared across vector write paths: mark superseded
+    /// cold `.pax` positions (under `cold-deletion-vectors`), invalidate the
+    /// query cache, and publish the content revision when the WAL write
+    /// succeeded.
+    async fn finalize_vector_write(
+        &self,
+        collection_id: &str,
+        result: &BatchOperationResult,
+        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+        #[cfg(feature = "cold-deletion-vectors")] lsns: &[u64],
+        #[cfg(feature = "cold-deletion-vectors")] pre_existing_segments: &[String],
+    ) {
+        if !result.success {
+            return;
+        }
+        #[cfg(feature = "cold-deletion-vectors")]
+        self.mark_superseded_flushed_positions(
+            collection_id,
+            &result.vector_ids,
+            lsns,
+            pre_existing_segments,
+        )
+        .await;
+        self.invalidate_query_cache(collection_id).await;
+        self.publish_content_revision(collection_id, tenant_context)
+            .await;
+    }
+
+    /// Execute one coordinator-backed vector write (`insert_batch_internal`,
+    /// `bulk_write`, or `insert_only`) wrapped in the pre-append `.pax`
+    /// snapshot + post-commit DV supersede mark + cache/revision invalidation.
+    async fn execute_vector_batch_write(
+        &self,
+        collection_id: &str,
+        records: Vec<ProximaRecord>,
+        lane: u8,
+        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+    ) -> Result<BatchOperationResult> {
+        // Validate lane 0 (default smart-routed insert) BEFORE snapshotting
+        // pre-existing `.pax` segments so rejected writes never pay an
+        // object-store list and the snapshot->append window stays minimal.
+        if lane != 1 && lane != 2 {
+            self.write_coordinator()
+                .validate_records_for_insert(collection_id, &records)
+                .await
+                .map_err(crate::services::record_store::rejected_before_append)?;
+        }
+        #[cfg(feature = "cold-deletion-vectors")]
+        let pre_existing_segments = self.snapshot_pre_append_pax_segments(collection_id).await;
+        #[cfg(feature = "cold-deletion-vectors")]
+        let (result, lsns) = match lane {
+            1 => {
+                self.write_coordinator()
+                    .bulk_write_returning_lsns(collection_id, records)
+                    .await?
+            }
+            2 => {
+                self.insert_vectors_via_wal_insert_only_returning_lsns(collection_id, records)
+                    .await?
+            }
+            _ => {
+                self.write_coordinator()
+                    .insert_batch_validated_returning_lsns(collection_id, records)
+                    .await?
+            }
+        };
+        #[cfg(not(feature = "cold-deletion-vectors"))]
+        let result = match lane {
+            1 => {
+                self.write_coordinator()
+                    .bulk_write(collection_id, records)
+                    .await?
+            }
+            2 => {
+                self.insert_vectors_via_wal_insert_only(collection_id, records)
+                    .await?
+            }
+            _ => {
+                let (res, _lsns) = self
+                    .write_coordinator()
+                    .insert_batch_validated_returning_lsns(collection_id, records)
+                    .await?;
+                res
+            }
+        };
+        self.finalize_vector_write(
+            collection_id,
+            &result,
+            tenant_context,
+            #[cfg(feature = "cold-deletion-vectors")]
+            &lsns,
+            #[cfg(feature = "cold-deletion-vectors")]
+            &pre_existing_segments,
+        )
+        .await;
+        Ok(result)
+    }
+
+    /// Append a native vector batch directly to the WAL and mark any superseded
+    /// positions in pre-existing `.pax` segments (zero self-deletion via
+    /// pre-append snapshot). Shared by `insert_vectors_via_batch_pipeline` and
+    /// `insert_vectors_direct`.
+    async fn append_batch_and_mark_superseded(
+        &self,
+        collection_id: &str,
+        vectors: Arc<Vec<ProximaRecord>>,
+    ) -> Result<()> {
+        #[cfg(feature = "cold-deletion-vectors")]
+        let pre_existing_segments = self.snapshot_pre_append_pax_segments(collection_id).await;
+        // Collect OIDs before moving `vectors` into the WAL so `Arc::make_mut`
+        // can stamp server write times in place without cloning the batch.
+        #[cfg(feature = "cold-deletion-vectors")]
+        let oids: Vec<String> = if pre_existing_segments.is_empty() {
+            Vec::new()
+        } else {
+            vectors.iter().map(|v| v.oid.clone()).collect()
+        };
+        #[cfg(feature = "cold-deletion-vectors")]
+        let lsns = self
+            .wal_manager
+            .write_vector_batch_native_arc(collection_id, vectors)
+            .await?;
+        #[cfg(not(feature = "cold-deletion-vectors"))]
+        self.wal_manager
+            .write_vector_batch_native_arc(collection_id, vectors)
+            .await?;
+        #[cfg(feature = "cold-deletion-vectors")]
+        if !pre_existing_segments.is_empty() {
+            self.mark_superseded_flushed_positions(
+                collection_id,
+                &oids,
+                &lsns,
+                &pre_existing_segments,
+            )
+            .await;
+        }
+        Ok(())
+    }
+
     /// Bulk write operation for large batches.
     ///
     /// The router identifies bulk-friendly batches, but the current
@@ -2728,15 +2923,8 @@ impl VectorOperationsService {
             .resolve_collection_object_id(collection_id)
             .await?
             .to_string();
-        let result = self
-            .write_coordinator()
-            .bulk_write(&collection_id, vectors)
-            .await?;
-        if result.success {
-            self.invalidate_query_cache(&collection_id).await;
-            self.publish_content_revision(&collection_id, None).await;
-        }
-        Ok(result)
+        self.execute_vector_batch_write(&collection_id, vectors, 1, None)
+            .await
     }
 
     /// Internal helper: insert records via standard WAL path
@@ -2751,6 +2939,7 @@ impl VectorOperationsService {
             .await
     }
 
+    #[cfg(not(feature = "cold-deletion-vectors"))]
     async fn insert_vectors_via_wal_insert_only(
         &self,
         collection_id: &str,
@@ -2762,8 +2951,8 @@ impl VectorOperationsService {
     }
 
     /// Internal helper: insert records via the standard WAL path, returning the
-    /// per-record WAL/MVCC LSNs. TD-DELVEC-1 WI-3b: the cold-delete DV-bit path
-    /// keys the bit on the real delete LSN instead of wall-clock time.
+    /// per-record WAL/MVCC LSNs. TD-DELVEC-1 WI-3b: the cold-delete / supersede
+    /// DV-bit path keys the bit on the real durable LSN instead of wall-clock time.
     #[cfg(feature = "cold-deletion-vectors")]
     async fn insert_vectors_via_wal_returning_lsns(
         &self,
@@ -2772,6 +2961,17 @@ impl VectorOperationsService {
     ) -> Result<(BatchOperationResult, Vec<u64>)> {
         self.write_coordinator()
             .insert_vectors_via_wal_returning_lsns(collection_id, vectors)
+            .await
+    }
+
+    #[cfg(feature = "cold-deletion-vectors")]
+    async fn insert_vectors_via_wal_insert_only_returning_lsns(
+        &self,
+        collection_id: &str,
+        vectors: Vec<ProximaRecord>,
+    ) -> Result<(BatchOperationResult, Vec<u64>)> {
+        self.write_coordinator()
+            .insert_vectors_via_wal_insert_only_returning_lsns(collection_id, vectors)
             .await
     }
 
@@ -2785,14 +2985,8 @@ impl VectorOperationsService {
             .resolve_collection_object_id(collection_id)
             .await?
             .to_string();
-        let result = self
-            .insert_vectors_via_wal_insert_only(&collection_id, records)
-            .await?;
-        if result.success {
-            self.invalidate_query_cache(&collection_id).await;
-            self.publish_content_revision(&collection_id, None).await;
-        }
-        Ok(result)
+        self.execute_vector_batch_write(&collection_id, records, 2, None)
+            .await
     }
 
     /// Insert canonical records after validating tenant access and injecting tenant_id.
@@ -2831,18 +3025,8 @@ impl VectorOperationsService {
             ));
         }
 
-        let result = self
-            .write_coordinator()
-            .insert_batch_internal(&collection_id, records)
-            .await?;
-        // Read-after-write coherence: a freshly inserted record must be
-        // visible to the next search, not hidden behind a stale cached result.
-        if result.success {
-            self.invalidate_query_cache(&collection_id).await;
-            self.publish_content_revision(&collection_id, tenant_context)
-                .await;
-        }
-        Ok(result)
+        self.execute_vector_batch_write(&collection_id, records, 0, tenant_context)
+            .await
     }
 
     /// Alias kept for callers already using ProximaRecord envelopes.
@@ -2897,16 +3081,8 @@ impl VectorOperationsService {
             }
         }
 
-        let result = self
-            .write_coordinator()
-            .insert_batch_internal(&collection_id, records)
-            .await?;
-        if result.success {
-            self.invalidate_query_cache(&collection_id).await;
-            self.publish_content_revision(&collection_id, tenant_context)
-                .await;
-        }
-        Ok(result)
+        self.execute_vector_batch_write(&collection_id, records, 0, tenant_context)
+            .await
     }
 
     /// Check whether a rich record ID already exists in WAL or the collection's
@@ -5295,8 +5471,7 @@ impl VectorOperationsService {
 
         let start = std::time::Instant::now();
 
-        self.wal_manager
-            .write_vector_batch_native_arc(&collection_id, Arc::new(vectors))
+        self.append_batch_and_mark_superseded(&collection_id, Arc::new(vectors))
             .await?;
         self.invalidate_query_cache(&collection_id).await;
         self.publish_content_revision(&collection_id, None).await;
@@ -5326,8 +5501,7 @@ impl VectorOperationsService {
             collection_uses_axis_indexes(self.axis_runtime_enabled, &collection)
                 .then(|| vectors.clone())
         };
-        self.wal_manager
-            .write_vector_batch_native_arc(&collection_id, vectors)
+        self.append_batch_and_mark_superseded(&collection_id, vectors)
             .await?;
 
         #[cfg(feature = "axis")]

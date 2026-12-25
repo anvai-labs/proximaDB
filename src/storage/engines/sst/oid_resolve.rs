@@ -19,7 +19,95 @@ use proximadb_storage_common::segment_layout::{SEG_TAIL_LEN, SegmentFooterIndex}
 use crate::storage::engines::sst::oid_resolver_cache::OidResolverCache;
 use crate::storage::persistence::filesystem::FilesystemFactory;
 
+/// Normalize a segment URL/path for set membership comparisons (such as
+/// excluding freshly materialized `L0_recovery_*` segments regardless of
+/// whether one caller produced `file:///tmp/...` and another `/tmp/...`).
+pub(crate) fn normalize_segment_path(path: &str) -> String {
+    let stripped = path.strip_prefix("file://").unwrap_or(path);
+    let trimmed = stripped.trim_end_matches('/');
+    let mut collapsed = String::with_capacity(trimmed.len());
+    let rest = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        collapsed.push_str(scheme);
+        collapsed.push_str("://");
+        rest
+    } else {
+        trimmed
+    };
+    let mut prev_slash = false;
+    for ch in rest.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    collapsed
+}
+
 impl super::core::SstEngine {
+    /// Snapshot all currently published `.pax` segment URLs for `collection_id`.
+    ///
+    /// TD-DELVEC-2 Step 1: write paths call this BEFORE appending to the WAL so
+    /// post-append supersede marking probes ONLY segments that existed before
+    /// the write. Because `.pax` segments are immutable write-once objects with
+    /// unique paths, any segment materialized at or after the WAL append is
+    /// structurally absent from this snapshot and can never be self-deleted.
+    pub async fn list_pax_segments(&self, collection_id: &str) -> Result<Vec<String>> {
+        let files = self.list_collection_files(collection_id).await?;
+        Ok(files.into_iter().filter(|p| p.ends_with(".pax")).collect())
+    }
+
+    /// Resolve `oid` to `(segment_path, position)` hits across an explicit slice
+    /// of `.pax` segment paths (avoiding per-OID directory re-listings and
+    /// enforcing caller-supplied eligibility such as pre-append snapshots or
+    /// recovery exclusions). If a segment in `segments` was concurrently retired
+    /// from storage before its resolver could be loaded, it is skipped without
+    /// aborting resolution across the remaining segments.
+    pub async fn resolve_oid_positions_in_segments(
+        &self,
+        segments: &[String],
+        oid: &str,
+    ) -> Result<Vec<(String, u32)>> {
+        let Some(ref cache) = self.oid_resolver_cache else {
+            return Ok(Vec::new()); // cache disabled → tombstone fallback
+        };
+        let mut hits = Vec::new();
+        for path in segments {
+            if !path.ends_with(".pax") {
+                continue;
+            }
+            let resolver = match self.get_or_load_resolver(path, cache).await {
+                Ok(r) => r,
+                Err(e) => {
+                    // A concurrent compaction may have retired a pre-snapshotted
+                    // segment between the snapshot and this probe. Skip gone
+                    // segments; propagate genuine errors on still-live segments.
+                    let gone = self
+                        .filesystem()
+                        .get_filesystem(path)
+                        .ok()
+                        .map(|fs| async move { matches!(fs.exists(path).await, Ok(false)) });
+                    if let Some(check) = gone
+                        && check.await
+                    {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(resolver) = resolver
+                && let Some(pos) = resolver.position_of(oid)
+            {
+                hits.push((path.clone(), pos));
+            }
+        }
+        Ok(hits)
+    }
+
     /// TD-DELVEC-1 WI-3c: resolve an oid to all `(segment_path, position)` hits
     /// across the collection's cold `.pax` segments. O(segments) in-memory probes
     /// (cache hits) + lazy footer-region reads on miss. Returns ALL hits (MVCC).
@@ -28,22 +116,8 @@ impl super::core::SstEngine {
         collection_id: &str,
         oid: &str,
     ) -> Result<Vec<(String, u32)>> {
-        let Some(ref cache) = self.oid_resolver_cache else {
-            return Ok(Vec::new()); // cache disabled → tombstone fallback
-        };
-        let files = self.list_collection_files(collection_id).await?;
-        let mut hits = Vec::new();
-        for path in &files {
-            if !path.ends_with(".pax") {
-                continue;
-            }
-            if let Some(resolver) = self.get_or_load_resolver(path, cache).await?
-                && let Some(pos) = resolver.position_of(oid)
-            {
-                hits.push((path.clone(), pos));
-            }
-        }
-        Ok(hits)
+        let segments = self.list_pax_segments(collection_id).await?;
+        self.resolve_oid_positions_in_segments(&segments, oid).await
     }
 
     /// Cache-then-lazy-load a segment's resolver. On cache miss, reads the

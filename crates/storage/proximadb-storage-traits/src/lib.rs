@@ -545,19 +545,27 @@ pub trait UnifiedStorageFormat: Send + Sync {
         Ok(())
     }
 
-    /// TD-DELVEC-1 WI-5 P1: re-mark deletion-vector bits for tombstones a crash
-    /// may have stranded between the WAL append (the commit) and `mark_deleted`.
-    /// Recovery calls this after the materialization flush with the just-replayed
-    /// tombstones — `(oid, manifest_lsn)`, where `manifest_lsn` is the durable
-    /// per-batch WAL `global_lsn` (the same space as the read side's
-    /// `snapshot_lsn`). Default no-op; the `SstEngine` impl (under
-    /// `cold-deletion-vectors`) resolves each oid → (segment, position) and marks
-    /// the DV bit. Disk-authoritative: the mark persists to `{segment}.dv`, which
-    /// the canonical serving engine `load`s on read.
+    /// TD-DELVEC-1 WI-5 P1 + TD-DELVEC-2 Step 1: re-mark deletion-vector bits
+    /// for replayed WAL mutations (both tombstones and superseding live
+    /// upserts) a crash may have stranded between the WAL append (the commit)
+    /// and `mark_deleted`. Recovery calls this after the materialization flush
+    /// with `(oid, manifest_lsn)` pairs (where `manifest_lsn` is the durable
+    /// per-batch WAL `global_lsn`, sharing the read side's `snapshot_lsn`
+    /// number space) and `exclude_segments` containing the freshly materialized
+    /// `L0_recovery_*` segment path(s).
+    ///
+    /// Implementations MUST strictly exclude every path in `exclude_segments`
+    /// so a recovered live upsert never self-deletes the freshly materialized
+    /// recovery segment. Default no-op; the `SstEngine` impl (under
+    /// `cold-deletion-vectors`) resolves each oid → (segment, position) over
+    /// pre-existing segments and marks the DV bit. Disk-authoritative: the mark
+    /// persists to `{segment}.dv`, which the canonical serving engine `load`s
+    /// on read.
     async fn reconcile_deletion_vectors(
         &self,
         _collection_id: &str,
-        _tombstones: &[(String, u64)],
+        _superseded_oids: &[(String, u64)],
+        _exclude_segments: &[String],
     ) -> Result<()> {
         Ok(())
     }

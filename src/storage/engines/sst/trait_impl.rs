@@ -57,23 +57,57 @@ impl UnifiedStorageFormat for SstEngine {
         self.flush_implementation(params).await
     }
 
-    /// TD-DELVEC-1 WI-5 P1: re-mark deletion-vector bits for recovery tombstones
-    /// (see `UnifiedStorageFormat::reconcile_deletion_vectors`). The just-flushed
-    /// `L0_recovery_*` segments exist on disk, so `resolve_oid_positions` can find
-    /// each tombstone's target row; the mark persists to `{segment}.dv` (disk-
-    /// authoritative, read by the canonical serving engine). Best-effort — a
-    /// resolve/mark failure logs + continues; the tombstone stays coherent.
+    /// TD-DELVEC-1 WI-5 P1 + TD-DELVEC-2 Step 1: re-mark deletion-vector bits
+    /// for replayed WAL mutations (both tombstones and superseding live
+    /// upserts; see `UnifiedStorageFormat::reconcile_deletion_vectors`).
+    ///
+    /// Strictly excludes every segment in `exclude_segments` (normalized so
+    /// `file://` vs raw paths match identically) so a freshly materialized
+    /// `L0_recovery_*` segment holding recovered live upserts is NEVER marked
+    /// deleted. Persists to `{segment}.dv` (disk-authoritative). Best-effort —
+    /// a resolve/mark failure logs + continues; tombstones and read-time MVCC
+    /// stay coherent.
     #[cfg(feature = "cold-deletion-vectors")]
     async fn reconcile_deletion_vectors(
         &self,
         collection_id: &str,
-        tombstones: &[(String, u64)],
+        superseded_oids: &[(String, u64)],
+        exclude_segments: &[String],
     ) -> Result<()> {
+        if superseded_oids.is_empty() {
+            return Ok(());
+        }
         let Some(dv_store) = self.deletion_vector_store.as_ref() else {
             return Ok(());
         };
-        for (oid, lsn) in tombstones {
-            let hits = match self.resolve_oid_positions(collection_id, oid).await {
+        let excluded: std::collections::HashSet<String> = exclude_segments
+            .iter()
+            .map(|p| crate::storage::engines::sst::oid_resolve::normalize_segment_path(p))
+            .collect();
+        let eligible_segments: Vec<String> = match self.list_pax_segments(collection_id).await {
+            Ok(segs) => segs
+                .into_iter()
+                .filter(|seg| {
+                    let norm =
+                        crate::storage::engines::sst::oid_resolve::normalize_segment_path(seg);
+                    !excluded.contains(&norm)
+                })
+                .collect(),
+            Err(e) => {
+                tracing::warn!(
+                    "recovery DV reconcile: list_pax_segments failed for {collection_id}: {e:?}"
+                );
+                return Ok(());
+            }
+        };
+        if eligible_segments.is_empty() {
+            return Ok(());
+        }
+        for (oid, lsn) in superseded_oids {
+            let hits = match self
+                .resolve_oid_positions_in_segments(&eligible_segments, oid)
+                .await
+            {
                 Ok(hits) => hits,
                 Err(e) => {
                     tracing::warn!("recovery DV reconcile: resolve failed for {oid}: {e:?}");

@@ -482,7 +482,8 @@ Eight points ruled by the owner on 2026-12-24 (fourth ruling).
   by a test that failed before the fix. The factory still builds it.
 . _The tests of frozen surfaces run in the qa→main lane only._ The code ships, so it is tested
   before a release; it does not take runner time or block merges on every feature change. Moving
-  them is the open half of TD-SHAPE-1 S2.
+  them is the open half of TD-SHAPE-1 S2 (_first part moved 2026-12-25; the support contract's
+  "Frozen surfaces" section lists what moved and what has not_).
 . _The freeze of the observability engine does not cover the query-scoped I/O trace, metering and
   route-explain modules_ in the same crate, which the co-design rules require every new reader and
   writer to extend. Moving them out of that crate, so the boundary is in the code, is

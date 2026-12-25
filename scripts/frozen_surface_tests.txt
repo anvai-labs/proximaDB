@@ -1,0 +1,10 @@
+# Integration test targets (tests/<name>.rs) whose subject is a frozen surface
+# (docs/SUPPORTED_SURFACE.adoc, "Frozen surfaces"; ADR-105 D3). The owner ruled
+# on 2026-12-24 (ADR-105 §3.2) that these run in the qa->main lane only.
+# scripts/check_frozen_test_lanes.py fails when one of them is executed by any
+# CI job other than `rust-integration-test-frozen`, or is missing from it.
+# One name per line; text after '#' names the surface.
+cluster_integration_test      # src/cluster
+distributed_search_test       # src/cluster (Raft consensus, node registry, routing)
+mlflow_run_store_test         # MLflow wire: src/services/mlflow_run_store.rs
+rl_planner_integration_test   # RL planner: src/query/rl_planner

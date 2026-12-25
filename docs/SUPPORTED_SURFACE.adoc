@@ -433,10 +433,30 @@ main paths of each surface and is not exhaustive.
 |===
 
 The DuckDB _connector_ is frozen; DuckDB as a local compute route (ADR-059) is a different thing
-and is not on this list. Moving the tests of these surfaces out of the default lanes is not done
-yet (TD-SHAPE-1 S2). The owner ruled on 2026-12-24 (ADR-105 §3.2) where they go: the tests of
-frozen surfaces run in the qa→main lane only, because the code still ships and is tested before a
-release, and they leave the feat→develop and develop→qa lanes.
+and is not on this list. The owner ruled on 2026-12-24 (ADR-105 §3.2) where the tests go: the
+tests of frozen surfaces run in the qa→main lane only, because the code still ships and is tested
+before a release, and they leave the feat→develop and develop→qa lanes.
+
+Moved so far (2026-12-25):
+
+* the four Rust integration targets in `scripts/frozen_surface_tests.txt` (two for `src/cluster`,
+  one for the MLflow run store, one for the RL planner) run in the CI job
+  `rust-integration-test-frozen`;
+* the connectors contract gates, the Spark JNI smoke test and the MLflow conformance suite run at
+  qa→main.
+
+Each of these also runs on a pull request that changes the surface's own code or tests, or the
+job's own CI definition. That is the author's reading, not ruled: R6 lets a fix into a frozen surface when a failing test shows the
+defect, and that test has to run on the fix's pull request. The consequence of the ruling itself:
+a change elsewhere that breaks a frozen surface (for example an OpenAPI change the connectors do
+not follow) is found at qa→main, not on the pull request that made it.
+`scripts/check_frozen_test_lanes.py` fails when a listed target runs in another job or one of the
+four job conditions changes.
+
+Not moved yet: the unit tests inside the frozen crates and modules, the Python and JVM suites of
+frozen surfaces, the MLflow leg of the qa-gate emulator tests, and the tests of the ledger,
+observability, UQL/AQL and non-Python embedded-binding surfaces, which have not been listed
+(TD-SHAPE-1 S2).
 
 
 == Current Matrix
@@ -461,7 +481,7 @@ release, and they leave the feat→develop and develop→qa lanes.
 
 | Operator compaction (`COMPACT TABLE ... [FULL]`, `POST /api/v2/collections/{id}/compact`, Flight `"compact_collection"` with `"full": true`)
 | Beta
-| Cross-level collapse toward `[storage.compaction_config] full_target_segments` (TD-COMPACT-14). Operator class like suspend/resume: tenant-scoped, `SystemAdmin | ConfigureSystem | MaintainCollections` when an authenticated context is present; the REST endpoint is not part of the published OpenAPI spec.
+| Cross-level collapse toward `[storage.compaction_config] full_target_segments` (TD-COMPACT-14). Operator class like suspend/resume: tenant-scoped, `SystemAdmin \| ConfigureSystem \| MaintainCollections` when an authenticated context is present; the REST endpoint is not part of the published OpenAPI spec.
 | Plain `COMPACT` runs one explicit policy pass (never disarmed by `compaction:off`); FULL is synchronous with a `full_timeout_ms` request budget.
 
 | Document CRUD, query, and aggregation

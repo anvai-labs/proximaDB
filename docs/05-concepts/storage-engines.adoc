@@ -24,7 +24,7 @@ and search, filtered vector search, PAX segments on object storage.
 | **HELIX**
 | Experimental
 | High-dimensional embeddings where locality ordering (PCA + Hilbert) helps. Measure recall on your
-own data first: HELIX was demoted from Beta on 2026-12-24, because above 100,000 records a
+own data first: HELIX was demoted from Beta on 2026-12-24, because above 100,000 records or 64 MiB of vectors a
 superseded copy can be returned (TD-HELIX-3) and TD-HELIX-2 is open; it returns to Beta when both
 are fixed.
 

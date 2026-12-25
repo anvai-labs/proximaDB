@@ -61,6 +61,45 @@ def integration_targets() -> list[Path]:
     )
 
 
+# A `run:` key, as a step's own key or after the step's dash (`- run: ...`);
+# group 1 = everything before the value, group 2 = the value on that line.
+RUN_KEY_RE = re.compile(r"^(\s*(?:-\s+)?run:)\s*(.*)$")
+# The value that opens a block scalar: `|`, `>`, with an optional chomping mark.
+BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\s*$")
+
+
+def executable_run_lines(lines: list[str]) -> tuple[list[str], int]:
+    """The lines of every `run:` block in `lines` that execute something:
+    shell comments cut, compile-only invocations dropped. Returns them with
+    the number of compile-only lines dropped. `lines` may be a whole workflow
+    or one job of it (check_frozen_test_lanes.py reads one job at a time)."""
+    kept: list[str] = []
+    dropped = 0
+    for index, line in enumerate(lines):
+        step = RUN_KEY_RE.match(line)
+        if not step:
+            continue
+        if BLOCK_SCALAR_RE.match(step.group(2)):
+            # The body is indented past the key; for a `- run: |` step the key
+            # sits after the dash, so measure to the key, not to the dash.
+            indent = line.index("run:")
+            block: list[str] = []
+            for follow in lines[index + 1:]:
+                if follow.strip() and len(follow) - len(follow.lstrip()) <= indent:
+                    break
+                block.append(follow)
+        else:
+            block = [step.group(2)]
+        # Cut shell comments: nothing after '#' may certify coverage.
+        block = [piece.split("#", 1)[0] for piece in block]
+        # Drop compile-only invocations: building or listing a target
+        # proves wiring, never execution.
+        executable = [piece for piece in block if not COMPILE_ONLY_RE.search(piece)]
+        dropped += len(block) - len(executable)
+        kept.extend(executable)
+    return kept, dropped
+
+
 def run_block_text() -> tuple[str, int]:
     """Concatenate `run:` block contents across workflows, comment-stripped,
     plus the bodies of repo scripts those blocks invoke. Returns the text and
@@ -97,30 +136,10 @@ def run_block_text() -> tuple[str, int]:
                 invoked.add(candidate)
 
     for path in sorted(WORKFLOWS_DIR.glob("*.yml")):
-        lines = path.read_text(encoding="utf-8").splitlines()
-        for index, line in enumerate(lines):
-            stripped = line.strip()
-            if not (stripped == "run: |" or stripped.startswith("run:")):
-                continue
-            if stripped == "run: |":
-                indent = len(line) - len(line.lstrip())
-                block: list[str] = []
-                for follow in lines[index + 1:]:
-                    if follow.strip() and len(follow) - len(follow.lstrip()) <= indent:
-                        break
-                    block.append(follow)
-            else:
-                block = [stripped[len("run:"):]]
-            # Cut shell comments: nothing after '#' may certify coverage.
-            block = [piece.split("#", 1)[0] for piece in block]
-            # Drop compile-only invocations: building or listing a target
-            # proves wiring, never execution.
-            executable = [
-                piece for piece in block if not COMPILE_ONLY_RE.search(piece)
-            ]
-            compile_only_lines += len(block) - len(executable)
-            harvest_script_invocations("\n".join(executable))
-            chunks.extend(executable)
+        executable, dropped = executable_run_lines(path.read_text(encoding="utf-8").splitlines())
+        compile_only_lines += dropped
+        harvest_script_invocations("\n".join(executable))
+        chunks.extend(executable)
     for script in sorted(invoked):
         # Same compile-only rule inside invoked script bodies: a script line
         # building or listing a target executes nothing.

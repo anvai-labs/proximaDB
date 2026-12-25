@@ -111,6 +111,45 @@ impl DeletionVectorStore {
         Self { shards, filesystem }
     }
 
+    /// Canonicalize the in-memory shard key for a segment path so callers that
+    /// pass a raw local path (`/tmp/.../seg.pax`) and callers that pass a
+    /// `file://` URL (`file:///tmp/.../seg.pax`) share the same in-memory
+    /// entry — preventing stale resident DVs after compaction retirement or
+    /// cross-surface `mark_deleted` / `is_deleted_as_of` probes. Cloud URLs
+    /// (`s3://`, `az://`, `gs://`, etc.) preserve their scheme while
+    /// collapsing duplicate `/` and trimming trailing `/` in the path portion
+    /// (matching `oid_resolve::normalize_segment_path`).
+    fn canonical_segment_key(segment_path: &str) -> std::borrow::Cow<'_, str> {
+        let stripped = segment_path.strip_prefix("file://").unwrap_or(segment_path);
+        let (prefix, rest) = if let Some(idx) = stripped.find("://") {
+            (&stripped[..idx + 3], &stripped[idx + 3..])
+        } else {
+            ("", stripped)
+        };
+        let needs_normalize = rest.contains("//") || (rest.len() > 1 && rest.ends_with('/'));
+        if !needs_normalize {
+            return std::borrow::Cow::Borrowed(stripped);
+        }
+        let mut normalized = String::with_capacity(stripped.len());
+        normalized.push_str(prefix);
+        let mut prev_slash = false;
+        for ch in rest.chars() {
+            if ch == '/' {
+                if !prev_slash {
+                    normalized.push('/');
+                }
+                prev_slash = true;
+            } else {
+                normalized.push(ch);
+                prev_slash = false;
+            }
+        }
+        if normalized.len() > prefix.len() + 1 && normalized.ends_with('/') {
+            normalized.pop();
+        }
+        std::borrow::Cow::Owned(normalized)
+    }
+
     fn shard_for(&self, path: &str) -> &RwLock<HashMap<String, DvEntry>> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -193,12 +232,13 @@ impl DeletionVectorStore {
             .filesystem
             .get_filesystem(&dv_path)
             .map_err(|e| anyhow!("dv mark_deleted: filesystem for {dv_path}: {e:?}"))?;
-        let mut shard = self.shard_for(segment_path).write().await;
+        let key = Self::canonical_segment_key(segment_path);
+        let mut shard = self.shard_for(&key).write().await;
 
         if fs.supports_conditional_replace() {
             for attempt in 0..MAX_DV_CAS_ATTEMPTS {
                 let (mut dv, expected_bytes) = if attempt == 0
-                    && let Some(entry) = shard.get(segment_path)
+                    && let Some(entry) = shard.get(key.as_ref())
                 {
                     (entry.dv.clone(), entry.persisted_bytes.clone())
                 } else {
@@ -218,9 +258,9 @@ impl DeletionVectorStore {
                         anyhow!("dv mark_deleted: compare_exchange for {dv_path}: {e:?}")
                     })?;
                 if swapped {
-                    let prev_version = shard.get(segment_path).map(|e| e.version).unwrap_or(0);
+                    let prev_version = shard.get(key.as_ref()).map(|e| e.version).unwrap_or(0);
                     shard.insert(
-                        segment_path.to_string(),
+                        key.into_owned(),
                         DvEntry {
                             dv,
                             version: prev_version.wrapping_add(1),
@@ -231,7 +271,7 @@ impl DeletionVectorStore {
                     return Ok(newly);
                 }
                 if attempt + 1 < MAX_DV_CAS_ATTEMPTS {
-                    tokio::time::sleep(dv_cas_retry_backoff(segment_path, attempt)).await;
+                    tokio::time::sleep(dv_cas_retry_backoff(&key, attempt)).await;
                 }
             }
             return Err(anyhow!(
@@ -241,11 +281,11 @@ impl DeletionVectorStore {
 
         // Fallback for filesystems without conditional replace (e.g. encrypted
         // local FS or minimal test mocks): shard-lock serialization + atomic write.
-        if !shard.contains_key(segment_path)
+        if !shard.contains_key(key.as_ref())
             && let Some((dv, raw)) = self.load_dv_from_disk(segment_path).await?
         {
             shard.insert(
-                segment_path.to_string(),
+                key.as_ref().to_string(),
                 DvEntry {
                     dv,
                     version: 0,
@@ -254,14 +294,12 @@ impl DeletionVectorStore {
                 },
             );
         }
-        let entry = shard
-            .entry(segment_path.to_string())
-            .or_insert_with(|| DvEntry {
-                dv: VersionedDeletionVector::new(),
-                version: 0,
-                loaded_at: std::time::Instant::now(),
-                persisted_bytes: None,
-            });
+        let entry = shard.entry(key.into_owned()).or_insert_with(|| DvEntry {
+            dv: VersionedDeletionVector::new(),
+            version: 0,
+            loaded_at: std::time::Instant::now(),
+            persisted_bytes: None,
+        });
         let newly = entry.dv.mark_deleted(position, generation);
         entry.version = entry.version.wrapping_add(1);
         let data = entry
@@ -281,13 +319,27 @@ impl DeletionVectorStore {
     /// Idempotent; a no-op if no `.dv` exists. WI-4 merge-on-read calls this once
     /// per segment before `is_deleted_as_of` probes.
     pub async fn load(&self, segment_path: &str) -> Result<()> {
-        let mut shard = self.shard_for(segment_path).write().await;
-        if let Some(entry) = shard.get_mut(segment_path) {
+        self.load_inner(segment_path, false).await
+    }
+
+    /// Unconditionally refresh a segment's DV from disk, bypassing the
+    /// `DV_SIDECAR_RECHECK` TTL window. Compaction calls this before retiring
+    /// input segments so cross-pod durable DV bits written within the 30s
+    /// recheck window are never dropped when the input `.dv` sidecar is removed.
+    pub async fn reload(&self, segment_path: &str) -> Result<()> {
+        self.load_inner(segment_path, true).await
+    }
+
+    async fn load_inner(&self, segment_path: &str, force_refresh: bool) -> Result<()> {
+        let key = Self::canonical_segment_key(segment_path);
+        let mut shard = self.shard_for(&key).write().await;
+        if let Some(entry) = shard.get_mut(key.as_ref()) {
             // TD-CACHE-10: resident entries older than the recheck window are
             // re-confirmed against the shared sidecar — another pod's
             // mark_deleted writes the same `.dv` file, and the resident map
-            // would otherwise never see the new bits.
-            if entry.loaded_at.elapsed() < DV_SIDECAR_RECHECK {
+            // would otherwise never see the new bits. `force_refresh` bypasses
+            // this window for compaction input reads.
+            if !force_refresh && entry.loaded_at.elapsed() < DV_SIDECAR_RECHECK {
                 return Ok(());
             }
             if let Some((dv, raw)) = self.load_dv_from_disk(segment_path).await? {
@@ -299,7 +351,7 @@ impl DeletionVectorStore {
         }
         if let Some((dv, raw)) = self.load_dv_from_disk(segment_path).await? {
             shard.insert(
-                segment_path.to_string(),
+                key.into_owned(),
                 DvEntry {
                     dv,
                     version: 0,
@@ -320,8 +372,9 @@ impl DeletionVectorStore {
         position: u32,
         snapshot_lsn: u64,
     ) -> bool {
-        let shard = self.shard_for(segment_path).read().await;
-        match shard.get(segment_path) {
+        let key = Self::canonical_segment_key(segment_path);
+        let shard = self.shard_for(&key).read().await;
+        match shard.get(key.as_ref()) {
             Some(entry) => entry.dv.is_deleted_as_of(position, snapshot_lsn),
             None => false,
         }
@@ -329,23 +382,26 @@ impl DeletionVectorStore {
 
     /// A clone of the segment's DV (for compaction carry, WI-6), if resident.
     pub async fn get(&self, segment_path: &str) -> Option<VersionedDeletionVector> {
-        let shard = self.shard_for(segment_path).read().await;
-        shard.get(segment_path).map(|e| e.dv.clone())
+        let key = Self::canonical_segment_key(segment_path);
+        let shard = self.shard_for(&key).read().await;
+        shard.get(key.as_ref()).map(|e| e.dv.clone())
     }
 
     /// The segment's manifest version (mutations applied) — diagnostics + the
     /// surface a future cross-replica CAS keys on. `None` if not resident.
     pub async fn manifest_version(&self, segment_path: &str) -> Option<u64> {
-        let shard = self.shard_for(segment_path).read().await;
-        shard.get(segment_path).map(|e| e.version)
+        let key = Self::canonical_segment_key(segment_path);
+        let shard = self.shard_for(&key).read().await;
+        shard.get(key.as_ref()).map(|e| e.version)
     }
 
     /// Retire a segment's DV — drop the in-memory entry and delete the `.dv` file
     /// (compaction retire, after the carry). Idempotent: a missing file is OK.
     pub async fn remove(&self, segment_path: &str) -> Result<()> {
         {
-            let mut shard = self.shard_for(segment_path).write().await;
-            shard.remove(segment_path);
+            let key = Self::canonical_segment_key(segment_path);
+            let mut shard = self.shard_for(&key).write().await;
+            shard.remove(key.as_ref());
         }
         let dv_path = Self::dv_path(segment_path);
         let fs = self
@@ -387,12 +443,80 @@ mod tests {
     /// without sleeping.
     #[cfg(test)]
     async fn force_expire(store: &DeletionVectorStore, segment_path: &str) {
-        let mut shard = store.shard_for(segment_path).write().await;
-        if let Some(entry) = shard.get_mut(segment_path) {
+        let key = DeletionVectorStore::canonical_segment_key(segment_path);
+        let mut shard = store.shard_for(&key).write().await;
+        if let Some(entry) = shard.get_mut(key.as_ref()) {
             entry.loaded_at = std::time::Instant::now()
                 .checked_sub(DV_SIDECAR_RECHECK * 2)
                 .unwrap_or_else(std::time::Instant::now);
         }
+    }
+
+    #[tokio::test]
+    async fn canonical_key_unifies_file_scheme_and_raw_local_path() {
+        let (store, _tmp, base) = make_store().await;
+        let file_url = format!("{base}/seg.pax");
+        let raw_path = file_url.strip_prefix("file://").unwrap_or(&file_url);
+
+        assert!(store.mark_deleted(&file_url, 4, 42).await.expect("mark"));
+        assert!(
+            store.is_deleted_as_of(raw_path, 4, 42).await,
+            "raw local path must see mark written under file:// URL"
+        );
+        assert!(store.get(raw_path).await.is_some());
+
+        // Retiring via the raw local path (as compaction inputs often arrive)
+        // must evict the in-memory entry created under the `file://` URL.
+        store.remove(raw_path).await.expect("remove");
+        assert!(
+            store.get(&file_url).await.is_none(),
+            "in-memory entry must be evicted across file:// vs raw path"
+        );
+        assert!(!store.is_deleted_as_of(&file_url, 4, u64::MAX).await);
+    }
+
+    /// Seed a two-pod shared-sidecar fixture: Pod A writes pos 1 (LSN 10) and
+    /// warms its cache; Pod B (fresh store on the same directory) durably marks
+    /// pos 2 (LSN 20) on disk so Pod A's resident cache is now stale within TTL.
+    async fn seed_cross_pod_stale_resident() -> (DeletionVectorStore, TempDir, String) {
+        let (store_a, tmp, base) = make_store().await;
+        let seg = format!("{base}/seg.pax");
+
+        assert!(store_a.mark_deleted(&seg, 1, 10).await.expect("mark"));
+        store_a.load(&seg).await.expect("load");
+
+        let filesystem = crate::test_local_port::local_port::local_port();
+        let store_b = DeletionVectorStore::new(filesystem);
+        store_b.load(&seg).await.expect("pod B load");
+        assert!(store_b.mark_deleted(&seg, 2, 20).await.expect("pod B mark"));
+
+        (store_a, tmp, seg)
+    }
+
+    #[tokio::test]
+    async fn reload_bypasses_sidecar_recheck_ttl_for_cross_pod_visibility() {
+        let (store_a, _tmp, seg) = seed_cross_pod_stale_resident().await;
+        let version_before = store_a.manifest_version(&seg).await;
+
+        // Plain load() stays within TTL and does not see pos 2 yet.
+        store_a.load(&seg).await.expect("cached load");
+        assert!(
+            !store_a.is_deleted_as_of(&seg, 2, 25).await,
+            "load() within TTL must keep cached view"
+        );
+
+        // Compaction's reload() bypasses TTL and immediately observes pos 2
+        // without clobbering pos 1 or resetting the local manifest version.
+        store_a.reload(&seg).await.expect("forced reload");
+        assert!(
+            store_a.is_deleted_as_of(&seg, 2, 25).await,
+            "reload() must immediately observe cross-pod bit within TTL"
+        );
+        assert!(
+            store_a.is_deleted_as_of(&seg, 1, 25).await,
+            "own bit must stay intact after reload()"
+        );
+        assert_eq!(store_a.manifest_version(&seg).await, version_before);
     }
 
     /// TD-CACHE-10: a cross-pod delete lands in the shared `.dv` sidecar; a
@@ -401,19 +525,7 @@ mod tests {
     /// served (documented bounded staleness).
     #[tokio::test]
     async fn sidecar_recheck_sees_cross_pod_deletes_after_ttl() {
-        let (store_a, tmp, base) = make_store().await;
-        let seg = format!("{base}/seg.pax");
-
-        // "Pod A" writes and loads (resident).
-        assert!(store_a.mark_deleted(&seg, 1, 10).await.expect("mark"));
-        store_a.load(&seg).await.expect("load");
-
-        // "Pod B" (fresh store, same shared dir) marks ANOTHER position —
-        // the shared `.dv` sidecar now carries both bits.
-        let filesystem = crate::test_local_port::local_port::local_port();
-        let store_b = DeletionVectorStore::new(filesystem);
-        store_b.load(&seg).await.expect("pod B load");
-        assert!(store_b.mark_deleted(&seg, 2, 20).await.expect("pod B mark"));
+        let (store_a, tmp, seg) = seed_cross_pod_stale_resident().await;
 
         // Pod A within the recheck window: still the old view (bounded
         // staleness — pos 2 not yet visible).
@@ -975,5 +1087,29 @@ mod tests {
         for (i, seg) in segs.iter().enumerate() {
             assert!(store.is_deleted_as_of(seg, i as u32, 100).await);
         }
+    }
+
+    #[test]
+    fn canonical_segment_key_normalizes_local_and_cloud_urls() {
+        assert_eq!(
+            DeletionVectorStore::canonical_segment_key("file:///tmp/a//seg.pax"),
+            "/tmp/a/seg.pax"
+        );
+        assert_eq!(
+            DeletionVectorStore::canonical_segment_key("/tmp/a/seg.pax/"),
+            "/tmp/a/seg.pax"
+        );
+        assert_eq!(
+            DeletionVectorStore::canonical_segment_key("s3://bucket/prefix//seg.pax"),
+            "s3://bucket/prefix/seg.pax"
+        );
+        assert_eq!(
+            DeletionVectorStore::canonical_segment_key("az://container/a///b/seg.pax/"),
+            "az://container/a/b/seg.pax"
+        );
+        assert_eq!(
+            DeletionVectorStore::canonical_segment_key("s3://bucket/prefix/seg.pax"),
+            "s3://bucket/prefix/seg.pax"
+        );
     }
 }

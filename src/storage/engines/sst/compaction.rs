@@ -628,6 +628,14 @@ pub struct Compaction {
     /// without `set_training_in_flight` (e.g. the worker's `temp_manager`)
     /// carry a disconnected empty set — correct, since they never arm the guard.
     training_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// TD-DELVEC-2 Step 1: shared per-engine `DeletionVectorStore` linked from
+    /// `SstEngine` before `start_workers` so compaction reads live DVs and
+    /// evicts retired segments from the engine's in-memory DV store (no stale
+    /// orphaned entries after compaction). Falls back to an ad-hoc store when
+    /// `Compaction` is constructed standalone in tests.
+    #[cfg(feature = "cold-deletion-vectors")]
+    deletion_vector_store:
+        Option<Arc<crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore>>,
 }
 
 impl std::fmt::Debug for Compaction {
@@ -870,6 +878,34 @@ impl Compaction {
             // `set_training_in_flight` links this instance to the owning
             // `SstEngine`'s guard (done in core.rs before `start_workers`).
             training_in_flight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            #[cfg(feature = "cold-deletion-vectors")]
+            deletion_vector_store: None,
+        })
+    }
+
+    /// TD-DELVEC-2 Step 1: share the owning `SstEngine`'s `DeletionVectorStore`
+    /// with this `Compaction` manager so input retirement evicts compacted-away
+    /// segments from the live in-memory DV store (preventing orphaned entries).
+    #[cfg(feature = "cold-deletion-vectors")]
+    pub fn set_deletion_vector_store(
+        &mut self,
+        store: Arc<crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore>,
+    ) {
+        self.deletion_vector_store = Some(store);
+    }
+
+    /// Return the linked per-engine `DeletionVectorStore`, or construct a
+    /// standalone disk-backed store for unlinked test instances.
+    #[cfg(feature = "cold-deletion-vectors")]
+    fn dv_store(
+        &self,
+    ) -> Arc<crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore> {
+        self.deletion_vector_store.clone().unwrap_or_else(|| {
+            Arc::new(
+                crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore::new(
+                    self.filesystem_factory.clone(),
+                ),
+            )
         })
     }
 
@@ -2541,10 +2577,7 @@ impl Compaction {
         };
         let warm_caches = crate::storage::engines::sst::core::get_warm_tier_caches();
         #[cfg(feature = "cold-deletion-vectors")]
-        let dv_store =
-            crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore::new(
-                self.filesystem_factory.clone(),
-            );
+        let dv_store = self.dv_store();
         let mut failed = Vec::new();
         for input_file in inputs {
             let input_path = input_file.to_string_lossy();
@@ -2932,6 +2965,19 @@ impl Compaction {
     ///
     /// A declined task is `Ok(Err(reason))` (typed, not an error); an input the
     /// tier probe cannot read aborts with `Err` and keeps the inputs.
+    #[cfg(test)]
+    pub(crate) async fn test_perform_local_spill_compaction(
+        &self,
+        task: &SstCompactionTask,
+    ) -> Result<std::result::Result<EnhancedSstCompactionStats, CompactionDeclineReason>> {
+        let plan = CompactionResourcePlan {
+            mode: CompactionExecutionMode::LocalSpill,
+            memory_bytes: 16 * 1024 * 1024,
+            scratch_bytes: 16 * 1024 * 1024,
+        };
+        self.perform_local_spill_compaction(task, plan).await
+    }
+
     async fn perform_local_spill_compaction(
         &self,
         task: &SstCompactionTask,
@@ -3052,15 +3098,16 @@ impl Compaction {
         let scratch_root = task_scratch.path().to_path_buf();
 
         #[cfg(feature = "cold-deletion-vectors")]
-        let dv_store =
-            crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore::new(
-                self.filesystem_factory.clone(),
-            );
+        let dv_store = self.dv_store();
         #[cfg(feature = "cold-deletion-vectors")]
         let deleted_positions = {
             let mut all = Vec::with_capacity(input_paths.len());
             for path in &input_paths {
-                let _ = dv_store.load(path).await;
+                dv_store.reload(path).await.map_err(|error| {
+                    crate::core::StorageError::SstEngine(format!(
+                        "local-spill compaction DV reload failed for {path}; refusing to compact without authoritative DV: {error}"
+                    ))
+                })?;
                 let positions = if let Some(vector) = dv_store.get(path).await {
                     vector.deleted_positions().into_iter().collect()
                 } else {
@@ -3614,7 +3661,7 @@ impl Compaction {
     /// footer region (position → oid). The canonical merge loses each record's
     /// source segment/position, so this is computed up front from the inputs.
     /// Feature-gated.
-    #[cfg(feature = "cold-deletion-vectors")]
+    #[cfg(all(test, feature = "cold-deletion-vectors"))]
     pub(crate) async fn build_deleted_oids(
         filesystem: &crate::storage::persistence::filesystem::FilesystemFactory,
         dv_store: &crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore,
@@ -3678,6 +3725,9 @@ impl Compaction {
             task.level
         );
 
+        #[cfg(feature = "cold-deletion-vectors")]
+        let dv_store = self.dv_store();
+
         for input_file in &task.input_files {
             let input_path = input_file.to_string_lossy();
 
@@ -3706,6 +3756,39 @@ impl Compaction {
                     if records.is_empty() {
                         warn!("No records extracted from SST file: {}", input_path);
                     }
+
+                    // TD-DELVEC-1 WI-6 + TD-DELVEC-2 Step 1: filter DV-deleted
+                    // rows PER-SEGMENT BY ROW POSITION (never globally by OID).
+                    // Under supersede-on-upsert, an older segment S1 has v1's
+                    // position marked deleted while newer segment S2 holds live
+                    // v2 with the same OID; global OID filtering would destroy
+                    // live v2. Positional filtering drops only S1's superseded
+                    // row while keeping S2's live v2 intact.
+                    #[cfg(feature = "cold-deletion-vectors")]
+                    let records = {
+                        dv_store.reload(&input_path).await.map_err(|error| {
+                            crate::core::StorageError::SstEngine(format!(
+                                "canonical compaction DV reload failed for {input_path}; refusing to compact without authoritative DV: {error}"
+                            ))
+                        })?;
+                        if let Some(vdv) = dv_store.get(&input_path).await {
+                            let positions: std::collections::HashSet<u32> =
+                                vdv.deleted_positions().into_iter().collect();
+                            if !positions.is_empty() {
+                                let mut kept = Vec::with_capacity(records.len());
+                                for (pos, record) in records.into_iter().enumerate() {
+                                    if !positions.contains(&(pos as u32)) {
+                                        kept.push(record);
+                                    }
+                                }
+                                kept
+                            } else {
+                                records
+                            }
+                        } else {
+                            records
+                        }
+                    };
 
                     all_records.extend(records);
                 }
@@ -3736,23 +3819,6 @@ impl Compaction {
             memtrace.sample_record(record);
         }
 
-        // TD-DELVEC-1 WI-6: materialize deletion-vector OIDs before source
-        // identity is lost by MVCC resolution. Remove every version of a
-        // deleted OID from the owned canonical corpus so neither the writer nor
-        // optional AXIS merged-vector tracking can observe a deleted row. Keep
-        // this store alive through input retirement below so the corresponding
-        // `.dv` objects are removed only after the replacement is published.
-        #[cfg(feature = "cold-deletion-vectors")]
-        let dv_store =
-            crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore::new(
-                self.filesystem_factory.clone(),
-            );
-        #[cfg(feature = "cold-deletion-vectors")]
-        let deleted_oids =
-            Self::build_deleted_oids(&self.filesystem_factory, &dv_store, &task.input_files).await;
-        #[cfg(feature = "cold-deletion-vectors")]
-        all_records.retain(|record| !deleted_oids.contains(&record.oid));
-
         let mut prepared = Self::prepare_canonical_records(
             all_records,
             Self::current_time_ns(),
@@ -3766,15 +3832,14 @@ impl Compaction {
 
         let expired_records_count = prepared.expired_records_count;
         let tombstones_removed_count = prepared.tombstones_removed_count;
+        // Do NOT emit DV-dropped OIDs into `deleted_vector_ids`: under
+        // TD-DELVEC-2 supersede-on-upsert, a DV bit on an input segment means
+        // either "deleted" OR "superseded by a live newer version" that may
+        // reside in a segment outside `task.input_files` or in the WAL
+        // memtable. Emitting DV-dropped OIDs from a partial-subset compaction
+        // would falsely remove live updated vectors from AXIS indexes (matching
+        // `perform_local_spill_compaction`, which also omits them).
         let deleted_vector_ids = std::mem::take(&mut prepared.deleted_vector_ids);
-        #[cfg(feature = "cold-deletion-vectors")]
-        let deleted_vector_ids = {
-            let mut deleted_vector_ids = deleted_vector_ids;
-            deleted_vector_ids.extend(deleted_oids);
-            deleted_vector_ids.sort_unstable();
-            deleted_vector_ids.dedup();
-            deleted_vector_ids
-        };
         let merged_vectors = std::mem::take(&mut prepared.merged_vectors);
         let mut records = prepared.records;
 
