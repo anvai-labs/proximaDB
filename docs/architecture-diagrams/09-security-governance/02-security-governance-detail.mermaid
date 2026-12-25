@@ -18,7 +18,7 @@ graph TB
     end
 
     subgraph "Encryption"
-        ENCRYPTION["Storage Encryption\nproximadb-storage-encryption\n- AES-256-GCM at rest\n- Per-tenant encryption keys\n- Key rotation support\n- KMS integration: AWS KMS, Azure Key Vault\n- Envelope encryption pattern\n- Encryption at block level"]
+        ENCRYPTION["Storage Encryption (not wired, TD-ENC-1)\nproximadb-storage-encryption\n- AES-256-GCM whole-file wrapper\n- Only tests turn it on"]
         TLS["TLS / mTLS\nproximadb-tls crate\n- TLS 1.3 for all network surfaces\n- mTLS for cluster inter-node\n- Cert rotation without restart\n- Let's Encrypt auto-renewal"]
     end
 

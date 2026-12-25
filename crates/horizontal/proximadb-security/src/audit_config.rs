@@ -14,7 +14,8 @@ pub struct AuditConfig {
     pub enable_audit_logging: bool,
     /// Backend storage target for persisting audit events.
     pub storage_backend: AuditStorageBackend,
-    /// When true, sensitive fields (IP, user agent, secrets) are encrypted before storage.
+    /// Encryption of audit events. Not available yet: `true` is refused when the
+    /// audit logger is built (TD-ENC-1).
     pub encryption_enabled: bool,
     /// Optional HTTP endpoint to which audit events are forwarded in real time.
     pub external_audit_endpoint: Option<String>,

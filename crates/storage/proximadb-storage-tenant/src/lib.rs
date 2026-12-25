@@ -81,7 +81,7 @@ pub enum ComplianceFramework {
 pub struct SecurityPolicies {
     /// Require multi-factor authentication for all operations
     pub require_mfa: bool,
-    /// Enable encryption for data at rest
+    /// Ask for encryption of data at rest. Nothing acts on it yet (TD-ENC-1).
     pub encryption_at_rest: bool,
     /// Enable comprehensive audit logging for all operations
     pub audit_all_operations: bool,

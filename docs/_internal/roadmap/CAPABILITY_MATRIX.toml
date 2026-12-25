@@ -277,11 +277,11 @@ evidence = [
 
 [[capabilities]]
 id = "encryption_at_rest"
-status = "complete"
-notes = "Transparent AES-256-GCM file + WAL encryption with HKDF per-file keys + key rotation across all storage engines (TD-016 resolved Mar 2026)."
-controlling_td = ["TD-016"]
+status = "planned"
+notes = "Stored data is not encrypted: the wrapper and the WAL layer of TD-016 exist and are tested, but only tests turn them on, and no server setting does (TD-ENC-1)."
+controlling_td = ["TD-ENC-1", "TD-016"]
 evidence = [
-  "src/storage/persistence/filesystem/local.rs:1",
+  "src/storage/persistence/filesystem/mod.rs:417",
   "crates/storage/proximadb-storage-encryption/src/key_manager.rs:1",
 ]
 

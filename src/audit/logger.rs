@@ -1,7 +1,7 @@
 //! Audit Logger Implementation
 //!
-//! Main audit logging system with comprehensive event tracking,
-//! encryption, and compliance reporting capabilities.
+//! Main audit logging system with event tracking and compliance reporting.
+//! Events are stored readable: encryption is not available yet (TD-ENC-1).
 
 use super::storage::AuditStorage;
 use anyhow::{Result, anyhow};
@@ -22,23 +22,10 @@ use uuid::Uuid;
 pub struct AuditLogger {
     /// Backend storage for persisting audit events
     storage: Arc<dyn AuditStorage + Send + Sync>,
-    /// Audit logging configuration (encryption, retention, alerts)
+    /// Audit logging configuration (retention, alerts)
     config: AuditConfig,
-    /// Encryption key for protecting sensitive audit data fields
-    encryption_key: Arc<EncryptionKey>,
     /// Optional sender for real-time security alert notifications
     alert_sender: Option<Arc<AlertSender>>,
-}
-
-/// Encryption key for sensitive audit data
-#[derive(Debug)]
-pub struct EncryptionKey {
-    /// 256-bit key material used for encrypting sensitive fields
-    #[allow(dead_code)]
-    key: [u8; 32],
-    /// Encryption algorithm (AES-256-GCM or ChaCha20-Poly1305)
-    #[allow(dead_code)]
-    algorithm: EncryptionAlgorithm,
 }
 
 /// Alert sender for real-time security notifications
@@ -55,7 +42,6 @@ impl std::fmt::Debug for AuditLogger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuditLogger")
             .field("config", &self.config)
-            .field("encryption_key", &self.encryption_key)
             .field("alert_sender", &self.alert_sender)
             .field("storage", &"<AuditStorage trait object>")
             .finish()
@@ -76,13 +62,6 @@ impl AuditLogger {
         Self {
             storage: Arc::new(super::storage::NoopAuditStorage),
             config,
-            // Encryption is irrelevant for a sink that stores nothing; the
-            // disabled path is infallible, and the unwrap_or keeps `noop`
-            // total (no Result) without an unwrap/expect.
-            encryption_key: Arc::new(EncryptionKey::new(false).unwrap_or(EncryptionKey {
-                key: [0u8; 32],
-                algorithm: EncryptionAlgorithm::AES256GCM,
-            })),
             alert_sender: None,
         }
     }
@@ -93,11 +72,18 @@ impl AuditLogger {
             return Err(anyhow!("Audit logging is disabled in configuration"));
         }
 
+        // Refused rather than ignored: an operator who asks for encrypted events
+        // must not get readable ones.
+        if config.encryption_enabled {
+            return Err(anyhow!(
+                "security.audit.encryption_enabled is set, but audit events cannot be \
+                 encrypted yet (TD-ENC-1); set it to false and encrypt the volume that \
+                 holds the audit log"
+            ));
+        }
+
         // Initialize storage backend
         let storage = Self::create_storage_backend(&config).await?;
-
-        // Initialize encryption
-        let encryption_key = Arc::new(EncryptionKey::new(config.encryption_enabled)?);
 
         // Initialize alert sender if configured
         let alert_sender = if config.enable_real_time_alerts {
@@ -114,7 +100,6 @@ impl AuditLogger {
         Ok(Self {
             storage,
             config,
-            encryption_key,
             alert_sender,
         })
     }
@@ -132,35 +117,28 @@ impl AuditLogger {
         // Step 2: Enrich event with additional metadata
         let enriched_event = self.enrich_audit_event(event).await?;
 
-        // Step 3: Encrypt sensitive fields if encryption is enabled
-        let processed_event = if self.config.encryption_enabled {
-            self.encrypt_sensitive_fields(enriched_event)?
-        } else {
-            enriched_event
-        };
-
-        // Step 4: Store in primary audit storage
+        // Step 3: Store in primary audit storage
         self.storage
-            .store_audit_event(&processed_event)
+            .store_audit_event(&enriched_event)
             .await
             .map_err(|e| anyhow!("Failed to store audit event: {}", e))?;
 
-        // Step 5: Send to external audit systems if configured
+        // Step 4: Send to external audit systems if configured
         if let Some(ref external_endpoint) = self.config.external_audit_endpoint
             && let Err(e) = self
-                .send_to_external_audit(&processed_event, external_endpoint)
+                .send_to_external_audit(&enriched_event, external_endpoint)
                 .await
         {
             warn!("Failed to send audit event to external system: {}", e);
             // Don't fail the operation if external audit fails
         }
 
-        // Step 6: Evaluate for security alerts
-        self.evaluate_security_alerts(&processed_event).await?;
+        // Step 5: Evaluate for security alerts
+        self.evaluate_security_alerts(&enriched_event).await?;
 
         debug!(
             "✅ Audit event logged successfully: {}",
-            processed_event.event_id
+            enriched_event.event_id
         );
         Ok(())
     }
@@ -336,58 +314,6 @@ impl AuditLogger {
         }
 
         Ok(event)
-    }
-
-    /// Encrypt sensitive fields for privacy compliance
-    fn encrypt_sensitive_fields(&self, mut event: AuditEvent) -> Result<AuditEvent> {
-        if !self.config.encryption_enabled {
-            return Ok(event);
-        }
-
-        // Encrypt IP addresses for privacy
-        if let Some(ref ip) = event.ip_address {
-            let encrypted_ip = self.encryption_key.encrypt(ip.as_bytes())?;
-            event.ip_address = Some(proximadb_kernel::encoding::base64_encode(&encrypted_ip));
-        }
-
-        // Encrypt user agent strings
-        if let Some(ref user_agent) = event.user_agent {
-            let encrypted_ua = self.encryption_key.encrypt(user_agent.as_bytes())?;
-            event.user_agent = Some(proximadb_kernel::encoding::base64_encode(&encrypted_ua));
-        }
-
-        // Encrypt sensitive details
-        for (key, value) in &mut event.details {
-            if self.is_sensitive_field(key)
-                && let serde_json::Value::String(string_value) = value
-            {
-                let encrypted_value = self.encryption_key.encrypt(string_value.as_bytes())?;
-                *value = serde_json::Value::String(proximadb_kernel::encoding::base64_encode(
-                    &encrypted_value,
-                ));
-            }
-        }
-
-        Ok(event)
-    }
-
-    /// Check if field contains sensitive data
-    fn is_sensitive_field(&self, field_name: &str) -> bool {
-        let sensitive_fields = [
-            "email",
-            "phone",
-            "ssn",
-            "credit_card",
-            "password",
-            "api_key",
-            "token",
-            "secret",
-            "private_key",
-        ];
-
-        sensitive_fields
-            .iter()
-            .any(|&sensitive| field_name.to_lowercase().contains(sensitive))
     }
 
     /// Evaluate security alerts from audit events
@@ -646,42 +572,6 @@ pub struct IpGeolocation {
     pub longitude: Option<f64>,
 }
 
-impl EncryptionKey {
-    /// Create an `EncryptionKey`. If `enabled` is `false` a zeroed dummy key is returned; otherwise a cryptographically random 256-bit key is generated.
-    pub fn new(enabled: bool) -> Result<Self> {
-        if !enabled {
-            // Return dummy key when encryption is disabled
-            return Ok(Self {
-                key: [0u8; 32],
-                algorithm: EncryptionAlgorithm::AES256GCM,
-            });
-        }
-
-        // Generate secure random key
-        use rand::RngCore;
-        let mut key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut key);
-
-        Ok(Self {
-            key,
-            algorithm: EncryptionAlgorithm::AES256GCM,
-        })
-    }
-
-    /// Encrypt `data` using the configured algorithm. Returns the ciphertext as a byte vector.
-    pub fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
-        // Placeholder for actual encryption
-        // Real implementation would use the configured algorithm
-        Ok(data.to_vec())
-    }
-
-    /// Decrypt `data` using the configured algorithm. Returns the plaintext as a byte vector.
-    pub fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
-        // Placeholder for actual decryption
-        Ok(data.to_vec())
-    }
-}
-
 impl AlertSender {
     /// Create a new `AlertSender` from the given `AuditConfig`, wiring up the optional webhook URL
     pub fn new(config: &AuditConfig) -> Result<Self> {
@@ -896,48 +786,6 @@ mod tests {
 
         let json = serde_json::to_string(&backend).expect("Failed to serialize");
         assert!(json.contains("/tmp/test"));
-    }
-
-    // ==================== EncryptionKey Tests ====================
-
-    #[test]
-    fn test_encryption_key_disabled() {
-        let key = EncryptionKey::new(false).expect("Failed to create disabled key");
-
-        // Disabled key should have zero bytes
-        assert_eq!(key.key, [0u8; 32]);
-        assert!(matches!(key.algorithm, EncryptionAlgorithm::AES256GCM));
-    }
-
-    #[test]
-    fn test_encryption_key_enabled() {
-        let key = EncryptionKey::new(true).expect("Failed to create enabled key");
-
-        // Enabled key should have random bytes (very unlikely to be all zeros)
-        let is_all_zeros = key.key.iter().all(|&b| b == 0);
-        assert!(!is_all_zeros);
-    }
-
-    #[test]
-    fn test_encryption_key_encrypt_decrypt() {
-        let key = EncryptionKey::new(true).expect("Failed to create key");
-
-        let plaintext = b"Hello, World!";
-        let encrypted = key.encrypt(plaintext).expect("Encryption failed");
-        let decrypted = key.decrypt(&encrypted).expect("Decryption failed");
-
-        // Note: placeholder implementation just returns the same data
-        assert_eq!(decrypted, plaintext);
-    }
-
-    #[test]
-    fn test_encryption_key_encrypt_empty() {
-        let key = EncryptionKey::new(true).expect("Failed to create key");
-
-        let plaintext = b"";
-        let encrypted = key.encrypt(plaintext).expect("Encryption failed");
-
-        assert!(encrypted.is_empty());
     }
 
     // ==================== EncryptionAlgorithm Tests ====================
@@ -1191,15 +1039,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_audit_logger_creation_with_encryption() {
+    async fn asking_for_encrypted_audit_events_is_refused() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let directory = temp_dir.path().join("audit");
         let config = AuditConfig {
             encryption_enabled: true,
-            ..file_config(temp_dir.path())
+            ..file_config(&directory)
         };
 
-        let logger = AuditLogger::new(config).await;
-        assert!(logger.is_ok());
+        let error = AuditLogger::new(config).await.unwrap_err().to_string();
+        assert!(
+            error.contains("security.audit.encryption_enabled"),
+            "{error}"
+        );
+        assert!(!directory.exists(), "refused before the storage is opened");
     }
 
     #[tokio::test]
@@ -1361,37 +1214,6 @@ mod tests {
             .await;
 
         assert!(result.is_ok());
-    }
-
-    // ==================== Sensitive Field Detection Tests ====================
-
-    #[tokio::test]
-    async fn test_audit_logger_is_sensitive_field() {
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
-        let config = file_config(temp_dir.path());
-
-        let logger = AuditLogger::new(config)
-            .await
-            .expect("Failed to create logger");
-
-        // Sensitive fields
-        assert!(logger.is_sensitive_field("email"));
-        assert!(logger.is_sensitive_field("user_email"));
-        assert!(logger.is_sensitive_field("EMAIL_ADDRESS"));
-        assert!(logger.is_sensitive_field("phone"));
-        assert!(logger.is_sensitive_field("ssn"));
-        assert!(logger.is_sensitive_field("credit_card"));
-        assert!(logger.is_sensitive_field("password"));
-        assert!(logger.is_sensitive_field("api_key"));
-        assert!(logger.is_sensitive_field("auth_token"));
-        assert!(logger.is_sensitive_field("secret_key"));
-        assert!(logger.is_sensitive_field("private_key"));
-
-        // Non-sensitive fields
-        assert!(!logger.is_sensitive_field("username"));
-        assert!(!logger.is_sensitive_field("collection_name"));
-        assert!(!logger.is_sensitive_field("timestamp"));
-        assert!(!logger.is_sensitive_field("action"));
     }
 
     // ==================== Debug Implementation Tests ====================

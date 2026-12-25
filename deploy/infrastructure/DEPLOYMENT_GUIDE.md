@@ -518,7 +518,7 @@ aws s3api delete-bucket --bucket $BUCKET_NAME
 Before deploying to production:
 
 ### Security
-- [ ] Enable encryption at rest
+- [ ] Encrypt the volumes and buckets (ProximaDB does not encrypt its data files or WAL)
 - [ ] Enable TLS for all endpoints
 - [ ] Configure network policies
 - [ ] Set up RBAC
