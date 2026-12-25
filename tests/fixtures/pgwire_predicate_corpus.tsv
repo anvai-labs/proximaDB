@@ -14615,11 +14615,11 @@ assign	i	CASE WHEN o.t = o.i THEN 5 ELSE 6 END		!42883
 read	t	NULLIF(o.t, 7) IS NULL		!42883	
 condition	t	NULLIF(o.t, 7) IS NULL		!42883	
 assign	i	CASE WHEN NULLIF(o.t, 7) IS NULL THEN 5 ELSE 6 END		!42883	
-assign	i	CASE WHEN $1 = '2026-07-09' THEN 5 ELSE 6 END	date:2026-7-9	=5	!42846
-assign	i	CASE WHEN $1 IN ('2026-07-09') THEN 5 ELSE 6 END	date:2026-7-9	=5	!42846
-assign	i	CASE $1 WHEN '2026-07-09' THEN 5 ELSE 6 END	date:2026-7-9	=5	!42846
-assign	i	CASE WHEN $1 > '2026-07-09' THEN 5 ELSE 6 END	date:2026-7-9	=6	!42846
-assign	i	CASE WHEN NULLIF($1, '2026-07-09') IS NULL THEN 5 ELSE 6 END	date:2026-7-9	=5	!42846
+assign	i	CASE WHEN $1 = '2026-07-09' THEN 5 ELSE 6 END	date:2026-7-9	=5	!42883
+assign	i	CASE WHEN $1 IN ('2026-07-09') THEN 5 ELSE 6 END	date:2026-7-9	=5	!42883
+assign	i	CASE $1 WHEN '2026-07-09' THEN 5 ELSE 6 END	date:2026-7-9	=5	!42883
+assign	i	CASE WHEN $1 > '2026-07-09' THEN 5 ELSE 6 END	date:2026-7-9	=6	!42883
+assign	i	CASE WHEN NULLIF($1, '2026-07-09') IS NULL THEN 5 ELSE 6 END	date:2026-7-9	=5	!42883
 assign	i	CASE WHEN o.t = $1 THEN 5 ELSE 6 END	date:2026-7-9	!42883	
 assign	i	CASE WHEN $1 = '2026-07-09' THEN 5 ELSE 6 END	unknown:2026-7-9	=6	
 assign	i	CASE WHEN $1 IN ('2026-07-09') THEN 5 ELSE 6 END	unknown:2026-7-9	=6	
@@ -14741,9 +14741,9 @@ assign	i	CASE $1 WHEN 'a' THEN 5 ELSE 6 END	unknown:a	=5
 assign	i	CASE WHEN $1 > 'a' THEN 5 ELSE 6 END	unknown:a	=6	
 assign	i	CASE WHEN NULLIF($1, 'a') IS NULL THEN 5 ELSE 6 END	unknown:a	=5	
 assign	i	CASE WHEN o.t = $1 THEN 5 ELSE 6 END	unknown:a	=6	
-assign	d	LEAST($1, '2026-9-30')	date:2026-10-01	=2026-09-30	!42846
-assign	d	GREATEST($1, '2026-9-30')	date:2026-10-01	=2026-10-01	!42846
-assign	d	NULLIF($1, '2026-10-1')	date:2026-10-01	NULL	!42846
+assign	d	LEAST($1, '2026-9-30')	date:2026-10-01	=2026-09-30	!XX000
+assign	d	GREATEST($1, '2026-9-30')	date:2026-10-01	=2026-10-01	!XX000
+assign	d	NULLIF($1, '2026-10-1')	date:2026-10-01	NULL	!42883
 assign	ts	LEAST($1, '2026-9-30')	timestamp:2026-10-01	=2026-09-30 00:00:00	!42846
 assign	ts	GREATEST($1, '2026-9-30')	timestamp:2026-10-01	=2026-10-01 00:00:00	!42846
 assign	ts	NULLIF($1, '2026-10-1')	timestamp:2026-10-01	NULL	!42846
@@ -14975,10 +14975,10 @@ write	t	'nan'::numeric		=NaN
 assign	t	'nan'::numeric		=NaN	
 write	t	' 1.50 '::numeric		=1.50	
 assign	t	' 1.50 '::numeric		=1.50	
-write	t	'1_0'::numeric		=10	!22P02
-assign	t	'1_0'::numeric		=10	!22P02
-write	t	'0x1F'::numeric		=31	!22P02
-assign	t	'0x1F'::numeric		=31	!22P02
+write	t	'1_0'::numeric		=10	
+assign	t	'1_0'::numeric		=10	
+write	t	'0x1F'::numeric		=31	
+assign	t	'0x1F'::numeric		=31	
 write	t	'x'::numeric		!22P02	
 assign	t	'x'::numeric		!22P02	
 write	t	''::numeric		!22P02	
@@ -15011,10 +15011,10 @@ write	n	'nan'::numeric		=NaN	!22003
 assign	n	'nan'::numeric		=NaN	!22003
 write	n	' 1.50 '::numeric		=1.5000	
 assign	n	' 1.50 '::numeric		=1.5000	
-write	n	'1_0'::numeric		=10.0000	!22P02
-assign	n	'1_0'::numeric		=10.0000	!22P02
-write	n	'0x1F'::numeric		=31.0000	!22P02
-assign	n	'0x1F'::numeric		=31.0000	!22P02
+write	n	'1_0'::numeric		=10.0000	
+assign	n	'1_0'::numeric		=10.0000	
+write	n	'0x1F'::numeric		=31.0000	
+assign	n	'0x1F'::numeric		=31.0000	
 write	n	'x'::numeric		!22P02	
 assign	n	'x'::numeric		!22P02	
 write	n	''::numeric		!22P02	
@@ -15046,10 +15046,10 @@ write	f	'nan'::numeric		=NaN
 assign	f	'nan'::numeric		=NaN	
 write	f	' 1.50 '::numeric		=1.5	
 assign	f	' 1.50 '::numeric		=1.5	
-write	f	'1_0'::numeric		=10	!22P02
-assign	f	'1_0'::numeric		=10	!22P02
-write	f	'0x1F'::numeric		=31	!22P02
-assign	f	'0x1F'::numeric		=31	!22P02
+write	f	'1_0'::numeric		=10	
+assign	f	'1_0'::numeric		=10	
+write	f	'0x1F'::numeric		=31	
+assign	f	'0x1F'::numeric		=31	
 write	f	'x'::numeric		!22P02	
 assign	f	'x'::numeric		!22P02	
 write	f	''::numeric		!22P02	
@@ -15082,10 +15082,10 @@ write	r	'nan'::numeric		=NaN
 assign	r	'nan'::numeric		=NaN	
 write	r	' 1.50 '::numeric		=1.5	
 assign	r	' 1.50 '::numeric		=1.5	
-write	r	'1_0'::numeric		=10	!22P02
-assign	r	'1_0'::numeric		=10	!22P02
-write	r	'0x1F'::numeric		=31	!22P02
-assign	r	'0x1F'::numeric		=31	!22P02
+write	r	'1_0'::numeric		=10	
+assign	r	'1_0'::numeric		=10	
+write	r	'0x1F'::numeric		=31	
+assign	r	'0x1F'::numeric		=31	
 write	r	'x'::numeric		!22P02	
 assign	r	'x'::numeric		!22P02	
 write	r	''::numeric		!22P02	
@@ -15118,10 +15118,10 @@ write	b	'nan'::numeric		!0A000	!22003
 assign	b	'nan'::numeric		!0A000	!22003
 write	b	' 1.50 '::numeric		=2	
 assign	b	' 1.50 '::numeric		=2	
-write	b	'1_0'::numeric		=10	!22P02
-assign	b	'1_0'::numeric		=10	!22P02
-write	b	'0x1F'::numeric		=31	!22P02
-assign	b	'0x1F'::numeric		=31	!22P02
+write	b	'1_0'::numeric		=10	
+assign	b	'1_0'::numeric		=10	
+write	b	'0x1F'::numeric		=31	
+assign	b	'0x1F'::numeric		=31	
 write	b	'x'::numeric		!22P02	
 assign	b	'x'::numeric		!22P02	
 write	b	''::numeric		!22P02	
@@ -15154,10 +15154,10 @@ write	i	'nan'::numeric		!0A000	!22003
 assign	i	'nan'::numeric		!0A000	!22003
 write	i	' 1.50 '::numeric		=2	
 assign	i	' 1.50 '::numeric		=2	
-write	i	'1_0'::numeric		=10	!22P02
-assign	i	'1_0'::numeric		=10	!22P02
-write	i	'0x1F'::numeric		=31	!22P02
-assign	i	'0x1F'::numeric		=31	!22P02
+write	i	'1_0'::numeric		=10	
+assign	i	'1_0'::numeric		=10	
+write	i	'0x1F'::numeric		=31	
+assign	i	'0x1F'::numeric		=31	
 write	i	'x'::numeric		!22P02	
 assign	i	'x'::numeric		!22P02	
 write	i	''::numeric		!22P02	
@@ -15190,10 +15190,10 @@ write	s	'nan'::numeric		!0A000	!22003
 assign	s	'nan'::numeric		!0A000	!22003
 write	s	' 1.50 '::numeric		=2	
 assign	s	' 1.50 '::numeric		=2	
-write	s	'1_0'::numeric		=10	!22P02
-assign	s	'1_0'::numeric		=10	!22P02
-write	s	'0x1F'::numeric		=31	!22P02
-assign	s	'0x1F'::numeric		=31	!22P02
+write	s	'1_0'::numeric		=10	
+assign	s	'1_0'::numeric		=10	
+write	s	'0x1F'::numeric		=31	
+assign	s	'0x1F'::numeric		=31	
 write	s	'x'::numeric		!22P02	
 assign	s	'x'::numeric		!22P02	
 write	s	''::numeric		!22P02	
@@ -15224,14 +15224,14 @@ where	n	n = ' 1.50 '::numeric		1
 where	n	n <> ' 1.50 '::numeric		2,3,5	
 where	f	f = ' 1.50 '::numeric		1	
 where	f	f <> ' 1.50 '::numeric		2,3,5,6,8,9,13	
-where	n	n = '1_0'::numeric		5	!0A000
-where	n	n <> '1_0'::numeric		1,2,3	!0A000
-where	f	f = '1_0'::numeric			!0A000
-where	f	f <> '1_0'::numeric		1,2,3,5,6,8,9,13	!0A000
-where	n	n = '0x1F'::numeric			!0A000
-where	n	n <> '0x1F'::numeric		1,2,3,5	!0A000
-where	f	f = '0x1F'::numeric			!0A000
-where	f	f <> '0x1F'::numeric		1,2,3,5,6,8,9,13	!0A000
+where	n	n = '1_0'::numeric		5	
+where	n	n <> '1_0'::numeric		1,2,3	
+where	f	f = '1_0'::numeric			
+where	f	f <> '1_0'::numeric		1,2,3,5,6,8,9,13	
+where	n	n = '0x1F'::numeric			
+where	n	n <> '0x1F'::numeric		1,2,3,5	
+where	f	f = '0x1F'::numeric			
+where	f	f <> '0x1F'::numeric		1,2,3,5,6,8,9,13	
 where	n	n = 'x'::numeric		!22P02	
 where	n	n <> 'x'::numeric		!22P02	
 where	f	f = 'x'::numeric		!22P02	
@@ -15618,3 +15618,4029 @@ assign	b	'1'::text		!42804
 assign	i	'1'::text		!42804	
 assign	s	'1'::text		!42804	
 assign	o	'true'::text		!42804	
+write	t	NUMERIC '5'		=5	
+assign	t	NUMERIC '5'		=5	
+where	t	t <> NUMERIC '5'		!42883	
+write	i	NUMERIC '5'		=5	
+assign	i	NUMERIC '5'		=5	
+where	i	i <> NUMERIC '5'		1,2,3,5	
+write	n	NUMERIC '5'		=5.0000	
+assign	n	NUMERIC '5'		=5.0000	
+where	n	n <> NUMERIC '5'		1,2,3,5	
+write	t	(NUMERIC '5')::text		=5	
+where	t	t = (NUMERIC '5')::text			
+where	t	t NOT LIKE NUMERIC '5'		!42883	
+write	t	NUMERIC ' 5 '		=5	
+assign	t	NUMERIC ' 5 '		=5	
+where	t	t <> NUMERIC ' 5 '		!42883	
+write	i	NUMERIC ' 5 '		=5	
+assign	i	NUMERIC ' 5 '		=5	
+where	i	i <> NUMERIC ' 5 '		1,2,3,5	
+write	n	NUMERIC ' 5 '		=5.0000	
+assign	n	NUMERIC ' 5 '		=5.0000	
+where	n	n <> NUMERIC ' 5 '		1,2,3,5	
+write	t	(NUMERIC ' 5 ')::text		=5	
+where	t	t = (NUMERIC ' 5 ')::text			
+where	t	t NOT LIKE NUMERIC ' 5 '		!42883	
+write	t	NUMERIC '-1.50'		=-1.50	
+assign	t	NUMERIC '-1.50'		=-1.50	
+where	t	t <> NUMERIC '-1.50'		!42883	
+write	i	NUMERIC '-1.50'		=-2	
+assign	i	NUMERIC '-1.50'		=-2	
+where	i	i <> NUMERIC '-1.50'		1,2,3,5	
+write	n	NUMERIC '-1.50'		=-1.5000	
+assign	n	NUMERIC '-1.50'		=-1.5000	
+where	n	n <> NUMERIC '-1.50'		1,2,3,5	
+write	t	(NUMERIC '-1.50')::text		=-1.50	
+where	t	t = (NUMERIC '-1.50')::text			
+where	t	t NOT LIKE NUMERIC '-1.50'		!42883	
+write	t	NUMERIC '1_000'		=1000	
+assign	t	NUMERIC '1_000'		=1000	
+where	t	t <> NUMERIC '1_000'		!42883	
+write	i	NUMERIC '1_000'		=1000	
+assign	i	NUMERIC '1_000'		=1000	
+where	i	i <> NUMERIC '1_000'		1,2,3,5	
+write	n	NUMERIC '1_000'		=1000.0000	
+assign	n	NUMERIC '1_000'		=1000.0000	
+where	n	n <> NUMERIC '1_000'		1,2,3,5	
+write	t	(NUMERIC '1_000')::text		=1000	
+where	t	t = (NUMERIC '1_000')::text			
+where	t	t NOT LIKE NUMERIC '1_000'		!42883	
+write	t	NUMERIC '0x1F'		=31	
+assign	t	NUMERIC '0x1F'		=31	
+where	t	t <> NUMERIC '0x1F'		!42883	
+write	i	NUMERIC '0x1F'		=31	
+assign	i	NUMERIC '0x1F'		=31	
+where	i	i <> NUMERIC '0x1F'		1,2,3,5	
+write	n	NUMERIC '0x1F'		=31.0000	
+assign	n	NUMERIC '0x1F'		=31.0000	
+where	n	n <> NUMERIC '0x1F'		1,2,3,5	
+write	t	(NUMERIC '0x1F')::text		=31	
+where	t	t = (NUMERIC '0x1F')::text			
+where	t	t NOT LIKE NUMERIC '0x1F'		!42883	
+write	t	NUMERIC 'inf'		=Infinity	
+assign	t	NUMERIC 'inf'		=Infinity	
+where	t	t <> NUMERIC 'inf'		!42883	
+write	i	NUMERIC 'inf'		!0A000	!22003
+assign	i	NUMERIC 'inf'		!0A000	!22003
+where	i	i <> NUMERIC 'inf'		1,2,3,5	
+write	n	NUMERIC 'inf'		!22003	
+assign	n	NUMERIC 'inf'		!22003	
+where	n	n <> NUMERIC 'inf'		1,2,3,5	
+write	t	(NUMERIC 'inf')::text		=Infinity	
+where	t	t = (NUMERIC 'inf')::text			
+where	t	t NOT LIKE NUMERIC 'inf'		!42883	
+write	t	NUMERIC 'abc'		!22P02	
+assign	t	NUMERIC 'abc'		!22P02	
+where	t	t <> NUMERIC 'abc'		!22P02	
+write	i	NUMERIC 'abc'		!22P02	
+assign	i	NUMERIC 'abc'		!22P02	
+where	i	i <> NUMERIC 'abc'		!22P02	
+write	n	NUMERIC 'abc'		!22P02	
+assign	n	NUMERIC 'abc'		!22P02	
+where	n	n <> NUMERIC 'abc'		!22P02	
+write	t	(NUMERIC 'abc')::text		!22P02	
+where	t	t = (NUMERIC 'abc')::text		!22P02	
+where	t	t NOT LIKE NUMERIC 'abc'		!22P02	
+write	t	NUMERIC 'ab  '		!22P02	
+assign	t	NUMERIC 'ab  '		!22P02	
+where	t	t <> NUMERIC 'ab  '		!22P02	
+write	i	NUMERIC 'ab  '		!22P02	
+assign	i	NUMERIC 'ab  '		!22P02	
+where	i	i <> NUMERIC 'ab  '		!22P02	
+write	n	NUMERIC 'ab  '		!22P02	
+assign	n	NUMERIC 'ab  '		!22P02	
+where	n	n <> NUMERIC 'ab  '		!22P02	
+write	t	(NUMERIC 'ab  ')::text		!22P02	
+where	t	t = (NUMERIC 'ab  ')::text		!22P02	
+where	t	t NOT LIKE NUMERIC 'ab  '		!22P02	
+write	t	NUMERIC ''		!22P02	
+assign	t	NUMERIC ''		!22P02	
+where	t	t <> NUMERIC ''		!22P02	
+write	i	NUMERIC ''		!22P02	
+assign	i	NUMERIC ''		!22P02	
+where	i	i <> NUMERIC ''		!22P02	
+write	n	NUMERIC ''		!22P02	
+assign	n	NUMERIC ''		!22P02	
+where	n	n <> NUMERIC ''		!22P02	
+write	t	(NUMERIC '')::text		!22P02	
+where	t	t = (NUMERIC '')::text		!22P02	
+where	t	t NOT LIKE NUMERIC ''		!22P02	
+write	t	NUMERIC 'true'		!22P02	
+assign	t	NUMERIC 'true'		!22P02	
+where	t	t <> NUMERIC 'true'		!22P02	
+write	i	NUMERIC 'true'		!22P02	
+assign	i	NUMERIC 'true'		!22P02	
+where	i	i <> NUMERIC 'true'		!22P02	
+write	n	NUMERIC 'true'		!22P02	
+assign	n	NUMERIC 'true'		!22P02	
+where	n	n <> NUMERIC 'true'		!22P02	
+write	t	(NUMERIC 'true')::text		!22P02	
+where	t	t = (NUMERIC 'true')::text		!22P02	
+where	t	t NOT LIKE NUMERIC 'true'		!22P02	
+write	t	NUMERIC '2026-01-15'		!22P02	
+assign	t	NUMERIC '2026-01-15'		!22P02	
+where	t	t <> NUMERIC '2026-01-15'		!22P02	!0A000
+write	i	NUMERIC '2026-01-15'		!22P02	
+assign	i	NUMERIC '2026-01-15'		!22P02	
+where	i	i <> NUMERIC '2026-01-15'		!22P02	!0A000
+write	n	NUMERIC '2026-01-15'		!22P02	
+assign	n	NUMERIC '2026-01-15'		!22P02	
+where	n	n <> NUMERIC '2026-01-15'		!22P02	!0A000
+write	t	(NUMERIC '2026-01-15')::text		!22P02	
+where	t	t = (NUMERIC '2026-01-15')::text		!22P02	!0A000
+where	t	t NOT LIKE NUMERIC '2026-01-15'		!22P02	!0A000
+write	t	NUMERIC 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	t	NUMERIC 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	t	t <> NUMERIC 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	i	NUMERIC 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	i	NUMERIC 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	i	i <> NUMERIC 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	n	NUMERIC 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	n	NUMERIC 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	n	n <> NUMERIC 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	(NUMERIC 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t = (NUMERIC 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t NOT LIKE NUMERIC 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	NUMERIC E'a\x62c'		!22P02	
+assign	t	NUMERIC E'a\x62c'		!22P02	
+where	t	t <> NUMERIC E'a\x62c'		!22P02	
+write	i	NUMERIC E'a\x62c'		!22P02	
+assign	i	NUMERIC E'a\x62c'		!22P02	
+where	i	i <> NUMERIC E'a\x62c'		!22P02	
+write	n	NUMERIC E'a\x62c'		!22P02	
+assign	n	NUMERIC E'a\x62c'		!22P02	
+where	n	n <> NUMERIC E'a\x62c'		!22P02	
+write	t	(NUMERIC E'a\x62c')::text		!22P02	
+where	t	t = (NUMERIC E'a\x62c')::text		!22P02	
+where	t	t NOT LIKE NUMERIC E'a\x62c'		!22P02	
+write	t	NUMERIC $$5$$		=5	
+assign	t	NUMERIC $$5$$		=5	
+where	t	t <> NUMERIC $$5$$		!42883	
+write	i	NUMERIC $$5$$		=5	
+assign	i	NUMERIC $$5$$		=5	
+where	i	i <> NUMERIC $$5$$		1,2,3,5	
+write	n	NUMERIC $$5$$		=5.0000	
+assign	n	NUMERIC $$5$$		=5.0000	
+where	n	n <> NUMERIC $$5$$		1,2,3,5	
+write	t	(NUMERIC $$5$$)::text		=5	
+where	t	t = (NUMERIC $$5$$)::text			
+where	t	t NOT LIKE NUMERIC $$5$$		!42883	
+write	t	SMALLINT '5'		=5	
+assign	t	SMALLINT '5'		=5	
+where	t	t <> SMALLINT '5'		!42883	
+write	i	SMALLINT '5'		=5	
+assign	i	SMALLINT '5'		=5	
+where	i	i <> SMALLINT '5'		1,2,3,5	
+write	n	SMALLINT '5'		=5.0000	
+assign	n	SMALLINT '5'		=5.0000	
+where	n	n <> SMALLINT '5'		1,2,3,5	
+write	t	(SMALLINT '5')::text		=5	
+where	t	t = (SMALLINT '5')::text			
+where	t	t NOT LIKE SMALLINT '5'		!42883	
+write	t	SMALLINT ' 5 '		=5	
+assign	t	SMALLINT ' 5 '		=5	
+where	t	t <> SMALLINT ' 5 '		!42883	
+write	i	SMALLINT ' 5 '		=5	
+assign	i	SMALLINT ' 5 '		=5	
+where	i	i <> SMALLINT ' 5 '		1,2,3,5	
+write	n	SMALLINT ' 5 '		=5.0000	
+assign	n	SMALLINT ' 5 '		=5.0000	
+where	n	n <> SMALLINT ' 5 '		1,2,3,5	
+write	t	(SMALLINT ' 5 ')::text		=5	
+where	t	t = (SMALLINT ' 5 ')::text			
+where	t	t NOT LIKE SMALLINT ' 5 '		!42883	
+write	t	SMALLINT '-1.50'		!22P02	
+assign	t	SMALLINT '-1.50'		!22P02	
+where	t	t <> SMALLINT '-1.50'		!22P02	
+write	i	SMALLINT '-1.50'		!22P02	
+assign	i	SMALLINT '-1.50'		!22P02	
+where	i	i <> SMALLINT '-1.50'		!22P02	
+write	n	SMALLINT '-1.50'		!22P02	
+assign	n	SMALLINT '-1.50'		!22P02	
+where	n	n <> SMALLINT '-1.50'		!22P02	
+write	t	(SMALLINT '-1.50')::text		!22P02	
+where	t	t = (SMALLINT '-1.50')::text		!22P02	
+where	t	t NOT LIKE SMALLINT '-1.50'		!22P02	
+write	t	SMALLINT '1_000'		=1000	
+assign	t	SMALLINT '1_000'		=1000	
+where	t	t <> SMALLINT '1_000'		!42883	
+write	i	SMALLINT '1_000'		=1000	
+assign	i	SMALLINT '1_000'		=1000	
+where	i	i <> SMALLINT '1_000'		1,2,3,5	
+write	n	SMALLINT '1_000'		=1000.0000	
+assign	n	SMALLINT '1_000'		=1000.0000	
+where	n	n <> SMALLINT '1_000'		1,2,3,5	
+write	t	(SMALLINT '1_000')::text		=1000	
+where	t	t = (SMALLINT '1_000')::text			
+where	t	t NOT LIKE SMALLINT '1_000'		!42883	
+write	t	SMALLINT '0x1F'		=31	
+assign	t	SMALLINT '0x1F'		=31	
+where	t	t <> SMALLINT '0x1F'		!42883	
+write	i	SMALLINT '0x1F'		=31	
+assign	i	SMALLINT '0x1F'		=31	
+where	i	i <> SMALLINT '0x1F'		1,2,3,5	
+write	n	SMALLINT '0x1F'		=31.0000	
+assign	n	SMALLINT '0x1F'		=31.0000	
+where	n	n <> SMALLINT '0x1F'		1,2,3,5	
+write	t	(SMALLINT '0x1F')::text		=31	
+where	t	t = (SMALLINT '0x1F')::text			
+where	t	t NOT LIKE SMALLINT '0x1F'		!42883	
+write	t	SMALLINT 'inf'		!22P02	
+assign	t	SMALLINT 'inf'		!22P02	
+where	t	t <> SMALLINT 'inf'		!22P02	
+write	i	SMALLINT 'inf'		!22P02	
+assign	i	SMALLINT 'inf'		!22P02	
+where	i	i <> SMALLINT 'inf'		!22P02	
+write	n	SMALLINT 'inf'		!22P02	
+assign	n	SMALLINT 'inf'		!22P02	
+where	n	n <> SMALLINT 'inf'		!22P02	
+write	t	(SMALLINT 'inf')::text		!22P02	
+where	t	t = (SMALLINT 'inf')::text		!22P02	
+where	t	t NOT LIKE SMALLINT 'inf'		!22P02	
+write	t	SMALLINT 'abc'		!22P02	
+assign	t	SMALLINT 'abc'		!22P02	
+where	t	t <> SMALLINT 'abc'		!22P02	
+write	i	SMALLINT 'abc'		!22P02	
+assign	i	SMALLINT 'abc'		!22P02	
+where	i	i <> SMALLINT 'abc'		!22P02	
+write	n	SMALLINT 'abc'		!22P02	
+assign	n	SMALLINT 'abc'		!22P02	
+where	n	n <> SMALLINT 'abc'		!22P02	
+write	t	(SMALLINT 'abc')::text		!22P02	
+where	t	t = (SMALLINT 'abc')::text		!22P02	
+where	t	t NOT LIKE SMALLINT 'abc'		!22P02	
+write	t	SMALLINT 'ab  '		!22P02	
+assign	t	SMALLINT 'ab  '		!22P02	
+where	t	t <> SMALLINT 'ab  '		!22P02	
+write	i	SMALLINT 'ab  '		!22P02	
+assign	i	SMALLINT 'ab  '		!22P02	
+where	i	i <> SMALLINT 'ab  '		!22P02	
+write	n	SMALLINT 'ab  '		!22P02	
+assign	n	SMALLINT 'ab  '		!22P02	
+where	n	n <> SMALLINT 'ab  '		!22P02	
+write	t	(SMALLINT 'ab  ')::text		!22P02	
+where	t	t = (SMALLINT 'ab  ')::text		!22P02	
+where	t	t NOT LIKE SMALLINT 'ab  '		!22P02	
+write	t	SMALLINT ''		!22P02	
+assign	t	SMALLINT ''		!22P02	
+where	t	t <> SMALLINT ''		!22P02	
+write	i	SMALLINT ''		!22P02	
+assign	i	SMALLINT ''		!22P02	
+where	i	i <> SMALLINT ''		!22P02	
+write	n	SMALLINT ''		!22P02	
+assign	n	SMALLINT ''		!22P02	
+where	n	n <> SMALLINT ''		!22P02	
+write	t	(SMALLINT '')::text		!22P02	
+where	t	t = (SMALLINT '')::text		!22P02	
+where	t	t NOT LIKE SMALLINT ''		!22P02	
+write	t	SMALLINT 'true'		!22P02	
+assign	t	SMALLINT 'true'		!22P02	
+where	t	t <> SMALLINT 'true'		!22P02	
+write	i	SMALLINT 'true'		!22P02	
+assign	i	SMALLINT 'true'		!22P02	
+where	i	i <> SMALLINT 'true'		!22P02	
+write	n	SMALLINT 'true'		!22P02	
+assign	n	SMALLINT 'true'		!22P02	
+where	n	n <> SMALLINT 'true'		!22P02	
+write	t	(SMALLINT 'true')::text		!22P02	
+where	t	t = (SMALLINT 'true')::text		!22P02	
+where	t	t NOT LIKE SMALLINT 'true'		!22P02	
+write	t	SMALLINT '2026-01-15'		!22P02	
+assign	t	SMALLINT '2026-01-15'		!22P02	
+where	t	t <> SMALLINT '2026-01-15'		!22P02	
+write	i	SMALLINT '2026-01-15'		!22P02	
+assign	i	SMALLINT '2026-01-15'		!22P02	
+where	i	i <> SMALLINT '2026-01-15'		!22P02	
+write	n	SMALLINT '2026-01-15'		!22P02	
+assign	n	SMALLINT '2026-01-15'		!22P02	
+where	n	n <> SMALLINT '2026-01-15'		!22P02	
+write	t	(SMALLINT '2026-01-15')::text		!22P02	
+where	t	t = (SMALLINT '2026-01-15')::text		!22P02	
+where	t	t NOT LIKE SMALLINT '2026-01-15'		!22P02	
+write	t	SMALLINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	t	SMALLINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	t	t <> SMALLINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	i	SMALLINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	i	SMALLINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	i	i <> SMALLINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	n	SMALLINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	n	SMALLINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	n	n <> SMALLINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	(SMALLINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t = (SMALLINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t NOT LIKE SMALLINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	SMALLINT E'a\x62c'		!22P02	
+assign	t	SMALLINT E'a\x62c'		!22P02	
+where	t	t <> SMALLINT E'a\x62c'		!22P02	
+write	i	SMALLINT E'a\x62c'		!22P02	
+assign	i	SMALLINT E'a\x62c'		!22P02	
+where	i	i <> SMALLINT E'a\x62c'		!22P02	
+write	n	SMALLINT E'a\x62c'		!22P02	
+assign	n	SMALLINT E'a\x62c'		!22P02	
+where	n	n <> SMALLINT E'a\x62c'		!22P02	
+write	t	(SMALLINT E'a\x62c')::text		!22P02	
+where	t	t = (SMALLINT E'a\x62c')::text		!22P02	
+where	t	t NOT LIKE SMALLINT E'a\x62c'		!22P02	
+write	t	SMALLINT $$5$$		=5	
+assign	t	SMALLINT $$5$$		=5	
+where	t	t <> SMALLINT $$5$$		!42883	
+write	i	SMALLINT $$5$$		=5	
+assign	i	SMALLINT $$5$$		=5	
+where	i	i <> SMALLINT $$5$$		1,2,3,5	
+write	n	SMALLINT $$5$$		=5.0000	
+assign	n	SMALLINT $$5$$		=5.0000	
+where	n	n <> SMALLINT $$5$$		1,2,3,5	
+write	t	(SMALLINT $$5$$)::text		=5	
+where	t	t = (SMALLINT $$5$$)::text			
+where	t	t NOT LIKE SMALLINT $$5$$		!42883	
+write	t	INT '5'		=5	
+assign	t	INT '5'		=5	
+where	t	t <> INT '5'		!42883	
+write	i	INT '5'		=5	
+assign	i	INT '5'		=5	
+where	i	i <> INT '5'		1,2,3,5	
+write	n	INT '5'		=5.0000	
+assign	n	INT '5'		=5.0000	
+where	n	n <> INT '5'		1,2,3,5	
+write	t	(INT '5')::text		=5	
+where	t	t = (INT '5')::text			
+where	t	t NOT LIKE INT '5'		!42883	
+write	t	INT ' 5 '		=5	
+assign	t	INT ' 5 '		=5	
+where	t	t <> INT ' 5 '		!42883	
+write	i	INT ' 5 '		=5	
+assign	i	INT ' 5 '		=5	
+where	i	i <> INT ' 5 '		1,2,3,5	
+write	n	INT ' 5 '		=5.0000	
+assign	n	INT ' 5 '		=5.0000	
+where	n	n <> INT ' 5 '		1,2,3,5	
+write	t	(INT ' 5 ')::text		=5	
+where	t	t = (INT ' 5 ')::text			
+where	t	t NOT LIKE INT ' 5 '		!42883	
+write	t	INT '-1.50'		!22P02	
+assign	t	INT '-1.50'		!22P02	
+where	t	t <> INT '-1.50'		!22P02	
+write	i	INT '-1.50'		!22P02	
+assign	i	INT '-1.50'		!22P02	
+where	i	i <> INT '-1.50'		!22P02	
+write	n	INT '-1.50'		!22P02	
+assign	n	INT '-1.50'		!22P02	
+where	n	n <> INT '-1.50'		!22P02	
+write	t	(INT '-1.50')::text		!22P02	
+where	t	t = (INT '-1.50')::text		!22P02	
+where	t	t NOT LIKE INT '-1.50'		!22P02	
+write	t	INT '1_000'		=1000	
+assign	t	INT '1_000'		=1000	
+where	t	t <> INT '1_000'		!42883	
+write	i	INT '1_000'		=1000	
+assign	i	INT '1_000'		=1000	
+where	i	i <> INT '1_000'		1,2,3,5	
+write	n	INT '1_000'		=1000.0000	
+assign	n	INT '1_000'		=1000.0000	
+where	n	n <> INT '1_000'		1,2,3,5	
+write	t	(INT '1_000')::text		=1000	
+where	t	t = (INT '1_000')::text			
+where	t	t NOT LIKE INT '1_000'		!42883	
+write	t	INT '0x1F'		=31	
+assign	t	INT '0x1F'		=31	
+where	t	t <> INT '0x1F'		!42883	
+write	i	INT '0x1F'		=31	
+assign	i	INT '0x1F'		=31	
+where	i	i <> INT '0x1F'		1,2,3,5	
+write	n	INT '0x1F'		=31.0000	
+assign	n	INT '0x1F'		=31.0000	
+where	n	n <> INT '0x1F'		1,2,3,5	
+write	t	(INT '0x1F')::text		=31	
+where	t	t = (INT '0x1F')::text			
+where	t	t NOT LIKE INT '0x1F'		!42883	
+write	t	INT 'inf'		!22P02	
+assign	t	INT 'inf'		!22P02	
+where	t	t <> INT 'inf'		!22P02	
+write	i	INT 'inf'		!22P02	
+assign	i	INT 'inf'		!22P02	
+where	i	i <> INT 'inf'		!22P02	
+write	n	INT 'inf'		!22P02	
+assign	n	INT 'inf'		!22P02	
+where	n	n <> INT 'inf'		!22P02	
+write	t	(INT 'inf')::text		!22P02	
+where	t	t = (INT 'inf')::text		!22P02	
+where	t	t NOT LIKE INT 'inf'		!22P02	
+write	t	INT 'abc'		!22P02	
+assign	t	INT 'abc'		!22P02	
+where	t	t <> INT 'abc'		!22P02	
+write	i	INT 'abc'		!22P02	
+assign	i	INT 'abc'		!22P02	
+where	i	i <> INT 'abc'		!22P02	
+write	n	INT 'abc'		!22P02	
+assign	n	INT 'abc'		!22P02	
+where	n	n <> INT 'abc'		!22P02	
+write	t	(INT 'abc')::text		!22P02	
+where	t	t = (INT 'abc')::text		!22P02	
+where	t	t NOT LIKE INT 'abc'		!22P02	
+write	t	INT 'ab  '		!22P02	
+assign	t	INT 'ab  '		!22P02	
+where	t	t <> INT 'ab  '		!22P02	
+write	i	INT 'ab  '		!22P02	
+assign	i	INT 'ab  '		!22P02	
+where	i	i <> INT 'ab  '		!22P02	
+write	n	INT 'ab  '		!22P02	
+assign	n	INT 'ab  '		!22P02	
+where	n	n <> INT 'ab  '		!22P02	
+write	t	(INT 'ab  ')::text		!22P02	
+where	t	t = (INT 'ab  ')::text		!22P02	
+where	t	t NOT LIKE INT 'ab  '		!22P02	
+write	t	INT ''		!22P02	
+assign	t	INT ''		!22P02	
+where	t	t <> INT ''		!22P02	
+write	i	INT ''		!22P02	
+assign	i	INT ''		!22P02	
+where	i	i <> INT ''		!22P02	
+write	n	INT ''		!22P02	
+assign	n	INT ''		!22P02	
+where	n	n <> INT ''		!22P02	
+write	t	(INT '')::text		!22P02	
+where	t	t = (INT '')::text		!22P02	
+where	t	t NOT LIKE INT ''		!22P02	
+write	t	INT 'true'		!22P02	
+assign	t	INT 'true'		!22P02	
+where	t	t <> INT 'true'		!22P02	
+write	i	INT 'true'		!22P02	
+assign	i	INT 'true'		!22P02	
+where	i	i <> INT 'true'		!22P02	
+write	n	INT 'true'		!22P02	
+assign	n	INT 'true'		!22P02	
+where	n	n <> INT 'true'		!22P02	
+write	t	(INT 'true')::text		!22P02	
+where	t	t = (INT 'true')::text		!22P02	
+where	t	t NOT LIKE INT 'true'		!22P02	
+write	t	INT '2026-01-15'		!22P02	
+assign	t	INT '2026-01-15'		!22P02	
+where	t	t <> INT '2026-01-15'		!22P02	
+write	i	INT '2026-01-15'		!22P02	
+assign	i	INT '2026-01-15'		!22P02	
+where	i	i <> INT '2026-01-15'		!22P02	
+write	n	INT '2026-01-15'		!22P02	
+assign	n	INT '2026-01-15'		!22P02	
+where	n	n <> INT '2026-01-15'		!22P02	
+write	t	(INT '2026-01-15')::text		!22P02	
+where	t	t = (INT '2026-01-15')::text		!22P02	
+where	t	t NOT LIKE INT '2026-01-15'		!22P02	
+write	t	INT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	t	INT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	t	t <> INT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	i	INT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	i	INT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	i	i <> INT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	n	INT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	n	INT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	n	n <> INT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	(INT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t = (INT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t NOT LIKE INT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	INT E'a\x62c'		!22P02	
+assign	t	INT E'a\x62c'		!22P02	
+where	t	t <> INT E'a\x62c'		!22P02	
+write	i	INT E'a\x62c'		!22P02	
+assign	i	INT E'a\x62c'		!22P02	
+where	i	i <> INT E'a\x62c'		!22P02	
+write	n	INT E'a\x62c'		!22P02	
+assign	n	INT E'a\x62c'		!22P02	
+where	n	n <> INT E'a\x62c'		!22P02	
+write	t	(INT E'a\x62c')::text		!22P02	
+where	t	t = (INT E'a\x62c')::text		!22P02	
+where	t	t NOT LIKE INT E'a\x62c'		!22P02	
+write	t	INT $$5$$		=5	
+assign	t	INT $$5$$		=5	
+where	t	t <> INT $$5$$		!42883	
+write	i	INT $$5$$		=5	
+assign	i	INT $$5$$		=5	
+where	i	i <> INT $$5$$		1,2,3,5	
+write	n	INT $$5$$		=5.0000	
+assign	n	INT $$5$$		=5.0000	
+where	n	n <> INT $$5$$		1,2,3,5	
+write	t	(INT $$5$$)::text		=5	
+where	t	t = (INT $$5$$)::text			
+where	t	t NOT LIKE INT $$5$$		!42883	
+write	t	BIGINT '5'		=5	
+assign	t	BIGINT '5'		=5	
+where	t	t <> BIGINT '5'		!42883	
+write	i	BIGINT '5'		=5	
+assign	i	BIGINT '5'		=5	
+where	i	i <> BIGINT '5'		1,2,3,5	
+write	n	BIGINT '5'		=5.0000	
+assign	n	BIGINT '5'		=5.0000	
+where	n	n <> BIGINT '5'		1,2,3,5	
+write	t	(BIGINT '5')::text		=5	
+where	t	t = (BIGINT '5')::text			
+where	t	t NOT LIKE BIGINT '5'		!42883	
+write	t	BIGINT ' 5 '		=5	
+assign	t	BIGINT ' 5 '		=5	
+where	t	t <> BIGINT ' 5 '		!42883	
+write	i	BIGINT ' 5 '		=5	
+assign	i	BIGINT ' 5 '		=5	
+where	i	i <> BIGINT ' 5 '		1,2,3,5	
+write	n	BIGINT ' 5 '		=5.0000	
+assign	n	BIGINT ' 5 '		=5.0000	
+where	n	n <> BIGINT ' 5 '		1,2,3,5	
+write	t	(BIGINT ' 5 ')::text		=5	
+where	t	t = (BIGINT ' 5 ')::text			
+where	t	t NOT LIKE BIGINT ' 5 '		!42883	
+write	t	BIGINT '-1.50'		!22P02	
+assign	t	BIGINT '-1.50'		!22P02	
+where	t	t <> BIGINT '-1.50'		!22P02	
+write	i	BIGINT '-1.50'		!22P02	
+assign	i	BIGINT '-1.50'		!22P02	
+where	i	i <> BIGINT '-1.50'		!22P02	
+write	n	BIGINT '-1.50'		!22P02	
+assign	n	BIGINT '-1.50'		!22P02	
+where	n	n <> BIGINT '-1.50'		!22P02	
+write	t	(BIGINT '-1.50')::text		!22P02	
+where	t	t = (BIGINT '-1.50')::text		!22P02	
+where	t	t NOT LIKE BIGINT '-1.50'		!22P02	
+write	t	BIGINT '1_000'		=1000	
+assign	t	BIGINT '1_000'		=1000	
+where	t	t <> BIGINT '1_000'		!42883	
+write	i	BIGINT '1_000'		=1000	
+assign	i	BIGINT '1_000'		=1000	
+where	i	i <> BIGINT '1_000'		1,2,3,5	
+write	n	BIGINT '1_000'		=1000.0000	
+assign	n	BIGINT '1_000'		=1000.0000	
+where	n	n <> BIGINT '1_000'		1,2,3,5	
+write	t	(BIGINT '1_000')::text		=1000	
+where	t	t = (BIGINT '1_000')::text			
+where	t	t NOT LIKE BIGINT '1_000'		!42883	
+write	t	BIGINT '0x1F'		=31	
+assign	t	BIGINT '0x1F'		=31	
+where	t	t <> BIGINT '0x1F'		!42883	
+write	i	BIGINT '0x1F'		=31	
+assign	i	BIGINT '0x1F'		=31	
+where	i	i <> BIGINT '0x1F'		1,2,3,5	
+write	n	BIGINT '0x1F'		=31.0000	
+assign	n	BIGINT '0x1F'		=31.0000	
+where	n	n <> BIGINT '0x1F'		1,2,3,5	
+write	t	(BIGINT '0x1F')::text		=31	
+where	t	t = (BIGINT '0x1F')::text			
+where	t	t NOT LIKE BIGINT '0x1F'		!42883	
+write	t	BIGINT 'inf'		!22P02	
+assign	t	BIGINT 'inf'		!22P02	
+where	t	t <> BIGINT 'inf'		!22P02	
+write	i	BIGINT 'inf'		!22P02	
+assign	i	BIGINT 'inf'		!22P02	
+where	i	i <> BIGINT 'inf'		!22P02	
+write	n	BIGINT 'inf'		!22P02	
+assign	n	BIGINT 'inf'		!22P02	
+where	n	n <> BIGINT 'inf'		!22P02	
+write	t	(BIGINT 'inf')::text		!22P02	
+where	t	t = (BIGINT 'inf')::text		!22P02	
+where	t	t NOT LIKE BIGINT 'inf'		!22P02	
+write	t	BIGINT 'abc'		!22P02	
+assign	t	BIGINT 'abc'		!22P02	
+where	t	t <> BIGINT 'abc'		!22P02	
+write	i	BIGINT 'abc'		!22P02	
+assign	i	BIGINT 'abc'		!22P02	
+where	i	i <> BIGINT 'abc'		!22P02	
+write	n	BIGINT 'abc'		!22P02	
+assign	n	BIGINT 'abc'		!22P02	
+where	n	n <> BIGINT 'abc'		!22P02	
+write	t	(BIGINT 'abc')::text		!22P02	
+where	t	t = (BIGINT 'abc')::text		!22P02	
+where	t	t NOT LIKE BIGINT 'abc'		!22P02	
+write	t	BIGINT 'ab  '		!22P02	
+assign	t	BIGINT 'ab  '		!22P02	
+where	t	t <> BIGINT 'ab  '		!22P02	
+write	i	BIGINT 'ab  '		!22P02	
+assign	i	BIGINT 'ab  '		!22P02	
+where	i	i <> BIGINT 'ab  '		!22P02	
+write	n	BIGINT 'ab  '		!22P02	
+assign	n	BIGINT 'ab  '		!22P02	
+where	n	n <> BIGINT 'ab  '		!22P02	
+write	t	(BIGINT 'ab  ')::text		!22P02	
+where	t	t = (BIGINT 'ab  ')::text		!22P02	
+where	t	t NOT LIKE BIGINT 'ab  '		!22P02	
+write	t	BIGINT ''		!22P02	
+assign	t	BIGINT ''		!22P02	
+where	t	t <> BIGINT ''		!22P02	
+write	i	BIGINT ''		!22P02	
+assign	i	BIGINT ''		!22P02	
+where	i	i <> BIGINT ''		!22P02	
+write	n	BIGINT ''		!22P02	
+assign	n	BIGINT ''		!22P02	
+where	n	n <> BIGINT ''		!22P02	
+write	t	(BIGINT '')::text		!22P02	
+where	t	t = (BIGINT '')::text		!22P02	
+where	t	t NOT LIKE BIGINT ''		!22P02	
+write	t	BIGINT 'true'		!22P02	
+assign	t	BIGINT 'true'		!22P02	
+where	t	t <> BIGINT 'true'		!22P02	
+write	i	BIGINT 'true'		!22P02	
+assign	i	BIGINT 'true'		!22P02	
+where	i	i <> BIGINT 'true'		!22P02	
+write	n	BIGINT 'true'		!22P02	
+assign	n	BIGINT 'true'		!22P02	
+where	n	n <> BIGINT 'true'		!22P02	
+write	t	(BIGINT 'true')::text		!22P02	
+where	t	t = (BIGINT 'true')::text		!22P02	
+where	t	t NOT LIKE BIGINT 'true'		!22P02	
+write	t	BIGINT '2026-01-15'		!22P02	
+assign	t	BIGINT '2026-01-15'		!22P02	
+where	t	t <> BIGINT '2026-01-15'		!22P02	
+write	i	BIGINT '2026-01-15'		!22P02	
+assign	i	BIGINT '2026-01-15'		!22P02	
+where	i	i <> BIGINT '2026-01-15'		!22P02	
+write	n	BIGINT '2026-01-15'		!22P02	
+assign	n	BIGINT '2026-01-15'		!22P02	
+where	n	n <> BIGINT '2026-01-15'		!22P02	
+write	t	(BIGINT '2026-01-15')::text		!22P02	
+where	t	t = (BIGINT '2026-01-15')::text		!22P02	
+where	t	t NOT LIKE BIGINT '2026-01-15'		!22P02	
+write	t	BIGINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	t	BIGINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	t	t <> BIGINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	i	BIGINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	i	BIGINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	i	i <> BIGINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	n	BIGINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	n	BIGINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	n	n <> BIGINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	(BIGINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t = (BIGINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t NOT LIKE BIGINT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	BIGINT E'a\x62c'		!22P02	
+assign	t	BIGINT E'a\x62c'		!22P02	
+where	t	t <> BIGINT E'a\x62c'		!22P02	
+write	i	BIGINT E'a\x62c'		!22P02	
+assign	i	BIGINT E'a\x62c'		!22P02	
+where	i	i <> BIGINT E'a\x62c'		!22P02	
+write	n	BIGINT E'a\x62c'		!22P02	
+assign	n	BIGINT E'a\x62c'		!22P02	
+where	n	n <> BIGINT E'a\x62c'		!22P02	
+write	t	(BIGINT E'a\x62c')::text		!22P02	
+where	t	t = (BIGINT E'a\x62c')::text		!22P02	
+where	t	t NOT LIKE BIGINT E'a\x62c'		!22P02	
+write	t	BIGINT $$5$$		=5	
+assign	t	BIGINT $$5$$		=5	
+where	t	t <> BIGINT $$5$$		!42883	
+write	i	BIGINT $$5$$		=5	
+assign	i	BIGINT $$5$$		=5	
+where	i	i <> BIGINT $$5$$		1,2,3,5	
+write	n	BIGINT $$5$$		=5.0000	
+assign	n	BIGINT $$5$$		=5.0000	
+where	n	n <> BIGINT $$5$$		1,2,3,5	
+write	t	(BIGINT $$5$$)::text		=5	
+where	t	t = (BIGINT $$5$$)::text			
+where	t	t NOT LIKE BIGINT $$5$$		!42883	
+write	t	REAL '5'		=5	
+assign	t	REAL '5'		=5	
+where	t	t <> REAL '5'		!42883	
+write	i	REAL '5'		=5	
+assign	i	REAL '5'		=5	
+where	i	i <> REAL '5'		1,2,3,5	
+write	n	REAL '5'		=5.0000	
+assign	n	REAL '5'		=5.0000	
+where	n	n <> REAL '5'		1,2,3,5	
+write	t	(REAL '5')::text		=5	
+where	t	t = (REAL '5')::text			
+where	t	t NOT LIKE REAL '5'		!42883	
+write	t	REAL ' 5 '		=5	
+assign	t	REAL ' 5 '		=5	
+where	t	t <> REAL ' 5 '		!42883	
+write	i	REAL ' 5 '		=5	
+assign	i	REAL ' 5 '		=5	
+where	i	i <> REAL ' 5 '		1,2,3,5	
+write	n	REAL ' 5 '		=5.0000	
+assign	n	REAL ' 5 '		=5.0000	
+where	n	n <> REAL ' 5 '		1,2,3,5	
+write	t	(REAL ' 5 ')::text		=5	
+where	t	t = (REAL ' 5 ')::text			
+where	t	t NOT LIKE REAL ' 5 '		!42883	
+write	t	REAL '-1.50'		=-1.5	
+assign	t	REAL '-1.50'		=-1.5	
+where	t	t <> REAL '-1.50'		!42883	
+write	i	REAL '-1.50'		=-2	
+assign	i	REAL '-1.50'		=-2	
+where	i	i <> REAL '-1.50'		1,2,3,5	
+write	n	REAL '-1.50'		=-1.5000	
+assign	n	REAL '-1.50'		=-1.5000	
+where	n	n <> REAL '-1.50'		1,2,3,5	
+write	t	(REAL '-1.50')::text		=-1.5	
+where	t	t = (REAL '-1.50')::text			
+where	t	t NOT LIKE REAL '-1.50'		!42883	
+write	t	REAL '1_000'		!22P02	
+assign	t	REAL '1_000'		!22P02	
+where	t	t <> REAL '1_000'		!22P02	
+write	i	REAL '1_000'		!22P02	
+assign	i	REAL '1_000'		!22P02	
+where	i	i <> REAL '1_000'		!22P02	
+write	n	REAL '1_000'		!22P02	
+assign	n	REAL '1_000'		!22P02	
+where	n	n <> REAL '1_000'		!22P02	
+write	t	(REAL '1_000')::text		!22P02	
+where	t	t = (REAL '1_000')::text		!22P02	
+where	t	t NOT LIKE REAL '1_000'		!22P02	
+write	t	REAL '0x1F'		=31	!22P02
+assign	t	REAL '0x1F'		=31	!22P02
+where	t	t <> REAL '0x1F'		!42883	!22P02
+write	i	REAL '0x1F'		=31	!22P02
+assign	i	REAL '0x1F'		=31	!22P02
+where	i	i <> REAL '0x1F'		1,2,3,5	!22P02
+write	n	REAL '0x1F'		=31.0000	!22P02
+assign	n	REAL '0x1F'		=31.0000	!22P02
+where	n	n <> REAL '0x1F'		1,2,3,5	!22P02
+write	t	(REAL '0x1F')::text		=31	!22P02
+where	t	t = (REAL '0x1F')::text			!22P02
+where	t	t NOT LIKE REAL '0x1F'		!42883	!22P02
+write	t	REAL 'inf'		=Infinity	
+assign	t	REAL 'inf'		=Infinity	
+where	t	t <> REAL 'inf'		!42883	
+write	i	REAL 'inf'		!22003	
+assign	i	REAL 'inf'		!22003	
+where	i	i <> REAL 'inf'		1,2,3,5	
+write	n	REAL 'inf'		!22003	
+assign	n	REAL 'inf'		!22003	
+where	n	n <> REAL 'inf'		1,2,3,5	
+write	t	(REAL 'inf')::text		=Infinity	
+where	t	t = (REAL 'inf')::text			
+where	t	t NOT LIKE REAL 'inf'		!42883	
+write	t	REAL 'abc'		!22P02	
+assign	t	REAL 'abc'		!22P02	
+where	t	t <> REAL 'abc'		!22P02	
+write	i	REAL 'abc'		!22P02	
+assign	i	REAL 'abc'		!22P02	
+where	i	i <> REAL 'abc'		!22P02	
+write	n	REAL 'abc'		!22P02	
+assign	n	REAL 'abc'		!22P02	
+where	n	n <> REAL 'abc'		!22P02	
+write	t	(REAL 'abc')::text		!22P02	
+where	t	t = (REAL 'abc')::text		!22P02	
+where	t	t NOT LIKE REAL 'abc'		!22P02	
+write	t	REAL 'ab  '		!22P02	
+assign	t	REAL 'ab  '		!22P02	
+where	t	t <> REAL 'ab  '		!22P02	
+write	i	REAL 'ab  '		!22P02	
+assign	i	REAL 'ab  '		!22P02	
+where	i	i <> REAL 'ab  '		!22P02	
+write	n	REAL 'ab  '		!22P02	
+assign	n	REAL 'ab  '		!22P02	
+where	n	n <> REAL 'ab  '		!22P02	
+write	t	(REAL 'ab  ')::text		!22P02	
+where	t	t = (REAL 'ab  ')::text		!22P02	
+where	t	t NOT LIKE REAL 'ab  '		!22P02	
+write	t	REAL ''		!22P02	
+assign	t	REAL ''		!22P02	
+where	t	t <> REAL ''		!22P02	
+write	i	REAL ''		!22P02	
+assign	i	REAL ''		!22P02	
+where	i	i <> REAL ''		!22P02	
+write	n	REAL ''		!22P02	
+assign	n	REAL ''		!22P02	
+where	n	n <> REAL ''		!22P02	
+write	t	(REAL '')::text		!22P02	
+where	t	t = (REAL '')::text		!22P02	
+where	t	t NOT LIKE REAL ''		!22P02	
+write	t	REAL 'true'		!22P02	
+assign	t	REAL 'true'		!22P02	
+where	t	t <> REAL 'true'		!22P02	
+write	i	REAL 'true'		!22P02	
+assign	i	REAL 'true'		!22P02	
+where	i	i <> REAL 'true'		!22P02	
+write	n	REAL 'true'		!22P02	
+assign	n	REAL 'true'		!22P02	
+where	n	n <> REAL 'true'		!22P02	
+write	t	(REAL 'true')::text		!22P02	
+where	t	t = (REAL 'true')::text		!22P02	
+where	t	t NOT LIKE REAL 'true'		!22P02	
+write	t	REAL '2026-01-15'		!22P02	
+assign	t	REAL '2026-01-15'		!22P02	
+where	t	t <> REAL '2026-01-15'		!22P02	
+write	i	REAL '2026-01-15'		!22P02	
+assign	i	REAL '2026-01-15'		!22P02	
+where	i	i <> REAL '2026-01-15'		!22P02	
+write	n	REAL '2026-01-15'		!22P02	
+assign	n	REAL '2026-01-15'		!22P02	
+where	n	n <> REAL '2026-01-15'		!22P02	
+write	t	(REAL '2026-01-15')::text		!22P02	
+where	t	t = (REAL '2026-01-15')::text		!22P02	
+where	t	t NOT LIKE REAL '2026-01-15'		!22P02	
+write	t	REAL 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	t	REAL 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	t	t <> REAL 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	i	REAL 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	i	REAL 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	i	i <> REAL 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	n	REAL 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	n	REAL 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	n	n <> REAL 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	(REAL 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t = (REAL 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t NOT LIKE REAL 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	REAL E'a\x62c'		!22P02	
+assign	t	REAL E'a\x62c'		!22P02	
+where	t	t <> REAL E'a\x62c'		!22P02	
+write	i	REAL E'a\x62c'		!22P02	
+assign	i	REAL E'a\x62c'		!22P02	
+where	i	i <> REAL E'a\x62c'		!22P02	
+write	n	REAL E'a\x62c'		!22P02	
+assign	n	REAL E'a\x62c'		!22P02	
+where	n	n <> REAL E'a\x62c'		!22P02	
+write	t	(REAL E'a\x62c')::text		!22P02	
+where	t	t = (REAL E'a\x62c')::text		!22P02	
+where	t	t NOT LIKE REAL E'a\x62c'		!22P02	
+write	t	REAL $$5$$		=5	
+assign	t	REAL $$5$$		=5	
+where	t	t <> REAL $$5$$		!42883	
+write	i	REAL $$5$$		=5	
+assign	i	REAL $$5$$		=5	
+where	i	i <> REAL $$5$$		1,2,3,5	
+write	n	REAL $$5$$		=5.0000	
+assign	n	REAL $$5$$		=5.0000	
+where	n	n <> REAL $$5$$		1,2,3,5	
+write	t	(REAL $$5$$)::text		=5	
+where	t	t = (REAL $$5$$)::text			
+where	t	t NOT LIKE REAL $$5$$		!42883	
+write	t	DOUBLE PRECISION '5'		=5	
+assign	t	DOUBLE PRECISION '5'		=5	
+where	t	t <> DOUBLE PRECISION '5'		!42883	
+write	i	DOUBLE PRECISION '5'		=5	
+assign	i	DOUBLE PRECISION '5'		=5	
+where	i	i <> DOUBLE PRECISION '5'		1,2,3,5	
+write	n	DOUBLE PRECISION '5'		=5.0000	
+assign	n	DOUBLE PRECISION '5'		=5.0000	
+where	n	n <> DOUBLE PRECISION '5'		1,2,3,5	
+write	t	(DOUBLE PRECISION '5')::text		=5	
+where	t	t = (DOUBLE PRECISION '5')::text			
+where	t	t NOT LIKE DOUBLE PRECISION '5'		!42883	
+write	t	DOUBLE PRECISION ' 5 '		=5	
+assign	t	DOUBLE PRECISION ' 5 '		=5	
+where	t	t <> DOUBLE PRECISION ' 5 '		!42883	
+write	i	DOUBLE PRECISION ' 5 '		=5	
+assign	i	DOUBLE PRECISION ' 5 '		=5	
+where	i	i <> DOUBLE PRECISION ' 5 '		1,2,3,5	
+write	n	DOUBLE PRECISION ' 5 '		=5.0000	
+assign	n	DOUBLE PRECISION ' 5 '		=5.0000	
+where	n	n <> DOUBLE PRECISION ' 5 '		1,2,3,5	
+write	t	(DOUBLE PRECISION ' 5 ')::text		=5	
+where	t	t = (DOUBLE PRECISION ' 5 ')::text			
+where	t	t NOT LIKE DOUBLE PRECISION ' 5 '		!42883	
+write	t	DOUBLE PRECISION '-1.50'		=-1.5	
+assign	t	DOUBLE PRECISION '-1.50'		=-1.5	
+where	t	t <> DOUBLE PRECISION '-1.50'		!42883	
+write	i	DOUBLE PRECISION '-1.50'		=-2	
+assign	i	DOUBLE PRECISION '-1.50'		=-2	
+where	i	i <> DOUBLE PRECISION '-1.50'		1,2,3,5	
+write	n	DOUBLE PRECISION '-1.50'		=-1.5000	
+assign	n	DOUBLE PRECISION '-1.50'		=-1.5000	
+where	n	n <> DOUBLE PRECISION '-1.50'		1,2,3,5	
+write	t	(DOUBLE PRECISION '-1.50')::text		=-1.5	
+where	t	t = (DOUBLE PRECISION '-1.50')::text			
+where	t	t NOT LIKE DOUBLE PRECISION '-1.50'		!42883	
+write	t	DOUBLE PRECISION '1_000'		!22P02	
+assign	t	DOUBLE PRECISION '1_000'		!22P02	
+where	t	t <> DOUBLE PRECISION '1_000'		!22P02	
+write	i	DOUBLE PRECISION '1_000'		!22P02	
+assign	i	DOUBLE PRECISION '1_000'		!22P02	
+where	i	i <> DOUBLE PRECISION '1_000'		!22P02	
+write	n	DOUBLE PRECISION '1_000'		!22P02	
+assign	n	DOUBLE PRECISION '1_000'		!22P02	
+where	n	n <> DOUBLE PRECISION '1_000'		!22P02	
+write	t	(DOUBLE PRECISION '1_000')::text		!22P02	
+where	t	t = (DOUBLE PRECISION '1_000')::text		!22P02	
+where	t	t NOT LIKE DOUBLE PRECISION '1_000'		!22P02	
+write	t	DOUBLE PRECISION '0x1F'		=31	!22P02
+assign	t	DOUBLE PRECISION '0x1F'		=31	!22P02
+where	t	t <> DOUBLE PRECISION '0x1F'		!42883	!22P02
+write	i	DOUBLE PRECISION '0x1F'		=31	!22P02
+assign	i	DOUBLE PRECISION '0x1F'		=31	!22P02
+where	i	i <> DOUBLE PRECISION '0x1F'		1,2,3,5	!22P02
+write	n	DOUBLE PRECISION '0x1F'		=31.0000	!22P02
+assign	n	DOUBLE PRECISION '0x1F'		=31.0000	!22P02
+where	n	n <> DOUBLE PRECISION '0x1F'		1,2,3,5	!22P02
+write	t	(DOUBLE PRECISION '0x1F')::text		=31	!22P02
+where	t	t = (DOUBLE PRECISION '0x1F')::text			!22P02
+where	t	t NOT LIKE DOUBLE PRECISION '0x1F'		!42883	!22P02
+write	t	DOUBLE PRECISION 'inf'		=Infinity	
+assign	t	DOUBLE PRECISION 'inf'		=Infinity	
+where	t	t <> DOUBLE PRECISION 'inf'		!42883	
+write	i	DOUBLE PRECISION 'inf'		!22003	
+assign	i	DOUBLE PRECISION 'inf'		!22003	
+where	i	i <> DOUBLE PRECISION 'inf'		1,2,3,5	
+write	n	DOUBLE PRECISION 'inf'		!22003	
+assign	n	DOUBLE PRECISION 'inf'		!22003	
+where	n	n <> DOUBLE PRECISION 'inf'		1,2,3,5	
+write	t	(DOUBLE PRECISION 'inf')::text		=Infinity	
+where	t	t = (DOUBLE PRECISION 'inf')::text			
+where	t	t NOT LIKE DOUBLE PRECISION 'inf'		!42883	
+write	t	DOUBLE PRECISION 'abc'		!22P02	
+assign	t	DOUBLE PRECISION 'abc'		!22P02	
+where	t	t <> DOUBLE PRECISION 'abc'		!22P02	
+write	i	DOUBLE PRECISION 'abc'		!22P02	
+assign	i	DOUBLE PRECISION 'abc'		!22P02	
+where	i	i <> DOUBLE PRECISION 'abc'		!22P02	
+write	n	DOUBLE PRECISION 'abc'		!22P02	
+assign	n	DOUBLE PRECISION 'abc'		!22P02	
+where	n	n <> DOUBLE PRECISION 'abc'		!22P02	
+write	t	(DOUBLE PRECISION 'abc')::text		!22P02	
+where	t	t = (DOUBLE PRECISION 'abc')::text		!22P02	
+where	t	t NOT LIKE DOUBLE PRECISION 'abc'		!22P02	
+write	t	DOUBLE PRECISION 'ab  '		!22P02	
+assign	t	DOUBLE PRECISION 'ab  '		!22P02	
+where	t	t <> DOUBLE PRECISION 'ab  '		!22P02	
+write	i	DOUBLE PRECISION 'ab  '		!22P02	
+assign	i	DOUBLE PRECISION 'ab  '		!22P02	
+where	i	i <> DOUBLE PRECISION 'ab  '		!22P02	
+write	n	DOUBLE PRECISION 'ab  '		!22P02	
+assign	n	DOUBLE PRECISION 'ab  '		!22P02	
+where	n	n <> DOUBLE PRECISION 'ab  '		!22P02	
+write	t	(DOUBLE PRECISION 'ab  ')::text		!22P02	
+where	t	t = (DOUBLE PRECISION 'ab  ')::text		!22P02	
+where	t	t NOT LIKE DOUBLE PRECISION 'ab  '		!22P02	
+write	t	DOUBLE PRECISION ''		!22P02	
+assign	t	DOUBLE PRECISION ''		!22P02	
+where	t	t <> DOUBLE PRECISION ''		!22P02	
+write	i	DOUBLE PRECISION ''		!22P02	
+assign	i	DOUBLE PRECISION ''		!22P02	
+where	i	i <> DOUBLE PRECISION ''		!22P02	
+write	n	DOUBLE PRECISION ''		!22P02	
+assign	n	DOUBLE PRECISION ''		!22P02	
+where	n	n <> DOUBLE PRECISION ''		!22P02	
+write	t	(DOUBLE PRECISION '')::text		!22P02	
+where	t	t = (DOUBLE PRECISION '')::text		!22P02	
+where	t	t NOT LIKE DOUBLE PRECISION ''		!22P02	
+write	t	DOUBLE PRECISION 'true'		!22P02	
+assign	t	DOUBLE PRECISION 'true'		!22P02	
+where	t	t <> DOUBLE PRECISION 'true'		!22P02	
+write	i	DOUBLE PRECISION 'true'		!22P02	
+assign	i	DOUBLE PRECISION 'true'		!22P02	
+where	i	i <> DOUBLE PRECISION 'true'		!22P02	
+write	n	DOUBLE PRECISION 'true'		!22P02	
+assign	n	DOUBLE PRECISION 'true'		!22P02	
+where	n	n <> DOUBLE PRECISION 'true'		!22P02	
+write	t	(DOUBLE PRECISION 'true')::text		!22P02	
+where	t	t = (DOUBLE PRECISION 'true')::text		!22P02	
+where	t	t NOT LIKE DOUBLE PRECISION 'true'		!22P02	
+write	t	DOUBLE PRECISION '2026-01-15'		!22P02	
+assign	t	DOUBLE PRECISION '2026-01-15'		!22P02	
+where	t	t <> DOUBLE PRECISION '2026-01-15'		!22P02	
+write	i	DOUBLE PRECISION '2026-01-15'		!22P02	
+assign	i	DOUBLE PRECISION '2026-01-15'		!22P02	
+where	i	i <> DOUBLE PRECISION '2026-01-15'		!22P02	
+write	n	DOUBLE PRECISION '2026-01-15'		!22P02	
+assign	n	DOUBLE PRECISION '2026-01-15'		!22P02	
+where	n	n <> DOUBLE PRECISION '2026-01-15'		!22P02	
+write	t	(DOUBLE PRECISION '2026-01-15')::text		!22P02	
+where	t	t = (DOUBLE PRECISION '2026-01-15')::text		!22P02	
+where	t	t NOT LIKE DOUBLE PRECISION '2026-01-15'		!22P02	
+write	t	DOUBLE PRECISION 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	t	DOUBLE PRECISION 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	t	t <> DOUBLE PRECISION 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	i	DOUBLE PRECISION 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	i	DOUBLE PRECISION 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	i	i <> DOUBLE PRECISION 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	n	DOUBLE PRECISION 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	n	DOUBLE PRECISION 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	n	n <> DOUBLE PRECISION 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	(DOUBLE PRECISION 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t = (DOUBLE PRECISION 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t NOT LIKE DOUBLE PRECISION 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	DOUBLE PRECISION E'a\x62c'		!22P02	
+assign	t	DOUBLE PRECISION E'a\x62c'		!22P02	
+where	t	t <> DOUBLE PRECISION E'a\x62c'		!22P02	
+write	i	DOUBLE PRECISION E'a\x62c'		!22P02	
+assign	i	DOUBLE PRECISION E'a\x62c'		!22P02	
+where	i	i <> DOUBLE PRECISION E'a\x62c'		!22P02	
+write	n	DOUBLE PRECISION E'a\x62c'		!22P02	
+assign	n	DOUBLE PRECISION E'a\x62c'		!22P02	
+where	n	n <> DOUBLE PRECISION E'a\x62c'		!22P02	
+write	t	(DOUBLE PRECISION E'a\x62c')::text		!22P02	
+where	t	t = (DOUBLE PRECISION E'a\x62c')::text		!22P02	
+where	t	t NOT LIKE DOUBLE PRECISION E'a\x62c'		!22P02	
+write	t	DOUBLE PRECISION $$5$$		=5	
+assign	t	DOUBLE PRECISION $$5$$		=5	
+where	t	t <> DOUBLE PRECISION $$5$$		!42883	
+write	i	DOUBLE PRECISION $$5$$		=5	
+assign	i	DOUBLE PRECISION $$5$$		=5	
+where	i	i <> DOUBLE PRECISION $$5$$		1,2,3,5	
+write	n	DOUBLE PRECISION $$5$$		=5.0000	
+assign	n	DOUBLE PRECISION $$5$$		=5.0000	
+where	n	n <> DOUBLE PRECISION $$5$$		1,2,3,5	
+write	t	(DOUBLE PRECISION $$5$$)::text		=5	
+where	t	t = (DOUBLE PRECISION $$5$$)::text			
+where	t	t NOT LIKE DOUBLE PRECISION $$5$$		!42883	
+write	t	TEXT '5'		=5	
+assign	t	TEXT '5'		=5	
+where	t	t <> TEXT '5'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	TEXT '5'		!42804	=5
+assign	i	TEXT '5'		!42804	
+where	i	i <> TEXT '5'		!42883	
+write	n	TEXT '5'		!42804	=5.0000
+assign	n	TEXT '5'		!42804	
+where	n	n <> TEXT '5'		!42883	
+write	t	(TEXT '5')::text		=5	
+where	t	t = (TEXT '5')::text			
+where	t	t NOT LIKE TEXT '5'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	TEXT ' 5 '		= 5 	
+assign	t	TEXT ' 5 '		= 5 	
+where	t	t <> TEXT ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	TEXT ' 5 '		!42804	=5
+assign	i	TEXT ' 5 '		!42804	
+where	i	i <> TEXT ' 5 '		!42883	
+write	n	TEXT ' 5 '		!42804	=5.0000
+assign	n	TEXT ' 5 '		!42804	
+where	n	n <> TEXT ' 5 '		!42883	
+write	t	(TEXT ' 5 ')::text		= 5 	
+where	t	t = (TEXT ' 5 ')::text			
+where	t	t NOT LIKE TEXT ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	TEXT '-1.50'		=-1.50	
+assign	t	TEXT '-1.50'		=-1.50	
+where	t	t <> TEXT '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	TEXT '-1.50'		!42804	!22P02
+assign	i	TEXT '-1.50'		!42804	
+where	i	i <> TEXT '-1.50'		!42883	
+write	n	TEXT '-1.50'		!42804	=-1.5000
+assign	n	TEXT '-1.50'		!42804	
+where	n	n <> TEXT '-1.50'		!42883	
+write	t	(TEXT '-1.50')::text		=-1.50	
+where	t	t = (TEXT '-1.50')::text			
+where	t	t NOT LIKE TEXT '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	TEXT '1_000'		=1_000	
+assign	t	TEXT '1_000'		=1_000	
+where	t	t <> TEXT '1_000'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	TEXT '1_000'		!42804	!22P02
+assign	i	TEXT '1_000'		!42804	
+where	i	i <> TEXT '1_000'		!42883	
+write	n	TEXT '1_000'		!42804	!22P02
+assign	n	TEXT '1_000'		!42804	
+where	n	n <> TEXT '1_000'		!42883	
+write	t	(TEXT '1_000')::text		=1_000	
+where	t	t = (TEXT '1_000')::text			
+where	t	t NOT LIKE TEXT '1_000'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	TEXT '0x1F'		=0x1F	
+assign	t	TEXT '0x1F'		=0x1F	
+where	t	t <> TEXT '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	TEXT '0x1F'		!42804	!22P02
+assign	i	TEXT '0x1F'		!42804	
+where	i	i <> TEXT '0x1F'		!42883	
+write	n	TEXT '0x1F'		!42804	!22P02
+assign	n	TEXT '0x1F'		!42804	
+where	n	n <> TEXT '0x1F'		!42883	
+write	t	(TEXT '0x1F')::text		=0x1F	
+where	t	t = (TEXT '0x1F')::text			
+where	t	t NOT LIKE TEXT '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	TEXT 'inf'		=inf	
+assign	t	TEXT 'inf'		=inf	
+where	t	t <> TEXT 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	TEXT 'inf'		!42804	!22P02
+assign	i	TEXT 'inf'		!42804	
+where	i	i <> TEXT 'inf'		!42883	
+write	n	TEXT 'inf'		!42804	!22003
+assign	n	TEXT 'inf'		!42804	
+where	n	n <> TEXT 'inf'		!42883	
+write	t	(TEXT 'inf')::text		=inf	
+where	t	t = (TEXT 'inf')::text			
+where	t	t NOT LIKE TEXT 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	TEXT 'abc'		=abc	
+assign	t	TEXT 'abc'		=abc	
+where	t	t <> TEXT 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	TEXT 'abc'		!42804	!22P02
+assign	i	TEXT 'abc'		!42804	
+where	i	i <> TEXT 'abc'		!42883	
+write	n	TEXT 'abc'		!42804	!22P02
+assign	n	TEXT 'abc'		!42804	
+where	n	n <> TEXT 'abc'		!42883	
+write	t	(TEXT 'abc')::text		=abc	
+where	t	t = (TEXT 'abc')::text			
+where	t	t NOT LIKE TEXT 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	TEXT 'ab  '		=ab  	
+assign	t	TEXT 'ab  '		=ab  	
+where	t	t <> TEXT 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	TEXT 'ab  '		!42804	!22P02
+assign	i	TEXT 'ab  '		!42804	
+where	i	i <> TEXT 'ab  '		!42883	
+write	n	TEXT 'ab  '		!42804	!22P02
+assign	n	TEXT 'ab  '		!42804	
+where	n	n <> TEXT 'ab  '		!42883	
+write	t	(TEXT 'ab  ')::text		=ab  	
+where	t	t = (TEXT 'ab  ')::text			
+where	t	t NOT LIKE TEXT 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	TEXT ''		=	
+assign	t	TEXT ''		=	
+where	t	t <> TEXT ''		1,3,5,6,7,8,9,10,11,12,13	
+write	i	TEXT ''		!42804	!22P02
+assign	i	TEXT ''		!42804	
+where	i	i <> TEXT ''		!42883	
+write	n	TEXT ''		!42804	!22P02
+assign	n	TEXT ''		!42804	
+where	n	n <> TEXT ''		!42883	
+write	t	(TEXT '')::text		=	
+where	t	t = (TEXT '')::text		2	
+where	t	t NOT LIKE TEXT ''		1,3,5,6,7,8,9,10,11,12,13	
+write	t	TEXT 'true'		=true	
+assign	t	TEXT 'true'		=true	
+where	t	t <> TEXT 'true'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	TEXT 'true'		!42804	!22P02
+assign	i	TEXT 'true'		!42804	
+where	i	i <> TEXT 'true'		!42883	
+write	n	TEXT 'true'		!42804	!22P02
+assign	n	TEXT 'true'		!42804	
+where	n	n <> TEXT 'true'		!42883	
+write	t	(TEXT 'true')::text		=true	
+where	t	t = (TEXT 'true')::text			
+where	t	t NOT LIKE TEXT 'true'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	TEXT '2026-01-15'		=2026-01-15	
+assign	t	TEXT '2026-01-15'		=2026-01-15	
+where	t	t <> TEXT '2026-01-15'		1,2,5,6,7,8,9,10,11,12,13	
+write	i	TEXT '2026-01-15'		!42804	!22P02
+assign	i	TEXT '2026-01-15'		!42804	
+where	i	i <> TEXT '2026-01-15'		!42883	
+write	n	TEXT '2026-01-15'		!42804	!22P02
+assign	n	TEXT '2026-01-15'		!42804	
+where	n	n <> TEXT '2026-01-15'		!42883	
+write	t	(TEXT '2026-01-15')::text		=2026-01-15	
+where	t	t = (TEXT '2026-01-15')::text		3	
+where	t	t NOT LIKE TEXT '2026-01-15'		1,2,5,6,7,8,9,10,11,12,13	
+write	t	TEXT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+assign	t	TEXT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+where	t	t <> TEXT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	TEXT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+assign	i	TEXT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	i	i <> TEXT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	
+write	n	TEXT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+assign	n	TEXT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	n	n <> TEXT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	
+write	t	(TEXT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+where	t	t = (TEXT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text			
+where	t	t NOT LIKE TEXT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	TEXT E'a\x62c'		=abc	
+assign	t	TEXT E'a\x62c'		=abc	
+where	t	t <> TEXT E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	TEXT E'a\x62c'		!42804	!22P02
+assign	i	TEXT E'a\x62c'		!42804	
+where	i	i <> TEXT E'a\x62c'		!42883	
+write	n	TEXT E'a\x62c'		!42804	!22P02
+assign	n	TEXT E'a\x62c'		!42804	
+where	n	n <> TEXT E'a\x62c'		!42883	
+write	t	(TEXT E'a\x62c')::text		=abc	
+where	t	t = (TEXT E'a\x62c')::text			
+where	t	t NOT LIKE TEXT E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	TEXT $$5$$		=5	
+assign	t	TEXT $$5$$		=5	
+where	t	t <> TEXT $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	TEXT $$5$$		!42804	=5
+assign	i	TEXT $$5$$		!42804	
+where	i	i <> TEXT $$5$$		!42883	
+write	n	TEXT $$5$$		!42804	=5.0000
+assign	n	TEXT $$5$$		!42804	
+where	n	n <> TEXT $$5$$		!42883	
+write	t	(TEXT $$5$$)::text		=5	
+where	t	t = (TEXT $$5$$)::text			
+where	t	t NOT LIKE TEXT $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR '5'		=5	
+assign	t	VARCHAR '5'		=5	
+where	t	t <> VARCHAR '5'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR '5'		!42804	=5
+assign	i	VARCHAR '5'		!42804	
+where	i	i <> VARCHAR '5'		!42883	
+write	n	VARCHAR '5'		!42804	=5.0000
+assign	n	VARCHAR '5'		!42804	
+where	n	n <> VARCHAR '5'		!42883	
+write	t	(VARCHAR '5')::text		=5	
+where	t	t = (VARCHAR '5')::text			
+where	t	t NOT LIKE VARCHAR '5'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR ' 5 '		= 5 	
+assign	t	VARCHAR ' 5 '		= 5 	
+where	t	t <> VARCHAR ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR ' 5 '		!42804	=5
+assign	i	VARCHAR ' 5 '		!42804	
+where	i	i <> VARCHAR ' 5 '		!42883	
+write	n	VARCHAR ' 5 '		!42804	=5.0000
+assign	n	VARCHAR ' 5 '		!42804	
+where	n	n <> VARCHAR ' 5 '		!42883	
+write	t	(VARCHAR ' 5 ')::text		= 5 	
+where	t	t = (VARCHAR ' 5 ')::text			
+where	t	t NOT LIKE VARCHAR ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR '-1.50'		=-1.50	
+assign	t	VARCHAR '-1.50'		=-1.50	
+where	t	t <> VARCHAR '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR '-1.50'		!42804	!22P02
+assign	i	VARCHAR '-1.50'		!42804	
+where	i	i <> VARCHAR '-1.50'		!42883	
+write	n	VARCHAR '-1.50'		!42804	=-1.5000
+assign	n	VARCHAR '-1.50'		!42804	
+where	n	n <> VARCHAR '-1.50'		!42883	
+write	t	(VARCHAR '-1.50')::text		=-1.50	
+where	t	t = (VARCHAR '-1.50')::text			
+where	t	t NOT LIKE VARCHAR '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR '1_000'		=1_000	
+assign	t	VARCHAR '1_000'		=1_000	
+where	t	t <> VARCHAR '1_000'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR '1_000'		!42804	!22P02
+assign	i	VARCHAR '1_000'		!42804	
+where	i	i <> VARCHAR '1_000'		!42883	
+write	n	VARCHAR '1_000'		!42804	!22P02
+assign	n	VARCHAR '1_000'		!42804	
+where	n	n <> VARCHAR '1_000'		!42883	
+write	t	(VARCHAR '1_000')::text		=1_000	
+where	t	t = (VARCHAR '1_000')::text			
+where	t	t NOT LIKE VARCHAR '1_000'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR '0x1F'		=0x1F	
+assign	t	VARCHAR '0x1F'		=0x1F	
+where	t	t <> VARCHAR '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR '0x1F'		!42804	!22P02
+assign	i	VARCHAR '0x1F'		!42804	
+where	i	i <> VARCHAR '0x1F'		!42883	
+write	n	VARCHAR '0x1F'		!42804	!22P02
+assign	n	VARCHAR '0x1F'		!42804	
+where	n	n <> VARCHAR '0x1F'		!42883	
+write	t	(VARCHAR '0x1F')::text		=0x1F	
+where	t	t = (VARCHAR '0x1F')::text			
+where	t	t NOT LIKE VARCHAR '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR 'inf'		=inf	
+assign	t	VARCHAR 'inf'		=inf	
+where	t	t <> VARCHAR 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR 'inf'		!42804	!22P02
+assign	i	VARCHAR 'inf'		!42804	
+where	i	i <> VARCHAR 'inf'		!42883	
+write	n	VARCHAR 'inf'		!42804	!22003
+assign	n	VARCHAR 'inf'		!42804	
+where	n	n <> VARCHAR 'inf'		!42883	
+write	t	(VARCHAR 'inf')::text		=inf	
+where	t	t = (VARCHAR 'inf')::text			
+where	t	t NOT LIKE VARCHAR 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR 'abc'		=abc	
+assign	t	VARCHAR 'abc'		=abc	
+where	t	t <> VARCHAR 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR 'abc'		!42804	!22P02
+assign	i	VARCHAR 'abc'		!42804	
+where	i	i <> VARCHAR 'abc'		!42883	
+write	n	VARCHAR 'abc'		!42804	!22P02
+assign	n	VARCHAR 'abc'		!42804	
+where	n	n <> VARCHAR 'abc'		!42883	
+write	t	(VARCHAR 'abc')::text		=abc	
+where	t	t = (VARCHAR 'abc')::text			
+where	t	t NOT LIKE VARCHAR 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR 'ab  '		=ab  	
+assign	t	VARCHAR 'ab  '		=ab  	
+where	t	t <> VARCHAR 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR 'ab  '		!42804	!22P02
+assign	i	VARCHAR 'ab  '		!42804	
+where	i	i <> VARCHAR 'ab  '		!42883	
+write	n	VARCHAR 'ab  '		!42804	!22P02
+assign	n	VARCHAR 'ab  '		!42804	
+where	n	n <> VARCHAR 'ab  '		!42883	
+write	t	(VARCHAR 'ab  ')::text		=ab  	
+where	t	t = (VARCHAR 'ab  ')::text			
+where	t	t NOT LIKE VARCHAR 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR ''		=	
+assign	t	VARCHAR ''		=	
+where	t	t <> VARCHAR ''		1,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR ''		!42804	!22P02
+assign	i	VARCHAR ''		!42804	
+where	i	i <> VARCHAR ''		!42883	
+write	n	VARCHAR ''		!42804	!22P02
+assign	n	VARCHAR ''		!42804	
+where	n	n <> VARCHAR ''		!42883	
+write	t	(VARCHAR '')::text		=	
+where	t	t = (VARCHAR '')::text		2	
+where	t	t NOT LIKE VARCHAR ''		1,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR 'true'		=true	
+assign	t	VARCHAR 'true'		=true	
+where	t	t <> VARCHAR 'true'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR 'true'		!42804	!22P02
+assign	i	VARCHAR 'true'		!42804	
+where	i	i <> VARCHAR 'true'		!42883	
+write	n	VARCHAR 'true'		!42804	!22P02
+assign	n	VARCHAR 'true'		!42804	
+where	n	n <> VARCHAR 'true'		!42883	
+write	t	(VARCHAR 'true')::text		=true	
+where	t	t = (VARCHAR 'true')::text			
+where	t	t NOT LIKE VARCHAR 'true'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR '2026-01-15'		=2026-01-15	
+assign	t	VARCHAR '2026-01-15'		=2026-01-15	
+where	t	t <> VARCHAR '2026-01-15'		1,2,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR '2026-01-15'		!42804	!22P02
+assign	i	VARCHAR '2026-01-15'		!42804	
+where	i	i <> VARCHAR '2026-01-15'		!42883	
+write	n	VARCHAR '2026-01-15'		!42804	!22P02
+assign	n	VARCHAR '2026-01-15'		!42804	
+where	n	n <> VARCHAR '2026-01-15'		!42883	
+write	t	(VARCHAR '2026-01-15')::text		=2026-01-15	
+where	t	t = (VARCHAR '2026-01-15')::text		3	
+where	t	t NOT LIKE VARCHAR '2026-01-15'		1,2,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+assign	t	VARCHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+where	t	t <> VARCHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+assign	i	VARCHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	i	i <> VARCHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	
+write	n	VARCHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+assign	n	VARCHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	n	n <> VARCHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	
+write	t	(VARCHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+where	t	t = (VARCHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text			
+where	t	t NOT LIKE VARCHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR E'a\x62c'		=abc	
+assign	t	VARCHAR E'a\x62c'		=abc	
+where	t	t <> VARCHAR E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR E'a\x62c'		!42804	!22P02
+assign	i	VARCHAR E'a\x62c'		!42804	
+where	i	i <> VARCHAR E'a\x62c'		!42883	
+write	n	VARCHAR E'a\x62c'		!42804	!22P02
+assign	n	VARCHAR E'a\x62c'		!42804	
+where	n	n <> VARCHAR E'a\x62c'		!42883	
+write	t	(VARCHAR E'a\x62c')::text		=abc	
+where	t	t = (VARCHAR E'a\x62c')::text			
+where	t	t NOT LIKE VARCHAR E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR $$5$$		=5	
+assign	t	VARCHAR $$5$$		=5	
+where	t	t <> VARCHAR $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR $$5$$		!42804	=5
+assign	i	VARCHAR $$5$$		!42804	
+where	i	i <> VARCHAR $$5$$		!42883	
+write	n	VARCHAR $$5$$		!42804	=5.0000
+assign	n	VARCHAR $$5$$		!42804	
+where	n	n <> VARCHAR $$5$$		!42883	
+write	t	(VARCHAR $$5$$)::text		=5	
+where	t	t = (VARCHAR $$5$$)::text			
+where	t	t NOT LIKE VARCHAR $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) '5'		=5	
+assign	t	VARCHAR(2) '5'		=5	
+where	t	t <> VARCHAR(2) '5'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) '5'		!42804	=5
+assign	i	VARCHAR(2) '5'		!42804	
+where	i	i <> VARCHAR(2) '5'		!42883	
+write	n	VARCHAR(2) '5'		!42804	=5.0000
+assign	n	VARCHAR(2) '5'		!42804	
+where	n	n <> VARCHAR(2) '5'		!42883	
+write	t	(VARCHAR(2) '5')::text		=5	
+where	t	t = (VARCHAR(2) '5')::text			
+where	t	t NOT LIKE VARCHAR(2) '5'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) ' 5 '		= 5	
+assign	t	VARCHAR(2) ' 5 '		= 5	
+where	t	t <> VARCHAR(2) ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) ' 5 '		!42804	=5
+assign	i	VARCHAR(2) ' 5 '		!42804	
+where	i	i <> VARCHAR(2) ' 5 '		!42883	
+write	n	VARCHAR(2) ' 5 '		!42804	=5.0000
+assign	n	VARCHAR(2) ' 5 '		!42804	
+where	n	n <> VARCHAR(2) ' 5 '		!42883	
+write	t	(VARCHAR(2) ' 5 ')::text		= 5	
+where	t	t = (VARCHAR(2) ' 5 ')::text			
+where	t	t NOT LIKE VARCHAR(2) ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) '-1.50'		=-1	
+assign	t	VARCHAR(2) '-1.50'		=-1	
+where	t	t <> VARCHAR(2) '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) '-1.50'		!42804	
+assign	i	VARCHAR(2) '-1.50'		!42804	
+where	i	i <> VARCHAR(2) '-1.50'		!42883	
+write	n	VARCHAR(2) '-1.50'		!42804	
+assign	n	VARCHAR(2) '-1.50'		!42804	
+where	n	n <> VARCHAR(2) '-1.50'		!42883	
+write	t	(VARCHAR(2) '-1.50')::text		=-1	
+where	t	t = (VARCHAR(2) '-1.50')::text			
+where	t	t NOT LIKE VARCHAR(2) '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) '1_000'		=1_	
+assign	t	VARCHAR(2) '1_000'		=1_	
+where	t	t <> VARCHAR(2) '1_000'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) '1_000'		!42804	
+assign	i	VARCHAR(2) '1_000'		!42804	
+where	i	i <> VARCHAR(2) '1_000'		!42883	
+write	n	VARCHAR(2) '1_000'		!42804	
+assign	n	VARCHAR(2) '1_000'		!42804	
+where	n	n <> VARCHAR(2) '1_000'		!42883	
+write	t	(VARCHAR(2) '1_000')::text		=1_	
+where	t	t = (VARCHAR(2) '1_000')::text			
+where	t	t NOT LIKE VARCHAR(2) '1_000'		1,2,3,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) '0x1F'		=0x	
+assign	t	VARCHAR(2) '0x1F'		=0x	
+where	t	t <> VARCHAR(2) '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) '0x1F'		!42804	
+assign	i	VARCHAR(2) '0x1F'		!42804	
+where	i	i <> VARCHAR(2) '0x1F'		!42883	
+write	n	VARCHAR(2) '0x1F'		!42804	
+assign	n	VARCHAR(2) '0x1F'		!42804	
+where	n	n <> VARCHAR(2) '0x1F'		!42883	
+write	t	(VARCHAR(2) '0x1F')::text		=0x	
+where	t	t = (VARCHAR(2) '0x1F')::text			
+where	t	t NOT LIKE VARCHAR(2) '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) 'inf'		=in	
+assign	t	VARCHAR(2) 'inf'		=in	
+where	t	t <> VARCHAR(2) 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) 'inf'		!42804	
+assign	i	VARCHAR(2) 'inf'		!42804	
+where	i	i <> VARCHAR(2) 'inf'		!42883	
+write	n	VARCHAR(2) 'inf'		!42804	
+assign	n	VARCHAR(2) 'inf'		!42804	
+where	n	n <> VARCHAR(2) 'inf'		!42883	
+write	t	(VARCHAR(2) 'inf')::text		=in	
+where	t	t = (VARCHAR(2) 'inf')::text			
+where	t	t NOT LIKE VARCHAR(2) 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) 'abc'		=ab	
+assign	t	VARCHAR(2) 'abc'		=ab	
+where	t	t <> VARCHAR(2) 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) 'abc'		!42804	
+assign	i	VARCHAR(2) 'abc'		!42804	
+where	i	i <> VARCHAR(2) 'abc'		!42883	
+write	n	VARCHAR(2) 'abc'		!42804	
+assign	n	VARCHAR(2) 'abc'		!42804	
+where	n	n <> VARCHAR(2) 'abc'		!42883	
+write	t	(VARCHAR(2) 'abc')::text		=ab	
+where	t	t = (VARCHAR(2) 'abc')::text			
+where	t	t NOT LIKE VARCHAR(2) 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) 'ab  '		=ab	
+assign	t	VARCHAR(2) 'ab  '		=ab	
+where	t	t <> VARCHAR(2) 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) 'ab  '		!42804	!22P02
+assign	i	VARCHAR(2) 'ab  '		!42804	
+where	i	i <> VARCHAR(2) 'ab  '		!42883	
+write	n	VARCHAR(2) 'ab  '		!42804	!22P02
+assign	n	VARCHAR(2) 'ab  '		!42804	
+where	n	n <> VARCHAR(2) 'ab  '		!42883	
+write	t	(VARCHAR(2) 'ab  ')::text		=ab	
+where	t	t = (VARCHAR(2) 'ab  ')::text			
+where	t	t NOT LIKE VARCHAR(2) 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) ''		=	
+assign	t	VARCHAR(2) ''		=	
+where	t	t <> VARCHAR(2) ''		1,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) ''		!42804	!22P02
+assign	i	VARCHAR(2) ''		!42804	
+where	i	i <> VARCHAR(2) ''		!42883	
+write	n	VARCHAR(2) ''		!42804	!22P02
+assign	n	VARCHAR(2) ''		!42804	
+where	n	n <> VARCHAR(2) ''		!42883	
+write	t	(VARCHAR(2) '')::text		=	
+where	t	t = (VARCHAR(2) '')::text		2	
+where	t	t NOT LIKE VARCHAR(2) ''		1,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) 'true'		=tr	
+assign	t	VARCHAR(2) 'true'		=tr	
+where	t	t <> VARCHAR(2) 'true'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) 'true'		!42804	
+assign	i	VARCHAR(2) 'true'		!42804	
+where	i	i <> VARCHAR(2) 'true'		!42883	
+write	n	VARCHAR(2) 'true'		!42804	
+assign	n	VARCHAR(2) 'true'		!42804	
+where	n	n <> VARCHAR(2) 'true'		!42883	
+write	t	(VARCHAR(2) 'true')::text		=tr	
+where	t	t = (VARCHAR(2) 'true')::text			
+where	t	t NOT LIKE VARCHAR(2) 'true'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) '2026-01-15'		=20	
+assign	t	VARCHAR(2) '2026-01-15'		=20	
+where	t	t <> VARCHAR(2) '2026-01-15'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) '2026-01-15'		!42804	
+assign	i	VARCHAR(2) '2026-01-15'		!42804	
+where	i	i <> VARCHAR(2) '2026-01-15'		!42883	
+write	n	VARCHAR(2) '2026-01-15'		!42804	
+assign	n	VARCHAR(2) '2026-01-15'		!42804	
+where	n	n <> VARCHAR(2) '2026-01-15'		!42883	
+write	t	(VARCHAR(2) '2026-01-15')::text		=20	
+where	t	t = (VARCHAR(2) '2026-01-15')::text			
+where	t	t NOT LIKE VARCHAR(2) '2026-01-15'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0	
+assign	t	VARCHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0	
+where	t	t <> VARCHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+assign	i	VARCHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	i	i <> VARCHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	
+write	n	VARCHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+assign	n	VARCHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	n	n <> VARCHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	
+write	t	(VARCHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		=A0	
+where	t	t = (VARCHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text			
+where	t	t NOT LIKE VARCHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) E'a\x62c'		=ab	
+assign	t	VARCHAR(2) E'a\x62c'		=ab	
+where	t	t <> VARCHAR(2) E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) E'a\x62c'		!42804	
+assign	i	VARCHAR(2) E'a\x62c'		!42804	
+where	i	i <> VARCHAR(2) E'a\x62c'		!42883	
+write	n	VARCHAR(2) E'a\x62c'		!42804	
+assign	n	VARCHAR(2) E'a\x62c'		!42804	
+where	n	n <> VARCHAR(2) E'a\x62c'		!42883	
+write	t	(VARCHAR(2) E'a\x62c')::text		=ab	
+where	t	t = (VARCHAR(2) E'a\x62c')::text			
+where	t	t NOT LIKE VARCHAR(2) E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	VARCHAR(2) $$5$$		=5	
+assign	t	VARCHAR(2) $$5$$		=5	
+where	t	t <> VARCHAR(2) $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	VARCHAR(2) $$5$$		!42804	=5
+assign	i	VARCHAR(2) $$5$$		!42804	
+where	i	i <> VARCHAR(2) $$5$$		!42883	
+write	n	VARCHAR(2) $$5$$		!42804	=5.0000
+assign	n	VARCHAR(2) $$5$$		!42804	
+where	n	n <> VARCHAR(2) $$5$$		!42883	
+write	t	(VARCHAR(2) $$5$$)::text		=5	
+where	t	t = (VARCHAR(2) $$5$$)::text			
+where	t	t NOT LIKE VARCHAR(2) $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING '5'		=5	
+assign	t	CHARACTER VARYING '5'		=5	
+where	t	t <> CHARACTER VARYING '5'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING '5'		!42804	=5
+assign	i	CHARACTER VARYING '5'		!42804	
+where	i	i <> CHARACTER VARYING '5'		!42883	
+write	n	CHARACTER VARYING '5'		!42804	=5.0000
+assign	n	CHARACTER VARYING '5'		!42804	
+where	n	n <> CHARACTER VARYING '5'		!42883	
+write	t	(CHARACTER VARYING '5')::text		=5	
+where	t	t = (CHARACTER VARYING '5')::text			
+where	t	t NOT LIKE CHARACTER VARYING '5'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING ' 5 '		= 5 	
+assign	t	CHARACTER VARYING ' 5 '		= 5 	
+where	t	t <> CHARACTER VARYING ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING ' 5 '		!42804	=5
+assign	i	CHARACTER VARYING ' 5 '		!42804	
+where	i	i <> CHARACTER VARYING ' 5 '		!42883	
+write	n	CHARACTER VARYING ' 5 '		!42804	=5.0000
+assign	n	CHARACTER VARYING ' 5 '		!42804	
+where	n	n <> CHARACTER VARYING ' 5 '		!42883	
+write	t	(CHARACTER VARYING ' 5 ')::text		= 5 	
+where	t	t = (CHARACTER VARYING ' 5 ')::text			
+where	t	t NOT LIKE CHARACTER VARYING ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING '-1.50'		=-1.50	
+assign	t	CHARACTER VARYING '-1.50'		=-1.50	
+where	t	t <> CHARACTER VARYING '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING '-1.50'		!42804	!22P02
+assign	i	CHARACTER VARYING '-1.50'		!42804	
+where	i	i <> CHARACTER VARYING '-1.50'		!42883	
+write	n	CHARACTER VARYING '-1.50'		!42804	=-1.5000
+assign	n	CHARACTER VARYING '-1.50'		!42804	
+where	n	n <> CHARACTER VARYING '-1.50'		!42883	
+write	t	(CHARACTER VARYING '-1.50')::text		=-1.50	
+where	t	t = (CHARACTER VARYING '-1.50')::text			
+where	t	t NOT LIKE CHARACTER VARYING '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING '1_000'		=1_000	
+assign	t	CHARACTER VARYING '1_000'		=1_000	
+where	t	t <> CHARACTER VARYING '1_000'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING '1_000'		!42804	!22P02
+assign	i	CHARACTER VARYING '1_000'		!42804	
+where	i	i <> CHARACTER VARYING '1_000'		!42883	
+write	n	CHARACTER VARYING '1_000'		!42804	!22P02
+assign	n	CHARACTER VARYING '1_000'		!42804	
+where	n	n <> CHARACTER VARYING '1_000'		!42883	
+write	t	(CHARACTER VARYING '1_000')::text		=1_000	
+where	t	t = (CHARACTER VARYING '1_000')::text			
+where	t	t NOT LIKE CHARACTER VARYING '1_000'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING '0x1F'		=0x1F	
+assign	t	CHARACTER VARYING '0x1F'		=0x1F	
+where	t	t <> CHARACTER VARYING '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING '0x1F'		!42804	!22P02
+assign	i	CHARACTER VARYING '0x1F'		!42804	
+where	i	i <> CHARACTER VARYING '0x1F'		!42883	
+write	n	CHARACTER VARYING '0x1F'		!42804	!22P02
+assign	n	CHARACTER VARYING '0x1F'		!42804	
+where	n	n <> CHARACTER VARYING '0x1F'		!42883	
+write	t	(CHARACTER VARYING '0x1F')::text		=0x1F	
+where	t	t = (CHARACTER VARYING '0x1F')::text			
+where	t	t NOT LIKE CHARACTER VARYING '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING 'inf'		=inf	
+assign	t	CHARACTER VARYING 'inf'		=inf	
+where	t	t <> CHARACTER VARYING 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING 'inf'		!42804	!22P02
+assign	i	CHARACTER VARYING 'inf'		!42804	
+where	i	i <> CHARACTER VARYING 'inf'		!42883	
+write	n	CHARACTER VARYING 'inf'		!42804	!22003
+assign	n	CHARACTER VARYING 'inf'		!42804	
+where	n	n <> CHARACTER VARYING 'inf'		!42883	
+write	t	(CHARACTER VARYING 'inf')::text		=inf	
+where	t	t = (CHARACTER VARYING 'inf')::text			
+where	t	t NOT LIKE CHARACTER VARYING 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING 'abc'		=abc	
+assign	t	CHARACTER VARYING 'abc'		=abc	
+where	t	t <> CHARACTER VARYING 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING 'abc'		!42804	!22P02
+assign	i	CHARACTER VARYING 'abc'		!42804	
+where	i	i <> CHARACTER VARYING 'abc'		!42883	
+write	n	CHARACTER VARYING 'abc'		!42804	!22P02
+assign	n	CHARACTER VARYING 'abc'		!42804	
+where	n	n <> CHARACTER VARYING 'abc'		!42883	
+write	t	(CHARACTER VARYING 'abc')::text		=abc	
+where	t	t = (CHARACTER VARYING 'abc')::text			
+where	t	t NOT LIKE CHARACTER VARYING 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING 'ab  '		=ab  	
+assign	t	CHARACTER VARYING 'ab  '		=ab  	
+where	t	t <> CHARACTER VARYING 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING 'ab  '		!42804	!22P02
+assign	i	CHARACTER VARYING 'ab  '		!42804	
+where	i	i <> CHARACTER VARYING 'ab  '		!42883	
+write	n	CHARACTER VARYING 'ab  '		!42804	!22P02
+assign	n	CHARACTER VARYING 'ab  '		!42804	
+where	n	n <> CHARACTER VARYING 'ab  '		!42883	
+write	t	(CHARACTER VARYING 'ab  ')::text		=ab  	
+where	t	t = (CHARACTER VARYING 'ab  ')::text			
+where	t	t NOT LIKE CHARACTER VARYING 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING ''		=	
+assign	t	CHARACTER VARYING ''		=	
+where	t	t <> CHARACTER VARYING ''		1,3,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING ''		!42804	!22P02
+assign	i	CHARACTER VARYING ''		!42804	
+where	i	i <> CHARACTER VARYING ''		!42883	
+write	n	CHARACTER VARYING ''		!42804	!22P02
+assign	n	CHARACTER VARYING ''		!42804	
+where	n	n <> CHARACTER VARYING ''		!42883	
+write	t	(CHARACTER VARYING '')::text		=	
+where	t	t = (CHARACTER VARYING '')::text		2	
+where	t	t NOT LIKE CHARACTER VARYING ''		1,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING 'true'		=true	
+assign	t	CHARACTER VARYING 'true'		=true	
+where	t	t <> CHARACTER VARYING 'true'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING 'true'		!42804	!22P02
+assign	i	CHARACTER VARYING 'true'		!42804	
+where	i	i <> CHARACTER VARYING 'true'		!42883	
+write	n	CHARACTER VARYING 'true'		!42804	!22P02
+assign	n	CHARACTER VARYING 'true'		!42804	
+where	n	n <> CHARACTER VARYING 'true'		!42883	
+write	t	(CHARACTER VARYING 'true')::text		=true	
+where	t	t = (CHARACTER VARYING 'true')::text			
+where	t	t NOT LIKE CHARACTER VARYING 'true'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING '2026-01-15'		=2026-01-15	
+assign	t	CHARACTER VARYING '2026-01-15'		=2026-01-15	
+where	t	t <> CHARACTER VARYING '2026-01-15'		1,2,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING '2026-01-15'		!42804	!22P02
+assign	i	CHARACTER VARYING '2026-01-15'		!42804	
+where	i	i <> CHARACTER VARYING '2026-01-15'		!42883	
+write	n	CHARACTER VARYING '2026-01-15'		!42804	!22P02
+assign	n	CHARACTER VARYING '2026-01-15'		!42804	
+where	n	n <> CHARACTER VARYING '2026-01-15'		!42883	
+write	t	(CHARACTER VARYING '2026-01-15')::text		=2026-01-15	
+where	t	t = (CHARACTER VARYING '2026-01-15')::text		3	
+where	t	t NOT LIKE CHARACTER VARYING '2026-01-15'		1,2,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+assign	t	CHARACTER VARYING 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+where	t	t <> CHARACTER VARYING 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+assign	i	CHARACTER VARYING 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	i	i <> CHARACTER VARYING 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	
+write	n	CHARACTER VARYING 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+assign	n	CHARACTER VARYING 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	n	n <> CHARACTER VARYING 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	
+write	t	(CHARACTER VARYING 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+where	t	t = (CHARACTER VARYING 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text			
+where	t	t NOT LIKE CHARACTER VARYING 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING E'a\x62c'		=abc	
+assign	t	CHARACTER VARYING E'a\x62c'		=abc	
+where	t	t <> CHARACTER VARYING E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING E'a\x62c'		!42804	!22P02
+assign	i	CHARACTER VARYING E'a\x62c'		!42804	
+where	i	i <> CHARACTER VARYING E'a\x62c'		!42883	
+write	n	CHARACTER VARYING E'a\x62c'		!42804	!22P02
+assign	n	CHARACTER VARYING E'a\x62c'		!42804	
+where	n	n <> CHARACTER VARYING E'a\x62c'		!42883	
+write	t	(CHARACTER VARYING E'a\x62c')::text		=abc	
+where	t	t = (CHARACTER VARYING E'a\x62c')::text			
+where	t	t NOT LIKE CHARACTER VARYING E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER VARYING $$5$$		=5	
+assign	t	CHARACTER VARYING $$5$$		=5	
+where	t	t <> CHARACTER VARYING $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	
+write	i	CHARACTER VARYING $$5$$		!42804	=5
+assign	i	CHARACTER VARYING $$5$$		!42804	
+where	i	i <> CHARACTER VARYING $$5$$		!42883	
+write	n	CHARACTER VARYING $$5$$		!42804	=5.0000
+assign	n	CHARACTER VARYING $$5$$		!42804	
+where	n	n <> CHARACTER VARYING $$5$$		!42883	
+write	t	(CHARACTER VARYING $$5$$)::text		=5	
+where	t	t = (CHARACTER VARYING $$5$$)::text			
+where	t	t NOT LIKE CHARACTER VARYING $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR '5'		=5	
+assign	t	CHAR '5'		=5	
+where	t	t <> CHAR '5'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR '5'		!42804	=5
+assign	i	CHAR '5'		!42804	
+where	i	i <> CHAR '5'		!42883	!0A000
+write	n	CHAR '5'		!42804	=5.0000
+assign	n	CHAR '5'		!42804	
+where	n	n <> CHAR '5'		!42883	!0A000
+write	t	(CHAR '5')::text		=5	
+where	t	t = (CHAR '5')::text			
+where	t	t NOT LIKE CHAR '5'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR ' 5 '		= 5	
+assign	t	CHAR ' 5 '		= 5	
+where	t	t <> CHAR ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR ' 5 '		!42804	=5
+assign	i	CHAR ' 5 '		!42804	
+where	i	i <> CHAR ' 5 '		!42883	!0A000
+write	n	CHAR ' 5 '		!42804	=5.0000
+assign	n	CHAR ' 5 '		!42804	
+where	n	n <> CHAR ' 5 '		!42883	!0A000
+write	t	(CHAR ' 5 ')::text		= 5	
+where	t	t = (CHAR ' 5 ')::text			
+where	t	t NOT LIKE CHAR ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR '-1.50'		=-1.50	
+assign	t	CHAR '-1.50'		=-1.50	
+where	t	t <> CHAR '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR '-1.50'		!42804	!22P02
+assign	i	CHAR '-1.50'		!42804	
+where	i	i <> CHAR '-1.50'		!42883	!0A000
+write	n	CHAR '-1.50'		!42804	=-1.5000
+assign	n	CHAR '-1.50'		!42804	
+where	n	n <> CHAR '-1.50'		!42883	!0A000
+write	t	(CHAR '-1.50')::text		=-1.50	
+where	t	t = (CHAR '-1.50')::text			
+where	t	t NOT LIKE CHAR '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR '1_000'		=1_000	
+assign	t	CHAR '1_000'		=1_000	
+where	t	t <> CHAR '1_000'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR '1_000'		!42804	!22P02
+assign	i	CHAR '1_000'		!42804	
+where	i	i <> CHAR '1_000'		!42883	!0A000
+write	n	CHAR '1_000'		!42804	!22P02
+assign	n	CHAR '1_000'		!42804	
+where	n	n <> CHAR '1_000'		!42883	!0A000
+write	t	(CHAR '1_000')::text		=1_000	
+where	t	t = (CHAR '1_000')::text			
+where	t	t NOT LIKE CHAR '1_000'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR '0x1F'		=0x1F	
+assign	t	CHAR '0x1F'		=0x1F	
+where	t	t <> CHAR '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR '0x1F'		!42804	!22P02
+assign	i	CHAR '0x1F'		!42804	
+where	i	i <> CHAR '0x1F'		!42883	!0A000
+write	n	CHAR '0x1F'		!42804	!22P02
+assign	n	CHAR '0x1F'		!42804	
+where	n	n <> CHAR '0x1F'		!42883	!0A000
+write	t	(CHAR '0x1F')::text		=0x1F	
+where	t	t = (CHAR '0x1F')::text			
+where	t	t NOT LIKE CHAR '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR 'inf'		=inf	
+assign	t	CHAR 'inf'		=inf	
+where	t	t <> CHAR 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR 'inf'		!42804	!22P02
+assign	i	CHAR 'inf'		!42804	
+where	i	i <> CHAR 'inf'		!42883	!0A000
+write	n	CHAR 'inf'		!42804	!22003
+assign	n	CHAR 'inf'		!42804	
+where	n	n <> CHAR 'inf'		!42883	!0A000
+write	t	(CHAR 'inf')::text		=inf	
+where	t	t = (CHAR 'inf')::text			
+where	t	t NOT LIKE CHAR 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR 'abc'		=abc	
+assign	t	CHAR 'abc'		=abc	
+where	t	t <> CHAR 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR 'abc'		!42804	!22P02
+assign	i	CHAR 'abc'		!42804	
+where	i	i <> CHAR 'abc'		!42883	!0A000
+write	n	CHAR 'abc'		!42804	!22P02
+assign	n	CHAR 'abc'		!42804	
+where	n	n <> CHAR 'abc'		!42883	!0A000
+write	t	(CHAR 'abc')::text		=abc	
+where	t	t = (CHAR 'abc')::text			
+where	t	t NOT LIKE CHAR 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR 'ab  '		=ab	
+assign	t	CHAR 'ab  '		=ab	
+where	t	t <> CHAR 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR 'ab  '		!42804	!22P02
+assign	i	CHAR 'ab  '		!42804	
+where	i	i <> CHAR 'ab  '		!42883	!0A000
+write	n	CHAR 'ab  '		!42804	!22P02
+assign	n	CHAR 'ab  '		!42804	
+where	n	n <> CHAR 'ab  '		!42883	!0A000
+write	t	(CHAR 'ab  ')::text		=ab	
+where	t	t = (CHAR 'ab  ')::text			
+where	t	t NOT LIKE CHAR 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR ''		=	
+assign	t	CHAR ''		=	
+where	t	t <> CHAR ''		1,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR ''		!42804	!22P02
+assign	i	CHAR ''		!42804	
+where	i	i <> CHAR ''		!42883	!0A000
+write	n	CHAR ''		!42804	!22P02
+assign	n	CHAR ''		!42804	
+where	n	n <> CHAR ''		!42883	!0A000
+write	t	(CHAR '')::text		=	
+where	t	t = (CHAR '')::text		2	
+where	t	t NOT LIKE CHAR ''		1,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR 'true'		=true	
+assign	t	CHAR 'true'		=true	
+where	t	t <> CHAR 'true'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR 'true'		!42804	!22P02
+assign	i	CHAR 'true'		!42804	
+where	i	i <> CHAR 'true'		!42883	!0A000
+write	n	CHAR 'true'		!42804	!22P02
+assign	n	CHAR 'true'		!42804	
+where	n	n <> CHAR 'true'		!42883	!0A000
+write	t	(CHAR 'true')::text		=true	
+where	t	t = (CHAR 'true')::text			
+where	t	t NOT LIKE CHAR 'true'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR '2026-01-15'		=2026-01-15	
+assign	t	CHAR '2026-01-15'		=2026-01-15	
+where	t	t <> CHAR '2026-01-15'		1,2,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR '2026-01-15'		!42804	!22P02
+assign	i	CHAR '2026-01-15'		!42804	
+where	i	i <> CHAR '2026-01-15'		!42883	!0A000
+write	n	CHAR '2026-01-15'		!42804	!22P02
+assign	n	CHAR '2026-01-15'		!42804	
+where	n	n <> CHAR '2026-01-15'		!42883	!0A000
+write	t	(CHAR '2026-01-15')::text		=2026-01-15	
+where	t	t = (CHAR '2026-01-15')::text		3	
+where	t	t NOT LIKE CHAR '2026-01-15'		1,2,5,6,7,8,9,10,11,12,13	
+write	t	CHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+assign	t	CHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+where	t	t <> CHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+assign	i	CHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	i	i <> CHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	!0A000
+write	n	CHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+assign	n	CHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	n	n <> CHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	!0A000
+write	t	(CHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+where	t	t = (CHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text			
+where	t	t NOT LIKE CHAR 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR E'a\x62c'		=abc	
+assign	t	CHAR E'a\x62c'		=abc	
+where	t	t <> CHAR E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR E'a\x62c'		!42804	!22P02
+assign	i	CHAR E'a\x62c'		!42804	
+where	i	i <> CHAR E'a\x62c'		!42883	!0A000
+write	n	CHAR E'a\x62c'		!42804	!22P02
+assign	n	CHAR E'a\x62c'		!42804	
+where	n	n <> CHAR E'a\x62c'		!42883	!0A000
+write	t	(CHAR E'a\x62c')::text		=abc	
+where	t	t = (CHAR E'a\x62c')::text			
+where	t	t NOT LIKE CHAR E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR $$5$$		=5	
+assign	t	CHAR $$5$$		=5	
+where	t	t <> CHAR $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR $$5$$		!42804	=5
+assign	i	CHAR $$5$$		!42804	
+where	i	i <> CHAR $$5$$		!42883	!0A000
+write	n	CHAR $$5$$		!42804	=5.0000
+assign	n	CHAR $$5$$		!42804	
+where	n	n <> CHAR $$5$$		!42883	!0A000
+write	t	(CHAR $$5$$)::text		=5	
+where	t	t = (CHAR $$5$$)::text			
+where	t	t NOT LIKE CHAR $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER '5'		=5	
+assign	t	CHARACTER '5'		=5	
+where	t	t <> CHARACTER '5'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER '5'		!42804	=5
+assign	i	CHARACTER '5'		!42804	
+where	i	i <> CHARACTER '5'		!42883	!0A000
+write	n	CHARACTER '5'		!42804	=5.0000
+assign	n	CHARACTER '5'		!42804	
+where	n	n <> CHARACTER '5'		!42883	!0A000
+write	t	(CHARACTER '5')::text		=5	
+where	t	t = (CHARACTER '5')::text			
+where	t	t NOT LIKE CHARACTER '5'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER ' 5 '		= 5	
+assign	t	CHARACTER ' 5 '		= 5	
+where	t	t <> CHARACTER ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER ' 5 '		!42804	=5
+assign	i	CHARACTER ' 5 '		!42804	
+where	i	i <> CHARACTER ' 5 '		!42883	!0A000
+write	n	CHARACTER ' 5 '		!42804	=5.0000
+assign	n	CHARACTER ' 5 '		!42804	
+where	n	n <> CHARACTER ' 5 '		!42883	!0A000
+write	t	(CHARACTER ' 5 ')::text		= 5	
+where	t	t = (CHARACTER ' 5 ')::text			
+where	t	t NOT LIKE CHARACTER ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER '-1.50'		=-1.50	
+assign	t	CHARACTER '-1.50'		=-1.50	
+where	t	t <> CHARACTER '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER '-1.50'		!42804	!22P02
+assign	i	CHARACTER '-1.50'		!42804	
+where	i	i <> CHARACTER '-1.50'		!42883	!0A000
+write	n	CHARACTER '-1.50'		!42804	=-1.5000
+assign	n	CHARACTER '-1.50'		!42804	
+where	n	n <> CHARACTER '-1.50'		!42883	!0A000
+write	t	(CHARACTER '-1.50')::text		=-1.50	
+where	t	t = (CHARACTER '-1.50')::text			
+where	t	t NOT LIKE CHARACTER '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER '1_000'		=1_000	
+assign	t	CHARACTER '1_000'		=1_000	
+where	t	t <> CHARACTER '1_000'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER '1_000'		!42804	!22P02
+assign	i	CHARACTER '1_000'		!42804	
+where	i	i <> CHARACTER '1_000'		!42883	!0A000
+write	n	CHARACTER '1_000'		!42804	!22P02
+assign	n	CHARACTER '1_000'		!42804	
+where	n	n <> CHARACTER '1_000'		!42883	!0A000
+write	t	(CHARACTER '1_000')::text		=1_000	
+where	t	t = (CHARACTER '1_000')::text			
+where	t	t NOT LIKE CHARACTER '1_000'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER '0x1F'		=0x1F	
+assign	t	CHARACTER '0x1F'		=0x1F	
+where	t	t <> CHARACTER '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER '0x1F'		!42804	!22P02
+assign	i	CHARACTER '0x1F'		!42804	
+where	i	i <> CHARACTER '0x1F'		!42883	!0A000
+write	n	CHARACTER '0x1F'		!42804	!22P02
+assign	n	CHARACTER '0x1F'		!42804	
+where	n	n <> CHARACTER '0x1F'		!42883	!0A000
+write	t	(CHARACTER '0x1F')::text		=0x1F	
+where	t	t = (CHARACTER '0x1F')::text			
+where	t	t NOT LIKE CHARACTER '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER 'inf'		=inf	
+assign	t	CHARACTER 'inf'		=inf	
+where	t	t <> CHARACTER 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER 'inf'		!42804	!22P02
+assign	i	CHARACTER 'inf'		!42804	
+where	i	i <> CHARACTER 'inf'		!42883	!0A000
+write	n	CHARACTER 'inf'		!42804	!22003
+assign	n	CHARACTER 'inf'		!42804	
+where	n	n <> CHARACTER 'inf'		!42883	!0A000
+write	t	(CHARACTER 'inf')::text		=inf	
+where	t	t = (CHARACTER 'inf')::text			
+where	t	t NOT LIKE CHARACTER 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER 'abc'		=abc	
+assign	t	CHARACTER 'abc'		=abc	
+where	t	t <> CHARACTER 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER 'abc'		!42804	!22P02
+assign	i	CHARACTER 'abc'		!42804	
+where	i	i <> CHARACTER 'abc'		!42883	!0A000
+write	n	CHARACTER 'abc'		!42804	!22P02
+assign	n	CHARACTER 'abc'		!42804	
+where	n	n <> CHARACTER 'abc'		!42883	!0A000
+write	t	(CHARACTER 'abc')::text		=abc	
+where	t	t = (CHARACTER 'abc')::text			
+where	t	t NOT LIKE CHARACTER 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER 'ab  '		=ab	
+assign	t	CHARACTER 'ab  '		=ab	
+where	t	t <> CHARACTER 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER 'ab  '		!42804	!22P02
+assign	i	CHARACTER 'ab  '		!42804	
+where	i	i <> CHARACTER 'ab  '		!42883	!0A000
+write	n	CHARACTER 'ab  '		!42804	!22P02
+assign	n	CHARACTER 'ab  '		!42804	
+where	n	n <> CHARACTER 'ab  '		!42883	!0A000
+write	t	(CHARACTER 'ab  ')::text		=ab	
+where	t	t = (CHARACTER 'ab  ')::text			
+where	t	t NOT LIKE CHARACTER 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER ''		=	
+assign	t	CHARACTER ''		=	
+where	t	t <> CHARACTER ''		1,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER ''		!42804	!22P02
+assign	i	CHARACTER ''		!42804	
+where	i	i <> CHARACTER ''		!42883	!0A000
+write	n	CHARACTER ''		!42804	!22P02
+assign	n	CHARACTER ''		!42804	
+where	n	n <> CHARACTER ''		!42883	!0A000
+write	t	(CHARACTER '')::text		=	
+where	t	t = (CHARACTER '')::text		2	
+where	t	t NOT LIKE CHARACTER ''		1,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER 'true'		=true	
+assign	t	CHARACTER 'true'		=true	
+where	t	t <> CHARACTER 'true'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER 'true'		!42804	!22P02
+assign	i	CHARACTER 'true'		!42804	
+where	i	i <> CHARACTER 'true'		!42883	!0A000
+write	n	CHARACTER 'true'		!42804	!22P02
+assign	n	CHARACTER 'true'		!42804	
+where	n	n <> CHARACTER 'true'		!42883	!0A000
+write	t	(CHARACTER 'true')::text		=true	
+where	t	t = (CHARACTER 'true')::text			
+where	t	t NOT LIKE CHARACTER 'true'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER '2026-01-15'		=2026-01-15	
+assign	t	CHARACTER '2026-01-15'		=2026-01-15	
+where	t	t <> CHARACTER '2026-01-15'		1,2,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER '2026-01-15'		!42804	!22P02
+assign	i	CHARACTER '2026-01-15'		!42804	
+where	i	i <> CHARACTER '2026-01-15'		!42883	!0A000
+write	n	CHARACTER '2026-01-15'		!42804	!22P02
+assign	n	CHARACTER '2026-01-15'		!42804	
+where	n	n <> CHARACTER '2026-01-15'		!42883	!0A000
+write	t	(CHARACTER '2026-01-15')::text		=2026-01-15	
+where	t	t = (CHARACTER '2026-01-15')::text		3	
+where	t	t NOT LIKE CHARACTER '2026-01-15'		1,2,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+assign	t	CHARACTER 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+where	t	t <> CHARACTER 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+assign	i	CHARACTER 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	i	i <> CHARACTER 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	!0A000
+write	n	CHARACTER 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+assign	n	CHARACTER 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	n	n <> CHARACTER 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	!0A000
+write	t	(CHARACTER 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		=A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	
+where	t	t = (CHARACTER 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text			
+where	t	t NOT LIKE CHARACTER 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER E'a\x62c'		=abc	
+assign	t	CHARACTER E'a\x62c'		=abc	
+where	t	t <> CHARACTER E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER E'a\x62c'		!42804	!22P02
+assign	i	CHARACTER E'a\x62c'		!42804	
+where	i	i <> CHARACTER E'a\x62c'		!42883	!0A000
+write	n	CHARACTER E'a\x62c'		!42804	!22P02
+assign	n	CHARACTER E'a\x62c'		!42804	
+where	n	n <> CHARACTER E'a\x62c'		!42883	!0A000
+write	t	(CHARACTER E'a\x62c')::text		=abc	
+where	t	t = (CHARACTER E'a\x62c')::text			
+where	t	t NOT LIKE CHARACTER E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHARACTER $$5$$		=5	
+assign	t	CHARACTER $$5$$		=5	
+where	t	t <> CHARACTER $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHARACTER $$5$$		!42804	=5
+assign	i	CHARACTER $$5$$		!42804	
+where	i	i <> CHARACTER $$5$$		!42883	!0A000
+write	n	CHARACTER $$5$$		!42804	=5.0000
+assign	n	CHARACTER $$5$$		!42804	
+where	n	n <> CHARACTER $$5$$		!42883	!0A000
+write	t	(CHARACTER $$5$$)::text		=5	
+where	t	t = (CHARACTER $$5$$)::text			
+where	t	t NOT LIKE CHARACTER $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) '5'		=5	
+assign	t	CHAR(2) '5'		=5	
+where	t	t <> CHAR(2) '5'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) '5'		!42804	=5
+assign	i	CHAR(2) '5'		!42804	
+where	i	i <> CHAR(2) '5'		!42883	!0A000
+write	n	CHAR(2) '5'		!42804	=5.0000
+assign	n	CHAR(2) '5'		!42804	
+where	n	n <> CHAR(2) '5'		!42883	!0A000
+write	t	(CHAR(2) '5')::text		=5	
+where	t	t = (CHAR(2) '5')::text			
+where	t	t NOT LIKE CHAR(2) '5'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) ' 5 '		= 5	
+assign	t	CHAR(2) ' 5 '		= 5	
+where	t	t <> CHAR(2) ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) ' 5 '		!42804	=5
+assign	i	CHAR(2) ' 5 '		!42804	
+where	i	i <> CHAR(2) ' 5 '		!42883	!0A000
+write	n	CHAR(2) ' 5 '		!42804	=5.0000
+assign	n	CHAR(2) ' 5 '		!42804	
+where	n	n <> CHAR(2) ' 5 '		!42883	!0A000
+write	t	(CHAR(2) ' 5 ')::text		= 5	
+where	t	t = (CHAR(2) ' 5 ')::text			
+where	t	t NOT LIKE CHAR(2) ' 5 '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) '-1.50'		=-1	
+assign	t	CHAR(2) '-1.50'		=-1	
+where	t	t <> CHAR(2) '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) '-1.50'		!42804	
+assign	i	CHAR(2) '-1.50'		!42804	
+where	i	i <> CHAR(2) '-1.50'		!42883	!0A000
+write	n	CHAR(2) '-1.50'		!42804	
+assign	n	CHAR(2) '-1.50'		!42804	
+where	n	n <> CHAR(2) '-1.50'		!42883	!0A000
+write	t	(CHAR(2) '-1.50')::text		=-1	
+where	t	t = (CHAR(2) '-1.50')::text			
+where	t	t NOT LIKE CHAR(2) '-1.50'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) '1_000'		=1_	
+assign	t	CHAR(2) '1_000'		=1_	
+where	t	t <> CHAR(2) '1_000'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) '1_000'		!42804	
+assign	i	CHAR(2) '1_000'		!42804	
+where	i	i <> CHAR(2) '1_000'		!42883	!0A000
+write	n	CHAR(2) '1_000'		!42804	
+assign	n	CHAR(2) '1_000'		!42804	
+where	n	n <> CHAR(2) '1_000'		!42883	!0A000
+write	t	(CHAR(2) '1_000')::text		=1_	
+where	t	t = (CHAR(2) '1_000')::text			
+where	t	t NOT LIKE CHAR(2) '1_000'		1,2,3,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) '0x1F'		=0x	
+assign	t	CHAR(2) '0x1F'		=0x	
+where	t	t <> CHAR(2) '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) '0x1F'		!42804	
+assign	i	CHAR(2) '0x1F'		!42804	
+where	i	i <> CHAR(2) '0x1F'		!42883	!0A000
+write	n	CHAR(2) '0x1F'		!42804	
+assign	n	CHAR(2) '0x1F'		!42804	
+where	n	n <> CHAR(2) '0x1F'		!42883	!0A000
+write	t	(CHAR(2) '0x1F')::text		=0x	
+where	t	t = (CHAR(2) '0x1F')::text			
+where	t	t NOT LIKE CHAR(2) '0x1F'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) 'inf'		=in	
+assign	t	CHAR(2) 'inf'		=in	
+where	t	t <> CHAR(2) 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) 'inf'		!42804	
+assign	i	CHAR(2) 'inf'		!42804	
+where	i	i <> CHAR(2) 'inf'		!42883	!0A000
+write	n	CHAR(2) 'inf'		!42804	
+assign	n	CHAR(2) 'inf'		!42804	
+where	n	n <> CHAR(2) 'inf'		!42883	!0A000
+write	t	(CHAR(2) 'inf')::text		=in	
+where	t	t = (CHAR(2) 'inf')::text			
+where	t	t NOT LIKE CHAR(2) 'inf'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) 'abc'		=ab	
+assign	t	CHAR(2) 'abc'		=ab	
+where	t	t <> CHAR(2) 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) 'abc'		!42804	
+assign	i	CHAR(2) 'abc'		!42804	
+where	i	i <> CHAR(2) 'abc'		!42883	!0A000
+write	n	CHAR(2) 'abc'		!42804	
+assign	n	CHAR(2) 'abc'		!42804	
+where	n	n <> CHAR(2) 'abc'		!42883	!0A000
+write	t	(CHAR(2) 'abc')::text		=ab	
+where	t	t = (CHAR(2) 'abc')::text			
+where	t	t NOT LIKE CHAR(2) 'abc'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) 'ab  '		=ab	
+assign	t	CHAR(2) 'ab  '		=ab	
+where	t	t <> CHAR(2) 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) 'ab  '		!42804	!22P02
+assign	i	CHAR(2) 'ab  '		!42804	
+where	i	i <> CHAR(2) 'ab  '		!42883	!0A000
+write	n	CHAR(2) 'ab  '		!42804	!22P02
+assign	n	CHAR(2) 'ab  '		!42804	
+where	n	n <> CHAR(2) 'ab  '		!42883	!0A000
+write	t	(CHAR(2) 'ab  ')::text		=ab	
+where	t	t = (CHAR(2) 'ab  ')::text			
+where	t	t NOT LIKE CHAR(2) 'ab  '		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) ''		=	
+assign	t	CHAR(2) ''		=	
+where	t	t <> CHAR(2) ''		1,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) ''		!42804	!22P02
+assign	i	CHAR(2) ''		!42804	
+where	i	i <> CHAR(2) ''		!42883	!0A000
+write	n	CHAR(2) ''		!42804	!22P02
+assign	n	CHAR(2) ''		!42804	
+where	n	n <> CHAR(2) ''		!42883	!0A000
+write	t	(CHAR(2) '')::text		=	
+where	t	t = (CHAR(2) '')::text		2	
+where	t	t NOT LIKE CHAR(2) ''		1,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) 'true'		=tr	
+assign	t	CHAR(2) 'true'		=tr	
+where	t	t <> CHAR(2) 'true'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) 'true'		!42804	
+assign	i	CHAR(2) 'true'		!42804	
+where	i	i <> CHAR(2) 'true'		!42883	!0A000
+write	n	CHAR(2) 'true'		!42804	
+assign	n	CHAR(2) 'true'		!42804	
+where	n	n <> CHAR(2) 'true'		!42883	!0A000
+write	t	(CHAR(2) 'true')::text		=tr	
+where	t	t = (CHAR(2) 'true')::text			
+where	t	t NOT LIKE CHAR(2) 'true'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) '2026-01-15'		=20	
+assign	t	CHAR(2) '2026-01-15'		=20	
+where	t	t <> CHAR(2) '2026-01-15'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) '2026-01-15'		!42804	
+assign	i	CHAR(2) '2026-01-15'		!42804	
+where	i	i <> CHAR(2) '2026-01-15'		!42883	!0A000
+write	n	CHAR(2) '2026-01-15'		!42804	
+assign	n	CHAR(2) '2026-01-15'		!42804	
+where	n	n <> CHAR(2) '2026-01-15'		!42883	!0A000
+write	t	(CHAR(2) '2026-01-15')::text		=20	
+where	t	t = (CHAR(2) '2026-01-15')::text			
+where	t	t NOT LIKE CHAR(2) '2026-01-15'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0	
+assign	t	CHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=A0	
+where	t	t <> CHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+assign	i	CHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	i	i <> CHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	!0A000
+write	n	CHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+assign	n	CHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	
+where	n	n <> CHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	!0A000
+write	t	(CHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		=A0	
+where	t	t = (CHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text			
+where	t	t NOT LIKE CHAR(2) 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) E'a\x62c'		=ab	
+assign	t	CHAR(2) E'a\x62c'		=ab	
+where	t	t <> CHAR(2) E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) E'a\x62c'		!42804	
+assign	i	CHAR(2) E'a\x62c'		!42804	
+where	i	i <> CHAR(2) E'a\x62c'		!42883	!0A000
+write	n	CHAR(2) E'a\x62c'		!42804	
+assign	n	CHAR(2) E'a\x62c'		!42804	
+where	n	n <> CHAR(2) E'a\x62c'		!42883	!0A000
+write	t	(CHAR(2) E'a\x62c')::text		=ab	
+where	t	t = (CHAR(2) E'a\x62c')::text			
+where	t	t NOT LIKE CHAR(2) E'a\x62c'		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	CHAR(2) $$5$$		=5	
+assign	t	CHAR(2) $$5$$		=5	
+where	t	t <> CHAR(2) $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	!0A000
+write	i	CHAR(2) $$5$$		!42804	=5
+assign	i	CHAR(2) $$5$$		!42804	
+where	i	i <> CHAR(2) $$5$$		!42883	!0A000
+write	n	CHAR(2) $$5$$		!42804	=5.0000
+assign	n	CHAR(2) $$5$$		!42804	
+where	n	n <> CHAR(2) $$5$$		!42883	!0A000
+write	t	(CHAR(2) $$5$$)::text		=5	
+where	t	t = (CHAR(2) $$5$$)::text			
+where	t	t NOT LIKE CHAR(2) $$5$$		1,2,3,5,6,7,8,9,10,11,12,13	
+write	t	BOOLEAN '5'		!22P02	
+assign	t	BOOLEAN '5'		!22P02	
+where	t	t <> BOOLEAN '5'		!22P02	
+write	i	BOOLEAN '5'		!22P02	
+assign	i	BOOLEAN '5'		!22P02	
+where	i	i <> BOOLEAN '5'		!22P02	
+write	n	BOOLEAN '5'		!22P02	
+assign	n	BOOLEAN '5'		!22P02	
+where	n	n <> BOOLEAN '5'		!22P02	
+write	t	(BOOLEAN '5')::text		!22P02	
+where	t	t = (BOOLEAN '5')::text		!22P02	
+where	t	t NOT LIKE BOOLEAN '5'		!22P02	
+write	t	BOOLEAN ' 5 '		!22P02	
+assign	t	BOOLEAN ' 5 '		!22P02	
+where	t	t <> BOOLEAN ' 5 '		!22P02	
+write	i	BOOLEAN ' 5 '		!22P02	
+assign	i	BOOLEAN ' 5 '		!22P02	
+where	i	i <> BOOLEAN ' 5 '		!22P02	
+write	n	BOOLEAN ' 5 '		!22P02	
+assign	n	BOOLEAN ' 5 '		!22P02	
+where	n	n <> BOOLEAN ' 5 '		!22P02	
+write	t	(BOOLEAN ' 5 ')::text		!22P02	
+where	t	t = (BOOLEAN ' 5 ')::text		!22P02	
+where	t	t NOT LIKE BOOLEAN ' 5 '		!22P02	
+write	t	BOOLEAN '-1.50'		!22P02	
+assign	t	BOOLEAN '-1.50'		!22P02	
+where	t	t <> BOOLEAN '-1.50'		!22P02	
+write	i	BOOLEAN '-1.50'		!22P02	
+assign	i	BOOLEAN '-1.50'		!22P02	
+where	i	i <> BOOLEAN '-1.50'		!22P02	
+write	n	BOOLEAN '-1.50'		!22P02	
+assign	n	BOOLEAN '-1.50'		!22P02	
+where	n	n <> BOOLEAN '-1.50'		!22P02	
+write	t	(BOOLEAN '-1.50')::text		!22P02	
+where	t	t = (BOOLEAN '-1.50')::text		!22P02	
+where	t	t NOT LIKE BOOLEAN '-1.50'		!22P02	
+write	t	BOOLEAN '1_000'		!22P02	
+assign	t	BOOLEAN '1_000'		!22P02	
+where	t	t <> BOOLEAN '1_000'		!22P02	
+write	i	BOOLEAN '1_000'		!22P02	
+assign	i	BOOLEAN '1_000'		!22P02	
+where	i	i <> BOOLEAN '1_000'		!22P02	
+write	n	BOOLEAN '1_000'		!22P02	
+assign	n	BOOLEAN '1_000'		!22P02	
+where	n	n <> BOOLEAN '1_000'		!22P02	
+write	t	(BOOLEAN '1_000')::text		!22P02	
+where	t	t = (BOOLEAN '1_000')::text		!22P02	
+where	t	t NOT LIKE BOOLEAN '1_000'		!22P02	
+write	t	BOOLEAN '0x1F'		!22P02	
+assign	t	BOOLEAN '0x1F'		!22P02	
+where	t	t <> BOOLEAN '0x1F'		!22P02	
+write	i	BOOLEAN '0x1F'		!22P02	
+assign	i	BOOLEAN '0x1F'		!22P02	
+where	i	i <> BOOLEAN '0x1F'		!22P02	
+write	n	BOOLEAN '0x1F'		!22P02	
+assign	n	BOOLEAN '0x1F'		!22P02	
+where	n	n <> BOOLEAN '0x1F'		!22P02	
+write	t	(BOOLEAN '0x1F')::text		!22P02	
+where	t	t = (BOOLEAN '0x1F')::text		!22P02	
+where	t	t NOT LIKE BOOLEAN '0x1F'		!22P02	
+write	t	BOOLEAN 'inf'		!22P02	
+assign	t	BOOLEAN 'inf'		!22P02	
+where	t	t <> BOOLEAN 'inf'		!22P02	
+write	i	BOOLEAN 'inf'		!22P02	
+assign	i	BOOLEAN 'inf'		!22P02	
+where	i	i <> BOOLEAN 'inf'		!22P02	
+write	n	BOOLEAN 'inf'		!22P02	
+assign	n	BOOLEAN 'inf'		!22P02	
+where	n	n <> BOOLEAN 'inf'		!22P02	
+write	t	(BOOLEAN 'inf')::text		!22P02	
+where	t	t = (BOOLEAN 'inf')::text		!22P02	
+where	t	t NOT LIKE BOOLEAN 'inf'		!22P02	
+write	t	BOOLEAN 'abc'		!22P02	
+assign	t	BOOLEAN 'abc'		!22P02	
+where	t	t <> BOOLEAN 'abc'		!22P02	
+write	i	BOOLEAN 'abc'		!22P02	
+assign	i	BOOLEAN 'abc'		!22P02	
+where	i	i <> BOOLEAN 'abc'		!22P02	
+write	n	BOOLEAN 'abc'		!22P02	
+assign	n	BOOLEAN 'abc'		!22P02	
+where	n	n <> BOOLEAN 'abc'		!22P02	
+write	t	(BOOLEAN 'abc')::text		!22P02	
+where	t	t = (BOOLEAN 'abc')::text		!22P02	
+where	t	t NOT LIKE BOOLEAN 'abc'		!22P02	
+write	t	BOOLEAN 'ab  '		!22P02	
+assign	t	BOOLEAN 'ab  '		!22P02	
+where	t	t <> BOOLEAN 'ab  '		!22P02	
+write	i	BOOLEAN 'ab  '		!22P02	
+assign	i	BOOLEAN 'ab  '		!22P02	
+where	i	i <> BOOLEAN 'ab  '		!22P02	
+write	n	BOOLEAN 'ab  '		!22P02	
+assign	n	BOOLEAN 'ab  '		!22P02	
+where	n	n <> BOOLEAN 'ab  '		!22P02	
+write	t	(BOOLEAN 'ab  ')::text		!22P02	
+where	t	t = (BOOLEAN 'ab  ')::text		!22P02	
+where	t	t NOT LIKE BOOLEAN 'ab  '		!22P02	
+write	t	BOOLEAN ''		!22P02	
+assign	t	BOOLEAN ''		!22P02	
+where	t	t <> BOOLEAN ''		!22P02	
+write	i	BOOLEAN ''		!22P02	
+assign	i	BOOLEAN ''		!22P02	
+where	i	i <> BOOLEAN ''		!22P02	
+write	n	BOOLEAN ''		!22P02	
+assign	n	BOOLEAN ''		!22P02	
+where	n	n <> BOOLEAN ''		!22P02	
+write	t	(BOOLEAN '')::text		!22P02	
+where	t	t = (BOOLEAN '')::text		!22P02	
+where	t	t NOT LIKE BOOLEAN ''		!22P02	
+write	t	BOOLEAN 'true'		=true	
+assign	t	BOOLEAN 'true'		=true	
+where	t	t <> BOOLEAN 'true'		!42883	
+write	i	BOOLEAN 'true'		!42804	
+assign	i	BOOLEAN 'true'		!42804	
+where	i	i <> BOOLEAN 'true'		!42883	
+write	n	BOOLEAN 'true'		!42804	
+assign	n	BOOLEAN 'true'		!42804	
+where	n	n <> BOOLEAN 'true'		!42883	
+write	t	(BOOLEAN 'true')::text		=true	
+where	t	t = (BOOLEAN 'true')::text			
+where	t	t NOT LIKE BOOLEAN 'true'		!42883	
+write	t	BOOLEAN '2026-01-15'		!22P02	
+assign	t	BOOLEAN '2026-01-15'		!22P02	
+where	t	t <> BOOLEAN '2026-01-15'		!22P02	
+write	i	BOOLEAN '2026-01-15'		!22P02	
+assign	i	BOOLEAN '2026-01-15'		!22P02	
+where	i	i <> BOOLEAN '2026-01-15'		!22P02	
+write	n	BOOLEAN '2026-01-15'		!22P02	
+assign	n	BOOLEAN '2026-01-15'		!22P02	
+where	n	n <> BOOLEAN '2026-01-15'		!22P02	
+write	t	(BOOLEAN '2026-01-15')::text		!22P02	
+where	t	t = (BOOLEAN '2026-01-15')::text		!22P02	
+where	t	t NOT LIKE BOOLEAN '2026-01-15'		!22P02	
+write	t	BOOLEAN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	t	BOOLEAN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	t	t <> BOOLEAN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	i	BOOLEAN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	i	BOOLEAN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	i	i <> BOOLEAN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	n	BOOLEAN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+assign	n	BOOLEAN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+where	n	n <> BOOLEAN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	(BOOLEAN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t = (BOOLEAN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22P02	
+where	t	t NOT LIKE BOOLEAN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22P02	
+write	t	BOOLEAN E'a\x62c'		!22P02	
+assign	t	BOOLEAN E'a\x62c'		!22P02	
+where	t	t <> BOOLEAN E'a\x62c'		!22P02	
+write	i	BOOLEAN E'a\x62c'		!22P02	
+assign	i	BOOLEAN E'a\x62c'		!22P02	
+where	i	i <> BOOLEAN E'a\x62c'		!22P02	
+write	n	BOOLEAN E'a\x62c'		!22P02	
+assign	n	BOOLEAN E'a\x62c'		!22P02	
+where	n	n <> BOOLEAN E'a\x62c'		!22P02	
+write	t	(BOOLEAN E'a\x62c')::text		!22P02	
+where	t	t = (BOOLEAN E'a\x62c')::text		!22P02	
+where	t	t NOT LIKE BOOLEAN E'a\x62c'		!22P02	
+write	t	BOOLEAN $$5$$		!22P02	
+assign	t	BOOLEAN $$5$$		!22P02	
+where	t	t <> BOOLEAN $$5$$		!22P02	
+write	i	BOOLEAN $$5$$		!22P02	
+assign	i	BOOLEAN $$5$$		!22P02	
+where	i	i <> BOOLEAN $$5$$		!22P02	
+write	n	BOOLEAN $$5$$		!22P02	
+assign	n	BOOLEAN $$5$$		!22P02	
+where	n	n <> BOOLEAN $$5$$		!22P02	
+write	t	(BOOLEAN $$5$$)::text		!22P02	
+where	t	t = (BOOLEAN $$5$$)::text		!22P02	
+where	t	t NOT LIKE BOOLEAN $$5$$		!22P02	
+write	t	DATE '5'		!22007	!0A000
+assign	t	DATE '5'		!22007	!0A000
+where	t	t <> DATE '5'		!22007	!0A000
+write	i	DATE '5'		!22007	!0A000
+assign	i	DATE '5'		!22007	!0A000
+where	i	i <> DATE '5'		!22007	!0A000
+write	n	DATE '5'		!22007	!0A000
+assign	n	DATE '5'		!22007	!0A000
+where	n	n <> DATE '5'		!22007	!0A000
+write	t	(DATE '5')::text		!22007	!0A000
+where	t	t = (DATE '5')::text		!22007	!0A000
+where	t	t NOT LIKE DATE '5'		!22007	!0A000
+write	t	DATE ' 5 '		!22007	!0A000
+assign	t	DATE ' 5 '		!22007	!0A000
+where	t	t <> DATE ' 5 '		!22007	!0A000
+write	i	DATE ' 5 '		!22007	!0A000
+assign	i	DATE ' 5 '		!22007	!0A000
+where	i	i <> DATE ' 5 '		!22007	!0A000
+write	n	DATE ' 5 '		!22007	!0A000
+assign	n	DATE ' 5 '		!22007	!0A000
+where	n	n <> DATE ' 5 '		!22007	!0A000
+write	t	(DATE ' 5 ')::text		!22007	!0A000
+where	t	t = (DATE ' 5 ')::text		!22007	!0A000
+where	t	t NOT LIKE DATE ' 5 '		!22007	!0A000
+write	t	DATE '-1.50'		!22007	!0A000
+assign	t	DATE '-1.50'		!22007	!0A000
+where	t	t <> DATE '-1.50'		!22007	!0A000
+write	i	DATE '-1.50'		!22007	!0A000
+assign	i	DATE '-1.50'		!22007	!0A000
+where	i	i <> DATE '-1.50'		!22007	!0A000
+write	n	DATE '-1.50'		!22007	!0A000
+assign	n	DATE '-1.50'		!22007	!0A000
+where	n	n <> DATE '-1.50'		!22007	!0A000
+write	t	(DATE '-1.50')::text		!22007	!0A000
+where	t	t = (DATE '-1.50')::text		!22007	!0A000
+where	t	t NOT LIKE DATE '-1.50'		!22007	!0A000
+write	t	DATE '1_000'		!22008	!0A000
+assign	t	DATE '1_000'		!22008	!0A000
+where	t	t <> DATE '1_000'		!22008	!0A000
+write	i	DATE '1_000'		!22008	!0A000
+assign	i	DATE '1_000'		!22008	!0A000
+where	i	i <> DATE '1_000'		!22008	!0A000
+write	n	DATE '1_000'		!22008	!0A000
+assign	n	DATE '1_000'		!22008	!0A000
+where	n	n <> DATE '1_000'		!22008	!0A000
+write	t	(DATE '1_000')::text		!22008	!0A000
+where	t	t = (DATE '1_000')::text		!22008	!0A000
+where	t	t NOT LIKE DATE '1_000'		!22008	!0A000
+write	t	DATE '0x1F'		!22007	!0A000
+assign	t	DATE '0x1F'		!22007	!0A000
+where	t	t <> DATE '0x1F'		!22007	!0A000
+write	i	DATE '0x1F'		!22007	!0A000
+assign	i	DATE '0x1F'		!22007	!0A000
+where	i	i <> DATE '0x1F'		!22007	!0A000
+write	n	DATE '0x1F'		!22007	!0A000
+assign	n	DATE '0x1F'		!22007	!0A000
+where	n	n <> DATE '0x1F'		!22007	!0A000
+write	t	(DATE '0x1F')::text		!22007	!0A000
+where	t	t = (DATE '0x1F')::text		!22007	!0A000
+where	t	t NOT LIKE DATE '0x1F'		!22007	!0A000
+write	t	DATE 'inf'		!22007	
+assign	t	DATE 'inf'		!22007	
+where	t	t <> DATE 'inf'		!22007	
+write	i	DATE 'inf'		!22007	
+assign	i	DATE 'inf'		!22007	
+where	i	i <> DATE 'inf'		!22007	
+write	n	DATE 'inf'		!22007	
+assign	n	DATE 'inf'		!22007	
+where	n	n <> DATE 'inf'		!22007	
+write	t	(DATE 'inf')::text		!22007	
+where	t	t = (DATE 'inf')::text		!22007	
+where	t	t NOT LIKE DATE 'inf'		!22007	
+write	t	DATE 'abc'		!22007	
+assign	t	DATE 'abc'		!22007	
+where	t	t <> DATE 'abc'		!22007	
+write	i	DATE 'abc'		!22007	
+assign	i	DATE 'abc'		!22007	
+where	i	i <> DATE 'abc'		!22007	
+write	n	DATE 'abc'		!22007	
+assign	n	DATE 'abc'		!22007	
+where	n	n <> DATE 'abc'		!22007	
+write	t	(DATE 'abc')::text		!22007	
+where	t	t = (DATE 'abc')::text		!22007	
+where	t	t NOT LIKE DATE 'abc'		!22007	
+write	t	DATE 'ab  '		!22007	
+assign	t	DATE 'ab  '		!22007	
+where	t	t <> DATE 'ab  '		!22007	
+write	i	DATE 'ab  '		!22007	
+assign	i	DATE 'ab  '		!22007	
+where	i	i <> DATE 'ab  '		!22007	
+write	n	DATE 'ab  '		!22007	
+assign	n	DATE 'ab  '		!22007	
+where	n	n <> DATE 'ab  '		!22007	
+write	t	(DATE 'ab  ')::text		!22007	
+where	t	t = (DATE 'ab  ')::text		!22007	
+where	t	t NOT LIKE DATE 'ab  '		!22007	
+write	t	DATE ''		!22007	
+assign	t	DATE ''		!22007	
+where	t	t <> DATE ''		!22007	
+write	i	DATE ''		!22007	
+assign	i	DATE ''		!22007	
+where	i	i <> DATE ''		!22007	
+write	n	DATE ''		!22007	
+assign	n	DATE ''		!22007	
+where	n	n <> DATE ''		!22007	
+write	t	(DATE '')::text		!22007	
+where	t	t = (DATE '')::text		!22007	
+where	t	t NOT LIKE DATE ''		!22007	
+write	t	DATE 'true'		!22007	
+assign	t	DATE 'true'		!22007	
+where	t	t <> DATE 'true'		!22007	
+write	i	DATE 'true'		!22007	
+assign	i	DATE 'true'		!22007	
+where	i	i <> DATE 'true'		!22007	
+write	n	DATE 'true'		!22007	
+assign	n	DATE 'true'		!22007	
+where	n	n <> DATE 'true'		!22007	
+write	t	(DATE 'true')::text		!22007	
+where	t	t = (DATE 'true')::text		!22007	
+where	t	t NOT LIKE DATE 'true'		!22007	
+write	t	DATE '2026-01-15'		=2026-01-15	
+assign	t	DATE '2026-01-15'		=2026-01-15	
+write	i	DATE '2026-01-15'		!42804	!22P02
+assign	i	DATE '2026-01-15'		!42804	!22P02
+write	n	DATE '2026-01-15'		!42804	!22P02
+assign	n	DATE '2026-01-15'		!42804	!22P02
+write	t	(DATE '2026-01-15')::text		=2026-01-15	
+where	t	t = (DATE '2026-01-15')::text		3	
+write	t	DATE 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+assign	t	DATE 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+where	t	t <> DATE 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+write	i	DATE 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+assign	i	DATE 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+where	i	i <> DATE 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+write	n	DATE 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+assign	n	DATE 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+where	n	n <> DATE 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+write	t	(DATE 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22007	!0A000
+where	t	t = (DATE 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22007	!0A000
+where	t	t NOT LIKE DATE 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+write	t	DATE E'a\x62c'		!22007	
+assign	t	DATE E'a\x62c'		!22007	
+where	t	t <> DATE E'a\x62c'		!22007	
+write	i	DATE E'a\x62c'		!22007	
+assign	i	DATE E'a\x62c'		!22007	
+where	i	i <> DATE E'a\x62c'		!22007	
+write	n	DATE E'a\x62c'		!22007	
+assign	n	DATE E'a\x62c'		!22007	
+where	n	n <> DATE E'a\x62c'		!22007	
+write	t	(DATE E'a\x62c')::text		!22007	
+where	t	t = (DATE E'a\x62c')::text		!22007	
+where	t	t NOT LIKE DATE E'a\x62c'		!22007	
+write	t	DATE $$5$$		!22007	!0A000
+assign	t	DATE $$5$$		!22007	!0A000
+where	t	t <> DATE $$5$$		!22007	!0A000
+write	i	DATE $$5$$		!22007	!0A000
+assign	i	DATE $$5$$		!22007	!0A000
+where	i	i <> DATE $$5$$		!22007	!0A000
+write	n	DATE $$5$$		!22007	!0A000
+assign	n	DATE $$5$$		!22007	!0A000
+where	n	n <> DATE $$5$$		!22007	!0A000
+write	t	(DATE $$5$$)::text		!22007	!0A000
+where	t	t = (DATE $$5$$)::text		!22007	!0A000
+where	t	t NOT LIKE DATE $$5$$		!22007	!0A000
+write	t	TIMESTAMP '5'		!22007	!0A000
+assign	t	TIMESTAMP '5'		!22007	!0A000
+where	t	t <> TIMESTAMP '5'		!22007	!0A000
+write	i	TIMESTAMP '5'		!22007	!0A000
+assign	i	TIMESTAMP '5'		!22007	!0A000
+where	i	i <> TIMESTAMP '5'		!22007	!0A000
+write	n	TIMESTAMP '5'		!22007	!0A000
+assign	n	TIMESTAMP '5'		!22007	!0A000
+where	n	n <> TIMESTAMP '5'		!22007	!0A000
+write	t	(TIMESTAMP '5')::text		!22007	!0A000
+where	t	t = (TIMESTAMP '5')::text		!22007	!0A000
+where	t	t NOT LIKE TIMESTAMP '5'		!22007	!0A000
+write	t	TIMESTAMP ' 5 '		!22007	!0A000
+assign	t	TIMESTAMP ' 5 '		!22007	!0A000
+where	t	t <> TIMESTAMP ' 5 '		!22007	!0A000
+write	i	TIMESTAMP ' 5 '		!22007	!0A000
+assign	i	TIMESTAMP ' 5 '		!22007	!0A000
+where	i	i <> TIMESTAMP ' 5 '		!22007	!0A000
+write	n	TIMESTAMP ' 5 '		!22007	!0A000
+assign	n	TIMESTAMP ' 5 '		!22007	!0A000
+where	n	n <> TIMESTAMP ' 5 '		!22007	!0A000
+write	t	(TIMESTAMP ' 5 ')::text		!22007	!0A000
+where	t	t = (TIMESTAMP ' 5 ')::text		!22007	!0A000
+where	t	t NOT LIKE TIMESTAMP ' 5 '		!22007	!0A000
+write	t	TIMESTAMP '-1.50'		!22007	!0A000
+assign	t	TIMESTAMP '-1.50'		!22007	!0A000
+where	t	t <> TIMESTAMP '-1.50'		!22007	!0A000
+write	i	TIMESTAMP '-1.50'		!22007	!0A000
+assign	i	TIMESTAMP '-1.50'		!22007	!0A000
+where	i	i <> TIMESTAMP '-1.50'		!22007	!0A000
+write	n	TIMESTAMP '-1.50'		!22007	!0A000
+assign	n	TIMESTAMP '-1.50'		!22007	!0A000
+where	n	n <> TIMESTAMP '-1.50'		!22007	!0A000
+write	t	(TIMESTAMP '-1.50')::text		!22007	!0A000
+where	t	t = (TIMESTAMP '-1.50')::text		!22007	!0A000
+where	t	t NOT LIKE TIMESTAMP '-1.50'		!22007	!0A000
+write	t	TIMESTAMP '1_000'		!22008	!0A000
+assign	t	TIMESTAMP '1_000'		!22008	!0A000
+where	t	t <> TIMESTAMP '1_000'		!22008	!0A000
+write	i	TIMESTAMP '1_000'		!22008	!0A000
+assign	i	TIMESTAMP '1_000'		!22008	!0A000
+where	i	i <> TIMESTAMP '1_000'		!22008	!0A000
+write	n	TIMESTAMP '1_000'		!22008	!0A000
+assign	n	TIMESTAMP '1_000'		!22008	!0A000
+where	n	n <> TIMESTAMP '1_000'		!22008	!0A000
+write	t	(TIMESTAMP '1_000')::text		!22008	!0A000
+where	t	t = (TIMESTAMP '1_000')::text		!22008	!0A000
+where	t	t NOT LIKE TIMESTAMP '1_000'		!22008	!0A000
+write	t	TIMESTAMP '0x1F'		!22007	!0A000
+assign	t	TIMESTAMP '0x1F'		!22007	!0A000
+where	t	t <> TIMESTAMP '0x1F'		!22007	!0A000
+write	i	TIMESTAMP '0x1F'		!22007	!0A000
+assign	i	TIMESTAMP '0x1F'		!22007	!0A000
+where	i	i <> TIMESTAMP '0x1F'		!22007	!0A000
+write	n	TIMESTAMP '0x1F'		!22007	!0A000
+assign	n	TIMESTAMP '0x1F'		!22007	!0A000
+where	n	n <> TIMESTAMP '0x1F'		!22007	!0A000
+write	t	(TIMESTAMP '0x1F')::text		!22007	!0A000
+where	t	t = (TIMESTAMP '0x1F')::text		!22007	!0A000
+where	t	t NOT LIKE TIMESTAMP '0x1F'		!22007	!0A000
+write	t	TIMESTAMP 'inf'		!22007	
+assign	t	TIMESTAMP 'inf'		!22007	
+where	t	t <> TIMESTAMP 'inf'		!22007	
+write	i	TIMESTAMP 'inf'		!22007	
+assign	i	TIMESTAMP 'inf'		!22007	
+where	i	i <> TIMESTAMP 'inf'		!22007	
+write	n	TIMESTAMP 'inf'		!22007	
+assign	n	TIMESTAMP 'inf'		!22007	
+where	n	n <> TIMESTAMP 'inf'		!22007	
+write	t	(TIMESTAMP 'inf')::text		!22007	
+where	t	t = (TIMESTAMP 'inf')::text		!22007	
+where	t	t NOT LIKE TIMESTAMP 'inf'		!22007	
+write	t	TIMESTAMP 'abc'		!22007	
+assign	t	TIMESTAMP 'abc'		!22007	
+where	t	t <> TIMESTAMP 'abc'		!22007	
+write	i	TIMESTAMP 'abc'		!22007	
+assign	i	TIMESTAMP 'abc'		!22007	
+where	i	i <> TIMESTAMP 'abc'		!22007	
+write	n	TIMESTAMP 'abc'		!22007	
+assign	n	TIMESTAMP 'abc'		!22007	
+where	n	n <> TIMESTAMP 'abc'		!22007	
+write	t	(TIMESTAMP 'abc')::text		!22007	
+where	t	t = (TIMESTAMP 'abc')::text		!22007	
+where	t	t NOT LIKE TIMESTAMP 'abc'		!22007	
+write	t	TIMESTAMP 'ab  '		!22007	
+assign	t	TIMESTAMP 'ab  '		!22007	
+where	t	t <> TIMESTAMP 'ab  '		!22007	
+write	i	TIMESTAMP 'ab  '		!22007	
+assign	i	TIMESTAMP 'ab  '		!22007	
+where	i	i <> TIMESTAMP 'ab  '		!22007	
+write	n	TIMESTAMP 'ab  '		!22007	
+assign	n	TIMESTAMP 'ab  '		!22007	
+where	n	n <> TIMESTAMP 'ab  '		!22007	
+write	t	(TIMESTAMP 'ab  ')::text		!22007	
+where	t	t = (TIMESTAMP 'ab  ')::text		!22007	
+where	t	t NOT LIKE TIMESTAMP 'ab  '		!22007	
+write	t	TIMESTAMP ''		!22007	
+assign	t	TIMESTAMP ''		!22007	
+where	t	t <> TIMESTAMP ''		!22007	
+write	i	TIMESTAMP ''		!22007	
+assign	i	TIMESTAMP ''		!22007	
+where	i	i <> TIMESTAMP ''		!22007	
+write	n	TIMESTAMP ''		!22007	
+assign	n	TIMESTAMP ''		!22007	
+where	n	n <> TIMESTAMP ''		!22007	
+write	t	(TIMESTAMP '')::text		!22007	
+where	t	t = (TIMESTAMP '')::text		!22007	
+where	t	t NOT LIKE TIMESTAMP ''		!22007	
+write	t	TIMESTAMP 'true'		!22007	
+assign	t	TIMESTAMP 'true'		!22007	
+where	t	t <> TIMESTAMP 'true'		!22007	
+write	i	TIMESTAMP 'true'		!22007	
+assign	i	TIMESTAMP 'true'		!22007	
+where	i	i <> TIMESTAMP 'true'		!22007	
+write	n	TIMESTAMP 'true'		!22007	
+assign	n	TIMESTAMP 'true'		!22007	
+where	n	n <> TIMESTAMP 'true'		!22007	
+write	t	(TIMESTAMP 'true')::text		!22007	
+where	t	t = (TIMESTAMP 'true')::text		!22007	
+where	t	t NOT LIKE TIMESTAMP 'true'		!22007	
+write	t	TIMESTAMP '2026-01-15'		=2026-01-15 00:00:00	
+assign	t	TIMESTAMP '2026-01-15'		=2026-01-15 00:00:00	
+where	t	t <> TIMESTAMP '2026-01-15'		!42883	
+write	i	TIMESTAMP '2026-01-15'		!42804	!22P02
+assign	i	TIMESTAMP '2026-01-15'		!42804	!22P02
+where	i	i <> TIMESTAMP '2026-01-15'		!42883	
+write	n	TIMESTAMP '2026-01-15'		!42804	!22P02
+assign	n	TIMESTAMP '2026-01-15'		!42804	!22P02
+where	n	n <> TIMESTAMP '2026-01-15'		!42883	
+write	t	(TIMESTAMP '2026-01-15')::text		=2026-01-15 00:00:00	
+where	t	t = (TIMESTAMP '2026-01-15')::text			
+where	t	t NOT LIKE TIMESTAMP '2026-01-15'		!42883	
+write	t	TIMESTAMP 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+assign	t	TIMESTAMP 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+where	t	t <> TIMESTAMP 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+write	i	TIMESTAMP 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+assign	i	TIMESTAMP 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+where	i	i <> TIMESTAMP 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+write	n	TIMESTAMP 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+assign	n	TIMESTAMP 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+where	n	n <> TIMESTAMP 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+write	t	(TIMESTAMP 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22007	!0A000
+where	t	t = (TIMESTAMP 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		!22007	!0A000
+where	t	t NOT LIKE TIMESTAMP 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!22007	!0A000
+write	t	TIMESTAMP E'a\x62c'		!22007	
+assign	t	TIMESTAMP E'a\x62c'		!22007	
+where	t	t <> TIMESTAMP E'a\x62c'		!22007	
+write	i	TIMESTAMP E'a\x62c'		!22007	
+assign	i	TIMESTAMP E'a\x62c'		!22007	
+where	i	i <> TIMESTAMP E'a\x62c'		!22007	
+write	n	TIMESTAMP E'a\x62c'		!22007	
+assign	n	TIMESTAMP E'a\x62c'		!22007	
+where	n	n <> TIMESTAMP E'a\x62c'		!22007	
+write	t	(TIMESTAMP E'a\x62c')::text		!22007	
+where	t	t = (TIMESTAMP E'a\x62c')::text		!22007	
+where	t	t NOT LIKE TIMESTAMP E'a\x62c'		!22007	
+write	t	TIMESTAMP $$5$$		!22007	!0A000
+assign	t	TIMESTAMP $$5$$		!22007	!0A000
+where	t	t <> TIMESTAMP $$5$$		!22007	!0A000
+write	i	TIMESTAMP $$5$$		!22007	!0A000
+assign	i	TIMESTAMP $$5$$		!22007	!0A000
+where	i	i <> TIMESTAMP $$5$$		!22007	!0A000
+write	n	TIMESTAMP $$5$$		!22007	!0A000
+assign	n	TIMESTAMP $$5$$		!22007	!0A000
+where	n	n <> TIMESTAMP $$5$$		!22007	!0A000
+write	t	(TIMESTAMP $$5$$)::text		!22007	!0A000
+where	t	t = (TIMESTAMP $$5$$)::text		!22007	!0A000
+where	t	t NOT LIKE TIMESTAMP $$5$$		!22007	!0A000
+write	t	UUID '5'		!22P02	
+assign	t	UUID '5'		!22P02	
+where	t	t <> UUID '5'		!22P02	
+write	i	UUID '5'		!22P02	
+assign	i	UUID '5'		!22P02	
+where	i	i <> UUID '5'		!22P02	
+write	n	UUID '5'		!22P02	
+assign	n	UUID '5'		!22P02	
+where	n	n <> UUID '5'		!22P02	
+write	t	(UUID '5')::text		!22P02	
+where	t	t = (UUID '5')::text		!22P02	
+where	t	t NOT LIKE UUID '5'		!22P02	
+write	t	UUID ' 5 '		!22P02	
+assign	t	UUID ' 5 '		!22P02	
+where	t	t <> UUID ' 5 '		!22P02	
+write	i	UUID ' 5 '		!22P02	
+assign	i	UUID ' 5 '		!22P02	
+where	i	i <> UUID ' 5 '		!22P02	
+write	n	UUID ' 5 '		!22P02	
+assign	n	UUID ' 5 '		!22P02	
+where	n	n <> UUID ' 5 '		!22P02	
+write	t	(UUID ' 5 ')::text		!22P02	
+where	t	t = (UUID ' 5 ')::text		!22P02	
+where	t	t NOT LIKE UUID ' 5 '		!22P02	
+write	t	UUID '-1.50'		!22P02	
+assign	t	UUID '-1.50'		!22P02	
+where	t	t <> UUID '-1.50'		!22P02	
+write	i	UUID '-1.50'		!22P02	
+assign	i	UUID '-1.50'		!22P02	
+where	i	i <> UUID '-1.50'		!22P02	
+write	n	UUID '-1.50'		!22P02	
+assign	n	UUID '-1.50'		!22P02	
+where	n	n <> UUID '-1.50'		!22P02	
+write	t	(UUID '-1.50')::text		!22P02	
+where	t	t = (UUID '-1.50')::text		!22P02	
+where	t	t NOT LIKE UUID '-1.50'		!22P02	
+write	t	UUID '1_000'		!22P02	
+assign	t	UUID '1_000'		!22P02	
+where	t	t <> UUID '1_000'		!22P02	
+write	i	UUID '1_000'		!22P02	
+assign	i	UUID '1_000'		!22P02	
+where	i	i <> UUID '1_000'		!22P02	
+write	n	UUID '1_000'		!22P02	
+assign	n	UUID '1_000'		!22P02	
+where	n	n <> UUID '1_000'		!22P02	
+write	t	(UUID '1_000')::text		!22P02	
+where	t	t = (UUID '1_000')::text		!22P02	
+where	t	t NOT LIKE UUID '1_000'		!22P02	
+write	t	UUID '0x1F'		!22P02	
+assign	t	UUID '0x1F'		!22P02	
+where	t	t <> UUID '0x1F'		!22P02	
+write	i	UUID '0x1F'		!22P02	
+assign	i	UUID '0x1F'		!22P02	
+where	i	i <> UUID '0x1F'		!22P02	
+write	n	UUID '0x1F'		!22P02	
+assign	n	UUID '0x1F'		!22P02	
+where	n	n <> UUID '0x1F'		!22P02	
+write	t	(UUID '0x1F')::text		!22P02	
+where	t	t = (UUID '0x1F')::text		!22P02	
+where	t	t NOT LIKE UUID '0x1F'		!22P02	
+write	t	UUID 'inf'		!22P02	
+assign	t	UUID 'inf'		!22P02	
+where	t	t <> UUID 'inf'		!22P02	
+write	i	UUID 'inf'		!22P02	
+assign	i	UUID 'inf'		!22P02	
+where	i	i <> UUID 'inf'		!22P02	
+write	n	UUID 'inf'		!22P02	
+assign	n	UUID 'inf'		!22P02	
+where	n	n <> UUID 'inf'		!22P02	
+write	t	(UUID 'inf')::text		!22P02	
+where	t	t = (UUID 'inf')::text		!22P02	
+where	t	t NOT LIKE UUID 'inf'		!22P02	
+write	t	UUID 'abc'		!22P02	
+assign	t	UUID 'abc'		!22P02	
+where	t	t <> UUID 'abc'		!22P02	
+write	i	UUID 'abc'		!22P02	
+assign	i	UUID 'abc'		!22P02	
+where	i	i <> UUID 'abc'		!22P02	
+write	n	UUID 'abc'		!22P02	
+assign	n	UUID 'abc'		!22P02	
+where	n	n <> UUID 'abc'		!22P02	
+write	t	(UUID 'abc')::text		!22P02	
+where	t	t = (UUID 'abc')::text		!22P02	
+where	t	t NOT LIKE UUID 'abc'		!22P02	
+write	t	UUID 'ab  '		!22P02	
+assign	t	UUID 'ab  '		!22P02	
+where	t	t <> UUID 'ab  '		!22P02	
+write	i	UUID 'ab  '		!22P02	
+assign	i	UUID 'ab  '		!22P02	
+where	i	i <> UUID 'ab  '		!22P02	
+write	n	UUID 'ab  '		!22P02	
+assign	n	UUID 'ab  '		!22P02	
+where	n	n <> UUID 'ab  '		!22P02	
+write	t	(UUID 'ab  ')::text		!22P02	
+where	t	t = (UUID 'ab  ')::text		!22P02	
+where	t	t NOT LIKE UUID 'ab  '		!22P02	
+write	t	UUID ''		!22P02	
+assign	t	UUID ''		!22P02	
+where	t	t <> UUID ''		!22P02	
+write	i	UUID ''		!22P02	
+assign	i	UUID ''		!22P02	
+where	i	i <> UUID ''		!22P02	
+write	n	UUID ''		!22P02	
+assign	n	UUID ''		!22P02	
+where	n	n <> UUID ''		!22P02	
+write	t	(UUID '')::text		!22P02	
+where	t	t = (UUID '')::text		!22P02	
+where	t	t NOT LIKE UUID ''		!22P02	
+write	t	UUID 'true'		!22P02	
+assign	t	UUID 'true'		!22P02	
+where	t	t <> UUID 'true'		!22P02	
+write	i	UUID 'true'		!22P02	
+assign	i	UUID 'true'		!22P02	
+where	i	i <> UUID 'true'		!22P02	
+write	n	UUID 'true'		!22P02	
+assign	n	UUID 'true'		!22P02	
+where	n	n <> UUID 'true'		!22P02	
+write	t	(UUID 'true')::text		!22P02	
+where	t	t = (UUID 'true')::text		!22P02	
+where	t	t NOT LIKE UUID 'true'		!22P02	
+write	t	UUID '2026-01-15'		!22P02	
+assign	t	UUID '2026-01-15'		!22P02	
+where	t	t <> UUID '2026-01-15'		!22P02	
+write	i	UUID '2026-01-15'		!22P02	
+assign	i	UUID '2026-01-15'		!22P02	
+where	i	i <> UUID '2026-01-15'		!22P02	
+write	n	UUID '2026-01-15'		!22P02	
+assign	n	UUID '2026-01-15'		!22P02	
+where	n	n <> UUID '2026-01-15'		!22P02	
+write	t	(UUID '2026-01-15')::text		!22P02	
+where	t	t = (UUID '2026-01-15')::text		!22P02	
+where	t	t NOT LIKE UUID '2026-01-15'		!22P02	
+write	t	UUID 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	
+assign	t	UUID 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		=a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	
+where	t	t <> UUID 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	
+write	i	UUID 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+assign	i	UUID 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+where	i	i <> UUID 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	
+write	n	UUID 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+assign	n	UUID 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42804	!22P02
+where	n	n <> UUID 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	
+write	t	(UUID 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text		=a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	
+where	t	t = (UUID 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')::text			
+where	t	t NOT LIKE UUID 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'		!42883	
+write	t	UUID E'a\x62c'		!22P02	
+assign	t	UUID E'a\x62c'		!22P02	
+where	t	t <> UUID E'a\x62c'		!22P02	
+write	i	UUID E'a\x62c'		!22P02	
+assign	i	UUID E'a\x62c'		!22P02	
+where	i	i <> UUID E'a\x62c'		!22P02	
+write	n	UUID E'a\x62c'		!22P02	
+assign	n	UUID E'a\x62c'		!22P02	
+where	n	n <> UUID E'a\x62c'		!22P02	
+write	t	(UUID E'a\x62c')::text		!22P02	
+where	t	t = (UUID E'a\x62c')::text		!22P02	
+where	t	t NOT LIKE UUID E'a\x62c'		!22P02	
+write	t	UUID $$5$$		!22P02	
+assign	t	UUID $$5$$		!22P02	
+where	t	t <> UUID $$5$$		!22P02	
+write	i	UUID $$5$$		!22P02	
+assign	i	UUID $$5$$		!22P02	
+where	i	i <> UUID $$5$$		!22P02	
+write	n	UUID $$5$$		!22P02	
+assign	n	UUID $$5$$		!22P02	
+where	n	n <> UUID $$5$$		!22P02	
+write	t	(UUID $$5$$)::text		!22P02	
+where	t	t = (UUID $$5$$)::text		!22P02	
+where	t	t NOT LIKE UUID $$5$$		!22P02	
+write	d	5		!42804	=1970-01-06
+assign	d	5		!42804	
+write	d	5::int		!42804	=1970-01-06
+assign	d	5::int		!42804	
+write	d	INT '5'		!42804	=1970-01-06
+assign	d	INT '5'		!42804	
+write	d	BIGINT '5'		!42804	=1970-01-06
+assign	d	BIGINT '5'		!42804	
+write	ts	5		!42804	=1970-01-01 00:00:00.005
+assign	ts	5		!42804	
+write	ts	5::int		!42804	=1970-01-01 00:00:00.005
+assign	ts	5::int		!42804	
+write	ts	INT '5'		!42804	=1970-01-01 00:00:00.005
+assign	ts	INT '5'		!42804	
+write	ts	BIGINT '5'		!42804	=1970-01-01 00:00:00.005
+assign	ts	BIGINT '5'		!42804	
+write	tz	5		!42804	=1970-01-01 00:00:00.005+00
+assign	tz	5		!42804	
+write	tz	5::int		!42804	=1970-01-01 00:00:00.005+00
+assign	tz	5::int		!42804	
+write	tz	INT '5'		!42804	=1970-01-01 00:00:00.005+00
+assign	tz	INT '5'		!42804	
+write	tz	BIGINT '5'		!42804	=1970-01-01 00:00:00.005+00
+assign	tz	BIGINT '5'		!42804	
+write	tm	5		!42804	=00:00:00.005
+assign	tm	5		!42804	
+write	tm	5::int		!42804	=00:00:00.005
+assign	tm	5::int		!42804	
+write	tm	INT '5'		!42804	=00:00:00.005
+assign	tm	INT '5'		!42804	
+write	tm	BIGINT '5'		!42804	=00:00:00.005
+assign	tm	BIGINT '5'		!42804	
+assign	d	CASE WHEN o.i > 0 THEN DATE '2026-01-20' ELSE o.d END		NULL	
+assign	d	COALESCE(o.d, DATE '2026-01-20')		=2026-01-20	
+assign	d	CASE WHEN o.id = 1 THEN o.d ELSE DATE '2026-01-20' END		=2026-01-20	
+condition	d	o.d < DATE '2026-01-20'		1,2	
+condition	d	o.d = DATE '2026-01-20'			
+condition	d	o.d >= DATE '2026-01-20' OR o.id = 1		1,3,5	
+condition	d	o.d BETWEEN DATE '2026-01-20' AND DATE '9999-12-31'		3,5	
+condition	d	o.d IN (DATE '2026-01-20', DATE '2026-01-15')		1	
+assign	d	CASE WHEN o.i > 0 THEN '2026-01-20'::date ELSE o.d END		NULL	
+assign	d	COALESCE(o.d, '2026-01-20'::date)		=2026-01-20	
+assign	d	CASE WHEN o.id = 1 THEN o.d ELSE '2026-01-20'::date END		=2026-01-20	
+condition	d	o.d < '2026-01-20'::date		1,2	
+condition	d	o.d = '2026-01-20'::date			
+condition	d	o.d >= '2026-01-20'::date OR o.id = 1		1,3,5	
+condition	d	o.d BETWEEN '2026-01-20'::date AND DATE '9999-12-31'		3,5	
+condition	d	o.d IN ('2026-01-20'::date, DATE '2026-01-15')		1	
+assign	d	CASE WHEN o.i > 0 THEN CAST('2026-01-20' AS DATE) ELSE o.d END		NULL	
+assign	d	COALESCE(o.d, CAST('2026-01-20' AS DATE))		=2026-01-20	
+assign	d	CASE WHEN o.id = 1 THEN o.d ELSE CAST('2026-01-20' AS DATE) END		=2026-01-20	
+condition	d	o.d < CAST('2026-01-20' AS DATE)		1,2	
+condition	d	o.d = CAST('2026-01-20' AS DATE)			
+condition	d	o.d >= CAST('2026-01-20' AS DATE) OR o.id = 1		1,3,5	
+condition	d	o.d BETWEEN CAST('2026-01-20' AS DATE) AND DATE '9999-12-31'		3,5	
+condition	d	o.d IN (CAST('2026-01-20' AS DATE), DATE '2026-01-15')		1	
+write	tm	TIME(0) '10:00:00.7'		=10:00:01	
+assign	tm	TIME(0) '10:00:00.7'		=10:00:01	
+write	tm	'10:00:00.7'::TIME(0)		=10:00:01	
+assign	tm	'10:00:00.7'::TIME(0)		=10:00:01	
+write	t	TIME(0) '10:00:00.7'		=10:00:01	
+assign	t	TIME(0) '10:00:00.7'		=10:00:01	
+write	t	'10:00:00.7'::TIME(0)		=10:00:01	
+assign	t	'10:00:00.7'::TIME(0)		=10:00:01	
+write	tm	TIME(0) '5:00'		=05:00:00	
+assign	tm	TIME(0) '5:00'		=05:00:00	
+write	tm	'5:00'::TIME(0)		=05:00:00	
+assign	tm	'5:00'::TIME(0)		=05:00:00	
+write	t	TIME(0) '5:00'		=05:00:00	
+assign	t	TIME(0) '5:00'		=05:00:00	
+write	t	'5:00'::TIME(0)		=05:00:00	
+assign	t	'5:00'::TIME(0)		=05:00:00	
+write	tm	TIME(0) '10:00:00.123'		=10:00:00	
+assign	tm	TIME(0) '10:00:00.123'		=10:00:00	
+write	tm	'10:00:00.123'::TIME(0)		=10:00:00	
+assign	tm	'10:00:00.123'::TIME(0)		=10:00:00	
+write	t	TIME(0) '10:00:00.123'		=10:00:00	
+assign	t	TIME(0) '10:00:00.123'		=10:00:00	
+write	t	'10:00:00.123'::TIME(0)		=10:00:00	
+assign	t	'10:00:00.123'::TIME(0)		=10:00:00	
+write	tm	TIME(0) '23:59:59.4'		=23:59:59	
+assign	tm	TIME(0) '23:59:59.4'		=23:59:59	
+write	tm	'23:59:59.4'::TIME(0)		=23:59:59	
+assign	tm	'23:59:59.4'::TIME(0)		=23:59:59	
+write	t	TIME(0) '23:59:59.4'		=23:59:59	
+assign	t	TIME(0) '23:59:59.4'		=23:59:59	
+write	t	'23:59:59.4'::TIME(0)		=23:59:59	
+assign	t	'23:59:59.4'::TIME(0)		=23:59:59	
+write	tm	TIME(0) 'xx'		!22007	
+assign	tm	TIME(0) 'xx'		!22007	
+write	tm	'xx'::TIME(0)		!22007	
+assign	tm	'xx'::TIME(0)		!22007	
+write	t	TIME(0) 'xx'		!22007	
+assign	t	TIME(0) 'xx'		!22007	
+write	t	'xx'::TIME(0)		!22007	
+assign	t	'xx'::TIME(0)		!22007	
+write	tm	TIME(3) '10:00:00.7'		=10:00:00.7	
+assign	tm	TIME(3) '10:00:00.7'		=10:00:00.7	
+write	tm	'10:00:00.7'::TIME(3)		=10:00:00.7	
+assign	tm	'10:00:00.7'::TIME(3)		=10:00:00.7	
+write	t	TIME(3) '10:00:00.7'		=10:00:00.7	
+assign	t	TIME(3) '10:00:00.7'		=10:00:00.7	
+write	t	'10:00:00.7'::TIME(3)		=10:00:00.7	
+assign	t	'10:00:00.7'::TIME(3)		=10:00:00.7	
+write	tm	TIME(3) '5:00'		=05:00:00	
+assign	tm	TIME(3) '5:00'		=05:00:00	
+write	tm	'5:00'::TIME(3)		=05:00:00	
+assign	tm	'5:00'::TIME(3)		=05:00:00	
+write	t	TIME(3) '5:00'		=05:00:00	
+assign	t	TIME(3) '5:00'		=05:00:00	
+write	t	'5:00'::TIME(3)		=05:00:00	
+assign	t	'5:00'::TIME(3)		=05:00:00	
+write	tm	TIME(3) '10:00:00.123'		=10:00:00.123	
+assign	tm	TIME(3) '10:00:00.123'		=10:00:00.123	
+write	tm	'10:00:00.123'::TIME(3)		=10:00:00.123	
+assign	tm	'10:00:00.123'::TIME(3)		=10:00:00.123	
+write	t	TIME(3) '10:00:00.123'		=10:00:00.123	
+assign	t	TIME(3) '10:00:00.123'		=10:00:00.123	
+write	t	'10:00:00.123'::TIME(3)		=10:00:00.123	
+assign	t	'10:00:00.123'::TIME(3)		=10:00:00.123	
+write	tm	TIME(3) '23:59:59.4'		=23:59:59.4	
+assign	tm	TIME(3) '23:59:59.4'		=23:59:59.4	
+write	tm	'23:59:59.4'::TIME(3)		=23:59:59.4	
+assign	tm	'23:59:59.4'::TIME(3)		=23:59:59.4	
+write	t	TIME(3) '23:59:59.4'		=23:59:59.4	
+assign	t	TIME(3) '23:59:59.4'		=23:59:59.4	
+write	t	'23:59:59.4'::TIME(3)		=23:59:59.4	
+assign	t	'23:59:59.4'::TIME(3)		=23:59:59.4	
+write	tm	TIME(3) 'xx'		!22007	
+assign	tm	TIME(3) 'xx'		!22007	
+write	tm	'xx'::TIME(3)		!22007	
+assign	tm	'xx'::TIME(3)		!22007	
+write	t	TIME(3) 'xx'		!22007	
+assign	t	TIME(3) 'xx'		!22007	
+write	t	'xx'::TIME(3)		!22007	
+assign	t	'xx'::TIME(3)		!22007	
+write	tm	TIME(6) '10:00:00.7'		=10:00:00.7	
+assign	tm	TIME(6) '10:00:00.7'		=10:00:00.7	
+write	tm	'10:00:00.7'::TIME(6)		=10:00:00.7	
+assign	tm	'10:00:00.7'::TIME(6)		=10:00:00.7	
+write	t	TIME(6) '10:00:00.7'		=10:00:00.7	
+assign	t	TIME(6) '10:00:00.7'		=10:00:00.7	
+write	t	'10:00:00.7'::TIME(6)		=10:00:00.7	
+assign	t	'10:00:00.7'::TIME(6)		=10:00:00.7	
+write	tm	TIME(6) '5:00'		=05:00:00	
+assign	tm	TIME(6) '5:00'		=05:00:00	
+write	tm	'5:00'::TIME(6)		=05:00:00	
+assign	tm	'5:00'::TIME(6)		=05:00:00	
+write	t	TIME(6) '5:00'		=05:00:00	
+assign	t	TIME(6) '5:00'		=05:00:00	
+write	t	'5:00'::TIME(6)		=05:00:00	
+assign	t	'5:00'::TIME(6)		=05:00:00	
+write	tm	TIME(6) '10:00:00.123'		=10:00:00.123	
+assign	tm	TIME(6) '10:00:00.123'		=10:00:00.123	
+write	tm	'10:00:00.123'::TIME(6)		=10:00:00.123	
+assign	tm	'10:00:00.123'::TIME(6)		=10:00:00.123	
+write	t	TIME(6) '10:00:00.123'		=10:00:00.123	
+assign	t	TIME(6) '10:00:00.123'		=10:00:00.123	
+write	t	'10:00:00.123'::TIME(6)		=10:00:00.123	
+assign	t	'10:00:00.123'::TIME(6)		=10:00:00.123	
+write	tm	TIME(6) '23:59:59.4'		=23:59:59.4	
+assign	tm	TIME(6) '23:59:59.4'		=23:59:59.4	
+write	tm	'23:59:59.4'::TIME(6)		=23:59:59.4	
+assign	tm	'23:59:59.4'::TIME(6)		=23:59:59.4	
+write	t	TIME(6) '23:59:59.4'		=23:59:59.4	
+assign	t	TIME(6) '23:59:59.4'		=23:59:59.4	
+write	t	'23:59:59.4'::TIME(6)		=23:59:59.4	
+assign	t	'23:59:59.4'::TIME(6)		=23:59:59.4	
+write	tm	TIME(6) 'xx'		!22007	
+assign	tm	TIME(6) 'xx'		!22007	
+write	tm	'xx'::TIME(6)		!22007	
+assign	tm	'xx'::TIME(6)		!22007	
+write	t	TIME(6) 'xx'		!22007	
+assign	t	TIME(6) 'xx'		!22007	
+write	t	'xx'::TIME(6)		!22007	
+assign	t	'xx'::TIME(6)		!22007	
+write	d	true::int		!42804	
+assign	d	true::int		!42804	
+write	d	(BOOLEAN 'on')::int		!42804	
+assign	d	(BOOLEAN 'on')::int		!42804	
+write	ts	true::int		!42804	
+assign	ts	true::int		!42804	
+write	ts	(BOOLEAN 'on')::int		!42804	
+assign	ts	(BOOLEAN 'on')::int		!42804	
+write	tz	true::int		!42804	
+assign	tz	true::int		!42804	
+write	tz	(BOOLEAN 'on')::int		!42804	
+assign	tz	(BOOLEAN 'on')::int		!42804	
+write	tm	true::int		!42804	
+assign	tm	true::int		!42804	
+write	tm	(BOOLEAN 'on')::int		!42804	
+assign	tm	(BOOLEAN 'on')::int		!42804	
+write	d	TIMESTAMP(0) '2026-01-15 23:59:59'		=2026-01-15	
+write	d	CAST('2026-01-15 23:59:59' AS TIMESTAMP(0))		=2026-01-15	
+write	ts	TIMESTAMP(0) '2026-01-15 23:59:59'		=2026-01-15 23:59:59	
+write	ts	CAST('2026-01-15 23:59:59' AS TIMESTAMP(0))		=2026-01-15 23:59:59	
+write	tz	TIMESTAMP(0) '2026-01-15 23:59:59'		=2026-01-15 23:59:59+00	
+write	tz	CAST('2026-01-15 23:59:59' AS TIMESTAMP(0))		=2026-01-15 23:59:59+00	
+write	t	TIMESTAMP(0) '2026-01-15 23:59:59'		=2026-01-15 23:59:59	
+write	t	CAST('2026-01-15 23:59:59' AS TIMESTAMP(0))		=2026-01-15 23:59:59	
+write	d	TIMESTAMP(0) '2026-01-15 23:59:59.7'		=2026-01-16	
+write	d	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(0))		=2026-01-16	
+write	ts	TIMESTAMP(0) '2026-01-15 23:59:59.7'		=2026-01-16 00:00:00	
+write	ts	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(0))		=2026-01-16 00:00:00	
+write	tz	TIMESTAMP(0) '2026-01-15 23:59:59.7'		=2026-01-16 00:00:00+00	
+write	tz	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(0))		=2026-01-16 00:00:00+00	
+write	t	TIMESTAMP(0) '2026-01-15 23:59:59.7'		=2026-01-16 00:00:00	
+write	t	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(0))		=2026-01-16 00:00:00	
+write	d	TIMESTAMP(0) '2026-01-15 10:00:00.123456'		=2026-01-15	
+write	d	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(0))		=2026-01-15	
+write	ts	TIMESTAMP(0) '2026-01-15 10:00:00.123456'		=2026-01-15 10:00:00	
+write	ts	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(0))		=2026-01-15 10:00:00	
+write	tz	TIMESTAMP(0) '2026-01-15 10:00:00.123456'		=2026-01-15 10:00:00+00	
+write	tz	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(0))		=2026-01-15 10:00:00+00	
+write	t	TIMESTAMP(0) '2026-01-15 10:00:00.123456'		=2026-01-15 10:00:00	
+write	t	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(0))		=2026-01-15 10:00:00	
+write	d	TIMESTAMP(0) '1999-12-31 23:59:59.5'		=1999-12-31	
+write	d	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(0))		=1999-12-31	
+write	ts	TIMESTAMP(0) '1999-12-31 23:59:59.5'		=1999-12-31 23:59:59	
+write	ts	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(0))		=1999-12-31 23:59:59	
+write	tz	TIMESTAMP(0) '1999-12-31 23:59:59.5'		=1999-12-31 23:59:59+00	
+write	tz	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(0))		=1999-12-31 23:59:59+00	
+write	t	TIMESTAMP(0) '1999-12-31 23:59:59.5'		=1999-12-31 23:59:59	
+write	t	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(0))		=1999-12-31 23:59:59	
+write	d	TIMESTAMP(3) '2026-01-15 23:59:59'		=2026-01-15	
+write	d	CAST('2026-01-15 23:59:59' AS TIMESTAMP(3))		=2026-01-15	
+write	ts	TIMESTAMP(3) '2026-01-15 23:59:59'		=2026-01-15 23:59:59	
+write	ts	CAST('2026-01-15 23:59:59' AS TIMESTAMP(3))		=2026-01-15 23:59:59	
+write	tz	TIMESTAMP(3) '2026-01-15 23:59:59'		=2026-01-15 23:59:59+00	
+write	tz	CAST('2026-01-15 23:59:59' AS TIMESTAMP(3))		=2026-01-15 23:59:59+00	
+write	t	TIMESTAMP(3) '2026-01-15 23:59:59'		=2026-01-15 23:59:59	
+write	t	CAST('2026-01-15 23:59:59' AS TIMESTAMP(3))		=2026-01-15 23:59:59	
+write	d	TIMESTAMP(3) '2026-01-15 23:59:59.7'		=2026-01-15	
+write	d	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(3))		=2026-01-15	
+write	ts	TIMESTAMP(3) '2026-01-15 23:59:59.7'		=2026-01-15 23:59:59.7	
+write	ts	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(3))		=2026-01-15 23:59:59.7	
+write	tz	TIMESTAMP(3) '2026-01-15 23:59:59.7'		=2026-01-15 23:59:59.7+00	
+write	tz	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(3))		=2026-01-15 23:59:59.7+00	
+write	t	TIMESTAMP(3) '2026-01-15 23:59:59.7'		=2026-01-15 23:59:59.7	
+write	t	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(3))		=2026-01-15 23:59:59.7	
+write	d	TIMESTAMP(3) '2026-01-15 10:00:00.123456'		=2026-01-15	
+write	d	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(3))		=2026-01-15	
+write	ts	TIMESTAMP(3) '2026-01-15 10:00:00.123456'		=2026-01-15 10:00:00.123	
+write	ts	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(3))		=2026-01-15 10:00:00.123	
+write	tz	TIMESTAMP(3) '2026-01-15 10:00:00.123456'		=2026-01-15 10:00:00.123+00	
+write	tz	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(3))		=2026-01-15 10:00:00.123+00	
+write	t	TIMESTAMP(3) '2026-01-15 10:00:00.123456'		=2026-01-15 10:00:00.123	
+write	t	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(3))		=2026-01-15 10:00:00.123	
+write	d	TIMESTAMP(3) '1999-12-31 23:59:59.5'		=1999-12-31	
+write	d	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(3))		=1999-12-31	
+write	ts	TIMESTAMP(3) '1999-12-31 23:59:59.5'		=1999-12-31 23:59:59.5	
+write	ts	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(3))		=1999-12-31 23:59:59.5	
+write	tz	TIMESTAMP(3) '1999-12-31 23:59:59.5'		=1999-12-31 23:59:59.5+00	
+write	tz	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(3))		=1999-12-31 23:59:59.5+00	
+write	t	TIMESTAMP(3) '1999-12-31 23:59:59.5'		=1999-12-31 23:59:59.5	
+write	t	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(3))		=1999-12-31 23:59:59.5	
+write	d	TIMESTAMP(6) '2026-01-15 23:59:59'		=2026-01-15	
+write	d	CAST('2026-01-15 23:59:59' AS TIMESTAMP(6))		=2026-01-15	
+write	ts	TIMESTAMP(6) '2026-01-15 23:59:59'		=2026-01-15 23:59:59	
+write	ts	CAST('2026-01-15 23:59:59' AS TIMESTAMP(6))		=2026-01-15 23:59:59	
+write	tz	TIMESTAMP(6) '2026-01-15 23:59:59'		=2026-01-15 23:59:59+00	
+write	tz	CAST('2026-01-15 23:59:59' AS TIMESTAMP(6))		=2026-01-15 23:59:59+00	
+write	t	TIMESTAMP(6) '2026-01-15 23:59:59'		=2026-01-15 23:59:59	
+write	t	CAST('2026-01-15 23:59:59' AS TIMESTAMP(6))		=2026-01-15 23:59:59	
+write	d	TIMESTAMP(6) '2026-01-15 23:59:59.7'		=2026-01-15	
+write	d	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(6))		=2026-01-15	
+write	ts	TIMESTAMP(6) '2026-01-15 23:59:59.7'		=2026-01-15 23:59:59.7	
+write	ts	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(6))		=2026-01-15 23:59:59.7	
+write	tz	TIMESTAMP(6) '2026-01-15 23:59:59.7'		=2026-01-15 23:59:59.7+00	
+write	tz	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(6))		=2026-01-15 23:59:59.7+00	
+write	t	TIMESTAMP(6) '2026-01-15 23:59:59.7'		=2026-01-15 23:59:59.7	
+write	t	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(6))		=2026-01-15 23:59:59.7	
+write	d	TIMESTAMP(6) '2026-01-15 10:00:00.123456'		=2026-01-15	
+write	d	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(6))		=2026-01-15	
+write	t	TIMESTAMP(6) '2026-01-15 10:00:00.123456'		=2026-01-15 10:00:00.123456	
+write	t	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(6))		=2026-01-15 10:00:00.123456	
+write	d	TIMESTAMP(6) '1999-12-31 23:59:59.5'		=1999-12-31	
+write	d	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(6))		=1999-12-31	
+write	ts	TIMESTAMP(6) '1999-12-31 23:59:59.5'		=1999-12-31 23:59:59.5	
+write	ts	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(6))		=1999-12-31 23:59:59.5	
+write	tz	TIMESTAMP(6) '1999-12-31 23:59:59.5'		=1999-12-31 23:59:59.5+00	
+write	tz	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(6))		=1999-12-31 23:59:59.5+00	
+write	t	TIMESTAMP(6) '1999-12-31 23:59:59.5'		=1999-12-31 23:59:59.5	
+write	t	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(6))		=1999-12-31 23:59:59.5	
+write	d	TIMESTAMP(0) WITH TIME ZONE '2026-01-15 23:59:59'		=2026-01-15	
+write	d	CAST('2026-01-15 23:59:59' AS TIMESTAMP(0) WITH TIME ZONE)		=2026-01-15	
+write	ts	TIMESTAMP(0) WITH TIME ZONE '2026-01-15 23:59:59'		=2026-01-15 23:59:59	
+write	ts	CAST('2026-01-15 23:59:59' AS TIMESTAMP(0) WITH TIME ZONE)		=2026-01-15 23:59:59	
+write	tz	TIMESTAMP(0) WITH TIME ZONE '2026-01-15 23:59:59'		=2026-01-15 23:59:59+00	
+write	tz	CAST('2026-01-15 23:59:59' AS TIMESTAMP(0) WITH TIME ZONE)		=2026-01-15 23:59:59+00	
+write	t	TIMESTAMP(0) WITH TIME ZONE '2026-01-15 23:59:59'		=2026-01-15 23:59:59+00	
+write	t	CAST('2026-01-15 23:59:59' AS TIMESTAMP(0) WITH TIME ZONE)		=2026-01-15 23:59:59+00	
+write	d	TIMESTAMP(0) WITH TIME ZONE '2026-01-15 23:59:59.7'		=2026-01-16	
+write	d	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(0) WITH TIME ZONE)		=2026-01-16	
+write	ts	TIMESTAMP(0) WITH TIME ZONE '2026-01-15 23:59:59.7'		=2026-01-16 00:00:00	
+write	ts	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(0) WITH TIME ZONE)		=2026-01-16 00:00:00	
+write	tz	TIMESTAMP(0) WITH TIME ZONE '2026-01-15 23:59:59.7'		=2026-01-16 00:00:00+00	
+write	tz	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(0) WITH TIME ZONE)		=2026-01-16 00:00:00+00	
+write	t	TIMESTAMP(0) WITH TIME ZONE '2026-01-15 23:59:59.7'		=2026-01-16 00:00:00+00	
+write	t	CAST('2026-01-15 23:59:59.7' AS TIMESTAMP(0) WITH TIME ZONE)		=2026-01-16 00:00:00+00	
+write	d	TIMESTAMP(0) WITH TIME ZONE '2026-01-15 10:00:00.123456'		=2026-01-15	
+write	d	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(0) WITH TIME ZONE)		=2026-01-15	
+write	ts	TIMESTAMP(0) WITH TIME ZONE '2026-01-15 10:00:00.123456'		=2026-01-15 10:00:00	
+write	ts	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(0) WITH TIME ZONE)		=2026-01-15 10:00:00	
+write	tz	TIMESTAMP(0) WITH TIME ZONE '2026-01-15 10:00:00.123456'		=2026-01-15 10:00:00+00	
+write	tz	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(0) WITH TIME ZONE)		=2026-01-15 10:00:00+00	
+write	t	TIMESTAMP(0) WITH TIME ZONE '2026-01-15 10:00:00.123456'		=2026-01-15 10:00:00+00	
+write	t	CAST('2026-01-15 10:00:00.123456' AS TIMESTAMP(0) WITH TIME ZONE)		=2026-01-15 10:00:00+00	
+write	d	TIMESTAMP(0) WITH TIME ZONE '1999-12-31 23:59:59.5'		=1999-12-31	
+write	d	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(0) WITH TIME ZONE)		=1999-12-31	
+write	ts	TIMESTAMP(0) WITH TIME ZONE '1999-12-31 23:59:59.5'		=1999-12-31 23:59:59	
+write	ts	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(0) WITH TIME ZONE)		=1999-12-31 23:59:59	
+write	tz	TIMESTAMP(0) WITH TIME ZONE '1999-12-31 23:59:59.5'		=1999-12-31 23:59:59+00	
+write	tz	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(0) WITH TIME ZONE)		=1999-12-31 23:59:59+00	
+write	t	TIMESTAMP(0) WITH TIME ZONE '1999-12-31 23:59:59.5'		=1999-12-31 23:59:59+00	
+write	t	CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(0) WITH TIME ZONE)		=1999-12-31 23:59:59+00	
+write	i	'2026-01-15'::CHAR(2)		!42804	
+assign	i	'2026-01-15'::CHAR(2)		!42804	
+write	b	CHAR(2) '2026-01-15'		!42804	
+assign	b	CHAR(2) '2026-01-15'		!42804	
+write	b	'2026-01-15'::CHAR(2)		!42804	
+assign	b	'2026-01-15'::CHAR(2)		!42804	
+write	f	CHAR(2) '2026-01-15'		!42804	
+assign	f	CHAR(2) '2026-01-15'		!42804	
+write	f	'2026-01-15'::CHAR(2)		!42804	
+assign	f	'2026-01-15'::CHAR(2)		!42804	
+write	n	'2026-01-15'::CHAR(2)		!42804	
+assign	n	'2026-01-15'::CHAR(2)		!42804	
+write	o	CHAR(2) '2026-01-15'		!42804	
+assign	o	CHAR(2) '2026-01-15'		!42804	
+write	o	'2026-01-15'::CHAR(2)		!42804	
+assign	o	'2026-01-15'::CHAR(2)		!42804	
+write	d	CHAR(2) '2026-01-15'		!42804	
+assign	d	CHAR(2) '2026-01-15'		!42804	
+write	d	'2026-01-15'::CHAR(2)		!42804	
+assign	d	'2026-01-15'::CHAR(2)		!42804	
+write	ts	CHAR(2) '2026-01-15'		!42804	
+assign	ts	CHAR(2) '2026-01-15'		!42804	
+write	ts	'2026-01-15'::CHAR(2)		!42804	
+assign	ts	'2026-01-15'::CHAR(2)		!42804	
+write	t	'2026-01-15'::CHAR(2)		=20	
+assign	t	'2026-01-15'::CHAR(2)		=20	
+write	i	'2026-01-15'::VARCHAR(2)		!42804	
+assign	i	'2026-01-15'::VARCHAR(2)		!42804	
+write	b	VARCHAR(2) '2026-01-15'		!42804	
+assign	b	VARCHAR(2) '2026-01-15'		!42804	
+write	b	'2026-01-15'::VARCHAR(2)		!42804	
+assign	b	'2026-01-15'::VARCHAR(2)		!42804	
+write	f	VARCHAR(2) '2026-01-15'		!42804	
+assign	f	VARCHAR(2) '2026-01-15'		!42804	
+write	f	'2026-01-15'::VARCHAR(2)		!42804	
+assign	f	'2026-01-15'::VARCHAR(2)		!42804	
+write	n	'2026-01-15'::VARCHAR(2)		!42804	
+assign	n	'2026-01-15'::VARCHAR(2)		!42804	
+write	o	VARCHAR(2) '2026-01-15'		!42804	
+assign	o	VARCHAR(2) '2026-01-15'		!42804	
+write	o	'2026-01-15'::VARCHAR(2)		!42804	
+assign	o	'2026-01-15'::VARCHAR(2)		!42804	
+write	d	VARCHAR(2) '2026-01-15'		!42804	
+assign	d	VARCHAR(2) '2026-01-15'		!42804	
+write	d	'2026-01-15'::VARCHAR(2)		!42804	
+assign	d	'2026-01-15'::VARCHAR(2)		!42804	
+write	ts	VARCHAR(2) '2026-01-15'		!42804	
+assign	ts	VARCHAR(2) '2026-01-15'		!42804	
+write	ts	'2026-01-15'::VARCHAR(2)		!42804	
+assign	ts	'2026-01-15'::VARCHAR(2)		!42804	
+write	t	'2026-01-15'::VARCHAR(2)		=20	
+assign	t	'2026-01-15'::VARCHAR(2)		=20	
+write	i	CHAR(2) '10:00:00'		!42804	
+assign	i	CHAR(2) '10:00:00'		!42804	
+write	i	'10:00:00'::CHAR(2)		!42804	
+assign	i	'10:00:00'::CHAR(2)		!42804	
+write	b	CHAR(2) '10:00:00'		!42804	
+assign	b	CHAR(2) '10:00:00'		!42804	
+write	b	'10:00:00'::CHAR(2)		!42804	
+assign	b	'10:00:00'::CHAR(2)		!42804	
+write	f	CHAR(2) '10:00:00'		!42804	
+assign	f	CHAR(2) '10:00:00'		!42804	
+write	f	'10:00:00'::CHAR(2)		!42804	
+assign	f	'10:00:00'::CHAR(2)		!42804	
+write	n	CHAR(2) '10:00:00'		!42804	
+assign	n	CHAR(2) '10:00:00'		!42804	
+write	n	'10:00:00'::CHAR(2)		!42804	
+assign	n	'10:00:00'::CHAR(2)		!42804	
+write	o	CHAR(2) '10:00:00'		!42804	
+assign	o	CHAR(2) '10:00:00'		!42804	
+write	o	'10:00:00'::CHAR(2)		!42804	
+assign	o	'10:00:00'::CHAR(2)		!42804	
+write	d	CHAR(2) '10:00:00'		!42804	
+assign	d	CHAR(2) '10:00:00'		!42804	
+write	d	'10:00:00'::CHAR(2)		!42804	
+assign	d	'10:00:00'::CHAR(2)		!42804	
+write	ts	CHAR(2) '10:00:00'		!42804	
+assign	ts	CHAR(2) '10:00:00'		!42804	
+write	ts	'10:00:00'::CHAR(2)		!42804	
+assign	ts	'10:00:00'::CHAR(2)		!42804	
+write	t	CHAR(2) '10:00:00'		=10	
+assign	t	CHAR(2) '10:00:00'		=10	
+write	t	'10:00:00'::CHAR(2)		=10	
+assign	t	'10:00:00'::CHAR(2)		=10	
+write	i	VARCHAR(2) '10:00:00'		!42804	
+assign	i	VARCHAR(2) '10:00:00'		!42804	
+write	i	'10:00:00'::VARCHAR(2)		!42804	
+assign	i	'10:00:00'::VARCHAR(2)		!42804	
+write	b	VARCHAR(2) '10:00:00'		!42804	
+assign	b	VARCHAR(2) '10:00:00'		!42804	
+write	b	'10:00:00'::VARCHAR(2)		!42804	
+assign	b	'10:00:00'::VARCHAR(2)		!42804	
+write	f	VARCHAR(2) '10:00:00'		!42804	
+assign	f	VARCHAR(2) '10:00:00'		!42804	
+write	f	'10:00:00'::VARCHAR(2)		!42804	
+assign	f	'10:00:00'::VARCHAR(2)		!42804	
+write	n	VARCHAR(2) '10:00:00'		!42804	
+assign	n	VARCHAR(2) '10:00:00'		!42804	
+write	n	'10:00:00'::VARCHAR(2)		!42804	
+assign	n	'10:00:00'::VARCHAR(2)		!42804	
+write	o	VARCHAR(2) '10:00:00'		!42804	
+assign	o	VARCHAR(2) '10:00:00'		!42804	
+write	o	'10:00:00'::VARCHAR(2)		!42804	
+assign	o	'10:00:00'::VARCHAR(2)		!42804	
+write	d	VARCHAR(2) '10:00:00'		!42804	
+assign	d	VARCHAR(2) '10:00:00'		!42804	
+write	d	'10:00:00'::VARCHAR(2)		!42804	
+assign	d	'10:00:00'::VARCHAR(2)		!42804	
+write	ts	VARCHAR(2) '10:00:00'		!42804	
+assign	ts	VARCHAR(2) '10:00:00'		!42804	
+write	ts	'10:00:00'::VARCHAR(2)		!42804	
+assign	ts	'10:00:00'::VARCHAR(2)		!42804	
+write	t	VARCHAR(2) '10:00:00'		=10	
+assign	t	VARCHAR(2) '10:00:00'		=10	
+write	t	'10:00:00'::VARCHAR(2)		=10	
+assign	t	'10:00:00'::VARCHAR(2)		=10	
+write	i	CHAR(2) '31x'		!42804	
+assign	i	CHAR(2) '31x'		!42804	
+write	i	'31x'::CHAR(2)		!42804	
+assign	i	'31x'::CHAR(2)		!42804	
+write	b	CHAR(2) '31x'		!42804	
+assign	b	CHAR(2) '31x'		!42804	
+write	b	'31x'::CHAR(2)		!42804	
+assign	b	'31x'::CHAR(2)		!42804	
+write	f	CHAR(2) '31x'		!42804	
+assign	f	CHAR(2) '31x'		!42804	
+write	f	'31x'::CHAR(2)		!42804	
+assign	f	'31x'::CHAR(2)		!42804	
+write	n	CHAR(2) '31x'		!42804	
+assign	n	CHAR(2) '31x'		!42804	
+write	n	'31x'::CHAR(2)		!42804	
+assign	n	'31x'::CHAR(2)		!42804	
+write	o	CHAR(2) '31x'		!42804	
+assign	o	CHAR(2) '31x'		!42804	
+write	o	'31x'::CHAR(2)		!42804	
+assign	o	'31x'::CHAR(2)		!42804	
+write	d	CHAR(2) '31x'		!42804	
+assign	d	CHAR(2) '31x'		!42804	
+write	d	'31x'::CHAR(2)		!42804	
+assign	d	'31x'::CHAR(2)		!42804	
+write	ts	CHAR(2) '31x'		!42804	
+assign	ts	CHAR(2) '31x'		!42804	
+write	ts	'31x'::CHAR(2)		!42804	
+assign	ts	'31x'::CHAR(2)		!42804	
+write	t	CHAR(2) '31x'		=31	
+assign	t	CHAR(2) '31x'		=31	
+write	t	'31x'::CHAR(2)		=31	
+assign	t	'31x'::CHAR(2)		=31	
+write	i	VARCHAR(2) '31x'		!42804	
+assign	i	VARCHAR(2) '31x'		!42804	
+write	i	'31x'::VARCHAR(2)		!42804	
+assign	i	'31x'::VARCHAR(2)		!42804	
+write	b	VARCHAR(2) '31x'		!42804	
+assign	b	VARCHAR(2) '31x'		!42804	
+write	b	'31x'::VARCHAR(2)		!42804	
+assign	b	'31x'::VARCHAR(2)		!42804	
+write	f	VARCHAR(2) '31x'		!42804	
+assign	f	VARCHAR(2) '31x'		!42804	
+write	f	'31x'::VARCHAR(2)		!42804	
+assign	f	'31x'::VARCHAR(2)		!42804	
+write	n	VARCHAR(2) '31x'		!42804	
+assign	n	VARCHAR(2) '31x'		!42804	
+write	n	'31x'::VARCHAR(2)		!42804	
+assign	n	'31x'::VARCHAR(2)		!42804	
+write	o	VARCHAR(2) '31x'		!42804	
+assign	o	VARCHAR(2) '31x'		!42804	
+write	o	'31x'::VARCHAR(2)		!42804	
+assign	o	'31x'::VARCHAR(2)		!42804	
+write	d	VARCHAR(2) '31x'		!42804	
+assign	d	VARCHAR(2) '31x'		!42804	
+write	d	'31x'::VARCHAR(2)		!42804	
+assign	d	'31x'::VARCHAR(2)		!42804	
+write	ts	VARCHAR(2) '31x'		!42804	
+assign	ts	VARCHAR(2) '31x'		!42804	
+write	ts	'31x'::VARCHAR(2)		!42804	
+assign	ts	'31x'::VARCHAR(2)		!42804	
+write	t	VARCHAR(2) '31x'		=31	
+assign	t	VARCHAR(2) '31x'		=31	
+write	t	'31x'::VARCHAR(2)		=31	
+assign	t	'31x'::VARCHAR(2)		=31	
+write	i	CHAR(4) 'truex'		!42804	
+assign	i	CHAR(4) 'truex'		!42804	
+write	i	'truex'::CHAR(4)		!42804	
+assign	i	'truex'::CHAR(4)		!42804	
+write	b	CHAR(4) 'truex'		!42804	
+assign	b	CHAR(4) 'truex'		!42804	
+write	b	'truex'::CHAR(4)		!42804	
+assign	b	'truex'::CHAR(4)		!42804	
+write	f	CHAR(4) 'truex'		!42804	
+assign	f	CHAR(4) 'truex'		!42804	
+write	f	'truex'::CHAR(4)		!42804	
+assign	f	'truex'::CHAR(4)		!42804	
+write	n	CHAR(4) 'truex'		!42804	
+assign	n	CHAR(4) 'truex'		!42804	
+write	n	'truex'::CHAR(4)		!42804	
+assign	n	'truex'::CHAR(4)		!42804	
+write	o	CHAR(4) 'truex'		!42804	
+assign	o	CHAR(4) 'truex'		!42804	
+write	o	'truex'::CHAR(4)		!42804	
+assign	o	'truex'::CHAR(4)		!42804	
+write	d	CHAR(4) 'truex'		!42804	
+assign	d	CHAR(4) 'truex'		!42804	
+write	d	'truex'::CHAR(4)		!42804	
+assign	d	'truex'::CHAR(4)		!42804	
+write	ts	CHAR(4) 'truex'		!42804	
+assign	ts	CHAR(4) 'truex'		!42804	
+write	ts	'truex'::CHAR(4)		!42804	
+assign	ts	'truex'::CHAR(4)		!42804	
+write	t	CHAR(4) 'truex'		=true	
+assign	t	CHAR(4) 'truex'		=true	
+write	t	'truex'::CHAR(4)		=true	
+assign	t	'truex'::CHAR(4)		=true	
+write	i	VARCHAR(4) 'truex'		!42804	
+assign	i	VARCHAR(4) 'truex'		!42804	
+write	i	'truex'::VARCHAR(4)		!42804	
+assign	i	'truex'::VARCHAR(4)		!42804	
+write	b	VARCHAR(4) 'truex'		!42804	
+assign	b	VARCHAR(4) 'truex'		!42804	
+write	b	'truex'::VARCHAR(4)		!42804	
+assign	b	'truex'::VARCHAR(4)		!42804	
+write	f	VARCHAR(4) 'truex'		!42804	
+assign	f	VARCHAR(4) 'truex'		!42804	
+write	f	'truex'::VARCHAR(4)		!42804	
+assign	f	'truex'::VARCHAR(4)		!42804	
+write	n	VARCHAR(4) 'truex'		!42804	
+assign	n	VARCHAR(4) 'truex'		!42804	
+write	n	'truex'::VARCHAR(4)		!42804	
+assign	n	'truex'::VARCHAR(4)		!42804	
+write	o	VARCHAR(4) 'truex'		!42804	
+assign	o	VARCHAR(4) 'truex'		!42804	
+write	o	'truex'::VARCHAR(4)		!42804	
+assign	o	'truex'::VARCHAR(4)		!42804	
+write	d	VARCHAR(4) 'truex'		!42804	
+assign	d	VARCHAR(4) 'truex'		!42804	
+write	d	'truex'::VARCHAR(4)		!42804	
+assign	d	'truex'::VARCHAR(4)		!42804	
+write	ts	VARCHAR(4) 'truex'		!42804	
+assign	ts	VARCHAR(4) 'truex'		!42804	
+write	ts	'truex'::VARCHAR(4)		!42804	
+assign	ts	'truex'::VARCHAR(4)		!42804	
+write	t	VARCHAR(4) 'truex'		=true	
+assign	t	VARCHAR(4) 'truex'		=true	
+write	t	'truex'::VARCHAR(4)		=true	
+assign	t	'truex'::VARCHAR(4)		=true	
+write	i	CHAR(10) '2026-01-15x'		!42804	
+assign	i	CHAR(10) '2026-01-15x'		!42804	
+write	i	'2026-01-15x'::CHAR(10)		!42804	
+assign	i	'2026-01-15x'::CHAR(10)		!42804	
+write	b	CHAR(10) '2026-01-15x'		!42804	
+assign	b	CHAR(10) '2026-01-15x'		!42804	
+write	b	'2026-01-15x'::CHAR(10)		!42804	
+assign	b	'2026-01-15x'::CHAR(10)		!42804	
+write	f	CHAR(10) '2026-01-15x'		!42804	
+assign	f	CHAR(10) '2026-01-15x'		!42804	
+write	f	'2026-01-15x'::CHAR(10)		!42804	
+assign	f	'2026-01-15x'::CHAR(10)		!42804	
+write	n	CHAR(10) '2026-01-15x'		!42804	
+assign	n	CHAR(10) '2026-01-15x'		!42804	
+write	n	'2026-01-15x'::CHAR(10)		!42804	
+assign	n	'2026-01-15x'::CHAR(10)		!42804	
+write	o	CHAR(10) '2026-01-15x'		!42804	
+assign	o	CHAR(10) '2026-01-15x'		!42804	
+write	o	'2026-01-15x'::CHAR(10)		!42804	
+assign	o	'2026-01-15x'::CHAR(10)		!42804	
+write	d	CHAR(10) '2026-01-15x'		!42804	
+assign	d	CHAR(10) '2026-01-15x'		!42804	
+write	d	'2026-01-15x'::CHAR(10)		!42804	
+assign	d	'2026-01-15x'::CHAR(10)		!42804	
+write	ts	CHAR(10) '2026-01-15x'		!42804	
+assign	ts	CHAR(10) '2026-01-15x'		!42804	
+write	ts	'2026-01-15x'::CHAR(10)		!42804	
+assign	ts	'2026-01-15x'::CHAR(10)		!42804	
+write	t	CHAR(10) '2026-01-15x'		=2026-01-15	
+assign	t	CHAR(10) '2026-01-15x'		=2026-01-15	
+write	t	'2026-01-15x'::CHAR(10)		=2026-01-15	
+assign	t	'2026-01-15x'::CHAR(10)		=2026-01-15	
+write	i	VARCHAR(10) '2026-01-15x'		!42804	
+assign	i	VARCHAR(10) '2026-01-15x'		!42804	
+write	i	'2026-01-15x'::VARCHAR(10)		!42804	
+assign	i	'2026-01-15x'::VARCHAR(10)		!42804	
+write	b	VARCHAR(10) '2026-01-15x'		!42804	
+assign	b	VARCHAR(10) '2026-01-15x'		!42804	
+write	b	'2026-01-15x'::VARCHAR(10)		!42804	
+assign	b	'2026-01-15x'::VARCHAR(10)		!42804	
+write	f	VARCHAR(10) '2026-01-15x'		!42804	
+assign	f	VARCHAR(10) '2026-01-15x'		!42804	
+write	f	'2026-01-15x'::VARCHAR(10)		!42804	
+assign	f	'2026-01-15x'::VARCHAR(10)		!42804	
+write	n	VARCHAR(10) '2026-01-15x'		!42804	
+assign	n	VARCHAR(10) '2026-01-15x'		!42804	
+write	n	'2026-01-15x'::VARCHAR(10)		!42804	
+assign	n	'2026-01-15x'::VARCHAR(10)		!42804	
+write	o	VARCHAR(10) '2026-01-15x'		!42804	
+assign	o	VARCHAR(10) '2026-01-15x'		!42804	
+write	o	'2026-01-15x'::VARCHAR(10)		!42804	
+assign	o	'2026-01-15x'::VARCHAR(10)		!42804	
+write	d	VARCHAR(10) '2026-01-15x'		!42804	
+assign	d	VARCHAR(10) '2026-01-15x'		!42804	
+write	d	'2026-01-15x'::VARCHAR(10)		!42804	
+assign	d	'2026-01-15x'::VARCHAR(10)		!42804	
+write	ts	VARCHAR(10) '2026-01-15x'		!42804	
+assign	ts	VARCHAR(10) '2026-01-15x'		!42804	
+write	ts	'2026-01-15x'::VARCHAR(10)		!42804	
+assign	ts	'2026-01-15x'::VARCHAR(10)		!42804	
+write	t	VARCHAR(10) '2026-01-15x'		=2026-01-15	
+assign	t	VARCHAR(10) '2026-01-15x'		=2026-01-15	
+write	t	'2026-01-15x'::VARCHAR(10)		=2026-01-15	
+assign	t	'2026-01-15x'::VARCHAR(10)		=2026-01-15	
+write	i	'abc'::CHAR(2)		!42804	
+assign	i	'abc'::CHAR(2)		!42804	
+write	b	CHAR(2) 'abc'		!42804	
+assign	b	CHAR(2) 'abc'		!42804	
+write	b	'abc'::CHAR(2)		!42804	
+assign	b	'abc'::CHAR(2)		!42804	
+write	f	CHAR(2) 'abc'		!42804	
+assign	f	CHAR(2) 'abc'		!42804	
+write	f	'abc'::CHAR(2)		!42804	
+assign	f	'abc'::CHAR(2)		!42804	
+write	n	'abc'::CHAR(2)		!42804	
+assign	n	'abc'::CHAR(2)		!42804	
+write	o	CHAR(2) 'abc'		!42804	
+assign	o	CHAR(2) 'abc'		!42804	
+write	o	'abc'::CHAR(2)		!42804	
+assign	o	'abc'::CHAR(2)		!42804	
+write	d	CHAR(2) 'abc'		!42804	
+assign	d	CHAR(2) 'abc'		!42804	
+write	d	'abc'::CHAR(2)		!42804	
+assign	d	'abc'::CHAR(2)		!42804	
+write	ts	CHAR(2) 'abc'		!42804	
+assign	ts	CHAR(2) 'abc'		!42804	
+write	ts	'abc'::CHAR(2)		!42804	
+assign	ts	'abc'::CHAR(2)		!42804	
+write	t	'abc'::CHAR(2)		=ab	
+assign	t	'abc'::CHAR(2)		=ab	
+write	i	'abc'::VARCHAR(2)		!42804	
+assign	i	'abc'::VARCHAR(2)		!42804	
+write	b	VARCHAR(2) 'abc'		!42804	
+assign	b	VARCHAR(2) 'abc'		!42804	
+write	b	'abc'::VARCHAR(2)		!42804	
+assign	b	'abc'::VARCHAR(2)		!42804	
+write	f	VARCHAR(2) 'abc'		!42804	
+assign	f	VARCHAR(2) 'abc'		!42804	
+write	f	'abc'::VARCHAR(2)		!42804	
+assign	f	'abc'::VARCHAR(2)		!42804	
+write	n	'abc'::VARCHAR(2)		!42804	
+assign	n	'abc'::VARCHAR(2)		!42804	
+write	o	VARCHAR(2) 'abc'		!42804	
+assign	o	VARCHAR(2) 'abc'		!42804	
+write	o	'abc'::VARCHAR(2)		!42804	
+assign	o	'abc'::VARCHAR(2)		!42804	
+write	d	VARCHAR(2) 'abc'		!42804	
+assign	d	VARCHAR(2) 'abc'		!42804	
+write	d	'abc'::VARCHAR(2)		!42804	
+assign	d	'abc'::VARCHAR(2)		!42804	
+write	ts	VARCHAR(2) 'abc'		!42804	
+assign	ts	VARCHAR(2) 'abc'		!42804	
+write	ts	'abc'::VARCHAR(2)		!42804	
+assign	ts	'abc'::VARCHAR(2)		!42804	
+write	t	'abc'::VARCHAR(2)		=ab	
+assign	t	'abc'::VARCHAR(2)		=ab	
+write	i	CHAR(2) '5   '		!42804	=5
+assign	i	CHAR(2) '5   '		!42804	
+write	i	'5   '::CHAR(2)		!42804	=5
+assign	i	'5   '::CHAR(2)		!42804	
+write	b	CHAR(2) '5   '		!42804	=5
+assign	b	CHAR(2) '5   '		!42804	
+write	b	'5   '::CHAR(2)		!42804	=5
+assign	b	'5   '::CHAR(2)		!42804	
+write	f	CHAR(2) '5   '		!42804	=5
+assign	f	CHAR(2) '5   '		!42804	
+write	f	'5   '::CHAR(2)		!42804	=5
+assign	f	'5   '::CHAR(2)		!42804	
+write	n	CHAR(2) '5   '		!42804	=5.0000
+assign	n	CHAR(2) '5   '		!42804	
+write	n	'5   '::CHAR(2)		!42804	=5.0000
+assign	n	'5   '::CHAR(2)		!42804	
+write	o	CHAR(2) '5   '		!42804	!22P02
+assign	o	CHAR(2) '5   '		!42804	
+write	o	'5   '::CHAR(2)		!42804	!22P02
+assign	o	'5   '::CHAR(2)		!42804	
+write	d	CHAR(2) '5   '		!42804	!0A000
+assign	d	CHAR(2) '5   '		!42804	
+write	d	'5   '::CHAR(2)		!42804	!0A000
+assign	d	'5   '::CHAR(2)		!42804	
+write	ts	CHAR(2) '5   '		!42804	!0A000
+assign	ts	CHAR(2) '5   '		!42804	
+write	ts	'5   '::CHAR(2)		!42804	!0A000
+assign	ts	'5   '::CHAR(2)		!42804	
+write	t	CHAR(2) '5   '		=5	
+assign	t	CHAR(2) '5   '		=5	
+write	t	'5   '::CHAR(2)		=5	
+assign	t	'5   '::CHAR(2)		=5	
+write	i	VARCHAR(2) '5   '		!42804	=5
+assign	i	VARCHAR(2) '5   '		!42804	
+write	i	'5   '::VARCHAR(2)		!42804	=5
+assign	i	'5   '::VARCHAR(2)		!42804	
+write	b	VARCHAR(2) '5   '		!42804	=5
+assign	b	VARCHAR(2) '5   '		!42804	
+write	b	'5   '::VARCHAR(2)		!42804	=5
+assign	b	'5   '::VARCHAR(2)		!42804	
+write	f	VARCHAR(2) '5   '		!42804	=5
+assign	f	VARCHAR(2) '5   '		!42804	
+write	f	'5   '::VARCHAR(2)		!42804	=5
+assign	f	'5   '::VARCHAR(2)		!42804	
+write	n	VARCHAR(2) '5   '		!42804	=5.0000
+assign	n	VARCHAR(2) '5   '		!42804	
+write	n	'5   '::VARCHAR(2)		!42804	=5.0000
+assign	n	'5   '::VARCHAR(2)		!42804	
+write	o	VARCHAR(2) '5   '		!42804	!22P02
+assign	o	VARCHAR(2) '5   '		!42804	
+write	o	'5   '::VARCHAR(2)		!42804	!22P02
+assign	o	'5   '::VARCHAR(2)		!42804	
+write	d	VARCHAR(2) '5   '		!42804	!0A000
+assign	d	VARCHAR(2) '5   '		!42804	
+write	d	'5   '::VARCHAR(2)		!42804	!0A000
+assign	d	'5   '::VARCHAR(2)		!42804	
+write	ts	VARCHAR(2) '5   '		!42804	!0A000
+assign	ts	VARCHAR(2) '5   '		!42804	
+write	ts	'5   '::VARCHAR(2)		!42804	!0A000
+assign	ts	'5   '::VARCHAR(2)		!42804	
+write	t	VARCHAR(2) '5   '		=5 	
+assign	t	VARCHAR(2) '5   '		=5 	
+write	t	'5   '::VARCHAR(2)		=5 	
+assign	t	'5   '::VARCHAR(2)		=5 	
+write	i	('31x'::varchar(2))::text		!42804	
+assign	i	('31x'::varchar(2))::text		!42804	
+write	i	('31x'::varchar(2))::varchar		!42804	
+assign	i	('31x'::varchar(2))::varchar		!42804	
+write	i	('31x'::varchar(2))::varchar(20)		!42804	
+assign	i	('31x'::varchar(2))::varchar(20)		!42804	
+write	i	('31x'::varchar(2))::char(20)		!42804	
+assign	i	('31x'::varchar(2))::char(20)		!42804	
+write	i	('31x'::varchar(2))::bpchar		!42804	
+assign	i	('31x'::varchar(2))::bpchar		!42804	
+assign	i	COALESCE('31x'::varchar(2), NULL)		!42804	
+assign	i	COALESCE(NULL, ('31x'::varchar(2))::text)		!42804	
+assign	i	CASE WHEN o.i > 0 THEN '31x'::varchar(2) END		!42804	
+assign	i	CASE WHEN o.i > 0 THEN NULL ELSE '31x'::varchar(2) END		!42804	
+write	n	('31x'::varchar(2))::text		!42804	
+assign	n	('31x'::varchar(2))::text		!42804	
+write	n	('31x'::varchar(2))::varchar		!42804	
+assign	n	('31x'::varchar(2))::varchar		!42804	
+write	n	('31x'::varchar(2))::varchar(20)		!42804	
+assign	n	('31x'::varchar(2))::varchar(20)		!42804	
+write	n	('31x'::varchar(2))::char(20)		!42804	
+assign	n	('31x'::varchar(2))::char(20)		!42804	
+write	n	('31x'::varchar(2))::bpchar		!42804	
+assign	n	('31x'::varchar(2))::bpchar		!42804	
+assign	n	COALESCE('31x'::varchar(2), NULL)		!42804	
+assign	n	COALESCE(NULL, ('31x'::varchar(2))::text)		!42804	
+assign	n	CASE WHEN o.i > 0 THEN '31x'::varchar(2) END		!42804	
+assign	n	CASE WHEN o.i > 0 THEN NULL ELSE '31x'::varchar(2) END		!42804	
+write	f	('31x'::varchar(2))::text		!42804	
+assign	f	('31x'::varchar(2))::text		!42804	
+write	f	('31x'::varchar(2))::varchar		!42804	
+assign	f	('31x'::varchar(2))::varchar		!42804	
+write	f	('31x'::varchar(2))::varchar(20)		!42804	
+assign	f	('31x'::varchar(2))::varchar(20)		!42804	
+write	f	('31x'::varchar(2))::char(20)		!42804	
+assign	f	('31x'::varchar(2))::char(20)		!42804	
+write	f	('31x'::varchar(2))::bpchar		!42804	
+assign	f	('31x'::varchar(2))::bpchar		!42804	
+assign	f	COALESCE('31x'::varchar(2), NULL)		!42804	
+assign	f	COALESCE(NULL, ('31x'::varchar(2))::text)		!42804	
+assign	f	CASE WHEN o.i > 0 THEN '31x'::varchar(2) END		!42804	
+assign	f	CASE WHEN o.i > 0 THEN NULL ELSE '31x'::varchar(2) END		!42804	
+write	t	('31x'::varchar(2))::text		=31	
+assign	t	('31x'::varchar(2))::text		=31	
+write	t	('31x'::varchar(2))::varchar		=31	
+assign	t	('31x'::varchar(2))::varchar		=31	
+write	t	('31x'::varchar(2))::varchar(20)		=31	
+assign	t	('31x'::varchar(2))::varchar(20)		=31	
+write	t	('31x'::varchar(2))::char(20)		=31	
+assign	t	('31x'::varchar(2))::char(20)		=31	
+write	t	('31x'::varchar(2))::bpchar		=31	
+assign	t	('31x'::varchar(2))::bpchar		=31	
+assign	t	COALESCE('31x'::varchar(2), NULL)		=31	
+assign	t	COALESCE(NULL, ('31x'::varchar(2))::text)		=31	
+assign	t	CASE WHEN o.i > 0 THEN '31x'::varchar(2) END		NULL	
+assign	t	CASE WHEN o.i > 0 THEN NULL ELSE '31x'::varchar(2) END		=31	
+write	i	(CHAR(2) '31x')::text		!42804	
+assign	i	(CHAR(2) '31x')::text		!42804	
+write	i	(CHAR(2) '31x')::varchar		!42804	
+assign	i	(CHAR(2) '31x')::varchar		!42804	
+write	i	(CHAR(2) '31x')::varchar(20)		!42804	
+assign	i	(CHAR(2) '31x')::varchar(20)		!42804	
+write	i	(CHAR(2) '31x')::char(20)		!42804	
+assign	i	(CHAR(2) '31x')::char(20)		!42804	
+write	i	(CHAR(2) '31x')::bpchar		!42804	
+assign	i	(CHAR(2) '31x')::bpchar		!42804	
+assign	i	COALESCE(CHAR(2) '31x', NULL)		!42804	
+assign	i	COALESCE(NULL, (CHAR(2) '31x')::text)		!42804	
+assign	i	CASE WHEN o.i > 0 THEN CHAR(2) '31x' END		!42804	
+assign	i	CASE WHEN o.i > 0 THEN NULL ELSE CHAR(2) '31x' END		!42804	
+write	n	(CHAR(2) '31x')::text		!42804	
+assign	n	(CHAR(2) '31x')::text		!42804	
+write	n	(CHAR(2) '31x')::varchar		!42804	
+assign	n	(CHAR(2) '31x')::varchar		!42804	
+write	n	(CHAR(2) '31x')::varchar(20)		!42804	
+assign	n	(CHAR(2) '31x')::varchar(20)		!42804	
+write	n	(CHAR(2) '31x')::char(20)		!42804	
+assign	n	(CHAR(2) '31x')::char(20)		!42804	
+write	n	(CHAR(2) '31x')::bpchar		!42804	
+assign	n	(CHAR(2) '31x')::bpchar		!42804	
+assign	n	COALESCE(CHAR(2) '31x', NULL)		!42804	
+assign	n	COALESCE(NULL, (CHAR(2) '31x')::text)		!42804	
+assign	n	CASE WHEN o.i > 0 THEN CHAR(2) '31x' END		!42804	
+assign	n	CASE WHEN o.i > 0 THEN NULL ELSE CHAR(2) '31x' END		!42804	
+write	t	(CHAR(2) '31x')::text		=31	
+assign	t	(CHAR(2) '31x')::text		=31	
+write	t	(CHAR(2) '31x')::varchar		=31	
+assign	t	(CHAR(2) '31x')::varchar		=31	
+write	t	(CHAR(2) '31x')::varchar(20)		=31	
+assign	t	(CHAR(2) '31x')::varchar(20)		=31	
+write	t	(CHAR(2) '31x')::char(20)		=31	
+assign	t	(CHAR(2) '31x')::char(20)		=31	
+write	t	(CHAR(2) '31x')::bpchar		=31	
+assign	t	(CHAR(2) '31x')::bpchar		=31	
+assign	t	COALESCE(CHAR(2) '31x', NULL)		=31	!0A000
+assign	t	COALESCE(NULL, (CHAR(2) '31x')::text)		=31	!0A000
+assign	t	CASE WHEN o.i > 0 THEN CHAR(2) '31x' END		NULL	!0A000
+assign	t	CASE WHEN o.i > 0 THEN NULL ELSE CHAR(2) '31x' END		=31	!0A000
+write	i	(12345::varchar(2))::text		!42804	
+assign	i	(12345::varchar(2))::text		!42804	
+write	i	(12345::varchar(2))::varchar		!42804	
+assign	i	(12345::varchar(2))::varchar		!42804	
+write	i	(12345::varchar(2))::varchar(20)		!42804	
+assign	i	(12345::varchar(2))::varchar(20)		!42804	
+write	i	(12345::varchar(2))::char(20)		!42804	
+assign	i	(12345::varchar(2))::char(20)		!42804	
+write	i	(12345::varchar(2))::bpchar		!42804	
+assign	i	(12345::varchar(2))::bpchar		!42804	
+assign	i	COALESCE(12345::varchar(2), NULL)		!42804	
+assign	i	COALESCE(NULL, (12345::varchar(2))::text)		!42804	
+assign	i	CASE WHEN o.i > 0 THEN 12345::varchar(2) END		!42804	
+assign	i	CASE WHEN o.i > 0 THEN NULL ELSE 12345::varchar(2) END		!42804	
+write	b	(12345::varchar(2))::text		!42804	
+assign	b	(12345::varchar(2))::text		!42804	
+write	b	(12345::varchar(2))::varchar		!42804	
+assign	b	(12345::varchar(2))::varchar		!42804	
+write	b	(12345::varchar(2))::varchar(20)		!42804	
+assign	b	(12345::varchar(2))::varchar(20)		!42804	
+write	b	(12345::varchar(2))::char(20)		!42804	
+assign	b	(12345::varchar(2))::char(20)		!42804	
+write	b	(12345::varchar(2))::bpchar		!42804	
+assign	b	(12345::varchar(2))::bpchar		!42804	
+assign	b	COALESCE(12345::varchar(2), NULL)		!42804	
+assign	b	COALESCE(NULL, (12345::varchar(2))::text)		!42804	
+assign	b	CASE WHEN o.i > 0 THEN 12345::varchar(2) END		!42804	
+assign	b	CASE WHEN o.i > 0 THEN NULL ELSE 12345::varchar(2) END		!42804	
+write	t	(12345::varchar(2))::text		=12	
+assign	t	(12345::varchar(2))::text		=12	
+write	t	(12345::varchar(2))::varchar		=12	
+assign	t	(12345::varchar(2))::varchar		=12	
+write	t	(12345::varchar(2))::varchar(20)		=12	
+assign	t	(12345::varchar(2))::varchar(20)		=12	
+write	t	(12345::varchar(2))::char(20)		=12	
+assign	t	(12345::varchar(2))::char(20)		=12	
+write	t	(12345::varchar(2))::bpchar		=12	
+assign	t	(12345::varchar(2))::bpchar		=12	
+write	o	('truex'::varchar(4))::text		!42804	
+assign	o	('truex'::varchar(4))::text		!42804	
+write	o	('truex'::varchar(4))::varchar		!42804	
+assign	o	('truex'::varchar(4))::varchar		!42804	
+write	o	('truex'::varchar(4))::varchar(20)		!42804	
+assign	o	('truex'::varchar(4))::varchar(20)		!42804	
+write	o	('truex'::varchar(4))::char(20)		!42804	
+assign	o	('truex'::varchar(4))::char(20)		!42804	
+write	o	('truex'::varchar(4))::bpchar		!42804	
+assign	o	('truex'::varchar(4))::bpchar		!42804	
+assign	o	COALESCE('truex'::varchar(4), NULL)		!42804	
+assign	o	COALESCE(NULL, ('truex'::varchar(4))::text)		!42804	
+assign	o	CASE WHEN o.i > 0 THEN 'truex'::varchar(4) END		!42804	
+assign	o	CASE WHEN o.i > 0 THEN NULL ELSE 'truex'::varchar(4) END		!42804	
+write	t	('truex'::varchar(4))::text		=true	
+assign	t	('truex'::varchar(4))::text		=true	
+write	t	('truex'::varchar(4))::varchar		=true	
+assign	t	('truex'::varchar(4))::varchar		=true	
+write	t	('truex'::varchar(4))::varchar(20)		=true	
+assign	t	('truex'::varchar(4))::varchar(20)		=true	
+write	t	('truex'::varchar(4))::char(20)		=true	
+assign	t	('truex'::varchar(4))::char(20)		=true	
+write	t	('truex'::varchar(4))::bpchar		=true	
+assign	t	('truex'::varchar(4))::bpchar		=true	
+assign	t	COALESCE('truex'::varchar(4), NULL)		=true	
+assign	t	COALESCE(NULL, ('truex'::varchar(4))::text)		=true	
+assign	t	CASE WHEN o.i > 0 THEN 'truex'::varchar(4) END		NULL	
+assign	t	CASE WHEN o.i > 0 THEN NULL ELSE 'truex'::varchar(4) END		=true	
+write	d	('2026-01-15x'::varchar(10))::text		!42804	
+assign	d	('2026-01-15x'::varchar(10))::text		!42804	
+write	d	('2026-01-15x'::varchar(10))::varchar		!42804	
+assign	d	('2026-01-15x'::varchar(10))::varchar		!42804	
+write	d	('2026-01-15x'::varchar(10))::varchar(20)		!42804	
+assign	d	('2026-01-15x'::varchar(10))::varchar(20)		!42804	
+write	d	('2026-01-15x'::varchar(10))::char(20)		!42804	
+assign	d	('2026-01-15x'::varchar(10))::char(20)		!42804	
+write	d	('2026-01-15x'::varchar(10))::bpchar		!42804	
+assign	d	('2026-01-15x'::varchar(10))::bpchar		!42804	
+assign	d	COALESCE('2026-01-15x'::varchar(10), NULL)		!42804	
+assign	d	COALESCE(NULL, ('2026-01-15x'::varchar(10))::text)		!42804	
+assign	d	CASE WHEN o.i > 0 THEN '2026-01-15x'::varchar(10) END		!42804	
+assign	d	CASE WHEN o.i > 0 THEN NULL ELSE '2026-01-15x'::varchar(10) END		!42804	
+write	ts	('2026-01-15x'::varchar(10))::text		!42804	
+assign	ts	('2026-01-15x'::varchar(10))::text		!42804	
+write	ts	('2026-01-15x'::varchar(10))::varchar		!42804	
+assign	ts	('2026-01-15x'::varchar(10))::varchar		!42804	
+write	ts	('2026-01-15x'::varchar(10))::varchar(20)		!42804	
+assign	ts	('2026-01-15x'::varchar(10))::varchar(20)		!42804	
+write	ts	('2026-01-15x'::varchar(10))::char(20)		!42804	
+assign	ts	('2026-01-15x'::varchar(10))::char(20)		!42804	
+write	ts	('2026-01-15x'::varchar(10))::bpchar		!42804	
+assign	ts	('2026-01-15x'::varchar(10))::bpchar		!42804	
+assign	ts	COALESCE('2026-01-15x'::varchar(10), NULL)		!42804	
+assign	ts	COALESCE(NULL, ('2026-01-15x'::varchar(10))::text)		!42804	
+assign	ts	CASE WHEN o.i > 0 THEN '2026-01-15x'::varchar(10) END		!42804	
+assign	ts	CASE WHEN o.i > 0 THEN NULL ELSE '2026-01-15x'::varchar(10) END		!42804	
+write	t	('2026-01-15x'::varchar(10))::text		=2026-01-15	
+assign	t	('2026-01-15x'::varchar(10))::text		=2026-01-15	
+write	t	('2026-01-15x'::varchar(10))::varchar		=2026-01-15	
+assign	t	('2026-01-15x'::varchar(10))::varchar		=2026-01-15	
+write	t	('2026-01-15x'::varchar(10))::varchar(20)		=2026-01-15	
+assign	t	('2026-01-15x'::varchar(10))::varchar(20)		=2026-01-15	
+write	t	('2026-01-15x'::varchar(10))::char(20)		=2026-01-15	
+assign	t	('2026-01-15x'::varchar(10))::char(20)		=2026-01-15	
+write	t	('2026-01-15x'::varchar(10))::bpchar		=2026-01-15	
+assign	t	('2026-01-15x'::varchar(10))::bpchar		=2026-01-15	
+assign	t	COALESCE('2026-01-15x'::varchar(10), NULL)		=2026-01-15	
+assign	t	COALESCE(NULL, ('2026-01-15x'::varchar(10))::text)		=2026-01-15	
+assign	t	CASE WHEN o.i > 0 THEN '2026-01-15x'::varchar(10) END		NULL	
+assign	t	CASE WHEN o.i > 0 THEN NULL ELSE '2026-01-15x'::varchar(10) END		=2026-01-15	
+write	tm	('10:00:00x'::varchar(8))::text		!42804	
+assign	tm	('10:00:00x'::varchar(8))::text		!42804	
+write	tm	('10:00:00x'::varchar(8))::varchar		!42804	
+assign	tm	('10:00:00x'::varchar(8))::varchar		!42804	
+write	tm	('10:00:00x'::varchar(8))::varchar(20)		!42804	
+assign	tm	('10:00:00x'::varchar(8))::varchar(20)		!42804	
+write	tm	('10:00:00x'::varchar(8))::char(20)		!42804	
+assign	tm	('10:00:00x'::varchar(8))::char(20)		!42804	
+write	tm	('10:00:00x'::varchar(8))::bpchar		!42804	
+assign	tm	('10:00:00x'::varchar(8))::bpchar		!42804	
+assign	tm	COALESCE('10:00:00x'::varchar(8), NULL)		!42804	
+assign	tm	COALESCE(NULL, ('10:00:00x'::varchar(8))::text)		!42804	
+assign	tm	CASE WHEN o.i > 0 THEN '10:00:00x'::varchar(8) END		!42804	
+assign	tm	CASE WHEN o.i > 0 THEN NULL ELSE '10:00:00x'::varchar(8) END		!42804	
+write	t	('10:00:00x'::varchar(8))::text		=10:00:00	
+assign	t	('10:00:00x'::varchar(8))::text		=10:00:00	
+write	t	('10:00:00x'::varchar(8))::varchar		=10:00:00	
+assign	t	('10:00:00x'::varchar(8))::varchar		=10:00:00	
+write	t	('10:00:00x'::varchar(8))::varchar(20)		=10:00:00	
+assign	t	('10:00:00x'::varchar(8))::varchar(20)		=10:00:00	
+write	t	('10:00:00x'::varchar(8))::char(20)		=10:00:00	
+assign	t	('10:00:00x'::varchar(8))::char(20)		=10:00:00	
+write	t	('10:00:00x'::varchar(8))::bpchar		=10:00:00	
+assign	t	('10:00:00x'::varchar(8))::bpchar		=10:00:00	
+assign	t	COALESCE('10:00:00x'::varchar(8), NULL)		=10:00:00	
+assign	t	COALESCE(NULL, ('10:00:00x'::varchar(8))::text)		=10:00:00	
+assign	t	CASE WHEN o.i > 0 THEN '10:00:00x'::varchar(8) END		NULL	
+assign	t	CASE WHEN o.i > 0 THEN NULL ELSE '10:00:00x'::varchar(8) END		=10:00:00	
+write	d	'2026-01-15x'::varchar(10)::date		=2026-01-15	
+assign	d	'2026-01-15x'::varchar(10)::date		=2026-01-15	
+write	i	(CHAR(2) '31x')::int		=31	
+assign	i	(CHAR(2) '31x')::int		=31	
+write	o	'truex'::char(4)::boolean		=t	
+assign	o	'truex'::char(4)::boolean		=t	
+write	n	'1.5x'::varchar(3)::numeric		=1.5000	
+assign	n	'1.5x'::varchar(3)::numeric		=1.5000	
+where	i	i IN (INT '1', $1)	int4:10	1,5	
+where	i	i = $1 OR i::text = (INT '1')::text	int4:10	1,5	!0A000
+where	t	i <> $1 AND t NOT LIKE CHAR 'ab%'	int4:10	1,2,3	
+where	t	t IN (CHAR 'a', $1)	text:abc	1	!0A000
+where	t	t = $1 OR t::text = (CHAR 'a')::text	text:abc	1	!0A000
+where	t	t <> $1 AND t NOT LIKE CHAR 'ab%'	text:abc	1,2,3,5,6,7,8,9,10,11,12,13	
+where	d	d IN (DATE '2026-01-15', $1)	date:1999-12-31	1,2	
+where	d	d = $1 OR d::text = (DATE '2026-01-15')::text	date:1999-12-31	1,2	!0A000
+where	t	d <> $1 AND t NOT LIKE CHAR 'ab%'	date:1999-12-31	1,3,5	
+where	n	n IN (NUMERIC ' 1.5 ', $1)	numeric:10	1,5	
+where	n	n = $1 OR n::text = (NUMERIC ' 1.5 ')::text	numeric:10	5	!0A000
+where	t	n <> $1 AND t NOT LIKE CHAR 'ab%'	numeric:10	1,2,3	
+write	i	INT 5		!42601	
+assign	i	INT 5		!42601	
+where	i	i <> INT 5		!42601	
+write	t	INT 5		!42601	
+assign	t	INT 5		!42601	
+where	t	t <> INT 5		!42601	
+write	i	INT 5.4		!42601	
+assign	i	INT 5.4		!42601	
+where	i	i <> INT 5.4		!42601	
+write	t	INT 5.4		!42601	
+assign	t	INT 5.4		!42601	
+where	t	t <> INT 5.4		!42601	
+write	i	INT true		!42601	
+assign	i	INT true		!42601	
+where	i	i <> INT true		!42601	
+write	t	INT true		!42601	
+assign	t	INT true		!42601	
+where	t	t <> INT true		!42601	
+write	i	INT NULL		!42601	
+assign	i	INT NULL		!42601	
+where	i	i <> INT NULL		!42601	
+write	t	INT NULL		!42601	
+assign	t	INT NULL		!42601	
+where	t	t <> INT NULL		!42601	
+write	i	INT "5"		!42601	
+assign	i	INT "5"		!42601	
+where	i	i <> INT "5"		!42601	
+write	t	INT "5"		!42601	
+assign	t	INT "5"		!42601	
+where	t	t <> INT "5"		!42601	
+write	i	INT X'5'		!42601	
+assign	i	INT X'5'		!42601	
+where	i	i <> INT X'5'		!42601	
+write	t	INT X'5'		!42601	
+assign	t	INT X'5'		!42601	
+where	t	t <> INT X'5'		!42601	
+write	i	TEXT 5		!42601	
+assign	i	TEXT 5		!42601	
+where	i	i <> TEXT 5		!42601	
+write	t	TEXT 5		!42601	
+assign	t	TEXT 5		!42601	
+where	t	t <> TEXT 5		!42601	
+write	i	TEXT 5.4		!42601	
+assign	i	TEXT 5.4		!42601	
+where	i	i <> TEXT 5.4		!42601	
+write	t	TEXT 5.4		!42601	
+assign	t	TEXT 5.4		!42601	
+where	t	t <> TEXT 5.4		!42601	
+write	i	TEXT true		!42601	
+assign	i	TEXT true		!42601	
+where	i	i <> TEXT true		!42601	
+write	t	TEXT true		!42601	
+assign	t	TEXT true		!42601	
+where	t	t <> TEXT true		!42601	
+write	i	TEXT NULL		!42601	
+assign	i	TEXT NULL		!42601	
+where	i	i <> TEXT NULL		!42601	
+write	t	TEXT NULL		!42601	
+assign	t	TEXT NULL		!42601	
+where	t	t <> TEXT NULL		!42601	
+write	i	TEXT "5"		!42601	
+assign	i	TEXT "5"		!42601	
+where	i	i <> TEXT "5"		!42601	
+write	t	TEXT "5"		!42601	
+assign	t	TEXT "5"		!42601	
+where	t	t <> TEXT "5"		!42601	
+write	i	TEXT X'5'		!42601	
+assign	i	TEXT X'5'		!42601	
+where	i	i <> TEXT X'5'		!42601	
+write	t	TEXT X'5'		!42601	
+assign	t	TEXT X'5'		!42601	
+where	t	t <> TEXT X'5'		!42601	
+write	i	NUMERIC 5		!42601	
+assign	i	NUMERIC 5		!42601	
+where	i	i <> NUMERIC 5		!42601	
+write	t	NUMERIC 5		!42601	
+assign	t	NUMERIC 5		!42601	
+where	t	t <> NUMERIC 5		!42601	
+write	i	NUMERIC 5.4		!42601	
+assign	i	NUMERIC 5.4		!42601	
+where	i	i <> NUMERIC 5.4		!42601	
+write	t	NUMERIC 5.4		!42601	
+assign	t	NUMERIC 5.4		!42601	
+where	t	t <> NUMERIC 5.4		!42601	
+write	i	NUMERIC true		!42601	
+assign	i	NUMERIC true		!42601	
+where	i	i <> NUMERIC true		!42601	
+write	t	NUMERIC true		!42601	
+assign	t	NUMERIC true		!42601	
+where	t	t <> NUMERIC true		!42601	
+write	i	NUMERIC NULL		!42601	
+assign	i	NUMERIC NULL		!42601	
+where	i	i <> NUMERIC NULL		!42601	
+write	t	NUMERIC NULL		!42601	
+assign	t	NUMERIC NULL		!42601	
+where	t	t <> NUMERIC NULL		!42601	
+write	i	NUMERIC "5"		!42601	
+assign	i	NUMERIC "5"		!42601	
+where	i	i <> NUMERIC "5"		!42601	
+write	t	NUMERIC "5"		!42601	
+assign	t	NUMERIC "5"		!42601	
+where	t	t <> NUMERIC "5"		!42601	
+write	i	NUMERIC X'5'		!42601	
+assign	i	NUMERIC X'5'		!42601	
+where	i	i <> NUMERIC X'5'		!42601	
+write	t	NUMERIC X'5'		!42601	
+assign	t	NUMERIC X'5'		!42601	
+where	t	t <> NUMERIC X'5'		!42601	
+write	i	CHAR 5		!42601	
+assign	i	CHAR 5		!42601	
+where	i	i <> CHAR 5		!42601	
+write	t	CHAR 5		!42601	
+assign	t	CHAR 5		!42601	
+where	t	t <> CHAR 5		!42601	
+write	i	CHAR 5.4		!42601	
+assign	i	CHAR 5.4		!42601	
+where	i	i <> CHAR 5.4		!42601	
+write	t	CHAR 5.4		!42601	
+assign	t	CHAR 5.4		!42601	
+where	t	t <> CHAR 5.4		!42601	
+write	i	CHAR true		!42601	
+assign	i	CHAR true		!42601	
+where	i	i <> CHAR true		!42601	
+write	t	CHAR true		!42601	
+assign	t	CHAR true		!42601	
+where	t	t <> CHAR true		!42601	
+write	i	CHAR NULL		!42601	
+assign	i	CHAR NULL		!42601	
+where	i	i <> CHAR NULL		!42601	
+write	t	CHAR NULL		!42601	
+assign	t	CHAR NULL		!42601	
+where	t	t <> CHAR NULL		!42601	
+write	i	CHAR "5"		!42601	
+assign	i	CHAR "5"		!42601	
+where	i	i <> CHAR "5"		!42601	
+write	t	CHAR "5"		!42601	
+assign	t	CHAR "5"		!42601	
+where	t	t <> CHAR "5"		!42601	
+write	i	CHAR X'5'		!42601	
+assign	i	CHAR X'5'		!42601	
+where	i	i <> CHAR X'5'		!42601	
+write	t	CHAR X'5'		!42601	
+assign	t	CHAR X'5'		!42601	
+where	t	t <> CHAR X'5'		!42601	
+write	i	DATE 5		!42601	
+assign	i	DATE 5		!42601	
+where	i	i <> DATE 5		!42601	
+write	t	DATE 5		!42601	
+assign	t	DATE 5		!42601	
+where	t	t <> DATE 5		!42601	
+write	i	DATE 5.4		!42601	
+assign	i	DATE 5.4		!42601	
+where	i	i <> DATE 5.4		!42601	
+write	t	DATE 5.4		!42601	
+assign	t	DATE 5.4		!42601	
+where	t	t <> DATE 5.4		!42601	
+write	i	DATE true		!42601	
+assign	i	DATE true		!42601	
+where	i	i <> DATE true		!42601	
+write	t	DATE true		!42601	
+assign	t	DATE true		!42601	
+where	t	t <> DATE true		!42601	
+write	i	DATE NULL		!42601	
+assign	i	DATE NULL		!42601	
+where	i	i <> DATE NULL		!42601	
+write	t	DATE NULL		!42601	
+assign	t	DATE NULL		!42601	
+where	t	t <> DATE NULL		!42601	
+write	i	DATE "5"		!42601	
+assign	i	DATE "5"		!42601	
+where	i	i <> DATE "5"		!42601	
+write	t	DATE "5"		!42601	
+assign	t	DATE "5"		!42601	
+where	t	t <> DATE "5"		!42601	
+write	i	DATE X'5'		!42601	
+assign	i	DATE X'5'		!42601	
+where	i	i <> DATE X'5'		!42601	
+write	t	DATE X'5'		!42601	
+assign	t	DATE X'5'		!42601	
+where	t	t <> DATE X'5'		!42601	

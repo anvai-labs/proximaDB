@@ -16,8 +16,10 @@ touch the same rows), `write` (the text is a value: an INSERT and an UPDATE must
 store the same), `select` (the text is an expression), `read` (a predicate of an
 aggregate query, which another engine answers), `condition` (the WHERE of an ON
 CONFLICT DO UPDATE) or `assign` (the value it SETs). An answer is a list of ids, `=` and the value's text, `NULL`, or `!` and an SQLSTATE. The last field is
-empty where the server agrees. It may only ever hold a refusal: an accepted
-answer that is not PostgreSQL's stops this script, and the replay test. The parameter text `\\N` is a NULL.
+empty where the server agrees. It may hold a refusal, or the value a `write` or an
+`assign` stored where PostgreSQL refuses the value's type; the replay test has a
+ceiling for those. Any other answer that is not PostgreSQL's, and every one of a
+predicate, stops this script and the replay test. The parameter text `\\N` is a NULL.
 """
 
 import argparse
@@ -267,6 +269,14 @@ SIGNED_OPERANDS = ["5 / +'2'", "3 % +'2'", "1 % +NULL", "+'1' + 9007199254740992
                    "NULL::smallint - '40000'", "NULL::int - '3000000000'", "'32768' % NULL::smallint",
                    "-('40000' * NULL::smallint)", "2::smallint - '32768'", "-(-9223372036854775808)",
                    "- -9223372036854775808", "1e-1001/1", "0/1e-16383", "'NaN'::numeric", "'-Infinity'::numeric", "1.5::float8 - 1e-400", "1e309 + 1.5::real", "1e-400 * NULL::float8"]
+# `T 'text'` is the cast of its text, except that a CHAR states no length there;
+# only a text may follow the name of a type.
+TYPE_NAMES = ["NUMERIC", "SMALLINT", "INT", "BIGINT", "REAL", "DOUBLE PRECISION", "TEXT", "VARCHAR", "VARCHAR(2)",
+              "CHARACTER VARYING", "CHAR", "CHARACTER", "CHAR(2)", "BOOLEAN", "DATE", "TIMESTAMP", "UUID"]
+TYPED_TEXTS = ["'5'", "' 5 '", "'-1.50'", "'1_000'", "'0x1F'", "'inf'", "'abc'", "'ab  '", "''", "'true'",
+               "'2026-01-15'", "'%s'" % UUID.upper(), "E'a\\x62c'", "$$5$$"]
+AFTER_A_TYPE = [f"{name} {value}" for name in ("INT", "TEXT", "NUMERIC", "CHAR", "DATE")
+                for value in ("5", "5.4", "true", "NULL", '"5"', "X'5'")]
 OVERFLOW = "9223372036854775807 + 1"
 CONDITIONS = ["true", "false", "NULL", "1 = 1", "1 = 2", "length('a') = 2"]
 SELECTS = (
@@ -668,6 +678,77 @@ def cases():
         for column, texts in values.items():
             for value in texts:
                 yield "assign", column, value, ""
+    for name in TYPE_NAMES:
+        for text in TYPED_TEXTS:
+            literal = f"{name} {text}"
+            for column in ("t", "i", "n"):
+                yield "write", column, literal, ""
+                yield "assign", column, literal, ""
+                yield "where", column, f"{column} <> {literal}", ""
+            yield "write", "t", f"({literal})::text", ""
+            yield "where", "t", f"t = ({literal})::text", ""
+            yield "where", "t", f"t NOT LIKE {literal}", ""
+    for column in ("d", "ts", "tz", "tm"):
+        for value in ("5", "5::int", "INT '5'", "BIGINT '5'"):
+            yield "write", column, value, ""
+            yield "assign", column, value, ""
+    # A date constant in an upsert, beside what is no constant.
+    for literal in ("DATE '2026-01-20'", "'2026-01-20'::date", "CAST('2026-01-20' AS DATE)"):
+        for value in (f"CASE WHEN o.i > 0 THEN {literal} ELSE o.d END", f"COALESCE(o.d, {literal})", f"CASE WHEN o.id = 1 THEN o.d ELSE {literal} END"):
+            yield "assign", "d", value, ""
+        for predicate in (f"o.d < {literal}", f"o.d = {literal}", f"o.d >= {literal} OR o.id = 1", f"o.d BETWEEN {literal} AND DATE '9999-12-31'", f"o.d IN ({literal}, DATE '2026-01-15')"):
+            yield "condition", "d", predicate, ""
+    for name in ("TIME(0)", "TIME(3)", "TIME(6)"):
+        for text in ("'10:00:00.7'", "'5:00'", "'10:00:00.123'", "'23:59:59.4'", "'xx'"):
+            for column in ("tm", "t"):
+                for value in (f"{name} {text}", f"{text}::{name}"):
+                    yield "write", column, value, ""
+                    yield "assign", column, value, ""
+    for column in ("d", "ts", "tz", "tm"):
+        for value in ("true::int", "(BOOLEAN 'on')::int"):
+            yield "write", column, value, ""
+            yield "assign", column, value, ""
+    for name in ("TIMESTAMP(0)", "TIMESTAMP(3)", "TIMESTAMP(6)", "TIMESTAMP(0) WITH TIME ZONE"):
+        for text in ("'2026-01-15 23:59:59'", "'2026-01-15 23:59:59.7'", "'2026-01-15 10:00:00.123456'", "'1999-12-31 23:59:59.5'"):
+            for column in ("d", "ts", "tz", "t"):
+                # A column keeps milliseconds (TD-PGWIRE-PARITY-2).
+                if column in ("ts", "tz") and name == "TIMESTAMP(6)" and "123456" in text:
+                    continue
+                for value in (f"{name} {text}", f"CAST({text} AS {name})"):
+                    yield "write", column, value, ""
+    # A text its length cuts is a value of no other type, unless a cast gives it one.
+    for text, length in (("2026-01-15", 2), ("10:00:00", 2), ("31x", 2), ("truex", 4), ("2026-01-15x", 10), ("abc", 2), ("5   ", 2)):
+        for name in ("CHAR", "VARCHAR"):
+            for column in ("i", "b", "f", "n", "o", "d", "ts", "t"):
+                for value in (f"{name}({length}) '{text}'", f"'{text}'::{name}({length})"):
+                    yield "write", column, value, ""
+                    yield "assign", column, value, ""
+    # Nor does a second cast to a text type, or a CASE or COALESCE around it.
+    for value, columns in (("'31x'::varchar(2)", ("i", "n", "f", "t")), ("CHAR(2) '31x'", ("i", "n", "t")), ("12345::varchar(2)", ("i", "b", "t")),
+                           ("'truex'::varchar(4)", ("o", "t")), ("'2026-01-15x'::varchar(10)", ("d", "ts", "t")), ("'10:00:00x'::varchar(8)", ("tm", "t"))):
+        for column in columns:
+            for cast in ("::text", "::varchar", "::varchar(20)", "::char(20)", "::bpchar"):
+                yield "write", column, f"({value}){cast}", ""
+                yield "assign", column, f"({value}){cast}", ""
+            # The engine does not cut a number's text (TD-PGWIRE-PARITY-2).
+            if column == "t" and value.startswith("1"):
+                continue
+            for outer in ("COALESCE({}, NULL)", "COALESCE(NULL, ({})::text)", "CASE WHEN o.i > 0 THEN {} END", "CASE WHEN o.i > 0 THEN NULL ELSE {} END"):
+                yield "assign", column, outer.format(value), ""
+    for value, column in (("'2026-01-15x'::varchar(10)::date", "d"), ("(CHAR(2) '31x')::int", "i"), ("'truex'::char(4)::boolean", "o"), ("'1.5x'::varchar(3)::numeric", "n")):
+        yield "write", column, value, ""
+        yield "assign", column, value, ""
+    # A typed literal beside a parameter.
+    for column, literal, name, text in (("i", "INT '1'", "int4", "10"), ("t", "CHAR 'a'", "text", "abc"), ("d", "DATE '2026-01-15'", "date", "1999-12-31"),
+                                        ("n", "NUMERIC ' 1.5 '", "numeric", "10")):
+        yield "where", column, f"{column} IN ({literal}, $1)", f"{name}:{text}"
+        yield "where", column, f"{column} = $1 OR {column}::text = ({literal})::text", f"{name}:{text}"
+        yield "where", "t", f"{column} <> $1 AND t NOT LIKE CHAR 'ab%'", f"{name}:{text}"
+    for value in AFTER_A_TYPE:
+        for column in ("i", "t"):
+            yield "write", column, value, ""
+            yield "assign", column, value, ""
+            yield "where", column, f"{column} <> {value}", ""
 
 
 class Side:
@@ -814,15 +895,22 @@ def main():
     with ThreadPoolExecutor(options.jobs) as workers:
         parts = list(workers.map(answers, range(options.jobs),
                                  [asked[worker::options.jobs] for worker in range(options.jobs)]))
-    lines, wrong, refused = [], [], []
+    lines, wrong, refused, accepted = [], [], [], []
     for at, case in enumerate(asked):
         expected, got = parts[at % options.jobs][at // options.jobs]
         if got != expected:
-            (refused if got.startswith("!") and " " not in got else wrong).append((case, expected, got))
+            if got.startswith("!") and " " not in got:
+                kind = refused
+            elif case[0] in ("write", "assign") and expected == "!42804" and got.startswith(("=", "NULL")):
+                kind = accepted
+            else:
+                kind = wrong
+            kind.append((case, expected, got))
         lines.append("\t".join((*case, expected, "" if got == expected else got)))
-    print(f"{len(lines)} cases, {len(refused)} refused or refused otherwise, {len(wrong)} wrong")
-    for (kind, _, text, parameter), expected, got in wrong + (refused if options.report else []):
-        print(f"  {kind} {text} {parameter}\n      PostgreSQL {expected}\n      server     {got}")
+    print(f"{len(lines)} cases, {len(refused)} refused or refused otherwise, "
+          f"{len(accepted)} stored where PostgreSQL refuses, {len(wrong)} wrong")
+    for (kind, column, text, parameter), expected, got in wrong + (accepted + refused if options.report else []):
+        print(f"  {kind} {column} {text} {parameter}\n      PostgreSQL {expected}\n      server     {got}")
     if wrong:
         raise SystemExit("an accepted answer is not PostgreSQL's: nothing written")
     if not options.report:

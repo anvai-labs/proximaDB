@@ -7005,6 +7005,10 @@ async fn a_typed_numeric_literal_is_its_number_and_not_its_text() {
         ("CAST(NUMERIC 'inf' AS text)", "Infinity"),
         ("(NUMERIC '1e1')::text", "10"),
         ("(-(NUMERIC ' 5 '))::text", "-5"),
+        ("(NUMERIC '1_000')::text", "1000"),
+        ("((NUMERIC '1_000')::int)::text", "1000"),
+        ("NUMERIC '1_0.5_5e1_0'", "105500000000"),
+        ("NUMERIC ' -0x_1F '", "-31"),
     ] {
         let write = format!("UPDATE numlit SET s = {value} WHERE id = 2");
         let written = write_then_read(&client, &write, "s FROM numlit WHERE id = 2").await;
@@ -7022,6 +7026,137 @@ async fn a_typed_numeric_literal_is_its_number_and_not_its_text() {
     .await;
     assert_eq!(delete.error, None);
     assert_matching_ids(&client, "numlit", "id > 0", &[1]).await;
+}
+
+/// `CHAR 'abc'` has no length and is `abc`, where `CAST('abc' AS CHAR)` is a
+/// CHAR(1) and is `a`; and a type's name is followed by a text or nothing:
+/// `INT 5` is a syntax error that writes and deletes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_char_literal_keeps_its_text_and_a_type_names_only_a_text() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    client
+        .batch_execute(
+            "CREATE TABLE charlit (id INT PRIMARY KEY, s TEXT, i INT); \
+             INSERT INTO charlit VALUES (1, 'abc', 5), (2, 'a', 6), (3, '5', 7)",
+        )
+        .await
+        .expect("seed");
+    for (value, expected) in [
+        ("CHAR 'xyz'", "xyz"),
+        ("CHARACTER 'xyz '", "xyz"),
+        ("'xyz '::bpchar", "xyz"),
+        ("CHAR(2) 'xyz'", "xy"),
+        ("CAST('xyz' AS CHAR)", "x"),
+        ("CHARACTER VARYING 'xyz '", "xyz "),
+        ("TEXT E'x\\tz'", "x\tz"),
+        ("TEXT $$xyz$$", "xyz"),
+    ] {
+        for write in [
+            format!("UPDATE charlit SET s = {value} WHERE id = 3"),
+            format!("INSERT INTO charlit (id, s) VALUES (9, {value})"),
+            format!(
+                "INSERT INTO charlit (id, s) VALUES (3, 'q') \
+                 ON CONFLICT (id) DO UPDATE SET s = {value}"
+            ),
+            format!(
+                "INSERT INTO charlit (id, s) VALUES (3, {value}) \
+                 ON CONFLICT (id) DO UPDATE SET s = EXCLUDED.s"
+            ),
+        ] {
+            let id = if write.contains("(9, ") { 9 } else { 3 };
+            let read = format!("s FROM charlit WHERE id = {id}");
+            let written = write_then_read(&client, &write, &read).await;
+            assert_eq!(written, stored(Some(expected)), "{write}");
+            client
+                .batch_execute(
+                    "DELETE FROM charlit WHERE id = 9; \
+                     UPDATE charlit SET s = '5' WHERE id = 3",
+                )
+                .await
+                .expect("reset");
+        }
+    }
+    // A text its length cuts is no number: 20 was never written.
+    for value in [
+        "CHAR(2) '2026-01-15'",
+        "'2026-01-15'::char(2)",
+        "VARCHAR(2) '31x'",
+        "'31x'::varchar(2)::text",
+        "(CHAR(2) '31x')::varchar(20)",
+        "12345::varchar(2)::text",
+    ] {
+        for sql in [
+            format!("INSERT INTO charlit (id, i) VALUES (9, {value})"),
+            format!("UPDATE charlit SET i = {value} WHERE id = 3"),
+            format!(
+                "INSERT INTO charlit (id, i) VALUES (3, 1) \
+                 ON CONFLICT (id) DO UPDATE SET i = {value}"
+            ),
+        ] {
+            let refused = simple(&client, &sql).await;
+            assert_eq!(
+                refused.error.map(|(code, _)| code).as_deref(),
+                Some("42804"),
+                "{sql}"
+            );
+        }
+    }
+    for value in [
+        "CHAR '5'",
+        "'5'::char(2)",
+        "COALESCE('31x'::varchar(2), '7')",
+        "CASE WHEN charlit.id = 3 THEN VARCHAR(2) '31x' ELSE '7' END",
+    ] {
+        let sql = format!(
+            "INSERT INTO charlit (id, i) VALUES (3, 1) ON CONFLICT (id) DO UPDATE SET i = {value}"
+        );
+        let refused = simple(&client, &sql).await;
+        assert_eq!(
+            refused.error.map(|(code, _)| code).as_deref(),
+            Some("42804"),
+            "{sql}"
+        );
+    }
+    let read = "i FROM charlit WHERE id = 3";
+    let write = "UPDATE charlit SET i = (CHAR(2) '31x')::int WHERE id = 3";
+    let written = write_then_read(&client, write, read).await;
+    assert_eq!(written, stored(Some("31")), "{write}");
+    for (predicate, expected) in [
+        ("s LIKE CHAR 'ab%'", &[1][..]),
+        ("s NOT LIKE CHAR 'ab%'", &[2, 3]),
+        ("s = (CHAR 'abc')::text", &[1]),
+        ("s = ('abc'::char)::text", &[2]),
+    ] {
+        assert_matching_ids(&client, "charlit", predicate, expected).await;
+    }
+    for value in [
+        "INT 5",
+        "SMALLINT 5.4",
+        "TEXT 5",
+        "INT \"5\"",
+        "INT X'5'",
+        "INT NULL",
+    ] {
+        for sql in [
+            format!("DELETE FROM charlit WHERE i = {value}"),
+            format!("DELETE FROM charlit WHERE i <> {value}"),
+            format!("UPDATE charlit SET s = 'q' WHERE i = {value}"),
+            format!("INSERT INTO charlit (id, i) VALUES (9, {value})"),
+        ] {
+            let refused = simple(&client, &sql).await;
+            assert_eq!(
+                refused.error.map(|(code, _)| code).as_deref(),
+                Some("42601"),
+                "{sql}"
+            );
+        }
+    }
+    assert_matching_ids(&client, "charlit", "id > 0", &[1, 2, 3]).await;
+    assert_matching_ids(&client, "charlit", "s = 'q'", &[]).await;
+    let delete = simple(&client, "DELETE FROM charlit WHERE s NOT LIKE CHAR 'ab%'").await;
+    assert_eq!(delete.error, None);
+    assert_matching_ids(&client, "charlit", "id > 0", &[1]).await;
 }
 
 /// Constant arithmetic in a VALUES list is folded: `1 / 0` is PostgreSQL's
@@ -10077,15 +10212,16 @@ async fn a_float_literal_out_of_range_is_refused_in_a_where() {
     }
 }
 
-/// PostgreSQL 19.0's recorded answers to more than fourteen thousand predicates, writes
+/// PostgreSQL 19.0's recorded answers to more than nineteen thousand predicates, writes
 /// and constants, every column type against every spelling of its literals
 /// (`scripts/pgwire_drivers/predicate_corpus.py` writes the fixture and says
 /// how to read it). A SELECT, an UPDATE and a DELETE must touch the rows
 /// PostgreSQL touches, an INSERT, an UPDATE and an upsert must store what it
 /// stores, and an aggregate query must read the rows it reads.
-/// The one difference a line may record is a refusal, so a refusal this server
-/// learns to answer turns the test red until the fixture says so, and an
-/// answer that is not PostgreSQL's can never be recorded.
+/// A line may record two differences: a refusal, and a value stored where
+/// PostgreSQL refuses its type. A refusal this server learns to answer turns
+/// the test red until the fixture says so; a wrong value or a wrong row can
+/// never be recorded.
 ///
 /// Six tests, each with a sixth of the lines and its own server, so that no
 /// one of them nears the time a test may take.
@@ -10359,6 +10495,95 @@ async fn a_typed_parameter_is_read_over_a_published_table() {
     }
 }
 
+/// Two upserts store a number or a date read from text where PostgreSQL and
+/// this server before PR #2761 refuse the statement (TD-PGWIRE-PARITY-2). The
+/// rule that refuses a text for such a column has to change this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_upserts_store_a_text_that_postgresql_refuses() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let table = unique("up2");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, i INT, n NUMERIC(10,2), ts TIMESTAMP);
+             INSERT INTO {table} (id) VALUES (1)"
+        ))
+        .await
+        .expect("create");
+    let upsert = |assignment: &str| {
+        format!("INSERT INTO {table} (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET {assignment}")
+    };
+
+    // A parameter declared `bpchar`, in the text format.
+    for (column, value, kept) in [
+        ("n", "5", "5.00"),
+        ("ts", "2026-01-16", "2026-01-16 00:00:00"),
+    ] {
+        let sql = upsert(&format!("{column} = $1"));
+        let bound = text_bound(&mut conn, &sql, &[Type::BPCHAR], &[Some(value)]).await;
+        let read = format!("{column} FROM {table} WHERE id = 1");
+        assert_eq!(
+            bound_write_then_read(&client, bound, &read).await,
+            stored(Some(kept)),
+            "{sql}"
+        );
+    }
+
+    // A text function around a text that its length cut.
+    let read = format!("i FROM {table} WHERE id = 1");
+    for value in [
+        "concat('31x'::varchar(2), '')",
+        "upper('31x'::varchar(2))",
+        "'31x'::varchar(2) || ''",
+    ] {
+        let clear = format!("UPDATE {table} SET i = NULL WHERE id = 1");
+        assert_eq!(write_then_read(&client, &clear, &read).await, stored(None));
+        let sql = upsert(&format!("i = {value}"));
+        assert_eq!(
+            write_then_read(&client, &sql, &read).await,
+            stored(Some("31")),
+            "{sql}"
+        );
+    }
+}
+
+/// The recorded agreement with PostgreSQL only grows: a new recording that
+/// answers fewer cases as PostgreSQL does, refuses more that it answers, or
+/// stores more that it refuses, is a regression. Raise the first number and
+/// lower the others with a recording that is better.
+#[test]
+fn the_recorded_agreement_with_postgresql_only_grows() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/pgwire_predicate_corpus.tsv"
+    );
+    let corpus = std::fs::read_to_string(path).expect("the fixture");
+    let (mut agree, mut refused, mut accepted) = (0, 0, 0);
+    for line in corpus.lines().skip_while(|line| !line.is_empty()).skip(1) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [.., postgresql, here] = fields[..] else {
+            panic!("a line of six fields: {line:?}");
+        };
+        if here.is_empty() {
+            agree += 1;
+        } else if !here.starts_with('!') {
+            accepted += 1;
+        } else if !postgresql.starts_with('!') {
+            refused += 1;
+        }
+    }
+    assert!(agree >= 16_198, "{agree} cases answer as PostgreSQL does");
+    assert!(
+        refused <= 785,
+        "{refused} cases PostgreSQL answers are refused"
+    );
+    assert!(
+        accepted <= 79,
+        "{accepted} values PostgreSQL refuses are stored"
+    );
+}
+
 /// Replays every sixth line of the corpus, from line `part` on.
 async fn replay_corpus(part: usize) {
     let path = concat!(
@@ -10390,8 +10615,10 @@ async fn replay_corpus(part: usize) {
         };
         cases += 1;
         assert!(
-            here.is_empty() || here.starts_with('!'),
-            "only a refusal may differ: {line}"
+            here.is_empty()
+                || here.starts_with('!')
+                || (matches!(kind, "write" | "assign") && postgresql == "!42804"),
+            "only a refusal, or a value PostgreSQL refuses to store, may differ: {line}"
         );
         let mut corpus = Corpus {
             client: &client,

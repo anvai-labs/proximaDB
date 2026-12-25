@@ -1744,9 +1744,7 @@ fn lower_expr(expr: &SqlExpr, scope: &Scope, ctx: &mut LoweringCtx) -> Result<Ex
             let raw = ts.value.value.clone().into_string().ok_or_else(|| {
                 FrontendError::InvalidLiteral(format!("DATE literal: {:?}", ts.value.value))
             })?;
-            let days = proximadb_data_model::parse_iso_date_to_days(&raw)
-                .ok_or_else(|| FrontendError::InvalidLiteral(format!("DATE '{raw}'")))?;
-            Ok(Expr::literal(ProximaValue::Date(days)))
+            date_literal(&raw)
         }
         SqlExpr::TypedString(ts) => Err(FrontendError::Unsupported(format!(
             "typed string literal: {}",
@@ -1871,6 +1869,14 @@ fn lower_expr(expr: &SqlExpr, scope: &Scope, ctx: &mut LoweringCtx) -> Result<Ex
         SqlExpr::Cast {
             expr, data_type, ..
         } => {
+            // `DATE 'text'` as the DML parser writes it. In a query the cast
+            // stays one: a date constant is not lowered for a published table.
+            if ctx.upsert
+                && matches!(data_type, SqlDataType::Date)
+                && let Some(text) = quoted_text(expr)
+            {
+                return date_literal(text);
+            }
             let inner = lower_expr(expr, scope, ctx)?;
             if let Some(null) = null_of_type(&inner, data_type) {
                 return Ok(null);
@@ -2068,6 +2074,24 @@ fn all_certainly_text<'a>(values: impl Iterator<Item = &'a Expr>) -> bool {
         })
         .peekable();
     values.peek().is_some() && values.all(certainly_text)
+}
+
+/// The day an ISO date states.
+fn date_literal(text: &str) -> Result<Expr, FrontendError> {
+    proximadb_data_model::parse_iso_date_to_days(text)
+        .map(|days| Expr::literal(ProximaValue::Date(days)))
+        .ok_or_else(|| FrontendError::InvalidLiteral(format!("DATE '{text}'")))
+}
+
+/// The text of a quoted constant, through parentheses.
+fn quoted_text(expr: &SqlExpr) -> Option<&str> {
+    match strip_nested(expr) {
+        SqlExpr::Value(value) => match &value.value {
+            SqlValue::SingleQuotedString(text) => Some(text),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// `inner` as a value of `target`; the text of a constant is cut to the length

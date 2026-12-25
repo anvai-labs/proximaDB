@@ -168,7 +168,15 @@ from the statement, as one it leaves undeclared; the query was refused.
 
 **Fixed (SQL):** `NUMERIC ' 5 '` is the number 5, as `CAST(' 5 ' AS NUMERIC)` is. A write
 stored its text, blanks included, in a text column and took `NUMERIC ' x '`, which is
-now refused with `22P02`. The same holds for the other types.
+now refused with `22P02`. A cast to `NUMERIC` reads `1_000` and `0x1F`. `CHAR 'abc'`
+keeps its text, as in PostgreSQL, where `CAST('abc' AS CHAR)` is one character. A type's
+name before anything but a text (`INT 5`) is a syntax error, `42601`.
+
+**Fixed (SQL):** a write of a `timestamp(n)` or a `time(n)` rounds its text to `n` fraction
+digits, as PostgreSQL does.
+
+**Breaking (SQL):** `ON CONFLICT DO UPDATE SET` refuses a `CHAR` for a column that is no
+text (`42804`), as it does `'5'::text`; `SET i = CHAR '5'` stored 5.
 
 **Fixed (SQL):** `concat` skips a `NULL` argument on every route.
 

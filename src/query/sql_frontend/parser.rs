@@ -295,21 +295,45 @@ pub(crate) enum ExactPredicateCast {
 }
 
 /// The character types a cast may name: text and its spellings.
-fn is_character_type(data_type: &sqlparser::ast::DataType) -> bool {
+pub(crate) fn is_character_type(data_type: &sqlparser::ast::DataType) -> bool {
     use sqlparser::ast::DataType;
     matches!(
         data_type,
         DataType::Text
             | DataType::Varchar(_)
-            | DataType::Char(_)
-            | DataType::Character(_)
             | DataType::CharVarying(_)
             | DataType::CharacterVarying(_)
             | DataType::Nvarchar(_)
             | DataType::String(_)
             | DataType::Clob(_)
-    )
+    ) || char_length(data_type).is_some()
 }
+
+/// The length of a CHAR, one where `CHAR` states none. `Some(None)` for BPCHAR,
+/// the CHAR without a length that `CHAR 'text'` is. `None` for any other type.
+fn char_length(
+    data_type: &sqlparser::ast::DataType,
+) -> Option<Option<sqlparser::ast::CharacterLength>> {
+    use sqlparser::ast::{CharacterLength, DataType};
+
+    match data_type {
+        DataType::Char(length) | DataType::Character(length) => {
+            Some(Some(length.unwrap_or(CharacterLength::IntegerLength {
+                length: 1,
+                unit: None,
+            })))
+        }
+        DataType::Custom(name, modifiers)
+            if modifiers.is_empty() && name.to_string().eq_ignore_ascii_case(BPCHAR) =>
+        {
+            Some(None)
+        }
+        _ => None,
+    }
+}
+
+/// PostgreSQL's name for a CHAR without a length.
+const BPCHAR: &str = "bpchar";
 
 /// `text` cast to a character type: cut to the length the type states, and
 /// without the trailing spaces of a CHAR, which no text it is compared with or
@@ -317,19 +341,23 @@ fn is_character_type(data_type: &sqlparser::ast::DataType) -> bool {
 fn cast_text(data_type: &sqlparser::ast::DataType, text: &str) -> Option<String> {
     use sqlparser::ast::{CharLengthUnits, CharacterLength, DataType};
 
-    let (length, padded) = match data_type {
-        DataType::Char(length) | DataType::Character(length) => {
-            let one = CharacterLength::IntegerLength {
-                length: 1,
-                unit: None,
-            };
-            (Some(length.unwrap_or(one)), true)
-        }
-        DataType::Varchar(length)
-        | DataType::CharVarying(length)
-        | DataType::CharacterVarying(length) => (*length, false),
-        DataType::Text | DataType::Nvarchar(None) | DataType::String(None) => (None, false),
-        DataType::Clob(None) => (None, false),
+    let char_length = char_length(data_type);
+    let padded = char_length.is_some();
+    let length = match (char_length, data_type) {
+        (Some(length), _) => length,
+        (
+            None,
+            DataType::Varchar(length)
+            | DataType::CharVarying(length)
+            | DataType::CharacterVarying(length),
+        ) => *length,
+        (
+            None,
+            DataType::Text
+            | DataType::Nvarchar(None)
+            | DataType::String(None)
+            | DataType::Clob(None),
+        ) => None,
         _ => return None,
     };
     let text = match length {
@@ -595,23 +623,21 @@ impl SqlFrontendParser {
 
     /// Parse SQL text into the internal AST.
     pub fn parse(&self, sql: &str) -> Result<Query> {
-        // Parse SQL using sqlparser-rs
-        let statements = parse_admitted(sql, &self.dialect)?;
+        self.convert_statement(&self.only_statement(sql)?)
+    }
 
-        if statements.is_empty() {
-            return Err(anyhow!("No SQL statements found"));
-        }
-
+    /// The one statement of `sql`.
+    fn only_statement(&self, sql: &str) -> Result<Statement> {
+        let mut statements = parse_admitted(sql, &self.dialect)?;
         if statements.len() > 1 {
             return Err(anyhow!(
                 "Multiple statements not supported, found {}",
                 statements.len()
             ));
         }
-
-        // Convert the first statement to internal AST
-        let statement = &statements[0];
-        self.convert_statement(statement)
+        statements
+            .pop()
+            .ok_or_else(|| anyhow!("No SQL statements found"))
     }
 
     fn convert_statement(&self, statement: &Statement) -> Result<Query> {
@@ -1529,21 +1555,14 @@ impl SqlFrontendParser {
 
     /// Parse SQL text and return a DML statement if it's INSERT/UPDATE/DELETE
     pub fn parse_dml(&self, sql: &str) -> Result<Option<DmlStatement>> {
-        let statements = parse_admitted(sql, &self.dialect)?;
-
-        if statements.is_empty() {
-            return Err(anyhow!("No SQL statements found"));
+        let mut statement = self.only_statement(sql)?;
+        // The query of an INSERT … SELECT is another engine's to read.
+        let copies = matches!(&statement, Statement::Insert(insert)
+            if insert.source.as_ref().is_some_and(|source| !matches!(*source.body, SetExpr::Values(_))));
+        if !copies {
+            normalize_constants(&mut statement)?;
         }
-
-        if statements.len() > 1 {
-            return Err(anyhow!(
-                "Multiple statements not supported, found {}",
-                statements.len()
-            ));
-        }
-
-        let statement = &statements[0];
-        self.try_convert_dml(statement)
+        self.try_convert_dml(&statement)
     }
 
     /// Parse a `SELECT` statement and return its `WHERE` clause as the same
@@ -1583,6 +1602,7 @@ impl SqlFrontendParser {
         mut predicate: SqlExpr,
         relation: Option<&TableFactor>,
     ) -> Result<WhereClause> {
+        normalize_constants(&mut predicate)?;
         let _ = sqlparser::ast::visit_expressions_mut(&mut predicate, |expr| {
             let column = match expr {
                 SqlExpr::Identifier(column) => Some(column),
@@ -2028,9 +2048,6 @@ impl SqlFrontendParser {
                     _ => Self::typed_literal(data_type, inner),
                 }
             }
-            SqlExpr::TypedString(typed) => {
-                self.convert_expr_to_dml_literal(&typed_string_cast(typed))
-            }
             SqlExpr::Identifier(ident) => {
                 // Could be DEFAULT or a column reference
                 if ident.value.eq_ignore_ascii_case("DEFAULT") {
@@ -2050,7 +2067,7 @@ impl SqlFrontendParser {
         }
     }
 
-    /// A text a DATE, TIMESTAMP, TIMESTAMPTZ or UUID literal or cast states the
+    /// A text a DATE, TIME(p), TIMESTAMP, TIMESTAMPTZ or UUID literal or cast states the
     /// type of, as that type reads and writes it: the zone of `TIMESTAMPTZ '… +05'`
     /// counts whatever column takes the value, that of `TIMESTAMP '… +05'`
     /// never does. Any other type leaves the literal as it is.
@@ -2061,21 +2078,26 @@ impl SqlFrontendParser {
         use proximadb_data_model::{ProximaType, TimeUnit};
         use sqlparser::ast::{DataType, TimezoneInfo};
 
-        let data_type = match data_type {
-            DataType::Date => ProximaType::Date,
-            DataType::Timestamp(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
-                ProximaType::TimestampTz(TimeUnit::Microsecond)
+        let (data_type, precision) = match data_type {
+            DataType::Date => (ProximaType::Date, None),
+            DataType::Timestamp(precision, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
+                (ProximaType::TimestampTz(TimeUnit::Microsecond), *precision)
             }
-            DataType::Timestamp(..) | DataType::Datetime(..) => {
-                ProximaType::Timestamp(TimeUnit::Microsecond)
+            DataType::Timestamp(precision, _) | DataType::Datetime(precision) => {
+                (ProximaType::Timestamp(TimeUnit::Microsecond), *precision)
             }
-            DataType::Uuid => ProximaType::Uuid,
+            DataType::Time(
+                precision @ Some(_),
+                TimezoneInfo::None | TimezoneInfo::WithoutTimeZone,
+            ) => (ProximaType::Time(TimeUnit::Microsecond), *precision),
+            DataType::Uuid => (ProximaType::Uuid, None),
             _ => return Ok(inner),
         };
-        let SqlValueLiteral::String(text) = &inner else {
+        let (SqlValueLiteral::String(text) | SqlValueLiteral::Text(text)) = &inner else {
             return Ok(inner);
         };
-        let canonical = crate::services::dml::input_text::canonical_text(&data_type, text)?;
+        let canonical =
+            crate::services::dml::input_text::canonical_text_at(&data_type, text, precision)?;
         Ok(canonical.map_or(inner, SqlValueLiteral::String))
     }
 
@@ -2398,7 +2420,9 @@ impl SqlFrontendParser {
     /// function writes it (integer decimal, NUMERIC scale without an
     /// exponent, float shortest round-trip, boolean `true`/`false`), so the
     /// value stays text (`CAST(3.5 AS text)` into an integer column is
-    /// refused instead of rounded to 4).
+    /// refused instead of rounded to 4). A text its length cuts is `Text`,
+    /// which only a text column stores: `CHAR(2) '2026-01-15'` is no 20. A
+    /// further cast to a character type leaves it one.
     fn literal_as_text(
         data_type: &sqlparser::ast::DataType,
         literal: &SqlValueLiteral,
@@ -2428,7 +2452,14 @@ impl SqlFrontendParser {
             other => return Ok(other.clone()),
         };
         cast_text(data_type, &text)
-            .map(SqlValueLiteral::String)
+            .map(|cast| {
+                let cut = cast.trim_end_matches(' ') != text.trim_end_matches(' ');
+                if !cut && !matches!(literal, SqlValueLiteral::Text(_)) {
+                    SqlValueLiteral::String(cast)
+                } else {
+                    SqlValueLiteral::Text(cast)
+                }
+            })
             .ok_or_else(|| {
                 RelationalConstraintViolation::new(
                     RelationalConstraintKind::FeatureNotSupported,
@@ -2455,7 +2486,9 @@ impl SqlFrontendParser {
         };
         Ok(match inner {
             SqlValueLiteral::Boolean(value) => SqlValueLiteral::Boolean(*value),
-            SqlValueLiteral::String(text) => SqlValueLiteral::Boolean(parse(text)?),
+            SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) => {
+                SqlValueLiteral::Boolean(parse(text)?)
+            }
             SqlValueLiteral::Integer(value) => SqlValueLiteral::Boolean(*value != 0),
             SqlValueLiteral::Null => SqlValueLiteral::Null,
             other => other.clone(),
@@ -2798,13 +2831,8 @@ impl SqlFrontendParser {
         if let Some(TableFactor::Table { name, alias, .. }) = relation {
             check_qualifiers(expr, name, alias.as_ref())?;
         }
-        let mut expr = expr.clone();
-        let _ = sqlparser::ast::visit_expressions_mut(&mut expr, |expr| {
-            plain_string_constant(expr);
-            std::ops::ControlFlow::<()>::Continue(())
-        });
-        let operator = self.determine_logical_operator_dml(&expr);
-        let conditions = self.flatten_conditions_for_op(&expr, operator)?;
+        let operator = self.determine_logical_operator_dml(expr);
+        let conditions = self.flatten_conditions_for_op(expr, operator)?;
         Ok(WhereClause {
             conditions,
             operator,
@@ -2980,7 +3008,6 @@ impl SqlFrontendParser {
                     .fold_constant(left)?
                     .arithmetic(op.clone(), self.fold_constant(right)?);
             }
-            SqlExpr::TypedString(typed) => return self.fold_constant(&typed_string_cast(typed)),
             _ => FoldedConstant::NotConstant,
         })
     }
@@ -3211,12 +3238,6 @@ impl SqlFrontendParser {
             }
         }
 
-        let typed_literal;
-        if let SqlExpr::TypedString(typed) = operand {
-            typed_literal = typed_string_cast(typed);
-            operand = &typed_literal;
-        }
-
         // A sign belongs to a number: PostgreSQL has no `- date` or `+ boolean`,
         // of a NULL no more than of a value (42883).
         let signed_type = sign.and_then(|sign| Some((sign, unsigned_type(operand)?)));
@@ -3333,8 +3354,8 @@ impl SqlFrontendParser {
                 };
                 let text = crate::services::dml::pg_trim_space(&lexical);
                 if numeric_text(text).is_none() {
-                    // NaN, an infinity and a radix or a `_` between digits are
-                    // NUMERIC to PostgreSQL and not read here.
+                    // NaN and an infinity are NUMERIC to PostgreSQL and not
+                    // read here.
                     return Err(
                         if text
                             .trim_start_matches(['+', '-'])
@@ -3388,18 +3409,15 @@ impl SqlFrontendParser {
     /// against a TEXT column those of the constant alone, and the catalog holds
     /// one type for the two.
     fn comparison_operand(&self, expression: &SqlExpr) -> Result<SqlValueLiteral> {
-        use sqlparser::ast::DataType;
-
         let mut operand = expression;
         while let SqlExpr::Nested(inner) = operand {
             operand = inner;
         }
         let data_type = match operand {
             SqlExpr::Cast { data_type, .. } => Some(data_type),
-            SqlExpr::TypedString(typed) => Some(&typed.data_type),
             _ => None,
         };
-        if matches!(data_type, Some(DataType::Char(_) | DataType::Character(_))) {
+        if data_type.and_then(char_length).is_some() {
             return Err(unsupported_in_where(
                 "comparing with a CHAR is not supported",
             ));
@@ -3597,16 +3615,6 @@ impl SqlFrontendParser {
     }
 }
 
-/// `T 'text'` as the cast of its text PostgreSQL reads it as.
-fn typed_string_cast(typed: &sqlparser::ast::TypedString) -> SqlExpr {
-    SqlExpr::Cast {
-        kind: sqlparser::ast::CastKind::Cast,
-        expr: Box::new(SqlExpr::Value(typed.value.clone())),
-        data_type: typed.data_type.clone(),
-        format: None,
-    }
-}
-
 /// The text of a number, or of a text that is one, as a cast to NUMERIC reads
 /// it: a float gives the digits its type is good for, a word (`inf`) is spelled
 /// as PostgreSQL prints it. `None` for what is no number.
@@ -3622,8 +3630,8 @@ fn numeric_literal(literal: &SqlValueLiteral) -> Option<String> {
         | SqlValueLiteral::Text(text) => {
             let text = crate::services::dml::pg_trim_space(text);
             numeric_word(text)
-                .or_else(|| crate::services::dml::DmlService::decimal_token(text).map(|_| text))
                 .map(str::to_string)
+                .or_else(|| crate::services::dml::pg_numeric_input(text))
         }
         _ => None,
     }
@@ -3660,18 +3668,61 @@ fn numeric_text(text: &str) -> Option<&str> {
     }
 }
 
-/// Writes a string constant of another spelling (`E'…'`, `U&'…'`, `$$…$$`) as
-/// a quoted one: the tokenizer has read its escapes. `N'…'` is a CHAR.
-fn plain_string_constant(expr: &mut SqlExpr) {
-    let SqlExpr::Value(constant) = expr else {
-        return;
-    };
-    let text = match &mut constant.value {
+/// Writes every constant of a statement or an expression in the one spelling
+/// its readers know, before any of them runs. `E'…'`, `U&'…'` and `$$…$$` are
+/// quoted texts, whose escapes the tokenizer has read; `N'…'` is a CHAR. A
+/// typed literal `T 'text'` is the cast of that text to `T`, so nothing else
+/// reads one. Only a text may follow a type's name: `INT 5` is a syntax error,
+/// though the parser takes it.
+fn normalize_constants<Node: sqlparser::ast::VisitMut>(node: &mut Node) -> Result<()> {
+    use sqlparser::ast::{DataType, Ident, ObjectName};
+    use std::ops::ControlFlow;
+
+    let refused = sqlparser::ast::visit_expressions_mut(node, |expr| {
+        match expr {
+            SqlExpr::Value(constant) => plain_string_constant(&mut constant.value),
+            SqlExpr::TypedString(typed) => {
+                plain_string_constant(&mut typed.value.value);
+                if !matches!(typed.value.value, Value::SingleQuotedString(_)) {
+                    return ControlFlow::Break(
+                        RelationalConstraintViolation::new(
+                            RelationalConstraintKind::SyntaxError,
+                            format!("syntax error at or near \"{}\"", typed.value),
+                        )
+                        .into(),
+                    );
+                }
+                // `CHAR 'text'` states no length, `CAST('text' AS CHAR)` one.
+                let data_type = match &typed.data_type {
+                    DataType::Char(None) | DataType::Character(None) => {
+                        DataType::Custom(ObjectName::from(vec![Ident::new(BPCHAR)]), Vec::new())
+                    }
+                    stated => stated.clone(),
+                };
+                *expr = SqlExpr::Cast {
+                    kind: sqlparser::ast::CastKind::Cast,
+                    expr: Box::new(SqlExpr::Value(typed.value.clone())),
+                    data_type,
+                    format: None,
+                };
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    });
+    match refused {
+        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+fn plain_string_constant(constant: &mut Value) {
+    let text = match constant {
         Value::EscapedStringLiteral(text) | Value::UnicodeStringLiteral(text) => text,
         Value::DollarQuotedString(quoted) => &mut quoted.value,
         _ => return,
     };
-    constant.value = Value::SingleQuotedString(std::mem::take(text));
+    *constant = Value::SingleQuotedString(std::mem::take(text));
 }
 
 /// The text of an untyped quoted constant, through parentheses.
@@ -5476,11 +5527,21 @@ mod tests {
             "REAL",
             "DOUBLE PRECISION",
             "TEXT",
+            "VARCHAR",
+            "VARCHAR(2)",
+            "CHAR(2)",
+            "CHAR",
+            "CHARACTER",
             "BOOLEAN",
             "DATE",
             "TIMESTAMP",
             "UUID",
         ] {
+            // `CHAR 'text'` has no length; `CAST('text' AS CHAR)` has one.
+            let cast_type = match data_type {
+                "CHAR" | "CHARACTER" => "bpchar",
+                stated => stated,
+            };
             for text in [
                 "5",
                 " 5 ",
@@ -5500,15 +5561,10 @@ mod tests {
                 "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
             ] {
                 for around in ["{}", "({})::text", "(-({}))::text", "-({})", "({})::int"] {
-                    // A refusal quotes the operand as it was written.
                     let literal = format!("{data_type} '{text}'");
-                    let cast = format!("CAST('{text}' AS {data_type})");
+                    let cast = format!("CAST('{text}' AS {cast_type})");
                     let typed = around.replace("{}", &literal);
-                    assert_eq!(
-                        read(&typed).replace(&literal, &cast),
-                        read(&around.replace("{}", &cast)),
-                        "{typed}"
-                    );
+                    assert_eq!(read(&typed), read(&around.replace("{}", &cast)), "{typed}");
                 }
             }
         }
@@ -6675,21 +6731,7 @@ impl SqlFrontendParser {
             return Ok(Some(result));
         }
 
-        let statements = parse_admitted(sql, &self.dialect)?;
-
-        if statements.is_empty() {
-            return Err(anyhow!("No SQL statements found"));
-        }
-
-        if statements.len() > 1 {
-            return Err(anyhow!(
-                "Multiple statements not supported, found {}",
-                statements.len()
-            ));
-        }
-
-        let statement = &statements[0];
-        self.try_convert_ddl(statement)
+        self.try_convert_ddl(&self.only_statement(sql)?)
     }
 
     /// Intercept `ALTER TABLE <name> MATERIALIZE` before sqlparser (MATERIALIZE is a

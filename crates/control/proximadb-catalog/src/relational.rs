@@ -76,6 +76,9 @@ pub enum RelationalConstraintKind {
     /// An operator whose operands are all unknown chooses no candidate —
     /// SQLSTATE `42725` (ambiguous_function): `'2' - '1'`.
     AmbiguousFunction,
+    /// A form the grammar does not have, which the parser took — SQLSTATE
+    /// `42601` (syntax_error): `INT 5`.
+    SyntaxError,
     /// No cast exists between the two types — SQLSTATE `42846`
     /// (cannot_coerce), TD-DML-3.
     CannotCoerce,
@@ -107,6 +110,7 @@ impl RelationalConstraintKind {
             Self::DatatypeMismatch => "42804",
             Self::UndefinedFunction => "42883",
             Self::AmbiguousFunction => "42725",
+            Self::SyntaxError => "42601",
             Self::CannotCoerce => "42846",
             Self::InsufficientPrivilege => "42501",
         }

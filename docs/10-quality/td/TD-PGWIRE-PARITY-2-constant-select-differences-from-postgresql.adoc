@@ -93,6 +93,12 @@ does not read is 22007, 22008 or 22P02 before any row is read, and a type the
 reader cannot compare (json 42883; jsonb, bytea and vectors 0A000) is refused.
 A DATE compared with a timestamp is that day's midnight.
 
+Fixed with it: `LIKE` on a column that is no text. PostgreSQL has no such
+operator (42883), and the reader evaluated it on INT, NUMERIC and DATE columns.
+`DELETE FROM t WHERE i LIKE '%'` deleted every row, as did `i NOT LIKE NULL OR
+i LIKE '%'`. A SELECT of rows, an UPDATE and a DELETE answer 42883 now, before
+any row is read. A `count(*)` still does not check it (the row below).
+
 The second review of that fix (2026-12-22) replaced the general date and UUID
 parsers with strict readers (`src/services/dml/input_text.rs`, and `parse_uuid_text` in
 `proximadb-data-model`), used by the
@@ -106,7 +112,6 @@ writes and the `WHERE` alike. What they leave, each a refusal or a limit:
 * A TIMESTAMP, TIMESTAMPTZ or TIME column keeps milliseconds. A literal with
   microseconds is stored cut to the millisecond, so `WHERE ts = '….123456'`
   does not find the row that literal wrote; PostgreSQL does.
-* `TIMESTAMP(0) '…'` is not rounded to its precision.
 * A TIME of `24:00:00` (or `23:59:60`, which PostgreSQL reads as the same) is
   refused with 0A000 in a write: an Arrow or Parquet time ends before 24:00.
 * PostgreSQL reads `0x10` in a REAL or DOUBLE PRECISION text, and `0xA` or `1_0`
@@ -119,17 +124,34 @@ writes and the `WHERE` alike. What they leave, each a refusal or a limit:
   `LEAST`. What they do not unify is an error, never a comparison of texts. A
   `SELECT` PostgreSQL refuses there with 22P02, 42804 or 42883 is 0A000.
 * `INSERT INTO t AS o …` is 42601: the parser reads no alias there.
-* `'0x1F'::numeric` and `'1_0'::numeric` are 22P02; PostgreSQL reads 31 and 10.
+* `'0x…'::numeric` beyond 128 bits is refused; PostgreSQL reads it.
+* A text column takes `TIME 'x'`, `JSON 'x'` and `BYTEA '\x6'` unchecked, where
+  PostgreSQL refuses them, and keeps `TIME '5:00'`, `JSONB` and `BYTEA 'abc'` as
+  they are written. `NUMERIC(5,1) '5.25'` is not rounded to its scale.
 * `CASE WHEN length('a') = 1 THEN 1 ELSE 9223372036854775807 + 1 END` is 22003;
   PostgreSQL folds `length('a')` and answers 1. The engine's integers wrap, so
   an overflow in an operand that may be reached is refused.
 
 `scripts/pgwire_drivers/predicate_corpus.py` records what PostgreSQL 19.0
-answers to 15,605 predicates, assigned values and expressions in
+answers to 19,631 predicates, assigned values and expressions in
 `tests/fixtures/pgwire_predicate_corpus.tsv`;
-`tests/pgwire_sqlstate_e2e.rs` replays them in CI, in six parts. In 2,919 of them this
-server refuses, or refuses with another SQLSTATE, and the file names each one.
-An accepted answer that is not PostgreSQL's fails the test.
+`tests/pgwire_sqlstate_e2e.rs` replays them in CI, in six parts. 16,198
+answers are the same. In 785 cases PostgreSQL answers and this server refuses;
+in 2,569 both refuse, with another SQLSTATE; in 79 a write stores a value
+of a type PostgreSQL refuses for the column (42804), such as `CHAR '7'` for a number
+column or `5` for a DATE. No other answer differs: no wrong value, no wrong row. A test
+lets the first number only grow and lets neither the refusals nor the stored values
+grow. The 785 refusals:
+
+* 150: a parameter of a type this server has no value for, or of one no operator here takes
+* 148: a cast to a type with a length or a precision, in a `WHERE` or an aggregate
+* 134: a comparison with a `CHAR`
+* 105: an expression in an aggregate query or an upsert
+* 102: a spelling of a date or a time
+* 52: a radix or a `_` in the text of a float or an integer
+* 44: other constant arithmetic and casts
+* 34: `NaN` and an infinity of `NUMERIC`
+* 16: `BIT`, `INTERVAL`, `TIMETZ` and `MONEY`
 
 Where the evaluation lives, 2026-12-19: the Component row above names
 `constant_select` in `src/query/execution/datafusion_engine.rs`. On develop
@@ -162,6 +184,16 @@ it is not lost. Fixtures: `p (id INT PRIMARY KEY, b BIGINT)` holds
 | `SELECT count(*) FROM p WHERE id = 1 OR id = '1'` | `1` | `2` — the key lookup matches an integer, a float and a string spelling of one key by text
 | `SELECT count(*) FROM p WHERE id = -9223372036854775808` | `0` | `0` on this fixture. The review reported `0` where PostgreSQL answered `1`; with a row holding the bigint minimum, `WHERE b = -9223372036854775808` answers `1` on both here — not reproduced
 | `INSERT INTO p (id, b) VALUES (4, 7::text)`, and the same with `$1::text` for an int2-typed `7` | 42804 `column "b" is of type bigint but expression is of type text` | stores `7`
+| `INSERT … VALUES (5)`, `(5::int)` or `(INT '5')` into a DATE, a TIME or a TIMESTAMP column | 42804 | stored, as days since 1970-01-01 in a DATE and as milliseconds in the others. `INT '5'` into a DATE or a TIMESTAMP was XX000 until a typed literal became the cast of its text
+| `INSERT … VALUES (CHAR '7')` or `(TEXT '7')` into a number column | 42804 | stores `7`, as `'7'::text` does. A text its length cuts, such as `CHAR(2) '2026-01-15'`, is refused (42804)
+| `SET t = COALESCE(12345::varchar(2), t)` in an upsert, or the cast in a `CASE` | `12` | stores `12345`, as before PR #2761: the relational engine cuts a quoted constant only
+| `INSERT … VALUES (JSON '5')` or `SET n = JSON '5'` in an upsert, into a number column | 42804 | stored. Until PR #2761 the upsert of a NUMERIC was 42804
+| `INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = $1` with a parameter declared `bpchar` (`5`), into a NUMERIC, a TIMESTAMP or a TIMESTAMPTZ column | 42804 | stored where the server before PR #2761 refused too (42804). `two_upserts_store_a_text_that_postgresql_refuses` holds today's answer; the PR on casts changes it
+| `… DO UPDATE SET i = concat('31x'::varchar(2), '')`, or the same with `upper`, `trim` or `\|\|` | 42804 | stores `31` where the server before PR #2761 refused too (22P02); it stored `upper('31')`. Same test, same PR
+| `INSERT INTO t (id, t) VALUES (2, '9999-12-31 23:59:59.9'::timestamp(0))` into a TEXT column | `10000-01-01 00:00:00` | `+10000-01-01 00:00:00`; before PR #2761 the text was not rounded
+| `INSERT … VALUES (true::int)` or `((BOOLEAN 't')::int)` into a TEXT column | `1` | stores `true`; the cast waits for the rule that refuses a number for a DATE or a TIME column
+| `INSERT … VALUES ((BOOLEAN 't')::real)`, `((NUMERIC '1.5')::boolean)`, `((NUMERIC '1e3')::date)` into a TEXT or a number column | 42846 | the operand is stored, as `true::real`, `1.5::boolean` and `1e3::date` are
+| `INSERT … VALUES (INT '5' + 1)`, `(5)` or `(TEXT '10:00')` into a JSON column, the last into a TIME | 42804 | stored
 | `SELECT (1e3)::text` | `1000` | `1000.0` — the float output function never exponentiates
 | `SELECT 1e100::text` | `1` followed by 100 zeros | `1e100`
 | `SELECT id FROM w ORDER BY id LIMIT ($1)`, `… LIMIT $1::int`, `… LIMIT CAST($1 AS int)` for an int4-typed `2` | rows 1, 2 | 0A000 `legacy single-table SELECT cannot serve this LIMIT expression`
@@ -213,6 +245,7 @@ it is not lost. Fixtures: `p (id INT PRIMARY KEY, b BIGINT)` holds
 | `count(*) … WHERE NOT (1 BETWEEN 2 AND i)`, `i` NULL (develop too) | counts the row, since `1 >= 2` decides | does not
 | a value the column's type cannot read, such as `''` in a UUID column or `'nope'` in a DATE one. SQL refuses to write such a value (22P02); versions before PR #2761 stored it, and REST still does | no such row | it matches no comparison, `<>` included. An aggregate, a join or an upsert reads one in a UUID column as NULL, so `count(*) … WHERE u IS NULL` counts it, while `SELECT … WHERE u IS NOT NULL` shows it. Before, the texts were compared
 | `payload->>'k' LIKE 'p%'`, `IN (…)`, `IS NULL` or `payload @> …` in a plain `SELECT … WHERE` (develop too) | the rows | no row; `count(*)` with the first three counts them
+| `SELECT count(*) … WHERE d < DATE '…'` over a table published with MATERIALIZE | a column `count` | a column `count(*)`: `proxima_value_to_scalar` lowers no date constant, so the statement runs from its text
 | `count(*) … WHERE GREATEST(d, DATE '…') = d`, or `LEAST`, over dates, times or booleans | the count | XX000: the relational engine compares numbers, text and UUIDs there
 | `count(*) … WHERE tm IN ($1, '10:00')`, `tm` a TIME column | the count | 42883: the engine has no cast from text to TIME
 | `GREATEST(b, r) = b`, `LEAST(b, r) = b`, `b` BIGINT and `r` REAL of 16777217 | not equal | equal, as `b = 16777217` rounds to the REAL

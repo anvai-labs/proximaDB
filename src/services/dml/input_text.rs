@@ -304,15 +304,42 @@ pub(super) fn date_days(text: &str) -> anyhow::Result<i32> {
     Ok(i32::try_from(days)?)
 }
 
-/// The text PostgreSQL's output function gives `text` read as a DATE,
-/// TIMESTAMP, TIMESTAMPTZ or UUID. A literal or a parameter that states its type
+/// `micros` rounded to `precision` fraction digits as PostgreSQL rounds a
+/// `timestamp(p)` or a `time(p)`: half away from its zero, which is the year
+/// 2000 for a timestamp and midnight for a time.
+fn rounded(data_type: &ProximaType, micros: i64, precision: Option<u64>) -> i64 {
+    const YEAR_2000: i64 = 946_684_800_000_000;
+    let Some(digits @ 0..6) = precision.and_then(|digits| u32::try_from(digits).ok()) else {
+        return micros;
+    };
+    let zero = match data_type {
+        ProximaType::Time(_) => 0,
+        _ => YEAR_2000,
+    };
+    let unit = 10_i64.pow(6 - digits);
+    let distance = micros - zero;
+    let units = (distance.abs() + unit / 2) / unit;
+    zero + distance.signum() * units * unit
+}
+
+/// [`canonical_text_at`] every fraction digit PostgreSQL keeps.
+pub(crate) fn canonical_text(
+    data_type: &ProximaType,
+    text: &str,
+) -> anyhow::Result<Option<String>> {
+    canonical_text_at(data_type, text, None)
+}
+
+/// The text PostgreSQL's output function gives `text` read as a DATE, TIME,
+/// TIMESTAMP, TIMESTAMPTZ or UUID, of `precision` fraction digits. A literal or a parameter that states its type
 /// (`TIMESTAMPTZ '… 10:00:00+05'`) is read by that type first and assigned to
 /// or compared with a column of another one afterwards, so it goes on in this
 /// form: the column's own reader then finds the value the type had.
 /// `Ok(None)` for a type whose text is not read here.
-pub(crate) fn canonical_text(
+pub(crate) fn canonical_text_at(
     data_type: &ProximaType,
     text: &str,
+    precision: Option<u64>,
 ) -> anyhow::Result<Option<String>> {
     if matches!(data_type, ProximaType::Uuid) {
         return proximadb_data_model::parse_uuid_text(text)
@@ -331,14 +358,22 @@ pub(crate) fn canonical_text(
     }
     if !matches!(
         data_type,
-        ProximaType::Timestamp(_) | ProximaType::TimestampTz(_)
+        ProximaType::Time(_) | ProximaType::Timestamp(_) | ProximaType::TimestampTz(_)
     ) {
         return Ok(None);
     }
     let Some(micros) = temporal_microseconds(data_type, text).transpose()? else {
         return Ok(None);
     };
-    let mut canonical = calendar_text(micros, "%Y-%m-%d %H:%M:%S")?;
+    let micros = rounded(data_type, micros, precision);
+    let mut canonical = if matches!(data_type, ProximaType::Time(_)) {
+        // The clock of a TIME ends at 24:00:00.
+        let seconds = micros / 1_000_000;
+        let (minutes, second) = (seconds / 60, seconds % 60);
+        format!("{:02}:{:02}:{second:02}", minutes / 60, minutes % 60)
+    } else {
+        calendar_text(micros, "%Y-%m-%d %H:%M:%S")?
+    };
     let fraction = micros.rem_euclid(1_000_000);
     if fraction != 0 {
         canonical.push_str(format!(".{fraction:06}").trim_end_matches('0'));
@@ -366,6 +401,61 @@ mod tests {
 
     fn sqlstate(error: &anyhow::Error) -> &'static str {
         find_relational_constraint_violation(error).map_or("none", |violation| violation.sqlstate())
+    }
+
+    /// Every answer is PostgreSQL 19.0's (`SELECT '…'::timestamp(p)`, `::time(p)`).
+    #[test]
+    fn a_precision_rounds_as_postgresql_rounds() {
+        const TIME: ProximaType = ProximaType::Time(Millisecond);
+        for (data_type, text, precision, expected) in [
+            (TIMESTAMP, "2026-01-15 23:59:59.5", 0, "2026-01-16 00:00:00"),
+            (
+                TIMESTAMP,
+                "2026-01-15 10:00:00.123456",
+                3,
+                "2026-01-15 10:00:00.123",
+            ),
+            (
+                TIMESTAMP,
+                "2026-01-15 10:00:00.123456",
+                5,
+                "2026-01-15 10:00:00.12346",
+            ),
+            (
+                TIMESTAMP,
+                "2026-01-15 10:00:00.123456",
+                9,
+                "2026-01-15 10:00:00.123456",
+            ),
+            (
+                TIMESTAMP,
+                "2026-01-15 10:00:00.0005",
+                3,
+                "2026-01-15 10:00:00.001",
+            ),
+            (TIMESTAMP, "1999-12-31 23:59:59.5", 0, "1999-12-31 23:59:59"),
+            (
+                TIMESTAMP,
+                "1960-05-05 01:02:03.4995",
+                3,
+                "1960-05-05 01:02:03.499",
+            ),
+            (
+                TIMESTAMP,
+                "1960-05-05 01:02:03.0005",
+                3,
+                "1960-05-05 01:02:03",
+            ),
+            (TIMESTAMP, "0044-03-15 10:00:00.5", 0, "0044-03-15 10:00:00"),
+            (TIME, "10:00:00.7", 0, "10:00:01"),
+            (TIME, "23:59:59.5", 0, "24:00:00"),
+            (TIME, "10:00:00.0005", 3, "10:00:00.001"),
+            (TIME, "5:00", 3, "05:00:00"),
+            (TIME, "24:00:00", 0, "24:00:00"),
+        ] {
+            let read = canonical_text_at(&data_type, text, Some(precision)).expect(text);
+            assert_eq!(read.as_deref(), Some(expected), "{text} at {precision}");
+        }
     }
 
     /// Every answer is PostgreSQL 19.0's (`SELECT '…'::timestamp`, time zone UTC).
