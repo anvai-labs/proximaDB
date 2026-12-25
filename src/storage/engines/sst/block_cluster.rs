@@ -2347,7 +2347,7 @@ pub(crate) mod shared_model_tests {
 
     /// A value in (-1, 1) that follows no pattern over rows or dimensions.
     pub(crate) fn noise(row: usize, dimension: usize) -> f32 {
-        let x = ((row as f64) * 12.9898 + (dimension as f64) * 78.233).sin() * 43_758.5453;
+        let x = ((row as f64) * 12.9898 + (dimension as f64) * 78.233).sin() * 43_758.545_3;
         ((x - x.trunc()).abs() * 2.0 - 1.0) as f32
     }
 

@@ -3046,7 +3046,7 @@ impl Compaction {
         };
 
         enum SpillOrdering {
-            Ivf(ExternalClusterOutput),
+            Ivf(Box<ExternalClusterOutput>),
             Mvcc(ExternalMvccOutput),
         }
 
@@ -3225,11 +3225,11 @@ impl Compaction {
                 task.output_file.to_str(),
             );
             drop(model_scope);
-            SpillOrdering::Ivf(clustered.map_err(|error| {
+            SpillOrdering::Ivf(Box::new(clustered.map_err(|error| {
                 crate::core::StorageError::SstEngine(format!(
                     "local-spill IVF ordering failed: {error}"
                 ))
-            })?)
+            })?))
         } else {
             SpillOrdering::Mvcc(winners)
         };
