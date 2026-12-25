@@ -9,6 +9,11 @@ with one PUT per copy in place of a multipart upload, and the check for a due
 compaction reuses the listing the flush already fetched. The first small flush of a
 collection on S3 sends five requests at the PUT price instead of ten (TD-METERDIR-1).
 
+**Fixed (local disk cache):** the cache's directories are open to the server's own user
+only (Unix); if their mode cannot be set, the cache stays off with a warning. Dropping
+a collection also removes the whole-segment and region copies kept for a pinned
+collection, including one whose write finishes after the drop (TD-CACHE-9).
+
 **Added (experimental, off by default):** a compacted SST segment can record how
 many of its cells a search has to read for a recall target
 (`[storage.sst_config.coarse_probe] algorithm = "calibrated"`, `target_recall`),
