@@ -7005,6 +7005,10 @@ async fn a_typed_numeric_literal_is_its_number_and_not_its_text() {
         ("CAST(NUMERIC 'inf' AS text)", "Infinity"),
         ("(NUMERIC '1e1')::text", "10"),
         ("(-(NUMERIC ' 5 '))::text", "-5"),
+        ("(NUMERIC '1_000')::text", "1000"),
+        ("((NUMERIC '1_000')::int)::text", "1000"),
+        ("NUMERIC '1_0.5_5e1_0'", "105500000000"),
+        ("NUMERIC ' -0x_1F '", "-31"),
     ] {
         let write = format!("UPDATE numlit SET s = {value} WHERE id = 2");
         let written = write_then_read(&client, &write, "s FROM numlit WHERE id = 2").await;
@@ -7022,6 +7026,92 @@ async fn a_typed_numeric_literal_is_its_number_and_not_its_text() {
     .await;
     assert_eq!(delete.error, None);
     assert_matching_ids(&client, "numlit", "id > 0", &[1]).await;
+}
+
+/// `CHAR 'abc'` has no length and is `abc`, where `CAST('abc' AS CHAR)` is a
+/// CHAR(1) and is `a`; and a type's name is followed by a text or nothing:
+/// `INT 5` is a syntax error that writes and deletes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_char_literal_keeps_its_text_and_a_type_names_only_a_text() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    client
+        .batch_execute(
+            "CREATE TABLE charlit (id INT PRIMARY KEY, s TEXT, i INT); \
+             INSERT INTO charlit VALUES (1, 'abc', 5), (2, 'a', 6), (3, '5', 7)",
+        )
+        .await
+        .expect("seed");
+    for (value, expected) in [
+        ("CHAR 'xyz'", "xyz"),
+        ("CHARACTER 'xyz '", "xyz"),
+        ("'xyz '::bpchar", "xyz"),
+        ("CHAR(2) 'xyz'", "xy"),
+        ("CAST('xyz' AS CHAR)", "x"),
+        ("CHARACTER VARYING 'xyz '", "xyz "),
+        ("TEXT E'x\\tz'", "x\tz"),
+        ("TEXT $$xyz$$", "xyz"),
+    ] {
+        for write in [
+            format!("UPDATE charlit SET s = {value} WHERE id = 3"),
+            format!("INSERT INTO charlit (id, s) VALUES (9, {value})"),
+            format!(
+                "INSERT INTO charlit (id, s) VALUES (3, 'q') \
+                 ON CONFLICT (id) DO UPDATE SET s = {value}"
+            ),
+            format!(
+                "INSERT INTO charlit (id, s) VALUES (3, {value}) \
+                 ON CONFLICT (id) DO UPDATE SET s = EXCLUDED.s"
+            ),
+        ] {
+            let id = if write.contains("(9, ") { 9 } else { 3 };
+            let read = format!("s FROM charlit WHERE id = {id}");
+            let written = write_then_read(&client, &write, &read).await;
+            assert_eq!(written, stored(Some(expected)), "{write}");
+            client
+                .batch_execute(
+                    "DELETE FROM charlit WHERE id = 9; \
+                     UPDATE charlit SET s = '5' WHERE id = 3",
+                )
+                .await
+                .expect("reset");
+        }
+    }
+    for (predicate, expected) in [
+        ("s LIKE CHAR 'ab%'", &[1][..]),
+        ("s NOT LIKE CHAR 'ab%'", &[2, 3]),
+        ("s = (CHAR 'abc')::text", &[1]),
+        ("s = ('abc'::char)::text", &[2]),
+    ] {
+        assert_matching_ids(&client, "charlit", predicate, expected).await;
+    }
+    for value in [
+        "INT 5",
+        "SMALLINT 5.4",
+        "TEXT 5",
+        "INT \"5\"",
+        "INT X'5'",
+        "INT NULL",
+    ] {
+        for sql in [
+            format!("DELETE FROM charlit WHERE i = {value}"),
+            format!("DELETE FROM charlit WHERE i <> {value}"),
+            format!("UPDATE charlit SET s = 'q' WHERE i = {value}"),
+            format!("INSERT INTO charlit (id, i) VALUES (9, {value})"),
+        ] {
+            let refused = simple(&client, &sql).await;
+            assert_eq!(
+                refused.error.map(|(code, _)| code).as_deref(),
+                Some("42601"),
+                "{sql}"
+            );
+        }
+    }
+    assert_matching_ids(&client, "charlit", "id > 0", &[1, 2, 3]).await;
+    assert_matching_ids(&client, "charlit", "s = 'q'", &[]).await;
+    let delete = simple(&client, "DELETE FROM charlit WHERE s NOT LIKE CHAR 'ab%'").await;
+    assert_eq!(delete.error, None);
+    assert_matching_ids(&client, "charlit", "id > 0", &[1]).await;
 }
 
 /// Constant arithmetic in a VALUES list is folded: `1 / 0` is PostgreSQL's

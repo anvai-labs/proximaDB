@@ -12236,6 +12236,22 @@ pub(crate) enum IntegerInput {
 /// integers' text). A parameter's text, and a cast operand, read this way
 /// (`'1_000'::int4` is 1000).
 pub(crate) fn pg_integer_input(text: &str) -> IntegerInput {
+    let Some((negative, magnitude)) = pg_integer_parts(text) else {
+        return IntegerInput::Invalid;
+    };
+    let signed = magnitude
+        .and_then(|magnitude| i128::try_from(magnitude).ok())
+        .map(|magnitude| if negative { -magnitude } else { magnitude });
+    match signed.and_then(|value| i64::try_from(value).ok()) {
+        Some(value) => IntegerInput::Value(value),
+        None => IntegerInput::OutOfRange,
+    }
+}
+
+/// The sign and the magnitude of an integer's text, by the grammar of
+/// [`pg_integer_input`]; the magnitude is `None` beyond 128 bits. `None` for
+/// what is not an integer's text.
+fn pg_integer_parts(text: &str) -> Option<(bool, Option<u128>)> {
     let trimmed = pg_trim_space(text);
     let (negative, rest) = match trimmed.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -12247,57 +12263,52 @@ pub(crate) fn pg_integer_input(text: &str) -> IntegerInput {
         [b'0', b'b' | b'B', rest @ ..] => (2, rest),
         _ => (10, rest.as_bytes()),
     };
-    let digit = |byte: u8| char::from(byte).to_digit(base);
-    let mut magnitude: u128 = 0;
-    let mut beyond_u64 = false;
-    let mut digits_seen = 0usize;
-    // An underscore may follow a digit — or the radix prefix, once.
+    let mut magnitude = Some(0_u128);
+    // An underscore may follow a digit, or the radix prefix, and a digit
+    // follows it.
     let mut may_underscore = base != 10;
-    let mut index = 0;
-    while let Some(&byte) = digits.get(index) {
-        if byte == b'_' {
-            if !may_underscore
-                || digits
-                    .get(index + 1)
-                    .and_then(|next| digit(*next))
-                    .is_none()
-            {
-                return IntegerInput::Invalid;
-            }
+    let mut ends_in_digit = false;
+    for &byte in digits {
+        if byte == b'_' && may_underscore {
             may_underscore = false;
-            index += 1;
+            ends_in_digit = false;
             continue;
         }
-        let Some(value) = digit(byte) else {
-            return IntegerInput::Invalid;
-        };
+        let value = char::from(byte).to_digit(base)?;
         magnitude = magnitude
-            .saturating_mul(u128::from(base))
-            .saturating_add(u128::from(value));
-        beyond_u64 |= magnitude > u128::from(u64::MAX);
-        digits_seen += 1;
+            .and_then(|magnitude| magnitude.checked_mul(u128::from(base)))
+            .and_then(|magnitude| magnitude.checked_add(u128::from(value)));
         may_underscore = true;
-        index += 1;
+        ends_in_digit = true;
     }
-    if digits_seen == 0 {
-        return IntegerInput::Invalid;
+    ends_in_digit.then_some((negative, magnitude))
+}
+
+/// The decimal spelling of a number's text as PostgreSQL's NUMERIC input
+/// function (`numeric_in`) reads it: a `_` between two digits is dropped
+/// (`1_000.5` is 1000.5) and a `0x`, `0o` or `0b` integer is written in decimal.
+/// `None` for what is no number, for a word (`NaN`, `inf`), and for a radix
+/// integer beyond 128 bits, which PostgreSQL reads.
+pub(crate) fn pg_numeric_input(text: &str) -> Option<String> {
+    let text = pg_trim_space(text);
+    if DmlService::decimal_token(text).is_some() {
+        return Some(text.to_string());
     }
-    if beyond_u64 {
-        return IntegerInput::OutOfRange;
+    if let Some((negative, magnitude)) = pg_integer_parts(text) {
+        let sign = if negative { "-" } else { "" };
+        return magnitude.map(|magnitude| format!("{sign}{magnitude}"));
     }
-    // Within u64 here: a magnitude that fits, signed.
-    let Ok(magnitude) = u64::try_from(magnitude) else {
-        return IntegerInput::OutOfRange;
+    let bytes = text.as_bytes();
+    let digit = |at: Option<usize>| {
+        at.and_then(|at| bytes.get(at))
+            .is_some_and(u8::is_ascii_digit)
     };
-    let signed = if negative {
-        -i128::from(magnitude)
-    } else {
-        i128::from(magnitude)
-    };
-    match i64::try_from(signed) {
-        Ok(value) => IntegerInput::Value(value),
-        Err(_) => IntegerInput::OutOfRange,
-    }
+    let separates = |(at, _): (usize, &str)| digit(at.checked_sub(1)) && digit(at.checked_add(1));
+    let plain = text
+        .match_indices('_')
+        .all(separates)
+        .then(|| text.replace('_', ""))?;
+    DmlService::decimal_token(&plain).is_some().then_some(plain)
 }
 
 /// Read `text` as PostgreSQL's boolean input function (`boolin`) does: the

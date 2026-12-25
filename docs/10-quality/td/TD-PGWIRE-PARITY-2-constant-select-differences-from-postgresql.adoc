@@ -119,7 +119,10 @@ writes and the `WHERE` alike. What they leave, each a refusal or a limit:
   `LEAST`. What they do not unify is an error, never a comparison of texts. A
   `SELECT` PostgreSQL refuses there with 22P02, 42804 or 42883 is 0A000.
 * `INSERT INTO t AS o …` is 42601: the parser reads no alias there.
-* `'0x1F'::numeric` and `'1_0'::numeric` are 22P02; PostgreSQL reads 31 and 10.
+* `'0x…'::numeric` beyond 128 bits is refused; PostgreSQL reads it.
+* A text column takes `TIME 'x'`, `JSON 'x'` and `BYTEA '\x6'` unchecked, where
+  PostgreSQL refuses them, and keeps `TIME '5:00'`, `JSONB` and `BYTEA 'abc'` as
+  they are written. `NUMERIC(5,1) '5.25'` is not rounded to its scale.
 * `CASE WHEN length('a') = 1 THEN 1 ELSE 9223372036854775807 + 1 END` is 22003;
   PostgreSQL folds `length('a')` and answers 1. The engine's integers wrap, so
   an overflow in an operand that may be reached is refused.

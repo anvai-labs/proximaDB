@@ -267,6 +267,14 @@ SIGNED_OPERANDS = ["5 / +'2'", "3 % +'2'", "1 % +NULL", "+'1' + 9007199254740992
                    "NULL::smallint - '40000'", "NULL::int - '3000000000'", "'32768' % NULL::smallint",
                    "-('40000' * NULL::smallint)", "2::smallint - '32768'", "-(-9223372036854775808)",
                    "- -9223372036854775808", "1e-1001/1", "0/1e-16383", "'NaN'::numeric", "'-Infinity'::numeric", "1.5::float8 - 1e-400", "1e309 + 1.5::real", "1e-400 * NULL::float8"]
+# `T 'text'` is the cast of its text, except that a CHAR states no length there;
+# only a text may follow the name of a type.
+TYPE_NAMES = ["NUMERIC", "SMALLINT", "INT", "BIGINT", "REAL", "DOUBLE PRECISION", "TEXT", "VARCHAR", "VARCHAR(2)",
+              "CHARACTER VARYING", "CHAR", "CHARACTER", "CHAR(2)", "BOOLEAN", "DATE", "TIMESTAMP", "UUID"]
+TYPED_TEXTS = ["'5'", "' 5 '", "'-1.50'", "'1_000'", "'0x1F'", "'inf'", "'abc'", "'ab  '", "''", "'true'",
+               "'2026-01-15'", "'%s'" % UUID.upper(), "E'a\\x62c'", "$$5$$"]
+AFTER_A_TYPE = [f"{name} {value}" for name in ("INT", "TEXT", "NUMERIC", "CHAR", "DATE")
+                for value in ("5", "5.4", "true", "NULL", '"5"', "X'5'")]
 OVERFLOW = "9223372036854775807 + 1"
 CONDITIONS = ["true", "false", "NULL", "1 = 1", "1 = 2", "length('a') = 2"]
 SELECTS = (
@@ -668,6 +676,27 @@ def cases():
         for column, texts in values.items():
             for value in texts:
                 yield "assign", column, value, ""
+    for name in TYPE_NAMES:
+        for text in TYPED_TEXTS:
+            literal = f"{name} {text}"
+            for column in ("t", "i", "n"):
+                yield "write", column, literal, ""
+                yield "assign", column, literal, ""
+                yield "where", column, f"{column} <> {literal}", ""
+            yield "write", "t", f"({literal})::text", ""
+            yield "where", "t", f"t = ({literal})::text", ""
+            yield "where", "t", f"t NOT LIKE {literal}", ""
+    # A typed literal beside a parameter.
+    for column, literal, name, text in (("i", "INT '1'", "int4", "10"), ("t", "CHAR 'a'", "text", "abc"), ("d", "DATE '2026-01-15'", "date", "1999-12-31"),
+                                        ("n", "NUMERIC ' 1.5 '", "numeric", "10")):
+        yield "where", column, f"{column} IN ({literal}, $1)", f"{name}:{text}"
+        yield "where", column, f"{column} = $1 OR {column}::text = ({literal})::text", f"{name}:{text}"
+        yield "where", "t", f"{column} <> $1 AND t NOT LIKE CHAR 'ab%'", f"{name}:{text}"
+    for value in AFTER_A_TYPE:
+        for column in ("i", "t"):
+            yield "write", column, value, ""
+            yield "assign", column, value, ""
+            yield "where", column, f"{column} <> {value}", ""
 
 
 class Side:
