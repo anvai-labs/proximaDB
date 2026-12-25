@@ -3061,28 +3061,6 @@ impl WriteAheadLogManager {
             .await
     }
 
-    /// Read all vector batches for a collection (modern API)
-    pub async fn read_all_batches(
-        &self,
-        collection_id: &str,
-        limit: Option<usize>,
-    ) -> Result<Vec<crate::storage::memtable::specialized::wal_behavior::WALVectorBatch>> {
-        {
-            let wal_behavior = self.default_wal_behavior();
-            // Get unflushed batches for the collection
-            let batches = wal_behavior.get_unflushed_batches(collection_id).await?;
-
-            // Apply limit if specified
-            let limited_batches = if let Some(lim) = limit {
-                batches.into_iter().take(lim).collect()
-            } else {
-                batches
-            };
-
-            Ok(limited_batches)
-        }
-    }
-
     /// Register storage engine with the WAL strategy
     pub async fn register_storage_engine(
         &self,
