@@ -511,18 +511,23 @@ async fn measure_default_parquet(with_polish: bool) -> Result<()> {
 /// like. The survivor range cache must be disarmed, as for the pool sweep.
 ///
 /// `compacted` measures the corpus after the engine merged its segments into
-/// one. The shortlist is kept per segment, so a pinned size keeps fewer rows in
+/// that many. The shortlist is kept per segment, so a pinned size keeps fewer rows in
 /// all there.
 async fn measure_shortlist(
     corpus: &Corpus,
     top_k: usize,
     metric: DistanceMetric,
-    compacted: bool,
+    compacted: Option<usize>,
 ) -> Result<()> {
     let mut multipliers = vec![None, Some(20), Some(10), Some(5), Some(2)];
-    if compacted {
+    if compacted.is_some() {
         multipliers.splice(1..1, [Some(500), Some(100), Some(50)]);
     }
+    // `RUST_LOG=proximadb=info` prints what the compaction logs, the seconds a
+    // calibration took among them.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
     let ground_truth = corpus.ground_truth(top_k, metric)?;
     harness::set_gate("PROXIMADB_PAX_RERANK_QUANT", Some("sq8"));
     harness::set_gate("PROXIMADB_PAX_RABITQ_POOL", None);
@@ -531,8 +536,10 @@ async fn measure_shortlist(
         "file://{}",
         dir.path().join("quant_matrix_shortlist").display()
     );
-    let flushed = if compacted {
-        corpus.flush_and_compact(metric, base, 20_000).await?
+    let flushed = if let Some(segments) = compacted {
+        corpus
+            .flush_and_compact(metric, base, 20_000, segments)
+            .await?
     } else {
         corpus.flush(metric, base, 20_000).await?
     };
@@ -546,7 +553,9 @@ async fn measure_shortlist(
             rerank_tier: "sq8".into(),
             // After compaction the engine sizes its default from the rows of the
             // cells it probes, a count the harness does not see.
-            pool_m: header.pool_m.filter(|_| pool.is_some() || !compacted),
+            pool_m: header
+                .pool_m
+                .filter(|_| pool.is_some() || compacted.is_none()),
             ..header
         };
         emit_cell(header, warm)?;
@@ -559,10 +568,10 @@ async fn measure_shortlist(
 #[tokio::test]
 #[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_parquet_shortlist_eval() -> Result<()> {
-    shortlist_on_parquet(false).await
+    shortlist_on_parquet(None).await
 }
 
-async fn shortlist_on_parquet(compacted: bool) -> Result<()> {
+async fn shortlist_on_parquet(compacted: Option<usize>) -> Result<()> {
     let _serial = harness::serial_leg();
     harness::require_survivor_cache(false)?;
     let Some(corpus) = load_parquet_corpus()? else {
@@ -576,7 +585,36 @@ async fn shortlist_on_parquet(compacted: bool) -> Result<()> {
 #[tokio::test]
 #[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
 async fn quant_matrix_parquet_shortlist_compacted_eval() -> Result<()> {
-    shortlist_on_parquet(true).await
+    shortlist_on_parquet(Some(1)).await
+}
+
+/// The shortlist sweep on a Parquet corpus (cosine) after a full compaction
+/// into three segments, which one search reads together.
+#[tokio::test]
+#[ignore = "eval: needs a Parquet corpus and a quiet machine; run with --ignored"]
+async fn quant_matrix_parquet_shortlist_three_segments_eval() -> Result<()> {
+    shortlist_on_parquet(Some(3)).await
+}
+
+/// The shortlist sweep on SIFT after a full compaction into three segments.
+#[tokio::test]
+#[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
+async fn quant_matrix_sift_shortlist_three_segments_eval() -> Result<()> {
+    let Some((_serial, top_k, corpus)) = begin_sift_leg(false)? else {
+        return Ok(());
+    };
+    measure_shortlist(&corpus, top_k, EUCLIDEAN, Some(3)).await
+}
+
+/// The shortlist sweep on SIFT (Euclidean) after a full compaction into one
+/// segment.
+#[tokio::test]
+#[ignore = "eval: needs the SIFT corpus and a quiet machine; run with --ignored"]
+async fn quant_matrix_sift_shortlist_compacted_eval() -> Result<()> {
+    let Some((_serial, top_k, corpus)) = begin_sift_leg(false)? else {
+        return Ok(());
+    };
+    measure_shortlist(&corpus, top_k, EUCLIDEAN, Some(1)).await
 }
 
 /// ADR-104 D7, mode 3: the exact final polish through the engine, on one

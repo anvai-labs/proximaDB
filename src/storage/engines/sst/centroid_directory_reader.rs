@@ -407,11 +407,7 @@ pub(crate) fn plan_segments<'a>(
     let plan = dir.plan_probe(
         query,
         &live,
-        // `avg_group_bytes` comes from `plan_probe`, which alone knows the
-        // usable, stamp-matched set and the real grouping — see its doc.
-        |total_cells: usize, usable_rows: u64, avg_group_bytes: u64| {
-            centroid_directory_nprobe_for(first_url, total_cells, usable_rows, avg_group_bytes)
-        },
+        |usable| centroid_directory_nprobe_for(first_url, usable, k),
         |rows| {
             let rows = usize::try_from(rows).unwrap_or(usize::MAX);
             shortlist.pool_for(k, rows) as u64

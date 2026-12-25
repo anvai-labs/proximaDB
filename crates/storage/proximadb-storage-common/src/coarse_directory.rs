@@ -32,6 +32,8 @@
 //! [centroids:      k_c × n_comp × f32]   (PCA space, emission/Hilbert order)
 //! [radii:          k_c × f32]            (PCA space, max member→centroid)
 //! [cells:          k_c × 72 B]           (see CoarseCellEntry)
+//! [calibration]                           (when flags bit 0 is set: TD-RDSTRAT-15,
+//!                                          see crate::probe_calibration)
 //! [checksum u64]                          (FNV-1a over all preceding bytes)
 //! ```
 //!
@@ -42,6 +44,8 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{Result, bail};
+
+use crate::probe_calibration::{CALIBRATION_LEN, ProbeCalibration};
 
 /// Region A0 magic — first 4 bytes of the serialized directory.
 pub const A0_MAGIC: &[u8; 4] = b"PXA0";
@@ -57,6 +61,9 @@ const A0_FIXED_HEAD_LEN: usize = 40;
 /// One per-cell entry: row range + direct byte extents into Regions A/B/C + the
 /// Region D block range.
 const A0_CELL_ENTRY_LEN: usize = 8 * 8 + 4 * 2;
+
+/// `flags` bit 0: a [`ProbeCalibration`] follows the cell table.
+const A0_FLAG_CALIBRATED: u8 = 1;
 
 /// Trailing checksum length.
 const A0_CHECKSUM_LEN: usize = 8;
@@ -91,12 +98,22 @@ pub struct CoarseModel {
     pub seed: u64,
     /// Number of training samples the PCA/k-means saw (diagnostics).
     pub trained_on: u64,
+    /// The cells a search of this segment has to read, measured on its own rows
+    /// (TD-RDSTRAT-15); `None` when the write was not asked to measure it.
+    pub calibration: Option<ProbeCalibration>,
 }
 
 impl CoarseModel {
     /// Coarse cell count.
     pub fn k_c(&self) -> usize {
         self.radii.len()
+    }
+
+    /// Exact serialized length of a directory of this model (see
+    /// [`CoarseDirectory::serialized_len`]), its calibration included.
+    pub fn directory_len(&self) -> usize {
+        CoarseDirectory::serialized_len(self.k_c(), self.dim as usize, self.n_comp as usize)
+            + self.calibration.map_or(0, |_| CALIBRATION_LEN)
     }
 
     /// Total rows covered by cells (rows past this are the no-embedding tail).
@@ -199,7 +216,7 @@ pub struct CoarseDirectory {
 }
 
 impl CoarseDirectory {
-    /// Exact serialized byte length for a `(k_c, dim, n_comp)` directory — the
+    /// Exact serialized byte length for an uncalibrated `(k_c, dim, n_comp)` directory — the
     /// writer sizes the region (and therefore every downstream offset) from
     /// this **before** serializing, so region offsets and A0 contents can be
     /// computed in one pass without placeholder rewrites.
@@ -222,11 +239,11 @@ impl CoarseDirectory {
         }
         let m = &self.model;
         let k_c = m.k_c();
-        let expected = Self::serialized_len(k_c, m.dim as usize, m.n_comp as usize);
+        let expected = m.directory_len();
         let mut buf = Vec::with_capacity(expected);
         buf.extend_from_slice(A0_MAGIC);
         buf.push(A0_VERSION);
-        buf.push(0); // flags (reserved)
+        buf.push(m.calibration.map_or(0, |_| A0_FLAG_CALIBRATED));
         buf.extend_from_slice(&m.n_comp.to_le_bytes());
         let k_c_u32 =
             u32::try_from(k_c).map_err(|_| anyhow::anyhow!("coarse cell count exceeds u32"))?;
@@ -249,6 +266,9 @@ impl CoarseDirectory {
         }
         for cell in &self.cells {
             cell.write_to(&mut buf);
+        }
+        if let Some(calibration) = &m.calibration {
+            calibration.write_to(&mut buf);
         }
         let checksum = fnv1a64(&buf);
         buf.extend_from_slice(&checksum.to_le_bytes());
@@ -275,6 +295,11 @@ impl CoarseDirectory {
         if version != A0_VERSION {
             bail!("unsupported coarse directory version {version}");
         }
+        let calibrated = match bytes[5] {
+            0 => false,
+            A0_FLAG_CALIBRATED => true,
+            other => bail!("unknown coarse directory flags 0x{other:02x}"),
+        };
         let mut p = 6usize; // past magic + version + flags
         let n_comp = read_u16(bytes, &mut p)?;
         let k_c = read_u32(bytes, &mut p)? as usize;
@@ -282,7 +307,8 @@ impl CoarseDirectory {
         let seed = read_u64(bytes, &mut p)?;
         let trained_on = read_u64(bytes, &mut p)?;
         let rows_covered = read_u64(bytes, &mut p)?;
-        let expected = Self::serialized_len(k_c, dim as usize, n_comp as usize);
+        let expected = Self::serialized_len(k_c, dim as usize, n_comp as usize)
+            + if calibrated { CALIBRATION_LEN } else { 0 };
         if bytes.len() != expected {
             bail!(
                 "coarse directory length {} != expected {expected} (k_c={k_c}, dim={dim}, n_comp={n_comp})",
@@ -303,6 +329,9 @@ impl CoarseDirectory {
         for _ in 0..k_c {
             cells.push(CoarseCellEntry::read_from(bytes, &mut p)?);
         }
+        let calibration = calibrated
+            .then(|| ProbeCalibration::read_from(bytes, &mut p))
+            .transpose()?;
         let model = CoarseModel {
             dim,
             n_comp,
@@ -313,6 +342,7 @@ impl CoarseDirectory {
             cell_rows: cells.iter().map(|c| c.row_end - c.row_begin).collect(),
             seed,
             trained_on,
+            calibration,
         };
         model.validate()?;
         if model.rows_covered() != rows_covered {
@@ -491,6 +521,7 @@ mod mixed_width_read_tests {
             cell_rows: vec![100, 50, 0, 25],
             seed: 0xABCD_1234_5678_9ABC,
             trained_on: 175,
+            calibration: None,
         };
         let mut row = 0u64;
         let mut cells = Vec::new();
@@ -595,6 +626,7 @@ mod tests {
             // seed-agnostic — it stores whatever u64 the plan trained with).
             seed: 0xABCD_1234_5678_9ABC,
             trained_on: 175,
+            calibration: None,
         };
         let mut row = 0u64;
         let mut cells = Vec::new();
@@ -680,5 +712,28 @@ mod tests {
             .map(|j| (query[j] as f64 - m.pca_mean[j] as f64) * m.pca_components[j] as f64)
             .sum();
         assert!((proj[0] as f64 - expect).abs() < 1e-4);
+    }
+
+    /// TD-RDSTRAT-15: a calibrated directory is longer by the calibration and
+    /// parses back; an unknown flag is refused.
+    #[test]
+    fn a_calibration_round_trips_and_leaves_an_uncalibrated_directory_alone() {
+        let plain = sample_directory();
+        let plain_bytes = plain.to_bytes().unwrap();
+        assert_eq!(plain_bytes[5], 0);
+        let mut measured = plain.clone();
+        measured.model.calibration = ProbeCalibration::from_ranks(1, [vec![0; 10], vec![2; 100]]);
+        let bytes = measured.to_bytes().unwrap();
+        assert_eq!(bytes.len(), plain_bytes.len() + CALIBRATION_LEN);
+        assert_eq!(bytes.len(), measured.model.directory_len());
+        assert_eq!(CoarseDirectory::parse(&bytes).unwrap(), measured);
+
+        let mut unknown = plain_bytes;
+        unknown[5] = 2;
+        let body = unknown.len() - A0_CHECKSUM_LEN;
+        let sum = fnv1a64(&unknown[..body]).to_le_bytes();
+        unknown[body..].copy_from_slice(&sum);
+        let refused = CoarseDirectory::parse(&unknown).unwrap_err().to_string();
+        assert!(refused.contains("flags"), "{refused}");
     }
 }

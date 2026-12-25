@@ -4,6 +4,13 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Added (experimental, off by default):** a compacted SST segment can record how
+many of its cells a search has to read for a recall target
+(`[storage.sst_config.coarse_probe] algorithm = "calibrated"`, `target_recall`),
+in place of one rule for all data. It needs
+`PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL=1`, and applies to segments compacted
+while it is on (TD-RDSTRAT-15).
+
 **Fixed (lost writes):** a write that carried an older time than the row's last
 write was accepted and then not returned: a gRPC upsert without `updated_at_ms`
 and `timestamp_ms`, or a SQL UPDATE that set a column named `timestamp`. By
