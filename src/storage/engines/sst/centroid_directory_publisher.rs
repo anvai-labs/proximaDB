@@ -974,7 +974,7 @@ pub(crate) async fn publish_centroid_directory_with_listing(
                     }
                 }
                 // Spelled as LIST spells it: a back-end reports one scheme for
-                // every alias (`s3a://` as `s3://`), and a reader reloads a
+                // every alias (`adls://` as `az://`), and a reader reloads a
                 // directory whose URL changed.
                 let url = urls
                     .values()
@@ -1380,9 +1380,9 @@ pub(crate) mod tests {
     /// URL is spelled as LIST spells it, also under a scheme alias.
     #[tokio::test]
     async fn the_returned_listing_is_what_a_list_answers_after_the_publish() {
-        use crate::storage::persistence::filesystem::object_store_fs::test_support::over_store;
-        let fs = over_store(Arc::new(object_store::memory::InMemory::new()));
-        let dir_url = "s3a://listing/7/data";
+        use crate::storage::persistence::filesystem::object_store_fs::test_support::azure_over_store;
+        let fs = azure_over_store(Arc::new(object_store::memory::InMemory::new()));
+        let dir_url = "adls://listing/7/data";
         for name in [&object_name(1), &object_name(2)] {
             fs.write(&format!("{dir_url}/{name}"), b"unreadable", None)
                 .await

@@ -635,10 +635,24 @@ pub(crate) mod test_support {
         const TYPE_NAME: &'static str = "FixtureFileSystem";
     }
 
+    /// `adls://` and `az://<any container>/…` served by `store`. LIST reports
+    /// `az://`, as the Azure back-end does.
+    pub(crate) fn azure_over_store(store: Arc<dyn ObjectStore>) -> ObjectStoreFileSystem<Fixture> {
+        ObjectStoreFileSystem::from_spec(ObjectStoreBackendSpec {
+            schemes: &["az://", "adls://"],
+            naming: ("an", "azure", "blob"),
+            provider: "Azure",
+            identity: ("azure", "az"),
+            append_error: "append is not supported",
+            storage_class: ObjectAccessTier::as_azure_access_tier,
+            build_store: Box::new(move |_| Ok(store.clone())),
+        })
+    }
+
     /// `s3://<any bucket>/…` served by `store`.
     pub(crate) fn over_store(store: Arc<dyn ObjectStore>) -> ObjectStoreFileSystem<Fixture> {
         ObjectStoreFileSystem::from_spec(ObjectStoreBackendSpec {
-            schemes: &["s3://", "s3a://"],
+            schemes: &["s3://"],
             naming: ("an", "s3", "key"),
             provider: "S3",
             identity: ("s3", "s3"),
