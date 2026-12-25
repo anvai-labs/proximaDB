@@ -2371,3 +2371,71 @@ async fn explain_analyze_upsert_enforces_the_on_conflict_read_policy_inner() {
         "no ON CONFLICT DO UPDATE may have rewritten the invisible row"
     );
 }
+
+/// INSERT … SELECT reads its source past the caller's row policy, so a governed
+/// caller is refused on every interface, `EXPLAIN (ANALYZE)` included, and
+/// nothing is copied (TD-INSSEL-1).
+#[test]
+fn insert_select_is_refused_for_a_governed_caller() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(8 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    runtime.block_on(async {
+        let server = TestPgServer::start_with(|config| {
+            config.security = Some(transport_security_config());
+            config.api.enable_pgwire = true;
+        })
+        .await
+        .expect("start live server with authenticated pgwire");
+        let alice = connect(&server, "alice").await;
+        let (source, copy) = (
+            server.unique_name("abac_src"),
+            server.unique_name("abac_dst"),
+        );
+        for table in [&source, &copy] {
+            let create = format!("CREATE TABLE {table} (id INT PRIMARY KEY, value INT)");
+            exec(&alice, &create).await;
+        }
+        exec(&alice, &format!("INSERT INTO {source} VALUES (1, 10)")).await;
+        let insert = format!("INSERT INTO {copy} (id, value) SELECT id, value FROM {source}");
+        let analyzed = format!("EXPLAIN (ANALYZE) {insert}");
+
+        let (pg, connection) =
+            tokio_postgres::connect(&server.pg_conn_str("alice"), tokio_postgres::NoTls)
+                .await
+                .expect("SCRAM pgwire connect as alice");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let mut grpc = connect_grpc(&server).await;
+        for sql in [&insert, &analyzed] {
+            let error = pg.simple_query(sql).await.expect_err("pgwire must refuse");
+            let db = error.as_db_error().expect("a server error");
+            assert_eq!(db.code().code(), "0A000", "{sql}: {}", db.message());
+            assert!(db.message().contains("access policy"), "{sql}: {db:?}");
+            let (status, body) = sql_status(&alice, sql).await;
+            assert!(
+                status.is_client_error() && body.contains("access policy"),
+                "REST {sql}: {status} {body}"
+            );
+            let query = V2QueryRequest {
+                query: sql.to_string(),
+                collection_id: String::new(),
+                limit: None,
+                offset: None,
+            };
+            let refused = grpc
+                .execute_query(authenticated_grpc_request(query, ALICE_KEY))
+                .await
+                .expect_err("gRPC must refuse");
+            assert!(
+                refused.message().contains("access policy"),
+                "{sql}: {refused:?}"
+            );
+        }
+        server.shutdown().await;
+    });
+}
