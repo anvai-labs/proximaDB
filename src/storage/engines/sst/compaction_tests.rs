@@ -265,6 +265,7 @@ async fn test_compaction_task_scheduling() {
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
 
     crate::observability::io_trace::with_collection_scope(
@@ -305,6 +306,7 @@ async fn td_compact6_schedule_dedups_same_output_at_enqueue() {
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     assert!(manager.schedule_compaction(mk_task()).await.unwrap());
     // Second schedule for the same output file is deduped at enqueue (the
@@ -349,6 +351,7 @@ async fn compaction_morsel_admission_rejects_overlapping_inputs() {
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
 
     assert!(manager.schedule_compaction(task(1)).await.unwrap());
@@ -545,6 +548,7 @@ fn sc5_tier_task(output: &str, access_tier: Option<ObjectAccessTier>) -> Compact
         vector_quant: None,
         access_tier,
         min_live_segments: None,
+        distance_metric: None,
     }
 }
 
@@ -787,6 +791,7 @@ async fn td_compact6_worker_clears_training_in_flight_after_completion() {
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     manager.schedule_compaction(task).await.unwrap();
 
@@ -931,6 +936,7 @@ async fn test_sst_compaction_expired_deletion_unit() -> anyhow::Result<()> {
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
 
     // Create config and perform compaction
@@ -1338,6 +1344,7 @@ async fn check_canonical_compaction_listing(
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     if cancel_after_move {
         return assert_listing_after_cancelled_publication(
@@ -1566,6 +1573,7 @@ async fn check_local_spill_compaction_listing(
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     let assert_no_task_scratch = |root: &std::path::Path| -> anyhow::Result<()> {
         for owner in std::fs::read_dir(root)? {
@@ -1997,6 +2005,7 @@ async fn spill_quant_fixture(
         vector_quant: Some(collection_quant),
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     Ok(SpillQuantFixture {
         _root: root,
@@ -2186,6 +2195,7 @@ async fn tier_probe_read_error_aborts_and_keeps_exact_inputs() -> anyhow::Result
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     let result = compaction
         .perform_compaction_enhanced(&task, &config, None, None)
@@ -2317,6 +2327,7 @@ fn shared_model_task(
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     }
 }
 
@@ -2611,6 +2622,7 @@ async fn at_rest_compaction(
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     assert!(compaction.schedule_compaction(task).await?);
     assert!(
@@ -2727,6 +2739,7 @@ async fn a_compaction_task_without_a_captured_owner_takes_its_collections_owner(
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     // No owner in scope, as at boot, recovery or any unscoped caller.
     assert!(crate::observability::io_trace::current_handle().is_none());
@@ -2965,6 +2978,7 @@ async fn at_rest_compaction_reports_what_it_retired_when_the_obligation_is_unrec
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     let compaction = Compaction::new(SstConfig::default()).await?;
     let config = SstConfig::default();

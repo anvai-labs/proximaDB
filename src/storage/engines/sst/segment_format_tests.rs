@@ -694,6 +694,7 @@ fn cp_cfg(mult: f32) -> crate::core::config::CoarseProbeConfig {
         algorithm: "sqrt".to_string(),
         base_mb: 4,
         cap_mb: 32,
+        target_recall: 0.95,
     }
 }
 
@@ -878,6 +879,7 @@ async fn local_pax_seed_streams_regions_into_persistent_cache() {
         cell_rows: vec![2, 2],
         seed: 7,
         trained_on: 4,
+        calibration: None,
     };
     let mut writer = PaxSegmentWriter::new(
         &segment_path,

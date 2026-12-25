@@ -197,6 +197,7 @@ mod tests {
             }
             let _scope = crate::storage::engines::sst::block_cluster::CollectionModelScope::enter(
                 collection_model.clone(),
+                None,
             );
             let per_segment = rows.len() / SEGMENTS;
             let records: Vec<ProximaRecord> = (s * per_segment..(s + 1) * per_segment)

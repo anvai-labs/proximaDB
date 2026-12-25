@@ -590,6 +590,34 @@ impl IvfProbeClassifier {
         self.centroids.len()
     }
 
+    /// For each source cell, its 0-based place in the order a search for `vector`
+    /// ranks the cells that hold rows. A cell without rows ranks last.
+    pub(crate) fn search_ranks(&self, vector: &[f32], source_cell_rows: &[u64]) -> Vec<u32> {
+        let coords = proximadb_storage_common::coarse_directory::project_with_model(
+            &self.pca_mean,
+            &self.pca_components,
+            self.n_comp,
+            vector,
+        );
+        let mut ranked: Vec<(f32, usize, usize)> = (0..self.centroids.len())
+            .filter(|&cell| source_cell_rows.get(cell).is_some_and(|rows| *rows > 0))
+            .map(|cell| {
+                let distance = coords
+                    .iter()
+                    .zip(&self.centroids[cell])
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum();
+                (distance, self.cell_rank[cell], cell)
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut ranks = vec![u32::MAX; self.centroids.len()];
+        for (rank, (_, _, cell)) in ranked.into_iter().enumerate() {
+            ranks[cell] = rank as u32;
+        }
+        ranks
+    }
+
     pub(crate) fn finish_model(
         self,
         source_cell_rows: &[u64],
@@ -627,6 +655,7 @@ impl IvfProbeClassifier {
             cell_rows,
             seed: pax_ivf_kmeans_seed(),
             trained_on: self.trained_on as u64,
+            calibration: None,
         })
     }
 }
@@ -734,6 +763,10 @@ thread_local! {
     /// the plan without widening every writer signature.
     static COLLECTION_MODEL: std::cell::RefCell<Option<std::sync::Arc<proximadb_storage_common::centroid_directory::SharedCellSpace>>> =
         const { std::cell::RefCell::new(None) };
+    /// The metric to calibrate the output's probe under (TD-RDSTRAT-15), set with
+    /// the model; `None` calibrates nothing.
+    static CALIBRATION_METRIC: std::cell::Cell<Option<proximadb_distance_kernel::engine::DistanceMetric>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Scope during which `model` is the collection model for IVF planning on this
@@ -742,6 +775,7 @@ thread_local! {
 /// an `.await` — the scope can never leak onto another task's thread.
 pub(crate) struct CollectionModelScope {
     previous: Option<std::sync::Arc<proximadb_storage_common::centroid_directory::SharedCellSpace>>,
+    previous_metric: Option<proximadb_distance_kernel::engine::DistanceMetric>,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
@@ -750,9 +784,11 @@ impl CollectionModelScope {
         model: Option<
             std::sync::Arc<proximadb_storage_common::centroid_directory::SharedCellSpace>,
         >,
+        calibrate: Option<proximadb_distance_kernel::engine::DistanceMetric>,
     ) -> Self {
         Self {
             previous: COLLECTION_MODEL.with(|slot| slot.replace(model)),
+            previous_metric: CALIBRATION_METRIC.replace(calibrate),
             _not_send: std::marker::PhantomData,
         }
     }
@@ -762,7 +798,13 @@ impl Drop for CollectionModelScope {
     fn drop(&mut self) {
         let previous = self.previous.take();
         COLLECTION_MODEL.with(|slot| *slot.borrow_mut() = previous);
+        CALIBRATION_METRIC.set(self.previous_metric);
     }
+}
+
+pub(crate) fn current_calibration_metric()
+-> Option<proximadb_distance_kernel::engine::DistanceMetric> {
+    CALIBRATION_METRIC.get()
 }
 
 pub(crate) fn current_collection_model()
@@ -936,11 +978,30 @@ fn shared_model_plan(
         &assignments,
         &classifier.cell_rank,
     );
-    let model = classifier.finish_model(&counts, &frozen_radii_sq(model))?;
+    let calibration = calibrate(usable, &assignments, &classifier, &counts);
+    let mut model = classifier.finish_model(&counts, &frozen_radii_sq(model))?;
+    model.calibration = calibration;
     Some(IvfProbePlan {
         plan: ClusterPlan { order, runs },
         model,
     })
+}
+
+/// The probe calibration of an in-memory output, when the write asked for one.
+fn calibrate(
+    usable: &[(usize, &[f32])],
+    assignments: &[usize],
+    classifier: &IvfProbeClassifier,
+    counts: &[u64],
+) -> Option<proximadb_storage_common::probe_calibration::ProbeCalibration> {
+    let metric = current_calibration_metric()?;
+    let rows: Vec<super::probe_calibration::CellRow<'_>> = usable
+        .iter()
+        .zip(assignments)
+        .enumerate()
+        .map(|(ordinal, ((_, vector), cell))| (ordinal, *vector, *cell))
+        .collect();
+    super::probe_calibration::calibrate_rows(Some(metric), &rows, classifier, counts)
 }
 
 /// The shared space's trained radii, squared, for an output classified with
@@ -1249,7 +1310,9 @@ pub fn cluster_plan_ivf_probe(
         &assignments,
         &classifier.cell_rank,
     );
-    let model = classifier.finish_model(&counts, &radii_sq)?;
+    let calibration = calibrate(&usable, &assignments, &classifier, &counts);
+    let mut model = classifier.finish_model(&counts, &radii_sq)?;
+    model.calibration = calibration;
     let t_end = std::time::Instant::now();
     if trace_ivf {
         // Phase labels are load-bearing: TD-IVF-3 attributed the width-linear
@@ -2276,6 +2339,76 @@ mod shared_model_tests {
         cluster_plan_ivf_probe(rows_in, 0, None).unwrap().model
     }
 
+    /// TD-RDSTRAT-15: the cells recorded for a share of the neighbours are the
+    /// fewest that hold it, by a separate brute-force count over the same rows;
+    /// a write that names no metric records nothing.
+    #[test]
+    fn the_calibration_counts_the_cells_that_hold_the_true_neighbours() {
+        use proximadb_distance_kernel::engine::DistanceMetric;
+        use proximadb_storage_common::coarse_directory::project_with_model;
+        // Under 256 rows every row is a query.
+        let input = rows(240, 0.0);
+        assert_eq!(train(&input).calibration, None);
+        let plan = {
+            let _scope = CollectionModelScope::enter(None, Some(DistanceMetric::Euclidean));
+            cluster_plan_ivf_probe(&input, 0, None).unwrap()
+        };
+        let m = &plan.model;
+        let calibration = m.calibration.expect("calibrated");
+        assert_eq!(calibration.queries, 240);
+
+        let l2 =
+            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum() };
+        let mut cell_of = vec![usize::MAX; input.len()];
+        let mut row = 0;
+        for (cell, &n) in m.cell_rows.iter().enumerate() {
+            for _ in 0..n {
+                cell_of[plan.plan.order[row]] = cell;
+                row += 1;
+            }
+        }
+        let vectors: Vec<&[f32]> = input.iter().map(|r| embedding_f32(r, 0).unwrap()).collect();
+        // For every query, its cells nearest first and its ten nearest rows' cells.
+        let per_query: Vec<(Vec<usize>, Vec<usize>)> = (0..input.len())
+            .map(|q| {
+                let coords = project_with_model(
+                    &m.pca_mean,
+                    &m.pca_components,
+                    m.n_comp as usize,
+                    vectors[q],
+                );
+                let mut cells: Vec<usize> = (0..m.k_c()).filter(|&c| m.cell_rows[c] > 0).collect();
+                let to_cell = |c: usize| {
+                    l2(
+                        &coords,
+                        &m.centroids[c * m.n_comp as usize..][..m.n_comp as usize],
+                    )
+                };
+                cells.sort_by(|&a, &b| to_cell(a).total_cmp(&to_cell(b)));
+                let mut others: Vec<usize> = (0..input.len()).filter(|&i| i != q).collect();
+                others.sort_by(|&a, &b| {
+                    l2(vectors[q], vectors[a]).total_cmp(&l2(vectors[q], vectors[b]))
+                });
+                (cells, others[..10].iter().map(|&i| cell_of[i]).collect())
+            })
+            .collect();
+        let held = |read: usize| {
+            let hits: usize = per_query
+                .iter()
+                .map(|(cells, near)| near.iter().filter(|c| cells[..read].contains(c)).count())
+                .sum();
+            hits as f64 / (10 * input.len()) as f64
+        };
+        for share in [0.80, 0.95, 0.99] {
+            let cells = calibration.cells_for(10, share).unwrap();
+            assert!(held(cells) >= share, "{cells} cells hold {}", held(cells));
+            assert!(
+                cells == 1 || held(cells - 1) < share,
+                "{cells} is not the fewest"
+            );
+        }
+    }
+
     /// With a collection model in scope, the in-memory plan classifies with it
     /// (same PCA and centroids, rows cell-contiguous in its cell order);
     /// outside the scope it trains as before.
@@ -2283,7 +2416,7 @@ mod shared_model_tests {
     fn the_in_memory_plan_reuses_the_scoped_model() {
         let shared = space(train(&rows(400, 0.0)));
         let plan = {
-            let _scope = CollectionModelScope::enter(Some(Arc::clone(&shared)));
+            let _scope = CollectionModelScope::enter(Some(Arc::clone(&shared)), None);
             cluster_plan_ivf_probe(&rows(400, 0.0), 0, None).unwrap()
         };
         assert_eq!(plan.model.centroids, shared.model.centroids);
@@ -2337,12 +2470,12 @@ mod shared_model_tests {
             SharedModelVerdict::Accept
         );
         let wide = {
-            let _scope = CollectionModelScope::enter(Some(Arc::clone(&narrow)));
+            let _scope = CollectionModelScope::enter(Some(Arc::clone(&narrow)), None);
             space(train(&rows(ROWS, 0.0)))
         };
         assert_eq!(wide.model.n_comp, 16, "retrained at the floor");
         let kept = {
-            let _scope = CollectionModelScope::enter(Some(Arc::clone(&wide)));
+            let _scope = CollectionModelScope::enter(Some(Arc::clone(&wide)), None);
             train(&rows(ROWS, 0.0))
         };
         assert_eq!(kept.pca_components, wide.model.pca_components);
@@ -2396,7 +2529,7 @@ mod shared_model_tests {
             SharedModelVerdict::Oversized(_)
         ));
         // Drifted data really does land outside the trained radii.
-        let _scope = CollectionModelScope::enter(Some(Arc::clone(&shared)));
+        let _scope = CollectionModelScope::enter(Some(Arc::clone(&shared)), None);
         let drifted = cluster_plan_ivf_probe(&rows(400, 500.0), 0, None)
             .unwrap()
             .model;
@@ -2407,7 +2540,7 @@ mod shared_model_tests {
     fn the_scope_is_restored_after_a_panic() {
         let shared = space(train(&rows(400, 0.0)));
         let caught = std::panic::catch_unwind(|| {
-            let _scope = CollectionModelScope::enter(Some(shared));
+            let _scope = CollectionModelScope::enter(Some(shared), None);
             panic!("write failed");
         });
         assert!(caught.is_err());

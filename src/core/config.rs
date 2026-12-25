@@ -1877,7 +1877,7 @@ pub struct CoarseProbeConfig {
     pub ncomp_floor: usize,
     /// TD-RDSTRAT-14: the probe-band ALGORITHM (see
     /// `proximadb-storage-common::probe_policy`). One of sqrt|cbrt|
-    /// fourth_root|log|fixed|byte_budget. Default "sqrt" — byte-for-byte
+    /// fourth_root|log|fixed|byte_budget|calibrated. Default "sqrt" — byte-for-byte
     /// the historical `ceil(sqrt(k_c) × nprobe_multiplier)` behavior; a
     /// different default requires the recall-gated bed experiment + a
     /// ledger claim. Fail-closed at load: an unknown name aborts boot.
@@ -1893,6 +1893,9 @@ pub struct CoarseProbeConfig {
     /// the collection-directory path may exceed it to meet the top-k row
     /// floor (recall floor beats a cost knob).
     pub cap_mb: u64,
+    /// The recall@k the `calibrated` algorithm aims for (0.5 to 0.99; default
+    /// 0.95). Read by that algorithm only.
+    pub target_recall: f64,
 }
 
 fn default_probe_algorithm() -> String {
@@ -1961,6 +1964,7 @@ impl Default for CoarseProbeConfig {
             algorithm: default_probe_algorithm(),
             base_mb: default_probe_base_mb(),
             cap_mb: default_probe_cap_mb(),
+            target_recall: proximadb_storage_common::probe_policy::DEFAULT_TARGET_RECALL,
         }
     }
 }
@@ -1978,7 +1982,7 @@ impl CoarseProbeConfig {
         // two copies of the same condition drift (#2419 review round 14).
         let Some(algorithm) = ProbeAlgorithm::parse(&self.algorithm) else {
             return Err(format!(
-                "{section}.algorithm must be one of sqrt|cbrt|fourth_root|log|fixed|byte_budget (got '{}')",
+                "{section}.algorithm must be one of sqrt|cbrt|fourth_root|log|fixed|byte_budget|calibrated (got '{}')",
                 self.algorithm
             ));
         };
@@ -1986,6 +1990,15 @@ impl CoarseProbeConfig {
             return Err(format!(
                 "{section}.algorithm = \"{}\" is experimental (no recall@k eval gates it yet, mandate #13); set PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL=1 for bench/staging use, or keep \"sqrt\"",
                 self.algorithm
+            ));
+        }
+        let targets = proximadb_storage_common::probe_policy::TARGET_RECALL_RANGE;
+        if algorithm == ProbeAlgorithm::Calibrated && !targets.contains(&self.target_recall) {
+            return Err(format!(
+                "{section}.target_recall must be between {} and {} (got {})",
+                targets.start(),
+                targets.end(),
+                self.target_recall
             ));
         }
         let byte_budget = algorithm == ProbeAlgorithm::ByteBudget;

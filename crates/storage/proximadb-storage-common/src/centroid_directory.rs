@@ -50,6 +50,10 @@
 //!     [n_shred u16] n_shred × [name_len u16][name utf-8][column_id i32]
 //!     [stats_len u32 (u32::MAX = none)][BlockPruneStatsTable bytes]
 //!
+//! v4 (TD-RDSTRAT-15, 2026-12-25), written only when a segment is calibrated: as v3,
+//! and after each segment's decode key
+//!   [has_calibration u8] when 1: the segment's [`ProbeCalibration`]
+//!
 //! Breaking change (accepted pre-GA, 2026-11-21): keyed directories are now
 //! written as v3. A binary from before v3 rejects them wholesale and falls
 //! back to its per-segment path (correct results, its pre-directory cost);
@@ -117,6 +121,7 @@ use crate::coarse_directory::{
     CoarseCellEntry, CoarseDirectory, CoarseModel, fnv1a64, project_with_model, read_f32s,
     read_u16, read_u32, read_u64,
 };
+use crate::probe_calibration::ProbeCalibration;
 use crate::segment_layout::{
     FooterBlockEntry, FooterRowGroupStats, SEG_HEADER_PREFIX_LEN, SegmentFooterIndex,
     SegmentHeaderPrefix, read_blocks, write_block_entry,
@@ -130,6 +135,10 @@ pub const DIRECTORY_MAGIC: &[u8; 4] = b"PXCD";
 /// [`SegmentFilterFacts`] (per-block prune statistics, shred field map,
 /// Region-E presence); v2 keys (D6) carry none.
 pub const DIRECTORY_VERSION: u8 = 3;
+
+/// The keyed format with each segment's probe calibration (TD-RDSTRAT-15),
+/// written only for a directory that has one.
+const DIRECTORY_VERSION_V4: u8 = 4;
 
 /// The D6 keyed format without filter facts. Still parsed (its keys simply
 /// carry no [`SegmentFilterFacts`], so filtered queries keep the footer path
@@ -230,6 +239,9 @@ pub struct DirectorySegment {
     /// fields, so collection-level questions (row count, tier authority) need
     /// no footer read either. `None` keeps the per-segment metadata reads.
     pub decode_key: Option<SegmentDecodeKey>,
+    /// The cells a search of this segment has to read, copied from its A0
+    /// (TD-RDSTRAT-15).
+    pub calibration: Option<ProbeCalibration>,
 }
 
 /// TD-PAXDIR-1 D6: everything a covered segment's ANN query reads before its
@@ -778,6 +790,55 @@ pub struct ProbePlan {
     pub usable_cells: usize,
 }
 
+/// What one query's plan may probe: the cells and rows of the live segments the
+/// directory describes ([`PaxCentroidDirectory::plan_probe`]).
+#[derive(Debug, Clone, Copy)]
+pub struct UsableCells<'a> {
+    /// Distinct non-empty cells (segments sharing a cell space share them).
+    pub cells: usize,
+    pub rows: u64,
+    /// Mean Region-A bytes read per distinct cell.
+    pub avg_group_bytes: u64,
+    dir: &'a PaxCentroidDirectory,
+    usable: &'a [bool],
+    groups: &'a HashMap<(u64, u32), u64>,
+}
+
+impl UsableCells<'_> {
+    /// Cells to read so that each segment's own calibration expects `recall` of
+    /// its `k` nearest rows, or `None` when no usable segment is calibrated for
+    /// it. Segments that share a cell space probe the same cells, so a space
+    /// takes the most any of them needs; spaces add up. The cells of a space
+    /// without a calibration are counted by `uncalibrated`, given their number.
+    pub fn calibrated(
+        &self,
+        k: usize,
+        recall: f64,
+        uncalibrated: impl Fn(usize) -> usize,
+    ) -> Option<usize> {
+        let spaces = self.dir.cell_spaces();
+        let mut needed: HashMap<u64, usize> = HashMap::new();
+        for (idx, segment) in self.dir.segments.iter().enumerate() {
+            if self.usable[idx]
+                && let Some(cells) = segment.calibration.and_then(|c| c.cells_for(k, recall))
+            {
+                let space = needed.entry(spaces[idx]).or_default();
+                *space = (*space).max(cells);
+            }
+        }
+        if needed.is_empty() {
+            return None;
+        }
+        let rest = self
+            .groups
+            .keys()
+            .filter(|(space, _)| !needed.contains_key(space))
+            .count();
+        let rest = if rest == 0 { 0 } else { uncalibrated(rest) };
+        Some(needed.values().sum::<usize>() + rest)
+    }
+}
+
 /// TD-PAXDIR-1 D3: the collection's shared cell space, as a compaction uses
 /// it: the model to classify with and the rows the space already covers (the
 /// growth trigger sizes cells on collection rows, not on one output).
@@ -836,8 +897,11 @@ impl PaxCentroidDirectory {
         let dim = self.dim as usize;
         let mut buf = Vec::new();
         buf.extend_from_slice(DIRECTORY_MAGIC);
-        let keyed = self.segments.iter().any(|s| s.decode_key.is_some());
-        let version = if keyed {
+        let calibrated = self.segments.iter().any(|s| s.calibration.is_some());
+        let keyed = calibrated || self.segments.iter().any(|s| s.decode_key.is_some());
+        let version = if calibrated {
+            DIRECTORY_VERSION_V4
+        } else if keyed {
             keyed_version
         } else {
             DIRECTORY_VERSION_V1
@@ -876,6 +940,15 @@ impl PaxCentroidDirectory {
                     None => buf.push(0),
                 }
             }
+            if calibrated {
+                match &segment.calibration {
+                    Some(calibration) => {
+                        buf.push(1);
+                        calibration.write_to(&mut buf);
+                    }
+                    None => buf.push(0),
+                }
+            }
         }
         for cell in &self.cells {
             buf.extend_from_slice(&cell.segment_idx.to_le_bytes());
@@ -900,7 +973,8 @@ impl PaxCentroidDirectory {
             bail!("not a centroid directory (bad magic)");
         }
         let version = bytes[4];
-        if version != DIRECTORY_VERSION
+        if version != DIRECTORY_VERSION_V4
+            && version != DIRECTORY_VERSION
             && version != DIRECTORY_VERSION_V2
             && version != DIRECTORY_VERSION_V1
         {
@@ -974,12 +1048,26 @@ impl PaxCentroidDirectory {
                     other => bail!("centroid directory decode-key flag {other}"),
                 }
             };
+            let calibration = if version == DIRECTORY_VERSION_V4 {
+                let flag = *body
+                    .get(p)
+                    .ok_or_else(|| anyhow::anyhow!("centroid directory truncated (calibration)"))?;
+                p += 1;
+                match flag {
+                    0 => None,
+                    1 => Some(ProbeCalibration::read_from(body, &mut p)?),
+                    other => bail!("centroid directory calibration flag {other}"),
+                }
+            } else {
+                None
+            };
             segments.push(DirectorySegment {
                 name,
                 size_bytes,
                 rows_covered,
                 model_idx,
                 decode_key,
+                calibration,
             });
         }
         let mut cells = Vec::with_capacity(n_cells.min(body.len() / (8 + CELL_ENTRY_LEN)));
@@ -1047,6 +1135,12 @@ impl PaxCentroidDirectory {
             }
             if segment.is_covered() && segment.model_idx as usize >= self.models.len() {
                 bail!("centroid directory segment {} has no model", segment.name);
+            }
+            if segment.calibration.is_some() && !segment.is_covered() {
+                bail!(
+                    "centroid directory segment {} is calibrated without cells",
+                    segment.name
+                );
             }
             if let Some(key) = &segment.decode_key {
                 // TD-PAXMETA-1: an uncovered entry may carry a key too, but
@@ -1203,6 +1297,7 @@ impl PaxCentroidDirectory {
             cell_rows: cells.iter().map(|c| c.rows()).collect(),
             seed,
             trained_on,
+            calibration: self.segments[segment_idx].calibration,
         };
         out.validate()?;
         Ok((out, cells.iter().map(|c| c.entry).collect()))
@@ -1386,7 +1481,9 @@ impl PaxCentroidDirectory {
             .covered_segments()
             .filter(|(idx, _)| spaces[*idx] == space)
             .max_by(|a, b| a.1.rows_covered.cmp(&b.1.rows_covered).then(b.0.cmp(&a.0)))?;
-        let (model, _) = self.segment_model(template, 0, segment.rows_covered).ok()?;
+        let (mut model, _) = self.segment_model(template, 0, segment.rows_covered).ok()?;
+        // Measured on the template's rows, not on the output's.
+        model.calibration = None;
         Some(SharedCellSpace {
             model,
             covered_rows,
@@ -1406,9 +1503,8 @@ impl PaxCentroidDirectory {
         &self,
         query: &[f32],
         live: &[LiveSegment],
-        // (usable_cells, usable_rows, avg_group_bytes) — the caller must size
-        // a byte budget against the set this plan actually probes (live +
-        // stamp-matched), not a looser count derived outside.
+        // The caller sizes the probe against the set this plan actually probes
+        // (live + stamp-matched), not a looser count derived outside.
         //
         // `avg_group_bytes` is supplied here, not computed by the caller, for
         // exactly that reason (#2419 review round 6): a caller-side estimate
@@ -1417,7 +1513,7 @@ impl PaxCentroidDirectory {
         // and summed rows over non-usable segments. It is the MEASURED mean
         // Region-A bytes per probed group — `entry.a_len` summed per group
         // over usable, non-empty cells — not a stride estimate.
-        nprobe_for_cells: impl Fn(usize, u64, u64) -> usize,
+        nprobe_for: impl Fn(&UsableCells<'_>) -> usize,
         min_rows_for_rows: impl Fn(u64) -> u64,
     ) -> Option<ProbePlan> {
         let live_sizes: HashMap<&str, u64> = live
@@ -1473,7 +1569,14 @@ impl PaxCentroidDirectory {
             .sum();
         let selected = self.select_usable_cells(
             query,
-            nprobe_for_cells(usable_cells, usable_rows, avg_group_bytes),
+            nprobe_for(&UsableCells {
+                cells: usable_cells,
+                rows: usable_rows,
+                avg_group_bytes,
+                dir: self,
+                usable: &usable,
+                groups: &bytes_by_group,
+            }),
             min_rows_for_rows(usable_rows),
             |segment_idx| usable[segment_idx as usize],
         )?;
@@ -1522,6 +1625,7 @@ impl PaxCentroidDirectory {
                     model,
                     cells: Vec::new(),
                     decode_key: segment.decode_key.clone(),
+                    calibration: segment.calibration,
                 },
             );
         }
@@ -1559,6 +1663,7 @@ struct PendingSegment {
     model: Option<DirectoryModel>,
     cells: Vec<DirectoryCell>,
     decode_key: Option<SegmentDecodeKey>,
+    calibration: Option<ProbeCalibration>,
 }
 
 /// Accumulates segments into a directory. Order-independent: [`Self::build`]
@@ -1606,6 +1711,7 @@ impl DirectoryBuilder {
                 model: Some(DirectoryModel::from_a0(a0)),
                 cells,
                 decode_key: None,
+                calibration: a0.model.calibration,
             },
         );
         Ok(())
@@ -1623,6 +1729,7 @@ impl DirectoryBuilder {
                 model: None,
                 cells: Vec::new(),
                 decode_key: None,
+                calibration: None,
             },
         );
     }
@@ -1683,6 +1790,7 @@ impl DirectoryBuilder {
                 rows_covered: segment.rows_covered,
                 model_idx,
                 decode_key: segment.decode_key,
+                calibration: segment.calibration,
             });
         }
         let dir = PaxCentroidDirectory {
@@ -1815,6 +1923,7 @@ mod tests {
                 cell_rows: rows.to_vec(),
                 seed: 7,
                 trained_on: rows.iter().sum(),
+                calibration: None,
             },
             cells,
         }
@@ -1898,6 +2007,99 @@ mod tests {
         assert!(!dir.segments[2].is_covered());
         assert_eq!(dir.cells.len(), 5);
         assert_eq!(dir.segments[0].rows_covered, 12);
+    }
+
+    fn calibrated_a0(shift: f32, centroids: &[&[f32]], cell: u32) -> CoarseDirectory {
+        let mut dir = a0(4, 2, shift, centroids, &vec![5; centroids.len()]);
+        dir.model.calibration =
+            ProbeCalibration::from_ranks(1, [vec![cell - 1; 10], vec![cell - 1; 100]]);
+        dir
+    }
+
+    /// TD-RDSTRAT-15: a calibration travels with its segment through the wire
+    /// form, a rebuild and a decoded A0; a directory without one keeps its version.
+    #[test]
+    fn a_calibration_travels_with_its_segment() {
+        let mut b = DirectoryBuilder::default();
+        let plain = a0(4, 2, 1.0, &[&[1.0, 1.0]], &[3]);
+        b.add_covered("plain.pax", 1, &plain).unwrap();
+        let without = b.clone().build(1).unwrap().to_bytes().unwrap();
+        assert_eq!(without[4], DIRECTORY_VERSION_V1);
+        let measured = calibrated_a0(0.0, &[&[0.0, 0.0], &[5.0, 5.0]], 2);
+        b.add_covered("measured.pax", 1, &measured).unwrap();
+        b.add_uncovered("l0.pax", 1);
+        let dir = b.build(2).unwrap();
+        let bytes = dir.to_bytes().unwrap();
+        assert_eq!(bytes[4], DIRECTORY_VERSION_V4);
+        let parsed = PaxCentroidDirectory::parse(&bytes).unwrap();
+        assert_eq!(parsed, dir);
+        let of = |dir: &PaxCentroidDirectory| -> Vec<bool> {
+            dir.segments
+                .iter()
+                .map(|s| s.calibration.is_some())
+                .collect()
+        };
+        assert_eq!(of(&parsed), [false, true, false], "l0, measured, plain");
+        assert_eq!(
+            of(&parsed.retain_into_builder(|_| true).build(3).unwrap()),
+            of(&dir)
+        );
+        assert_eq!(
+            parsed.segment_model(1, 0, 0).unwrap().0.calibration,
+            measured.model.calibration
+        );
+        // Another output's rows did not measure it.
+        assert_eq!(parsed.collection_model().unwrap().model.calibration, None);
+    }
+
+    /// Segments that share a cell space probe the same cells, so the most any of
+    /// them needs is enough; separate spaces add up, and the cells of one without
+    /// a calibration are counted by the caller's rule.
+    #[test]
+    fn calibrated_cells_add_up_over_cell_spaces_not_segments() {
+        let space_a: &[&[f32]] = &[&[0.0, 0.0], &[5.0, 5.0], &[9.0, 9.0]];
+        let space_b: &[&[f32]] = &[&[1.0, 0.0], &[2.0, 0.0]];
+        let mut b = DirectoryBuilder::default();
+        b.add_covered("a1.pax", 1, &calibrated_a0(0.0, space_a, 1))
+            .unwrap();
+        b.add_covered("a2.pax", 1, &calibrated_a0(0.0, space_a, 2))
+            .unwrap();
+        b.add_covered("b.pax", 1, &calibrated_a0(1.0, space_b, 1))
+            .unwrap();
+        b.add_covered("c.pax", 1, &a0(4, 2, 2.0, space_a, &[1, 1, 1]))
+            .unwrap();
+        let dir = b.build(1).unwrap();
+        let ask = |names: &[&str], recall: f64| {
+            let live: Vec<LiveSegment> = names
+                .iter()
+                .map(|n| LiveSegment {
+                    name: (*n).to_owned(),
+                    size_bytes: 1,
+                })
+                .collect();
+            let asked = std::cell::Cell::new(None);
+            dir.plan_probe(
+                &[0.0; 4],
+                &live,
+                |usable| {
+                    asked.set(usable.calibrated(10, recall, |cells| 100 * cells));
+                    1
+                },
+                |_| 0,
+            )
+            .unwrap();
+            asked.get()
+        };
+        assert_eq!(ask(&["a1.pax"], 0.95), Some(1));
+        assert_eq!(ask(&["a1.pax", "a2.pax"], 0.95), Some(2));
+        assert_eq!(ask(&["a1.pax", "a2.pax", "b.pax"], 0.95), Some(3));
+        assert_eq!(
+            ask(&["b.pax", "c.pax"], 0.95),
+            Some(301),
+            "3 cells of c by the rule"
+        );
+        assert_eq!(ask(&["c.pax"], 0.95), None);
+        assert_eq!(ask(&["a1.pax"], 0.999), None, "not measured that far");
     }
 
     #[test]
@@ -2224,6 +2426,7 @@ mod tests {
                 rows_covered: 10,
                 model_idx: 0,
                 decode_key: None,
+                calibration: None,
             },
             DirectorySegment {
                 name: "good.pax".to_string(),
@@ -2231,6 +2434,7 @@ mod tests {
                 rows_covered: 10,
                 model_idx: 1,
                 decode_key: None,
+                calibration: None,
             },
         ];
         let entry = CoarseCellEntry {
@@ -2304,7 +2508,7 @@ mod tests {
             .plan_probe(
                 &query,
                 &live(&[("a.pax", 100), ("b.pax", 200), ("l0.pax", 50)]),
-                |_, _, _| 99,
+                |_| 99,
                 |_| 0,
             )
             .unwrap();
@@ -2322,7 +2526,7 @@ mod tests {
             .plan_probe(
                 &query,
                 &live(&[("a.pax", 100), ("b.pax", 200)]),
-                |_, _, _| 1,
+                |_| 1,
                 |_| 0,
             )
             .unwrap();
@@ -2334,7 +2538,7 @@ mod tests {
         let stale = dir.plan_probe(
             &query,
             &live(&[("a.pax", 101), ("c.pax", 9)]),
-            |_, _, _| 99,
+            |_| 99,
             |_| 0,
         );
         assert_eq!(stale, None, "nothing usable");
@@ -2342,14 +2546,19 @@ mod tests {
             .plan_probe(
                 &query,
                 &live(&[("a.pax", 101), ("b.pax", 200)]),
-                |n, _, _| n,
+                |usable| usable.cells,
                 |_| 0,
             )
             .unwrap();
         assert_eq!(partial.usable_cells, 2);
         assert!(!partial.cells_by_segment.contains_key("a.pax"));
         assert_eq!(
-            dir.plan_probe(&[0.0; 3], &live(&[("b.pax", 200)]), |n, _, _| n, |_| 0),
+            dir.plan_probe(
+                &[0.0; 3],
+                &live(&[("b.pax", 200)]),
+                |usable| usable.cells,
+                |_| 0
+            ),
             None
         );
     }
@@ -2377,9 +2586,11 @@ mod tests {
             },
         ];
         let query = [0.1f32, 0.1, 0.0, 0.0];
-        let plan = dir.plan_probe(&query, &live, |n, _, _| n, |_| 0).unwrap();
+        let plan = dir
+            .plan_probe(&query, &live, |usable| usable.cells, |_| 0)
+            .unwrap();
         assert_eq!(plan.usable_cells, 3, "distinct cells, not 5 entries");
-        let one = dir.plan_probe(&query, &live, |_, _, _| 1, |_| 0).unwrap();
+        let one = dir.plan_probe(&query, &live, |_| 1, |_| 0).unwrap();
         assert_eq!(one.cells_by_segment["s1.pax"], [0]);
         assert_eq!(
             one.cells_by_segment["s2.pax"],
@@ -2388,7 +2599,7 @@ mod tests {
         );
         // The row floor counts a cell's rows across all its segments: cell 0
         // holds 4 + 3 rows, so a floor of 8 needs a second cell.
-        let floor = dir.plan_probe(&query, &live, |_, _, _| 1, |_| 8).unwrap();
+        let floor = dir.plan_probe(&query, &live, |_| 1, |_| 8).unwrap();
         assert_eq!(floor.cells_by_segment["s1.pax"].len(), 2);
     }
 
@@ -2978,12 +3189,10 @@ mod tests {
             },
         ];
         let plan = dir
-            .plan_probe(&[0.0; 4], &live, |n, _, _| n, |_| 0)
+            .plan_probe(&[0.0; 4], &live, |usable| usable.cells, |_| 0)
             .unwrap();
         assert_eq!(plan.usable_cells, 3, "cell 0 of a and cell 0 of b differ");
-        let one = dir
-            .plan_probe(&[0.0; 4], &live, |_, _, _| 1, |_| 0)
-            .unwrap();
+        let one = dir.plan_probe(&[0.0; 4], &live, |_| 1, |_| 0).unwrap();
         assert_eq!(one.cells_by_segment["a.pax"], [0]);
         assert!(one.cells_by_segment["b.pax"].is_empty());
         let shared = dir.collection_model().unwrap();

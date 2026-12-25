@@ -224,6 +224,7 @@ pub use zero_copy_traits::{
 pub mod compaction_strategy;
 pub mod policy_properties;
 pub use policy_properties::{is_policy_property, validate_policy_properties};
+pub mod probe_calibration;
 pub mod probe_policy;
 pub use compaction_strategy::{
     CompactionStrategy, resolve_effective_strategy, validate_compaction_properties,

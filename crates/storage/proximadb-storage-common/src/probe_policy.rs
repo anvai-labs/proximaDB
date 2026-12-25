@@ -36,7 +36,7 @@
 use std::collections::HashMap;
 
 /// The named probe-band algorithms. Each is one pure fn below; the policy
-/// selects by name (`sqrt|cbrt|fourth_root|log|fixed|byte_budget`).
+/// selects by name (`sqrt|cbrt|fourth_root|log|fixed|byte_budget|calibrated`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ProbeAlgorithm {
     /// `ceil(cells^0.5 × multiplier)` — the historical default.
@@ -59,6 +59,11 @@ pub enum ProbeAlgorithm {
     /// capped by `cap_bytes`; cells = budget / avg_cell_bytes. The
     /// cost-matched form: the plan maps directly to GET bytes.
     ByteBudget,
+    /// The cells each segment's own calibration names for the target recall
+    /// (TD-RDSTRAT-15; [`crate::probe_calibration`]). Compaction measures a
+    /// calibration only under this algorithm; a segment without one is probed by
+    /// `Sqrt`.
+    Calibrated,
 }
 
 impl ProbeAlgorithm {
@@ -70,6 +75,7 @@ impl ProbeAlgorithm {
             "log" | "logarithmic" => Some(Self::Log),
             "fixed" => Some(Self::Fixed),
             "byte_budget" | "budget" => Some(Self::ByteBudget),
+            "calibrated" => Some(Self::Calibrated),
             _ => None,
         }
     }
@@ -82,6 +88,7 @@ impl ProbeAlgorithm {
             Self::Log => "log",
             Self::Fixed => "fixed",
             Self::ByteBudget => "byte_budget",
+            Self::Calibrated => "calibrated",
         }
     }
 }
@@ -107,6 +114,34 @@ pub struct ProbePolicy {
     /// (`base_bytes`, itself <= [`MAX_PROBE_BUDGET_MB`]) and the cell pool.
     /// Set a cap whenever per-query GET bytes must be bounded.
     pub cap_bytes: u64,
+    /// The recall `Calibrated` aims for.
+    pub target_recall: f64,
+}
+
+/// The recall a calibrated probe aims for when none is configured.
+pub const DEFAULT_TARGET_RECALL: f64 = 0.95;
+
+/// The recalls a calibrated probe can aim for: a calibration measures cell shares
+/// up to 0.995, half the loss 0.99 allows.
+pub const TARGET_RECALL_RANGE: std::ops::RangeInclusive<f64> = 0.5..=0.99;
+
+impl ProbePolicy {
+    /// The share of the true neighbours the cells must hold for the target: half
+    /// of the allowed loss is left to the codes that rank the rows in them.
+    pub fn target_cell_recall(&self) -> f64 {
+        1.0 - (1.0 - self.target_recall) / 2.0
+    }
+
+    /// The configured floor and ceiling, then the cells there are.
+    pub fn bound(&self, cells: usize, pool: usize) -> usize {
+        let floored = cells.max(self.min_cells.max(1));
+        let bounded = if self.max_cells > 0 {
+            floored.min(self.max_cells)
+        } else {
+            floored
+        };
+        bounded.min(pool.max(1))
+    }
 }
 
 impl Default for ProbePolicy {
@@ -118,6 +153,7 @@ impl Default for ProbePolicy {
             max_cells: 0,
             base_bytes: 4 * 1024 * 1024,
             cap_bytes: 32 * 1024 * 1024,
+            target_recall: DEFAULT_TARGET_RECALL,
         }
     }
 }
@@ -132,6 +168,7 @@ pub struct ServerProbePolicy {
     pub max_cells: Option<usize>,
     pub base_bytes: Option<u64>,
     pub cap_bytes: Option<u64>,
+    pub target_recall: Option<f64>,
 }
 
 /// The result of one probe-plan computation: the cell count AND the byte
@@ -361,7 +398,7 @@ pub fn resolve_probe_plan(
                 // `unreachable!()`, because mandate #4 forbids panic macros
                 // in production code and a later edit to the outer match
                 // would otherwise turn into a query-path panic.
-                ProbeAlgorithm::Sqrt | ProbeAlgorithm::ByteBudget => {
+                ProbeAlgorithm::Sqrt | ProbeAlgorithm::ByteBudget | ProbeAlgorithm::Calibrated => {
                     ((pool as f32).sqrt() * (policy.multiplier as f32)).ceil() as f64
                 }
                 ProbeAlgorithm::CubeRoot => (pool.cbrt() * policy.multiplier).ceil(),
@@ -374,14 +411,7 @@ pub fn resolve_probe_plan(
                 ProbeAlgorithm::Log => (policy.multiplier * (pool + 1.0).log2()).ceil(),
                 ProbeAlgorithm::Fixed => policy.min_cells.max(1) as f64,
             };
-            let raw = raw.max(1.0) as usize;
-            let floored = raw.max(policy.min_cells.max(1));
-            let bounded = if policy.max_cells > 0 {
-                floored.min(policy.max_cells)
-            } else {
-                floored
-            };
-            let chosen = bounded.min(cells.max(1));
+            let chosen = policy.bound(raw.max(1.0) as usize, cells);
             ProbePlan {
                 cells: chosen,
                 // 0, NOT cells x cell_bytes: the cell-count forms
@@ -515,6 +545,12 @@ pub fn resolve_probe_policy_gated(
     }
     if let Some(cap) = server.cap_bytes {
         policy.cap_bytes = cap;
+    }
+    if let Some(target) = server
+        .target_recall
+        .filter(|target| TARGET_RECALL_RANGE.contains(target))
+    {
+        policy.target_recall = target;
     }
 
     // Operator tag layer (algorithm only — the legacy channel shape).
