@@ -27,6 +27,8 @@ This was found by reading the code, not by inspecting the files of a running ser
 * **The setting.** `[security.compliance] encryption_at_rest` has a field and no reader.
 * **Audit log.** `[security.audit] encryption_enabled = true` drew a random key, returned the
   plaintext and stored it as base64. That code is removed and the setting is now refused.
+* **The penetration tests.** `tests/security/penetration_tests.rs` is not a test target, so it never
+  runs, and its check of encrypted storage compares a constant.
 * **The production file.** By reading, `config/production.toml` does not load as shipped: its
   authentication section lacks the required `sso` table. A storage test already removes
   `[security]` for that reason. Not confirmed by starting a server; not fixed here.
