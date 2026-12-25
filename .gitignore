@@ -327,6 +327,7 @@ docs/log/
 !docs/_internal/roadmap/TYPE_NAME_COLLISION_BASELINE.json
 !docs/10-quality/DUP_RATCHET_BASELINE.json
 !docs/10-quality/PARTIAL_TD_CEILING.json
+!docs/12-design/ENV_GATE_EXIT_BASELINE.json
 !docs/10-quality/DUP_CLONE_BASELINE.json
 !docs/_internal/roadmap/V1_PROTO_USAGE_BASELINE.json
 !docs/_internal/roadmap/SILENT_FAILURE_BASELINE.json

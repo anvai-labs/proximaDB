@@ -202,6 +202,7 @@ _Accepted 2026-12-23, with the freeze list as proposed below._
   _Ruled 2026-12-24 (§3.2 R5): a fix does not move a TD from Open to Partial; the fixed part is
   resolved and the remainder is filed as its own Open TD._
   A new ADR names the corridor gate it advances or says it is frozen work.
+  _Ruled 2026-12-24 (§3.2): the corridor gate is one of the roadmap's gates G1 to G4._
 * **Stop rule.** An open P0/P1 defect on a Supported surface blocks merges that do not touch the
   corridor. This widens the scorecard's list to availability failures such as TD-SST-1 (I1), and
   it requires every such TD to carry a P-level. _Ruled 2026-12-24 (§3.2 R6): a fix for wrong
@@ -318,7 +319,9 @@ _Accepted 2026-12-23, all five items. The dispositions of item 2 are recorded be
 . **The performance-claims guard covers every public directory**, including
   `docs/10-quality/benchmarks` and `docs/06-internals`, which it excludes today.
 . **The storage-format migration mandate (8) gains the pre-GA carve-out** the owner decided on 2026-11-20, and every default-OFF
-  gate gets an expiry: promote or delete (TD-ENVGATE-1). _Ruled 2026-12-24 (§3.2 R3): a per-collection
+  gate gets an expiry: promote or delete (TD-ENVGATE-1). _Ruled 2026-12-24 (§3.2, third ruling): the
+  expiry is by tier and is not a date — the owning TD's close for an eval gate, a roadmap gate for an
+  opt-in gate._ _Ruled 2026-12-24 (§3.2 R3): a per-collection
   tag that selects an on-disk format records, in its owning TD, the condition at which it becomes the
   default or is retired._
 
@@ -451,6 +454,20 @@ keeps data columnar and can be governed per partition. ProximaDB owns the DataFr
 partition transforms run on the Anvai Frame, adopted through an adapter (ADR-102 D2), which keeps
 lake reads with pgdatalake (§3.1). The vision and the requirements name it;
 it stays after gate G4, under ADR-102 and ADR-103 (both Proposed) and TD-LAKEIO-5.
+
+Four points ruled by the owner on 2026-12-24 (third ruling). _The corridor gate_ that D3 asks a
+new ADR to name is one of the roadmap's gates G1 to G4; the `graduation_gate` sentences of the
+corridor contract are not what the `Gate` row names. _Env gates_ carry no calendar date: an
+`eval` gate is deleted when its owning TD closes, and an `opt-in` gate names its owning TD or
+ADR and the roadmap gate by whose close it is made the default or removed. The registry states
+the rule, a guard holds every row not on the list to it, and the rows that lack a field today (42
+without a tier, 44 opt-in or eval rows without an owner, 116 opt-in rows without a gate, of 351)
+are listed by name and filled under TD-ENVGATE-1 S4. _The AXIS readme_
+(`src/index/axis/README.adoc`), which described LSH and Annoy as production ready and printed
+latency and recall figures that have no ledger entry, is replaced by a short readme of what the
+index factory builds; the old text is kept under `docs/history/planning/`. _The five format-tag
+conditions_ recorded under R3 (in TD-PAXRG-1, TD-PAXPREC-1, TD-QTIER-1 and TD-TBL-3) are
+confirmed as written.
 
 Coordination that needed no ruling, as the sessions reported it: the SQL-read slice
 (TD-SQLCOLL-1 with TD-USUB-2, TD-USUB-3 and TD-XMODAL-4) has one owner, on branch

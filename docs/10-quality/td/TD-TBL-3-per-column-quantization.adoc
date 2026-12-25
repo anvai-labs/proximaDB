@@ -69,7 +69,7 @@ step 2) is merged. The retiring PR also has to:
   ignored it is written with its `pax_vector_quant`, or the default when it has none, and it loses
   the exact route. Before GA that is a documented break.
 
-The owner ruled that the condition is recorded (ADR-105 §3.2 R3); the condition itself is the author's proposal of 2026-12-24 and is not ruled.
+The owner ruled that the condition is recorded (ADR-105 §3.2 R3) and, on 2026-12-24, confirmed what this section says.
 
 == Dependencies / verification
 

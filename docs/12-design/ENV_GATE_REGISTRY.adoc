@@ -1,10 +1,10 @@
 = ENV GATE REGISTRY — the authoritative catalog of `PROXIMADB_*` environment gates
 :status: Authoritative (CI-enforced by `scripts/check_env_gates.py`)
-:updated: 2026-12-22
+:updated: 2026-12-24
 
 == Why this exists
 
-377 unique `PROXIMADB_*` tokens are registered in this catalog (350 live catalog rows, 16
+376 unique `PROXIMADB_*` tokens are registered in this catalog (351 live catalog rows, 16
 misregistered/dead prune-worklist rows, plus retired/pruned tokens). Unregistered
 proliferation is a cognitive-load tax and produces near-miss names — the
 canonical incident: `PROXIMADB_IVF2` (WRITE: train A0 at compaction) vs
@@ -36,7 +36,28 @@ feature, flip-precondition documented) · *kill-switch* (default-ON, env is
 the emergency off) · *config-mirror* (env overrides a config field) ·
 *test-only* (never read in production paths).
 
-== Catalog (350 live gates)
+== How a gate ends
+
+Ruled by the owner on 2026-12-24 (ADR-105 §3.2; TD-SHAPE-1 S12). Every catalog row names one of
+the five tiers first in its "Tier; Owner" cell, and:
+
+* An *eval* row names its owning TD or ADR. The gate is deleted when that TD closes
+  (TD-ENVGATE-1 S3); where the owner is an ADR, the TD that carries that ADR's work is meant.
+* An *opt-in* row names its owning TD or ADR and says `decide by G1` (or `G2`, `G3`, `G4`): the
+  gate of link:../current/ROADMAP.adoc[the roadmap] by whose close the env gate is made the
+  default or removed. No row carries a calendar date.
+* *kill-switch*, *config-mirror* and *test-only* rows need neither. A cutover kill-switch states
+  its exit criterion in the section near the end of this file.
+
+`scripts/check_env_gate_exit_rules.py` (in `make env-gate-check` and CI) fails a row that lacks
+a field, a line of the catalog table it cannot read as a row, and a name with two rows. The rows that lacked one when the rule landed are listed by name in
+`ENV_GATE_EXIT_BASELINE.json` beside this file: 42 rows without a tier, 44 opt-in or eval rows
+without an owner, and 116 opt-in rows without a roadmap gate. The list only gets shorter: a name
+is removed in the change that fills its row, and the guard fails a listed name that no longer
+lacks the field. The guard reads one tree and cannot see a name added to the list by hand:
+review refuses that. Filling the rows is TD-ENVGATE-1 S4.
+
+== Catalog (351 live gates)
 
 [cols="3,4,2,2,3", options="header"]
 |===
