@@ -2572,6 +2572,17 @@ export interface components {
              */
             canonical_embedding_precision?: string | null;
             /**
+             * @description Resolved PAX vector base quantization strategy for this collection
+             *     (TD-RESTQUANT-1): `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+             *
+             *     Resolved via the same precedence as SST PAX flushes
+             *     (`resolve_pax_vector_quant`: kill-switch / `pax_vector_format:off` >
+             *     per-collection `pax_vector_quant` > `PROXIMADB_PAX_VECTOR_QUANT` >
+             *     default `"rabitq"`). Optional in the schema for wire compatibility with
+             *     older servers; always populated by this server.
+             */
+            pax_vector_quant?: string | null;
+            /**
              * @description Resolved desired storage class (TD-TIER-1 SC1):
              *     "economy" | "balanced" (default) | "performance".
              */
@@ -2634,6 +2645,11 @@ export interface components {
              * @description Last recorded count when include_stats is true and a count is available.
              */
             record_count?: number | null;
+            /**
+             * @description Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+             *     `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+             */
+            pax_vector_quant?: string | null;
         };
         /**
          * @description Request to create a collection with schema support
@@ -2781,6 +2797,23 @@ export interface components {
              *     admission with the configured ids listed.
              */
             pool_id?: string | null;
+            /**
+             * @description Per-collection PAX vector base quantization strategy (TD-RESTQUANT-1).
+             *
+             *     Controls the base vector column encoding written by SST PAX flushes and
+             *     compaction (distinct from `quantization`, which configures legacy ANN
+             *     index quantization levels).
+             *
+             *     Accepted values (case-insensitive):
+             *     - `"rabitq"` (default when omitted): RaBitQ 1-bit codes + tier-2 rerank
+             *     - `"sq8"`: 8-bit scalar quantization
+             *     - `"rawf32"` (aliases: `"raw_f32"`, `"raw"`, `"f32"`): exact raw f32
+             *     - `"auto"`: defer to the block writer's env-driven legacy selector
+             *
+             *     Unrecognized values (including empty or whitespace-only strings) are
+             *     rejected with 400.
+             */
+            pax_vector_quant?: string | null;
         };
         /** @description Response for collection creation */
         CreateCollectionV2Response: {
@@ -2799,6 +2832,11 @@ export interface components {
             proxima_record_enabled: boolean;
             /** @description Schema ID (if schema was defined) */
             schema_id?: string | null;
+            /**
+             * @description Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+             *     `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+             */
+            pax_vector_quant?: string | null;
             /** @description Creation timestamp */
             created_at: string;
         };

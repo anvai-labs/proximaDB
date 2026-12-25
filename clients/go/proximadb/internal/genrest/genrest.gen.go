@@ -1220,6 +1220,16 @@ type CollectionV2Response struct {
 	// Name Collection name
 	Name string `json:"name"`
 
+	// PaxVectorQuant Resolved PAX vector base quantization strategy for this collection
+	// (TD-RESTQUANT-1): `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+	//
+	// Resolved via the same precedence as SST PAX flushes
+	// (`resolve_pax_vector_quant`: kill-switch / `pax_vector_format:off` >
+	// per-collection `pax_vector_quant` > `PROXIMADB_PAX_VECTOR_QUANT` >
+	// default `"rabitq"`). Optional in the schema for wire compatibility with
+	// older servers; always populated by this server.
+	PaxVectorQuant *string `json:"pax_vector_quant,omitempty"`
+
 	// PoolId Reservation pool the PERFORMANCE grant charges (TD-TIER-1 SC6);
 	// omitted when the default pool applies.
 	PoolId *string `json:"pool_id,omitempty"`
@@ -1263,6 +1273,10 @@ type CollectionV2Summary struct {
 
 	// Name Collection name
 	Name string `json:"name"`
+
+	// PaxVectorQuant Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+	// `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+	PaxVectorQuant *string `json:"pax_vector_quant,omitempty"`
 
 	// ProximaRecordEnabled Whether ProximaRecord is enabled
 	ProximaRecordEnabled bool `json:"proxima_record_enabled"`
@@ -1371,6 +1385,22 @@ type CreateCollectionV2Request struct {
 	// Name Collection name (required)
 	Name string `json:"name"`
 
+	// PaxVectorQuant Per-collection PAX vector base quantization strategy (TD-RESTQUANT-1).
+	//
+	// Controls the base vector column encoding written by SST PAX flushes and
+	// compaction (distinct from `quantization`, which configures legacy ANN
+	// index quantization levels).
+	//
+	// Accepted values (case-insensitive):
+	// - `"rabitq"` (default when omitted): RaBitQ 1-bit codes + tier-2 rerank
+	// - `"sq8"`: 8-bit scalar quantization
+	// - `"rawf32"` (aliases: `"raw_f32"`, `"raw"`, `"f32"`): exact raw f32
+	// - `"auto"`: defer to the block writer's env-driven legacy selector
+	//
+	// Unrecognized values (including empty or whitespace-only strings) are
+	// rejected with 400.
+	PaxVectorQuant *string `json:"pax_vector_quant,omitempty"`
+
 	// PoolId TD-TIER-1 SC6 policy seam: the reservation pool this PERFORMANCE
 	// collection's grant charges ("pool_id" in [storage.reservation_pools]);
 	// omitted ⇒ the configured default pool. Unknown ids are refused at
@@ -1429,6 +1459,10 @@ type CreateCollectionV2Response struct {
 
 	// Name Collection name
 	Name string `json:"name"`
+
+	// PaxVectorQuant Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+	// `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+	PaxVectorQuant *string `json:"pax_vector_quant,omitempty"`
 
 	// ProximaRecordEnabled Whether ProximaRecord is enabled
 	ProximaRecordEnabled bool `json:"proxima_record_enabled"`

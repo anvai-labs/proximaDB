@@ -28,6 +28,8 @@ class CreateCollectionV2Response:
         proxima_record_enabled (bool): Whether ProximaRecord is enabled
         created_at (str): Creation timestamp
         schema_id (None | str | Unset): Schema ID (if schema was defined)
+        pax_vector_quant (None | str | Unset): Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+            `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
     """
 
     collection_id: str
@@ -37,6 +39,7 @@ class CreateCollectionV2Response:
     proxima_record_enabled: bool
     created_at: str
     schema_id: None | str | Unset = UNSET
+    pax_vector_quant: None | str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -58,6 +61,12 @@ class CreateCollectionV2Response:
         else:
             schema_id = self.schema_id
 
+        pax_vector_quant: None | str | Unset
+        if isinstance(self.pax_vector_quant, Unset):
+            pax_vector_quant = UNSET
+        else:
+            pax_vector_quant = self.pax_vector_quant
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -72,6 +81,8 @@ class CreateCollectionV2Response:
         )
         if schema_id is not UNSET:
             field_dict["schema_id"] = schema_id
+        if pax_vector_quant is not UNSET:
+            field_dict["pax_vector_quant"] = pax_vector_quant
 
         return field_dict
 
@@ -99,6 +110,15 @@ class CreateCollectionV2Response:
 
         schema_id = _parse_schema_id(d.pop("schema_id", UNSET))
 
+        def _parse_pax_vector_quant(data: object) -> None | str | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(None | str | Unset, data)
+
+        pax_vector_quant = _parse_pax_vector_quant(d.pop("pax_vector_quant", UNSET))
+
         create_collection_v2_response = cls(
             collection_id=collection_id,
             name=name,
@@ -107,6 +127,7 @@ class CreateCollectionV2Response:
             proxima_record_enabled=proxima_record_enabled,
             created_at=created_at,
             schema_id=schema_id,
+            pax_vector_quant=pax_vector_quant,
         )
 
         create_collection_v2_response.additional_properties = d

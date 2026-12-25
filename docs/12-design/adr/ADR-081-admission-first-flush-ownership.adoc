@@ -103,10 +103,11 @@ for this slice because they increase manifest races and read amplification.
 === D5 — AXIS work requires a configured consumer
 
 The recovery/direct-insert path may feed AXIS only when the collection carries
-at least one index configuration or the existing `pax_vector_format:off`
-RawF32 compatibility tag. A normal collection with an empty index list uses its
-PAX segment as the index and must not buffer or train an unused AXIS IVF
-projection.
+at least one index configuration (`index_configs` non-empty). A collection with
+an empty index list — including one carrying the legacy `pax_vector_format:off`
+RawF32 compatibility tag (pinned by
+`format_tag_without_index_config_does_not_feed_axis`) — uses its PAX segment
+directly and must not buffer or train an unused AXIS IVF projection.
 
 == Consequences
 

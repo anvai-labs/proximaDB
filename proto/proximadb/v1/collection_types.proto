@@ -78,20 +78,23 @@ message CollectionConfig {
   // committed). Promoting to a typed field is a clean follow-up
   // once the regen pipeline is auto-wired into build.rs.
 
-  // TD-155: per-collection PAX vector quantization strategy. Values: "rabitq",
-  // "sq8", "auto", or absent (default-off). When set, the SST flush uses this
-  // instead of the deployment-level env PROXIMADB_PAX_VECTOR_QUANT. This is
-  // the staged-adoption mechanism — operators opt individual collections into
-  // PAX quant without a global flip (ADR-026/027). Precedence at flush:
-  // per-collection pax_vector_quant > env > default-off.
+  // TD-155 / TD-RESTQUANT-1: per-collection PAX vector base quantization
+  // strategy. Accepted values (case-insensitive): "rabitq", "sq8", "rawf32"
+  // (aliases: "raw_f32", "raw", "f32"), "auto", or absent (default: "rabitq").
+  // Settable on both gRPC v1 `CollectionConfig` and REST v2
+  // `CreateCollectionV2Request` (validated fail-closed on REST). Precedence at
+  // SST flush (`resolve_pax_vector_quant`): global kill-switch
+  // `PROXIMADB_PAX_QUANT_DISABLE` / legacy `pax_vector_format:off` tag
+  // (RawF32) > per-collection `pax_vector_quant` > env
+  // `PROXIMADB_PAX_VECTOR_QUANT` > default `RaBitQ`.
   optional string pax_vector_quant = 29;
 
-  // Phase C: per-collection PAX *format* on/off is encoded as a TAG on `tags`
-  // (convention `pax_vector_format:on|off`), not a typed field, to avoid manual
-  // proto regen (same reason `recall_target` is a tag). Read at SST flush via
-  // `pax_vector_format_tag`. Precedence: kill-switch
-  // `PROXIMADB_PAX_VECTOR_SEGMENTS_DISABLE` > this tag > global
-  // `PROXIMADB_PAX_VECTOR_SEGMENTS` default (flipped on in Phase F).
+  // Legacy tag compatibility note: `pax_vector_format:on|off` on `tags` is a
+  // leftover of the retired `.sst` write path (ADR-049 M1-3: flush always
+  // writes PAX). `on` is a no-op; `off` selects the recall-exact `RawF32`
+  // base quant and currently outranks `pax_vector_quant`. New callers should
+  // use the typed `pax_vector_quant = "rawf32"` field instead; retirement of
+  // this tag waits for TD-TBL-3 writer generalization.
 
   // TD-TIER-1 SC1: the collection's desired storage class. UNSPECIFIED/absent
   // (every pre-SC1 record) resolves to BALANCED — old records decode and serve

@@ -1,6 +1,7 @@
 = TD-RESTQUANT-1: the PAX base quantization (`pax_vector_quant`) of a collection is not settable over REST
-:status: Open
+:status: Resolved
 :filed: 2026-12-24
+:resolved: 2026-12-25
 :priority: P2
 
 == Problem
@@ -33,6 +34,26 @@ tag. (TD-TBL-3 names a second condition for the retirement: the writer generaliz
 * An end-to-end test creates a collection over REST with each accepted value and reads the
   resolved quantization back.
 * TD-TBL-3's list of documents to correct is worked through.
+
+== Resolution
+
+Resolved 2026-12-25:
+
+* Added optional `pax_vector_quant` to `CreateCollectionV2Request` and surfaced the resolved
+  value on `CreateCollectionV2Response`, `CollectionV2Response`, and `CollectionV2Summary`
+  (`src/network/rest/v2/collections.rs`), backed by the shared fail-closed parser and resolver
+  (`parse_pax_vector_quant`, `pax_vector_quant_label`, `resolve_pax_vector_quant` in
+  `src/storage/engines/sst/flush/mod.rs`).
+* Unrecognized values (including empty/whitespace strings) return HTTP 400 naming the rejected
+  value and accepted vocabulary instead of silently falling back to `Auto`.
+* Regenerated `docs/openapi/proximadb-openapi.yaml` and all four spec-driven SDKs (Go, TypeScript,
+  Rust, Python).
+* Added unit and full-server REST E2E tests (`tests/rest_pax_vector_quant_e2e.rs`) covering all
+  accepted values, aliases, omitted default, and fail-closed 400 rejection.
+* Worked through TD-TBL-3's three stale documents (`proto/proximadb/v1/collection_types.proto`,
+  `docs/_internal/status/PHASE_F_ARMING_RUNBOOK_2026_07_02.adoc`, and ADR-081 D5) without
+  prematurely retiring `pax_vector_format:off` (which still awaits TD-TBL-3 step 2 writer
+  generalization).
 
 == Related
 

@@ -33,13 +33,16 @@ different vector columns (e.g. high-precision query vector + aggressively-quanti
 
 == The two collection-level selectors: what happens to each
 
-`pax_vector_quant` (a typed collection field in the v1 proto; `rabitq`, `sq8`, and `rawf32` with
-the aliases `raw_f32`, `raw`, `f32`; an unrecognized value resolves to `Auto`) is not a trial.
-RaBitQ is the default, and the field stays as the collection-level fallback under the per-column
-property this TD adds. It is retired only if per-column quantization makes a collection-level
-value meaningless, which this TD does not plan. The field is not reachable from REST: the OpenAPI
-spec, the v2 proto and the generated REST clients do not carry it (the v1 gRPC stubs do), and the REST and Arrow Flight
-create paths set it to `None`.
+`pax_vector_quant` (a typed collection field in the v1 proto and REST v2 API; `rabitq`, `sq8`,
+`rawf32` with aliases `raw_f32`, `raw`, `f32`, and `auto`; REST v2 validates fail-closed and
+rejects unrecognized values with 400, while legacy/proto flush resolution still defensively maps
+an unrecognized string to `Auto`) is not a trial. RaBitQ is the default, and the field stays as
+the collection-level fallback under the per-column property this TD adds. It is retired only if
+per-column quantization makes a collection-level value meaningless, which this TD does not plan.
+Since TD-RESTQUANT-1 (2026-12-25), the field is reachable over REST v2 (`POST /api/v2/collections`,
+`GET /api/v2/collections/{id}`, `GET /api/v2/collections`), emitted in `docs/openapi/proximadb-openapi.yaml`,
+and regenerated into all four spec-driven SDKs (Go, TypeScript, Rust, Python). (The v1 gRPC stubs
+also carry it; Arrow Flight create still sets it to `None`.)
 
 `pax_vector_format:on|off` is a leftover of the retired `.sst` write path. `on` changes nothing.
 `off` resolves the base quant to `RawF32`, as `pax_vector_quant = rawf32` does, and outranks that
@@ -47,12 +50,12 @@ field. Flush writes that base. Compaction keeps it only when every input is exac
 writes RaBitQ, and the local-spill path rewrites such a collection as RaBitQ plus the exact tier when every
 input is exact, and declines otherwise.
 Search reads the same resolution: a `RawF32` collection is an exact-scan authority for Adaptive
-queries. Because tags are accepted by REST and the typed field is not, the tag is today the only
-per-collection way to ask for a `RawF32` base over REST.
+queries. With TD-RESTQUANT-1 resolved, REST callers can now set `pax_vector_quant: "rawf32"`
+directly without using this tag.
 
 Retire the tag when both hold: `pax_vector_quant` (or the per-column property) is settable through
-the OpenAPI spec and the generated clients, and the writer generalization here (Next action,
-step 2) is merged. The retiring PR also has to:
+the OpenAPI spec and the generated clients (**met via TD-RESTQUANT-1**), and the writer
+generalization here (Next action, step 2) is merged (still open). The retiring PR also has to:
 
 * move the tests that set the tag to the typed field, or drop the tag where it is only a fixture:
   `tests/distance_metric_consistency_test.rs`, `tests/td112_postflush_recall_e2e.rs`, and unit
@@ -60,11 +63,10 @@ step 2) is merged. The retiring PR also has to:
   `src/services/operations/vectors/legacy.rs` and
   `crates/storage/proximadb-storage-traits/src/query.rs` (nothing in `clients/`, `scripts/`,
   `benches/` or `examples/` names the tag; searched 2026-12-24);
-* correct the documents that still describe or prescribe it:
-  the comment in `proto/proximadb/v1/collection_types.proto` (which also still calls the quant
-  "default-off"), `docs/_internal/status/PHASE_F_ARMING_RUNBOOK_2026_07_02.adoc` (which still
-  prescribes the tag), and ADR-081 D5 (which says the tag feeds AXIS on recovery; the code
-  and the test `format_tag_without_index_config_does_not_feed_axis` say it does not);
+* **(completed in TD-RESTQUANT-1)** the three stale documents were updated so they no longer
+  prescribe the tag or claim default-off/AXIS-feeding: `proto/proximadb/v1/collection_types.proto`,
+  `docs/_internal/status/PHASE_F_ARMING_RUNBOOK_2026_07_02.adoc`, and ADR-081 D5 (the retiring PR
+  will remove the remaining compatibility notes once the tag itself is deleted);
 * say what happens to a collection that still carries `pax_vector_format:off`: once the tag is
   ignored it is written with its `pax_vector_quant`, or the default when it has none, and it loses
   the exact route. Before GA that is a documented break.
