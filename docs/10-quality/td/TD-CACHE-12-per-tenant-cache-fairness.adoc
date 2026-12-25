@@ -38,14 +38,16 @@ more faults that showed only when it was full:
   of a new 50-key working set. A key written again soon after its eviction now enters as if just
   read (`a_full_cache_adapts_to_a_new_working_set`).
 * **Each eviction scanned the whole index for one entry.** One scan now frees 1/64 of the budget
-  (`eviction_does_not_scan_the_index_for_every_write`).
+  and at most one entry more (`eviction_does_not_scan_the_index_for_every_write`,
+  `eviction_frees_the_batch_and_at_most_one_entry_more`).
 * **Fair share.** Under pressure an owner loses entries only while it holds more than an equal share
   of the unpinned bytes, and what an owner leaves unused goes to the others
   (`a_busy_owner_cannot_take_anothers_share`). The owner is the `tenants/{tenant}` or
   `accounts/{account}` part of the entry's location; collections of the default tenant are one
   owner.
 
-Limits: a share is equal, not weighted by tier; an idle tenant's entries keep its share until the
+Limits: a second pass over the same keys, soon after the first, counts as use, so a repeated
+scan can displace entries; a share is equal, not weighted by tier; an idle tenant's entries keep its share until the
 others stop needing room or its collections are dropped; survivor ranges still yield to
 invariants of the same owner, whatever their age. The criteria below are about the DRAM caches and
 stay open.

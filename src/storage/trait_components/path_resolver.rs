@@ -505,12 +505,15 @@ pub(crate) fn is_typed_triple([account, namespace, collection]: [&str; 3]) -> bo
 /// Whose bytes a storage location holds, for sharing a cache fairly: the
 /// `tenants/{tenant}` or, without one, the `accounts/{account}` part of it;
 /// empty for a location that names neither (the default tenant's
-/// `{base}/{collection}`). Not an isolation boundary, so it does not validate.
+/// `{base}/{collection}`). The LAST such part counts: the server appends it to a
+/// base that an operator, or a client's `storage_path`, chose and that may hold
+/// such a segment itself. (A tenant named `tenants` is seen as one owner per
+/// collection.) Not an isolation boundary, so it does not validate.
 pub(crate) fn storage_owner(location: &str) -> &str {
     ["tenants", "accounts"]
         .into_iter()
         .find_map(|kind| {
-            let start = location.match_indices(kind).find_map(|(at, _)| {
+            let start = location.rmatch_indices(kind).find_map(|(at, _)| {
                 let after = at + kind.len();
                 let whole_segment = (at == 0 || location[..at].ends_with('/'))
                     && location[after..].starts_with('/');
@@ -1943,6 +1946,10 @@ mod tests {
                 "accounts/000001",
             ),
             ("tenants/acme/x", "tenants/acme"),
+            (
+                "s3://b/tenants/prod/tenants/acme/7/data/L1.pax",
+                "tenants/acme",
+            ),
             ("s3://b/my-tenants/acme/7/data/L1.pax", ""),
             ("s3://b/base/7/data/L1.pax", ""),
             ("s3://b/tenants//x", ""),
