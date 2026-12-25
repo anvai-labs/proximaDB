@@ -12,7 +12,8 @@ Encrypt every volume and bucket that holds data (TD-ENC-1).
 **Changed (security, breaking):** the server no longer starts when security and
 audit logging are on and `[security.audit] encryption_enabled = true`. The
 setting only encoded sensitive fields as base64, which anyone can read. Set it
-to `false` and encrypt the volume that holds the audit log (TD-ENC-1).
+to `false` and encrypt the volume that holds the audit log (TD-ENC-1). Fields
+that older audit files hold as base64 are their plain text; decode them as such.
 
 **Fixed (lost writes):** a write that carried an older time than the row's last
 write was accepted and then not returned: a gRPC upsert without `updated_at_ms`

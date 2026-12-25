@@ -1,7 +1,7 @@
 //! Audit Logger Implementation
 //!
-//! Main audit logging system with comprehensive event tracking,
-//! encryption, and compliance reporting capabilities.
+//! Main audit logging system with event tracking and compliance reporting.
+//! Events are stored readable: encryption is not available yet (TD-ENC-1).
 
 use super::storage::AuditStorage;
 use anyhow::{Result, anyhow};
@@ -22,7 +22,7 @@ use uuid::Uuid;
 pub struct AuditLogger {
     /// Backend storage for persisting audit events
     storage: Arc<dyn AuditStorage + Send + Sync>,
-    /// Audit logging configuration (encryption, retention, alerts)
+    /// Audit logging configuration (retention, alerts)
     config: AuditConfig,
     /// Optional sender for real-time security alert notifications
     alert_sender: Option<Arc<AlertSender>>,
@@ -72,9 +72,6 @@ impl AuditLogger {
             return Err(anyhow!("Audit logging is disabled in configuration"));
         }
 
-        // Initialize storage backend
-        let storage = Self::create_storage_backend(&config).await?;
-
         // Refused rather than ignored: an operator who asks for encrypted events
         // must not get readable ones.
         if config.encryption_enabled {
@@ -84,6 +81,9 @@ impl AuditLogger {
                  holds the audit log"
             ));
         }
+
+        // Initialize storage backend
+        let storage = Self::create_storage_backend(&config).await?;
 
         // Initialize alert sender if configured
         let alert_sender = if config.enable_real_time_alerts {
@@ -1041,9 +1041,10 @@ mod tests {
     #[tokio::test]
     async fn asking_for_encrypted_audit_events_is_refused() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let directory = temp_dir.path().join("audit");
         let config = AuditConfig {
             encryption_enabled: true,
-            ..file_config(temp_dir.path())
+            ..file_config(&directory)
         };
 
         let error = AuditLogger::new(config).await.unwrap_err().to_string();
@@ -1051,6 +1052,7 @@ mod tests {
             error.contains("security.audit.encryption_enabled"),
             "{error}"
         );
+        assert!(!directory.exists(), "refused before the storage is opened");
     }
 
     #[tokio::test]
@@ -1213,8 +1215,6 @@ mod tests {
 
         assert!(result.is_ok());
     }
-
-    // ==================== Sensitive Field Detection Tests ====================
 
     // ==================== Debug Implementation Tests ====================
 

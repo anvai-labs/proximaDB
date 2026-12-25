@@ -17638,7 +17638,7 @@ pub struct TenantSecurityPolicy {
 /// Data encryption policy
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DataEncryptionPolicy {
-    /// Encrypt data at rest
+    /// Encrypt data at rest. Not implemented: always false in answers (TD-ENC-1).
     #[prost(bool, tag = "3")]
     pub encrypt_at_rest: bool,
     /// Encrypt data in transit
