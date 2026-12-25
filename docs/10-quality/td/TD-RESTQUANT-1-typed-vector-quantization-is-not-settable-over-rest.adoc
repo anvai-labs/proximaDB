@@ -1,13 +1,17 @@
-= TD-RESTQUANT-1: the typed vector quantization of a collection is not settable over REST
+= TD-RESTQUANT-1: the PAX base quantization (`pax_vector_quant`) of a collection is not settable over REST
 :status: Open
 :filed: 2026-12-24
 :priority: P2
 
 == Problem
 
-A collection's vector quantization is a typed field of the v1 gRPC create message
-(`pax_vector_quant`; resolver in `src/storage/engines/sst/flush/mod.rs`). The REST v2 create
-request has no such field, so the OpenAPI specification and every generated REST client lack it.
+The base quantization of a collection's PAX segments (RaBitQ, SQ8 or raw f32) is a typed field,
+`pax_vector_quant`, of the v1 `CollectionConfig` message that a gRPC create carries (resolver
+`resolve_pax_vector_quant` in `src/storage/engines/sst/flush/mod.rs`). The REST v2 create request
+has no such field, so the OpenAPI specification and every generated REST client lack it. This is
+not the `quantization` object that REST v2 does accept (`QuantizationConfigInput`, with
+`custom_levels[].quantization_type` of scalar, product or binary, validated in
+`src/network/rest/v2/collections.rs`): that object does not choose the PAX base format.
 REST is the canonical API of the MVP corridor (`docs/00-product/MVP_TRUST_CORRIDOR.toml`). Over
 REST a collection's base format can be chosen only through the string tag `pax_vector_format:`.
 Found on 2026-12-24 while recording the format-tag conditions (TD-TBL-3, "The two collection-level
@@ -17,7 +21,8 @@ selectors"); this TD does not re-verify it.
 
 The owner confirmed on 2026-12-24 (ADR-105 §3.2) that `pax_vector_format:` is retired only when
 the typed field is settable through OpenAPI and the generated clients. Until this TD closes, that
-tag cannot be retired, and a REST user cannot ask for a quantization by a typed, validated value.
+tag cannot be retired, and a REST user can choose the PAX base format only through that string
+tag. (TD-TBL-3 names a second condition for the retirement: the writer generalization merged.)
 
 == Done when
 

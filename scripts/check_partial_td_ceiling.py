@@ -3,7 +3,7 @@
 
 A fix does not move a TD from Open to Partial: the fixed part is resolved and
 the remainder is filed as its own Open TD. This guard fails when the number of
-Partial TDs is above a committed ceiling.
+Partial TDs differs from a committed ceiling.
 
 WHAT IT COUNTS: per-file TDs under `docs/10-quality/td/` whose header (the
 first 30 lines) gives a status that starts with "Partial" or "Partially", in
@@ -23,8 +23,10 @@ WHAT IT DOES NOT DO:
 
 A count below the ceiling fails too (owner, 2026-12-24): the change that
 resolves a Partial TD lowers the ceiling with `--mode baseline`, so a later
-rise cannot hide in the slack. Two changes that each lower it conflict on the
-one line of the ceiling file, and the second is rebased.
+rise cannot hide in the slack. Two changes that lower it to different numbers
+conflict on the one line of the ceiling file. Two that write the SAME number
+merge cleanly and leave the ceiling one too high: the guard then fails on the
+merged tree, and the next change runs `--mode baseline` to correct it.
 
 Modes: `no-regression` (default) fails when the count differs from the ceiling;
 `baseline` writes the current count; `report` prints the files.

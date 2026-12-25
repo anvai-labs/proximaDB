@@ -77,7 +77,8 @@ textual merge conflict. The convention below removes both failure modes.
      `docs/10-quality/td/` differs from the ceiling in
      `docs/10-quality/PARTIAL_TD_CEILING.json`: above it is a rise, and below it the
      change that resolved a Partial TD lowers the file with `--mode baseline` (owner,
-     2026-12-24). It counts Partial only (owner,
+     2026-12-24). If two changes wrote the same lower number and merged, the ceiling
+     is one too high and the guard says so: run `--mode baseline` in the next change. It counts Partial only (owner,
      2026-12-24), so it does not see "In Progress", and it does not read the legacy
      table in `TECHNICAL_DEBT.adoc` or the archive. A change that raises the number
      in the ceiling file is refused in review; no exception is granted.

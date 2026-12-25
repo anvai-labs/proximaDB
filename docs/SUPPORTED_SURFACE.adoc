@@ -542,7 +542,7 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 | HELIX
 | Experimental
 | `Helix` variant, factory-reachable, ungated. Spatial-locality vector storage (Hilbert-curve clustering, zone maps).
-| Demoted from Beta by the owner on 2026-12-24 (ADR-105 §3.2; D3 asked that HELIX be fixed or demoted). The 2% recall defect of TD-HELIX-3 is recorded as fixed on 2026-12-22. Open, and the reason for the demotion: in the default mode above 100,000 records or 64 MiB of vectors a superseded copy can be returned and a pruned search has low recall on data without clusters (TD-HELIX-3, "Still open"); TD-HELIX-1; TD-HELIX-2. HELIX returns to Beta when the superseded-copy case and TD-HELIX-2 are fixed, each shown by a test that failed before the fix. The factory still builds it. No recall figure is claimed.
+| Demoted from Beta by the owner on 2026-12-24 (ADR-105 §3.2; D3 asked that HELIX be fixed or demoted). The 2% recall defect of TD-HELIX-3 is recorded as fixed on 2026-12-22. Open, and the reason for the demotion: in the default mode above 100,000 records or 64 MiB of vectors a superseded copy can be returned and a pruned search has low recall on data without clusters (two of the three items under "Still open" in TD-HELIX-3; the third is not about result quality); TD-HELIX-1; TD-HELIX-2. HELIX returns to Beta when the superseded-copy case and TD-HELIX-2 are fixed, each shown by a test that failed before the fix. The factory still builds it. No recall figure is claimed.
 
 | NOVA
 | Beta
@@ -666,10 +666,10 @@ If a release note or SDK doc implies any of the above works, file a doc fix befo
 
 == Experimental in the current release (do not market as implemented)
 
-* HELIX storage engine — demoted from Beta on 2026-12-24 (ADR-105 §3.2); see its row in the storage engine matrix for what is open and the condition for its return.
 These surfaces have code foundations but are not part of the current product story. Release collateral
 must not list them under "supported", "production", or "ready":
 
+* HELIX storage engine — demoted from Beta on 2026-12-24 (ADR-105 §3.2); see its row in the storage engine matrix for what is open and the condition for its return.
 * Distributed cluster execution (Raft transport / remote execution placeholders). Frozen (ADR-105 D3; <<frozen-surfaces>>).
 * PULSAR and QUASAR graph engines (retired; use ORION).
 * Full SQL parity (ADR-018 Phase 2/3 — Postgres parity).

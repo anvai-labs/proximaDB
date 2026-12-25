@@ -41,7 +41,7 @@ The project's rule is that a number without a ledger entry is not a claim
   cross-system claim until every adapter runs under the same integrity gates; see its
   "Publication gate" section.
 - **Engine choice:** the support contract, not a benchmark table. SST is the only Supported
-  engine and the default; HELIX and NOVA are Beta; RAPTOR is experimental; VIPER and SWIFT are
+  engine and the default; NOVA is Beta; HELIX and RAPTOR are experimental; VIPER and SWIFT are
   removed. See `docs/SUPPORTED_SURFACE.adoc` (Storage Engine Matrix).
 
 ## The ANN-benchmarks harness

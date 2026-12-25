@@ -116,7 +116,7 @@ creates that omit the engine also get SST (TD-ENGSEL-1); HELIX is an explicit op
 | Vector and context search, real-time ingestion
 | `storage_engine="sst"`
 
-| HELIX (Beta)
+| HELIX (Experimental)
 | Locality-ordered high-dimensional embeddings (measure recall first)
 | `storage_engine="helix"`
 

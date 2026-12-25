@@ -66,8 +66,8 @@ class Ratchet(unittest.TestCase):
             self.assertEqual(guard.write_baseline(2, ceiling_file), 0)
             self.assertEqual(guard.read_ceiling(ceiling_file), 2)
 
-    def test_the_tree_is_not_above_the_committed_ceiling(self):
-        self.assertLessEqual(len(guard.partial_tds()), guard.read_ceiling())
+    def test_the_tree_is_at_the_committed_ceiling(self):
+        self.assertEqual(len(guard.partial_tds()), guard.read_ceiling())
 
 
 if __name__ == "__main__":

@@ -198,7 +198,8 @@ _Accepted 2026-12-23, with the freeze list as proposed below._
   until the scorecard's three-workload trigger.
 * **Decided deletions are executed:** RAPTOR (ledger row TD-152). **HELIX** (_demoted to Experimental, 2026-12-24, §3.2_) is fixed or demoted
   now, not at v0.6.
-* **Work-in-progress ratchet.** The count of Partial TDs only goes down, like every other ratchet.
+* **Work-in-progress ratchet.** The count of Partial TDs only goes down, like every other ratchet
+  (_since 2026-12-24 the guard fails when the count differs from the ceiling in either direction, §3.2_).
   _Ruled 2026-12-24 (§3.2 R5): a fix does not move a TD from Open to Partial; the fixed part is
   resolved and the remainder is filed as its own Open TD._
   A new ADR names the corridor gate it advances or says it is frozen work.
@@ -488,7 +489,8 @@ Eight points ruled by the owner on 2026-12-24 (fourth ruling).
   link:../../10-quality/td/TD-OBSXTRACT-1-move-io-trace-metering-explain-out-of-the-frozen-crate.adoc[TD-OBSXTRACT-1].
 . _Two defects found on 2026-12-24 are P1, the SST one first._ Default SST search returns a
   superseded row after an UPDATE and a second flush; NOVA refuses to start after one unflushed
-  DELETE. The SQL-read session found both and files a TD for each with its fix; the TDs are on its
+  DELETE (both as that session reports them; this change does not re-verify either). The SQL-read
+  session found both and files a TD for each with its fix; the TDs are on its
   branch and not yet on `develop`, so this ADR does not cite their ids. Under R6 neither fix is
   held by the stop rule.
 . _The default-path fix for the SST defect is a read-time lookup now and deletion vectors later._ The
@@ -499,7 +501,9 @@ Eight points ruled by the owner on 2026-12-24 (fourth ruling).
   session does not merge it.
 . _The Partial-TD guard fails when the count differs from the ceiling in either direction._ The
   change that resolves a Partial TD lowers the ceiling file with it. This replaces the note-only
-  behaviour below the ceiling.
+  behaviour below the ceiling. Two changes that lower it to different numbers conflict on that
+  line; two that write the same number merge cleanly and leave the ceiling one too high, which the
+  guard then reports on `develop` and the next change corrects with `--mode baseline`.
 . _Four follow-ups get an owner:_ the typed quantization field reachable over REST
   (link:../../10-quality/td/TD-RESTQUANT-1-typed-vector-quantization-is-not-settable-over-rest.adoc[TD-RESTQUANT-1]);
   TD-OBSXTRACT-1 above; the "modality's corridor gate" wording, reworded in this change here and

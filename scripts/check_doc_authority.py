@@ -12,7 +12,7 @@ Rules are declarative (regex + allow-list), not asciidoc-table parsing (brittle)
   1. Retired graph engines PULSAR/QUASAR may appear ONLY in allow-listed
      retirement/migration docs. Anywhere else is a violation (use ORION).
   2. Claims of 4/6 supported storage engines are wrong — SST is Supported;
-     HELIX/NOVA are Beta; RAPTOR is Experimental; VIPER (ADR-093) and SWIFT
+     NOVA is Beta; HELIX and RAPTOR are Experimental; VIPER (ADR-093) and SWIFT
      (ADR-096 §3, #2764) are removed. (Rule 2 itself checks only the engine
      counts; rule 3 is what constrains a mention of SWIFT.)
   3. RAPTOR and Arrow Flight are experimental, and SWIFT is removed: any
@@ -133,12 +133,12 @@ def check_file(p: Path) -> list[str]:
         if SUPPORTED_COUNT_RE.search(line):
             violations.append(
                 f"{rel_p}:{i}: claims multiple supported storage engines — SST is the "
-                f"only Supported engine; HELIX/NOVA are Beta; VIPER is removed"
+                f"only Supported engine; NOVA is Beta; HELIX is Experimental; VIPER is removed"
             )
         elif COUNT_RE.search(line):
             violations.append(
                 f"{rel_p}:{i}: claims '6/six storage engines' — SST is Supported; "
-                f"HELIX/NOVA are Beta; RAPTOR is Experimental; VIPER and SWIFT are removed"
+                f"NOVA is Beta; HELIX and RAPTOR are Experimental; VIPER and SWIFT are removed"
             )
 
     # Rule 3: experimental terms require the 'experimental' caveat in the same file.

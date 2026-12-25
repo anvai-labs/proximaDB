@@ -126,7 +126,7 @@ transactions over pgwire work today at Beta._
 
 | HELIX engine
 | Experimental
-| Demoted from Beta on 2026-12-24 until its open result-quality defects are fixed (TD-HELIX-2, TD-HELIX-3); see the support contract.
+| Demoted from Beta on 2026-12-24 until the superseded-copy case of TD-HELIX-3 and TD-HELIX-2 are fixed; see the support contract.
 
 | NOVA engine
 | Beta
