@@ -272,6 +272,69 @@ export function orFilters(filters: Filter[]): Filter {
   return { operator: LogicalOp.Or, conditions };
 }
 
+/**
+ * One entry of the search route's `filters` list. The server combines the
+ * entries with AND.
+ */
+export interface TypedFilterWire {
+  field: string;
+  op: string;
+  value: JsonValue;
+}
+
+/** SDK operation name -> the operator the search route accepts. */
+const WIRE_OPS: Record<string, string> = {
+  equals: "eq",
+  not_equals: "neq",
+  gt: "gt",
+  gte: "gte",
+  lt: "lt",
+  lte: "lte",
+  in: "in",
+  contains: "contains",
+  starts_with: "starts_with",
+  ends_with: "ends_with",
+};
+
+function groupToTypedFilters(group: FilterGroup, out: TypedFilterWire[]): void {
+  if (group.operator !== "and" && group.conditions.length > 1) {
+    throw new Error(
+      "search filter: OR groups are not supported by the REST search route",
+    );
+  }
+  for (const node of group.conditions) {
+    if (isFilterCondition(node)) {
+      const op = WIRE_OPS[node.operation];
+      if (op === undefined || node.value === undefined) {
+        throw new Error(
+          "search filter: operation '" +
+            node.operation +
+            "' on field '" +
+            node.field +
+            "' is not supported by the REST search route",
+        );
+      }
+      out.push({ field: node.field, op, value: node.value });
+    } else if (isFilterGroup(node)) {
+      groupToTypedFilters(node, out);
+    }
+  }
+}
+
+/**
+ * Lower a filter to the flat list the search route takes. A filter the list
+ * cannot express (an OR group, `not_in`, `exists`, `is_null`) throws: sending
+ * the search without it would return unfiltered rows.
+ */
+export function filterToTypedFilters(filter: Filter): TypedFilterWire[] {
+  const out: TypedFilterWire[] = [];
+  groupToTypedFilters(
+    { operator: filter.operator, conditions: filter.conditions },
+    out,
+  );
+  return out;
+}
+
 export function filterToExpression(filter: Filter): string {
   return groupToExpression({
     operator: filter.operator,

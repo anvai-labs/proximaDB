@@ -11,10 +11,12 @@ import type {
   Filter,
   SearchResult,
   JsonValue,
+  Metadata,
   SearchResultIterator,
 } from "./types";
 import { SearchMode } from "./types";
-import { FilterBuilder, filterToExpression } from "./filter";
+import { FilterBuilder, filterToTypedFilters } from "./filter";
+import type { TypedFilterWire } from "./filter";
 
 /**
  * Internal search request structure
@@ -22,11 +24,18 @@ import { FilterBuilder, filterToExpression } from "./filter";
 interface SearchRequest {
   vector: number[];
   top_k: number;
-  filter?: string;
-  searchMode?: string;
+  filters?: TypedFilterWire[];
+  nprobe?: number;
   include_vector: boolean;
   include_text: boolean;
-  timeoutMs?: number;
+}
+
+/** A result as the search route sends it. */
+interface WireSearchResult {
+  id: string;
+  score: number;
+  props?: Metadata;
+  vector?: number[];
 }
 
 /**
@@ -53,14 +62,12 @@ export class SearchBuilder {
   private collectionName: string;
   private queryVector: number[] | null = null;
   private k: number = 10;
-  private filterExpr: string | null = null;
+  private filterObj: Filter | null = null;
   private filterBuilder: FilterBuilder | null = null;
   private searchMode: SearchMode = SearchMode.Exact;
   private nprobeValue: number | null = null;
-  private adaptiveThreshold: number | null = null;
   private includeVectorsFlag: boolean = false;
   private minScoreValue: number | null = null;
-  private timeoutMsValue: number | null = null;
 
   constructor(client: SearchHttpClient, collection: string) {
     this.client = client;
@@ -91,18 +98,22 @@ export class SearchBuilder {
   }
 
   /**
-   * Set a filter expression string
+   * Filter expression strings are not supported: the search route takes a
+   * typed list, not an expression. Use `withFilter` or the `filterEq`-style
+   * methods. This throws, because a string the server ignores would return
+   * unfiltered rows.
    */
-  filter(filterStr: string): SearchBuilder {
-    this.filterExpr = filterStr;
-    return this;
+  filter(_filterStr: string): SearchBuilder {
+    throw new Error(
+      "search filter: expression strings are not supported by the REST search route; use withFilter() or filterEq()/filterGt()/...",
+    );
   }
 
   /**
    * Apply a pre-built filter
    */
   withFilter(filterObj: Filter): SearchBuilder {
-    this.filterExpr = filterToExpression(filterObj);
+    this.filterObj = filterObj;
     return this;
   }
 
@@ -140,11 +151,11 @@ export class SearchBuilder {
   }
 
   /**
-   * Use adaptive search mode
+   * Use adaptive search mode. The search route has no threshold parameter, so
+   * the threshold is not sent: the server chooses the route.
    */
-  adaptive(threshold: number): SearchBuilder {
+  adaptive(_threshold: number): SearchBuilder {
     this.searchMode = SearchMode.Adaptive;
-    this.adaptiveThreshold = threshold;
     return this;
   }
 
@@ -172,18 +183,17 @@ export class SearchBuilder {
   }
 
   /**
-   * Set request timeout in milliseconds
+   * The search route has no per-request timeout parameter; the client's own
+   * request timeout applies. Kept for source compatibility; it sends nothing.
    */
-  timeoutMs(timeout: number): SearchBuilder {
-    this.timeoutMsValue = timeout;
+  timeoutMs(_timeout: number): SearchBuilder {
     return this;
   }
 
   /**
-   * Set timeout in seconds (convenience method)
+   * See `timeoutMs`.
    */
-  timeoutSecs(secs: number): SearchBuilder {
-    this.timeoutMsValue = secs * 1000;
+  timeoutSecs(_secs: number): SearchBuilder {
     return this;
   }
 
@@ -287,30 +297,29 @@ export class SearchBuilder {
     }
   }
 
-  private buildFilter(): string | undefined {
-    if (this.filterBuilder !== null) {
-      return this.filterBuilder.toExpression();
+  private buildFilters(): TypedFilterWire[] | undefined {
+    const out: TypedFilterWire[] = [];
+    if (this.filterObj !== null) {
+      out.push(...filterToTypedFilters(this.filterObj));
     }
-    return this.filterExpr ?? undefined;
+    if (this.filterBuilder !== null) {
+      out.push(...filterToTypedFilters(this.filterBuilder.build()));
+    }
+    return out.length > 0 ? out : undefined;
   }
 
-  private buildSearchModeString(): string {
-    switch (this.searchMode) {
-      case SearchMode.Exact:
-        return "exact";
-      case SearchMode.Approximate:
-        if (this.nprobeValue !== null) {
-          return "approximate:" + this.nprobeValue;
-        }
-        return "approximate";
-      case SearchMode.Adaptive:
-        if (this.adaptiveThreshold !== null) {
-          return "adaptive:" + this.adaptiveThreshold;
-        }
-        return "adaptive:10000";
-      default:
-        return "exact";
+  /**
+   * The route has one mode parameter: `nprobe`, which selects the approximate
+   * cascade with that many cells. Every other mode is the server's choice.
+   */
+  private buildNprobe(): number | undefined {
+    if (
+      this.searchMode === SearchMode.Approximate &&
+      this.nprobeValue !== null
+    ) {
+      return this.nprobeValue;
     }
+    return undefined;
   }
 
   /**
@@ -328,19 +337,23 @@ export class SearchBuilder {
     const request: SearchRequest = {
       vector: this.queryVector,
       top_k: this.k,
-      filter: this.buildFilter(),
-      searchMode: this.buildSearchModeString(),
+      filters: this.buildFilters(),
+      nprobe: this.buildNprobe(),
       include_vector: this.includeVectorsFlag,
       include_text: false,
-      timeoutMs: this.timeoutMsValue ?? undefined,
     };
 
     const response = (await this.client.searchRecordsRequest(
       this.collectionName,
       request as unknown as Record<string, unknown>,
-    )) as { results: SearchResult[] };
+    )) as { results: WireSearchResult[] };
 
-    let results = response.results;
+    let results: SearchResult[] = response.results.map((r) => ({
+      id: r.id,
+      score: r.score,
+      metadata: r.props,
+      vector: r.vector,
+    }));
 
     // Apply min_score filter if set
     if (this.minScoreValue !== null) {
