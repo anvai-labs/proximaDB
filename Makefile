@@ -138,6 +138,7 @@ env-gate-check:
 ci-lane-coverage-check:
 	@echo "🛬 Validating integration-test CI lane coverage..."
 	python3 scripts/check_ci_lane_coverage.py
+	python3 scripts/check_frozen_test_lanes.py
 
 qa-gate-summary-check:
 	@echo "🚦 Validating qa-gate.yml's required aggregate wiring (TD-CI-8 Pilot 4)..."

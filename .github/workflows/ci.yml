@@ -209,6 +209,7 @@ jobs:
       # workflow header) —
       # the precise form of "a gate must see a change to itself". TD-CITIER-1.
       mlflow_changes: ${{ steps.filter.outputs.mlflow_changes == 'true' || steps.selfdef.outputs.mlflow_changes == 'true' }}
+      frozen_surface_changes: ${{ steps.filter.outputs.frozen_surface_changes == 'true' || steps.selfdef.outputs.frozen_surface_changes == 'true' }}
       openapi_code_changes: ${{ steps.filter.outputs.openapi_code_changes == 'true' || steps.selfdef.outputs.openapi_code_changes == 'true' }}
       enterprise_catalogs_changes: ${{ steps.filter.outputs.enterprise_catalogs_changes == 'true' || steps.selfdef.outputs.enterprise_catalogs_changes == 'true' }}
       # SDK change detection
@@ -691,47 +692,33 @@ jobs:
               - 'rust-toolchain*'
               - '.cargo/**'
               - '.config/nextest.toml'
-            # MLflow real-client conformance (mlflow-conformance). Path-scoped on
-            # feat->develop, unconditional at develop->qa (TD-CITIER-1). Derived
-            # from what the job builds and drives: the MLflow REST surface + the
-            # router/middleware it is mounted behind, the run store / model
-            # registry (catalog crate, src/services/mlflow_*, document storage it
-            # persists through), the server binary + its mlflow-ui feature and
-            # vendored UI, the config the job boots, the proto types the DTOs
-            # use, and the Python harness + ratchet floors. Its own CI
-            # definition is covered by the `selfdef` step, not a ci.yml glob.
+            # MLflow real-client conformance (mlflow-conformance). The MLflow wire
+            # and UI are a frozen surface (ADR-105 D3): the job runs at qa->main,
+            # and on a pull request only when the surface's OWN paths change, so
+            # a fix to it (ruling R6) is tested where it is made. The router,
+            # middleware, catalog and storage it is mounted on are no longer
+            # listed: a change there is tested against MLflow at qa->main. Its
+            # own CI definition is covered by the `selfdef` step.
             mlflow_changes:
               - 'src/network/rest/mlflow/**'
-              - 'src/network/rest/mod.rs'
-              - 'src/network/rest/server.rs'
-              - 'src/network/middleware/**'
-              - 'src/network/multi_server.rs'
-              - 'src/network/multiplex/**'
-              - 'src/network/shared_services.rs'
               - 'src/services/mlflow_*'
-              - 'src/services/mod.rs'
-              - 'src/storage/document/**'
-              # Review of #2043: the run store persists through the WAL/
-              # filesystem layer and the records/tenant types; the DTOs use
-              # generated proto types (src/proto + build.rs + proto/**).
-              - 'src/storage/persistence/**'
-              - 'crates/foundation/proximadb-records/**'
-              - 'crates/foundation/proximadb-tenant/**'
-              - 'src/catalog/**'
-              - 'src/database.rs'
-              - 'crates/control/proximadb-catalog/**'
-              - 'apps/proximadb-server/**'
-              - 'config/config.toml'
-              - 'proto/**'
-              - 'src/proto/**'
-              - 'build.rs'
               - 'third_party/mlflow-ui/**'
               - 'scripts/vendor_mlflow_ui.sh'
               - 'clients/python/tests/*mlflow*'
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'rust-toolchain*'
-              - '.cargo/**'
+            # Frozen surfaces whose Rust integration targets run in
+            # rust-integration-test-frozen (scripts/frozen_surface_tests.txt):
+            # the surface's own code and those targets. Same rule as above.
+            frozen_surface_changes:
+              - 'src/cluster/**'
+              - 'crates/platform/proximadb-runtime/src/cluster/**'
+              - 'src/query/rl_planner/**'
+              - 'crates/query/proximadb-rl-reward/**'
+              - 'src/services/mlflow_run_store.rs'
+              - 'tests/cluster_integration_test.rs'
+              - 'tests/distributed_search_test.rs'
+              - 'tests/mlflow_run_store_test.rs'
+              - 'tests/rl_planner_integration_test.rs'
+              - 'scripts/frozen_surface_tests.txt'
             # OpenAPI spec-from-code drift gate (openapi-spec-drift). The spec is
             # emitted by utoipa from annotated handlers/DTOs; `git grep -l
             # 'utoipa|ToSchema|IntoParams'` finds them ONLY under
@@ -914,13 +901,14 @@ jobs:
           if ! verdicts="$(python3 scripts/ci_job_definition_changed.py --base "$base" \
               --job object-store-restart-recovery=object_store_restart_changes \
               --job mlflow-conformance=mlflow_changes \
+              --job rust-integration-test-frozen=frozen_surface_changes \
               --job openapi-spec-drift=openapi_code_changes \
               --job feature-matrix-enterprise-catalogs=enterprise_catalogs_changes \
               --job rust-integration-test-query=query_changes \
               --job rust-build=rust_build_changes \
               --job rust-compile=compile)"; then
             echo "::warning::ci_job_definition_changed.py failed; running every path-scoped suite"
-            verdicts="$(printf '%s=true\n' object_store_restart_changes mlflow_changes openapi_code_changes enterprise_catalogs_changes query_changes rust_build_changes compile)"
+            verdicts="$(printf '%s=true\n' object_store_restart_changes mlflow_changes frozen_surface_changes openapi_code_changes enterprise_catalogs_changes query_changes rust_build_changes compile)"
           fi
           echo "$verdicts" | tee -a "$GITHUB_OUTPUT"
 
@@ -1121,6 +1109,10 @@ jobs:
           tests/*.rs must fail HERE, not only on a maintainer's laptop; the
           env-gate check moved into CI for exactly this reason)
         run: python3 scripts/check_ci_lane_coverage.py
+      - name: Frozen-surface test lanes guard tests
+        run: python3 -m unittest discover -s tests/scripts -p 'test_check_frozen_test_lanes.py'
+      - name: Frozen-surface tests run at qa->main only (ADR-105 D3, TD-SHAPE-1 S2)
+        run: python3 scripts/check_frozen_test_lanes.py
       - name: Test panic-policy scanner scopes (legacy vs workspace)
         run: python3 -m unittest discover -s tests/scripts -p 'test_count_panic_patterns.py'
       - name: Test Flake Rerun infra-kill matcher (fixture job logs)
@@ -2278,8 +2270,8 @@ jobs:
   # (Trino) has its ticket + descriptor shapes contract-guarded even
   # though the live FlightClient mount is still TD-097 work.
   #
-  # Triggered when the OpenAPI spec OR any connector source / test
-  # changes. Two cells — REST + Flight — so a Flight-only proto bump
+  # Triggered at qa->main, and when any connector source / test
+  # changes (not by a spec change alone since 2026-12-24). Two cells — REST + Flight — so a Flight-only proto bump
   # doesn't spuriously fail the REST gate and vice versa.
   # ===========================================================================
   connectors-contract-gates:
@@ -2287,8 +2279,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60  # max 28 min over 14 runs, 2026-10-09..11, 2 legs (rest/flight)
     needs: changes
+    # The connectors are a frozen surface (ADR-105 D3; owner ruling
+    # 2026-12-24): the gate runs at qa->main, and on a pull request only when
+    # the connectors or these tests change. A spec change no longer triggers
+    # it; a spec/connector mismatch is found at qa->main.
     if: |
-      needs.changes.outputs.openapi_spec == 'true' ||
+      needs.changes.outputs.extensive == 'true' ||
       needs.changes.outputs.src_connectors == 'true'
     strategy:
       fail-fast: false
@@ -2340,7 +2336,8 @@ jobs:
     # it (`workspaces: ". -> target"` below), where comparable builds measure
     # 28-37 min. At 30 this would have cancelled the TD-097 JNI link proof.
     needs: changes
-    if: needs.changes.outputs.spark_jni == 'true'
+    # Frozen surface (ADR-105 D3): runs at qa->main, and when its own crate changes.
+    if: needs.changes.outputs.extensive == 'true' || needs.changes.outputs.spark_jni == 'true'
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -3234,7 +3231,7 @@ jobs:
           # (TD-RDSTRAT-14 / #2419: create refuses unpersisted properties, the
           # PATCH route is gone). It was in NO lane, so those assertions never
           # gated — a re-added route or a relaxed guard would have shipped.
-          for test_file in tests/*sst*.rs tests/*storage*.rs tests/*wal*.rs tests/td112_postflush_recall_e2e.rs tests/v2_post_flush_search_e2e.rs tests/recall_tune_auth_e2e.rs tests/mlflow_run_store_test.rs tests/iceberg_interop_e2e.rs; do
+          for test_file in tests/*sst*.rs tests/*storage*.rs tests/*wal*.rs tests/td112_postflush_recall_e2e.rs tests/v2_post_flush_search_e2e.rs tests/recall_tune_auth_e2e.rs tests/iceberg_interop_e2e.rs; do
             if [ -f "$test_file" ]; then
               test_name=$(basename "$test_file" .rs)
               echo "Running $test_name..."
@@ -3290,13 +3287,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     needs: changes
-    # TD-CITIER-1: was any rust OR python change (~17-29 min on nearly every
-    # PR). Now path-scoped on feat->develop to what the job builds and drives
-    # (`mlflow_changes`), and UNCONDITIONAL at develop->qa / qa->main.
+    # Frozen surface (ADR-105 D3; owner ruling 2026-12-24): UNCONDITIONAL at
+    # qa->main only; on any other pull request it runs when the MLflow
+    # surface's own paths change (`mlflow_changes`). It no longer runs at
+    # develop->qa.
     if: |
       !inputs.skip_tests &&
       needs.changes.outputs.test_tier == 'true' &&
-      (needs.changes.outputs.medium_tier == 'true' ||
+      (needs.changes.outputs.extensive == 'true' ||
        needs.changes.outputs.mlflow_changes == 'true') &&
       !contains(needs.changes.outputs.reused, ',mlflow-conformance,')
     env:
@@ -3685,14 +3683,15 @@ jobs:
           save-if: false
           add-job-id-key: false
           apt-packages: 'libssl-dev pkg-config protobuf-compiler'
-      - name: Run Cluster Integration Tests
+      - name: Run clustering and distributed-query integration tests
         run: |
-          for test_file in tests/*cluster*.rs tests/*distributed*.rs; do
-            if [ -f "$test_file" ]; then
-              test_name=$(basename "$test_file" .rs)
-              echo "Running $test_name..."
-              cargo test --test "$test_name" -- --test-threads=1
-            fi
+          # Named, not globbed: tests/*cluster*.rs and tests/*distributed*.rs
+          # also match cluster_integration_test and distributed_search_test,
+          # which test the frozen src/cluster and run in
+          # rust-integration-test-frozen (scripts/check_frozen_test_lanes.py).
+          for test_name in spatial_clustering_benchmark spatial_clustering_test sst_compaction_reclustering_test distributed_query_integration_test; do
+            echo "Running $test_name..."
+            cargo test --test "$test_name" -- --test-threads=1
           done
       - name: Run API Surface Integration Tests
         # Each suite previously ran independently. Collect both results when
@@ -3707,6 +3706,48 @@ jobs:
             echo "Running $test_name..."
             cargo test --test "$test_name" -- --test-threads=1
           done
+
+  # Tests of frozen surfaces (ADR-105 D3; docs/SUPPORTED_SURFACE.adoc "Frozen
+  # surfaces"). The owner ruled on 2026-12-24 (ADR-105 §3.2) that they run in
+  # the qa->main lane only: the code ships, so it is tested before a release,
+  # and it takes no runner time on a feature change. One exception follows
+  # from ruling R6 (a fix to a frozen surface is allowed when a failing test
+  # shows the defect): a pull request that changes a frozen surface's own
+  # paths runs them too (`frozen_surface_changes`). The list is
+  # scripts/frozen_surface_tests.txt; scripts/check_frozen_test_lanes.py
+  # fails if one of them runs in another job or this `if:` changes.
+  # Never reused from an earlier run (it is in no ci_tree_reuse group): at
+  # qa->main it always executes.
+  rust-integration-test-frozen:
+    name: Rust Integration Tests (frozen surfaces)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    needs: [changes]
+    if: |
+      !inputs.skip_tests &&
+      needs.changes.outputs.test_tier == 'true' &&
+      needs.changes.outputs.rust == 'true' &&
+      (needs.changes.outputs.extensive == 'true' ||
+       needs.changes.outputs.frozen_surface_changes == 'true')
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust-setup
+        with:
+          shared-key: "dev-test"
+          save-if: false
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+      - name: Run frozen-surface integration tests
+        run: |
+          for test_name in cluster_integration_test distributed_search_test rl_planner_integration_test; do
+            echo "Running $test_name..."
+            cargo test --test "$test_name" -- --test-threads=1
+          done
+      - name: Run the MLflow run-store test
+        # Same stack setting as the storage lane it ran in before.
+        env:
+          RUST_MIN_STACK: "8388608"
+        run: cargo test --test mlflow_run_store_test -- --test-threads=1
 
   # Lane-coverage burn-down (ranked cleanup item 7). These integration
   # targets were compiled by CI but executed by NO lane (the release-review F2
@@ -3850,7 +3891,6 @@ jobs:
               --test rest_api_handlers_test \
               --test rest_api_load_test \
               --test rest_api_v1_test \
-              --test rl_planner_integration_test \
               --test route_cost_offline_eval \
               --test route_cost_override_pgwire_eval \
               --test route_geometry_calibration_e2e \
@@ -4897,6 +4937,7 @@ jobs:
       - rust-integration-test-pgwire-accuracy
       - rust-integration-test-graph
       - rust-integration-test-cluster-api
+      - rust-integration-test-frozen
       - rust-integration-test-burndown
       - rust-integration-test-baseline
       - object-store-emulator-tests
