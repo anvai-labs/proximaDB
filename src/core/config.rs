@@ -78,8 +78,9 @@ pub struct Config {
 pub struct OltpConfig {
     /// pgwire COMMIT is one all-or-nothing WAL group frame (TD-PGOLTP-1).
     /// Superseded 2026-12-24 (ADR-105 §3.2 R4): that is so whatever this
-    /// says. It now selects the group frame only for the multi-row append of a
-    /// write that does not go through a pgwire transaction.
+    /// says, and so is any one write of several rows to a table. It now selects
+    /// the group frame only for a writer that appends to the shared WAL itself
+    /// (a graph branch merge, a table drop).
     /// Env override: `PROXIMADB_OLTP_ATOMIC_COMMIT`.
     #[serde(default)]
     pub atomic_commit: bool,

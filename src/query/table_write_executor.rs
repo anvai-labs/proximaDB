@@ -382,7 +382,7 @@ impl TableWriteExecutor for NativeTableWriteExecutor {
 
 /// Commit a statement's rows through the record store: the constraints between
 /// rows first (PRIMARY KEY, UNIQUE, FOREIGN KEY), then ONE write, which the
-/// store logs as one unit. The statement leaves all its rows or none.
+/// store logs as one unit: a refusal or a crash leaves none of its rows.
 async fn commit_rows(
     record_store: &Arc<dyn TableRecordStore>,
     parent_table_resolver: Option<&Arc<dyn ParentTableResolver>>,

@@ -51,7 +51,12 @@ end of the transaction, not only during COMMIT. Until the key-lock table above e
 
 * Two transactions that write different rows of one table serialize; PostgreSQL runs both.
 * Over pgwire every writer waits at most `lock_timeout` (10 s by default) or `statement_timeout`,
-  a lone statement included. REST and gRPC writes wait without a bound.
+  a lone statement included, and a cancel request ends the wait. A REST, gRPC or embedded write
+  waits at most 10 s and then gets a retryable lock conflict (409, `ABORTED`). It cannot set another
+  bound.
+* A client that stays connected and idle in a transaction keeps its tables. There is no
+  `idle_in_transaction_session_timeout`; PostgreSQL's is off by default. A client that vanished is
+  found by TCP keepalive, at the kernel's interval.
 * Two transactions that lock tables in crossing order (one writes `a` then `b`, the other `b` then
   `a`) have no deadlock detector. Both wait the whole `lock_timeout`, 10 s by default, both end with
   55P03, and the work of both is lost; meanwhile every other writer of the two tables waits too.

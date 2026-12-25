@@ -1764,6 +1764,62 @@ fn every_write_that_waits_ends_at_the_timeouts_and_is_not_applied() {
     });
 }
 
+/// A cancel request ends the wait for a table lock (57014), and the statement
+/// is not applied later.
+#[test]
+fn a_cancel_request_ends_a_lock_wait() {
+    run(async {
+        let (server, mut a, mut b, t) = two_connections("cancel_a").await;
+        let row = |id: i32| format!("INSERT INTO {t} (id, label) VALUES ({id}, 'a')");
+        exec(&mut a, &format!("BEGIN; {}", row(1))).await;
+        for extended in [false, true] {
+            start_statement(&mut b, &row(2), extended).await;
+            tokio::time::sleep(WAIT).await;
+            request_cancel(&server, &b.startup).await;
+            let messages = tokio::time::timeout(WAIT * 6, b.until_ready())
+                .await
+                .expect("the canceled statement still waits");
+            expect_error(&messages, "57014", &format!("extended {extended}"));
+        }
+        exec(&mut a, "COMMIT").await;
+        tokio::time::sleep(WAIT).await;
+        assert_eq!(labeled_ids(&mut b, &t).await, ["1|a"]);
+        exec(&mut b, &row(3)).await;
+    });
+}
+
+/// A write over REST does not wait forever for an open pgwire transaction: it
+/// ends with 409, is not applied, and works once the table is free.
+#[test]
+fn a_rest_write_does_not_wait_forever_for_an_open_transaction() {
+    run(async {
+        let (server, mut a, mut b, t) = two_connections("rest_a").await;
+        let insert = |id: i32| format!("INSERT INTO {t} (id, label) VALUES ({id}, 'a')");
+        let (rest, url) = server.rest_client().expect("REST client");
+        let post = async |sql: String| {
+            let request = rest
+                .post(format!("{url}/api/v2/sql"))
+                // The tenant pgwire takes from the database name.
+                .header("x-tenant-id", "proximadb")
+                .timeout(std::time::Duration::from_secs(40))
+                .json(&serde_json::json!({ "query": sql }))
+                .send();
+            let response = request.await.expect("an answer over REST");
+            let status = response.status().as_u16();
+            (status, response.text().await.unwrap_or_default())
+        };
+        let (status, body) = post(insert(1)).await;
+        assert_eq!(status, 200, "{body}");
+        exec(&mut a, &format!("BEGIN; {}", insert(2))).await;
+        let (status, body) = post(insert(3)).await;
+        assert_eq!(status, 409, "{body}");
+        exec(&mut a, "COMMIT").await;
+        assert_eq!(labeled_ids(&mut b, &t).await, ["1|a", "2|a"]);
+        let (status, body) = post(insert(4)).await;
+        assert_eq!(status, 200, "{body}");
+    });
+}
+
 /// COPY into a table another transaction holds waits as INSERT does, ends at
 /// the same timeouts with nothing stored, and stores its rows once the table is
 /// free.
@@ -2300,5 +2356,67 @@ fn a_vector_table_cannot_join_an_explicit_transaction() {
         assert_eq!(count(&mut a, &total).await, 0);
         exec(&mut a, &insert).await;
         assert_eq!(count(&mut a, &total).await, 1);
+    });
+}
+
+/// A write to a table with a VECTOR column, in a message or a Sync group, sees
+/// the rows the statements before it wrote, and does not wait for a lock its own
+/// connection holds. A later error undoes neither (TD-PGOLTP-9).
+#[test]
+fn a_vector_table_write_follows_the_writes_before_it() {
+    run(async {
+        let server = TestPgServer::start().await.expect("server");
+        let mut a = connect(&server).await;
+        for extended in [false, true] {
+            let (parent, child) = (server.unique_name("note"), server.unique_name("embedding"));
+            table(&mut a, &parent).await;
+            exec(
+                &mut a,
+                &format!(
+                    "CREATE TABLE {child} (id BIGINT PRIMARY KEY, did BIGINT, e VECTOR(3), \
+                     FOREIGN KEY (did) REFERENCES {parent}(id) ON DELETE CASCADE)"
+                ),
+            )
+            .await;
+            let doc = |id: i32| format!("INSERT INTO {parent} (id, label) VALUES ({id}, 'a')");
+            let vector = |id: i32, doc: i32| {
+                format!("INSERT INTO {child} (id, did, e) VALUES ({id}, {doc}, '[1,2,3]')")
+            };
+            for statements in [
+                vec![doc(1), vector(1, 1)],
+                vec![
+                    format!("{} ON CONFLICT (id) DO UPDATE SET label = 'b'", doc(2)),
+                    vector(2, 2),
+                ],
+                vec![doc(3), format!("DELETE FROM {parent} WHERE id = 1")],
+            ] {
+                let answer = async {
+                    if extended {
+                        let group: Vec<_> = statements
+                            .iter()
+                            .flat_map(|sql| one_statement(sql))
+                            .collect();
+                        a.round_trip(&group).await
+                    } else {
+                        a.simple(&statements.join("; ")).await
+                    }
+                };
+                let messages = tokio::time::timeout(std::time::Duration::from_secs(8), answer)
+                    .await
+                    .unwrap_or_else(|_| panic!("{statements:?} waits for itself"));
+                assert_eq!(error(&messages), None, "{statements:?} extended {extended}");
+            }
+            assert_eq!(labeled_ids(&mut a, &parent).await, ["2|a", "3|a"]);
+            let left = format!("SELECT count(*) FROM {child}");
+            assert_eq!(count(&mut a, &left).await, 1, "extended {extended}");
+            if !extended {
+                let messages = a
+                    .simple(&format!("{}; {}; SELECT 1/0", doc(4), vector(4, 4)))
+                    .await;
+                expect_error(&messages, "22012", "the division");
+                assert_eq!(count(&mut a, &left).await, 2);
+                assert_eq!(labeled_ids(&mut a, &parent).await, ["2|a", "3|a", "4|a"]);
+            }
+        }
     });
 }

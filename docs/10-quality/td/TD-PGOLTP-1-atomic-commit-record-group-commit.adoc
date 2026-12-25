@@ -131,8 +131,8 @@ OVERWRITE, a table (or cascade child) with a vector profile, and the `oltp-integ
 **Exceptions, all documented gaps:**
 
 * **INSERT … SELECT is one unit, but cannot stage.** It wrote 1024-row batches, one
-  `write_mutations` call each, until 2026-12-24; it now makes one call for the statement, and a
-  key conflict is 23505. Joining an explicit transaction needs a staging-aware executor
+  `write_mutations` call each, until 2026-12-24; it now makes one call for the statement, which is
+  one group frame whatever the gate says (2026-12-25), and a key conflict is 23505. Joining an explicit transaction needs a staging-aware executor
   (TD-INSSEL-1).
 * **A cascading DELETE that cannot form an atomic unit runs non-atomically on the direct path.**
   This happens with a vector child or the `oltp-integrity` key store.

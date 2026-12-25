@@ -31,7 +31,8 @@ writes rows of the target. The record store takes them in one write.
   converted rows until the one write.
 . **Vector and binary columns into text** are refused with `0A000`.
 . **Source read context.** With `abac-policy`, the source is read with a system context, so the
-  caller's row policy on the source table does not apply to the copy. By reading; unverified.
+  caller's row policy on the source table would not apply to the copy. Such a caller is refused with
+  `0A000` since 2026-12-25; reading the source as the caller is open.
 . **The DataFusion lanes** run only with an `ObjectStoreBridge`, which no server configures. They do
   not check FOREIGN KEY, and the bulk Parquet lane does not check PRIMARY KEY or UNIQUE. If a bulk
   statement fails after a part was uploaded, the part stays in the data directory and the table's

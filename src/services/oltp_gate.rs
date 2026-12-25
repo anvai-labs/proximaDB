@@ -29,7 +29,8 @@ fn parse_flag(value: &str) -> Option<bool> {
 
 /// Whether pgwire COMMIT (and multi-row appends on the shared canonical WAL)
 /// are atomic: one group frame per transaction. Superseded 2026-12-24 for the
-/// first half (ADR-105 §3.2 R4): a pgwire COMMIT is atomic whatever this says.
+/// first half (ADR-105 §3.2 R4): a pgwire COMMIT is atomic whatever this says,
+/// and so is any one write of several rows to a table.
 pub fn atomic_commit_enabled() -> bool {
     if let Some(enabled) = std::env::var(ATOMIC_COMMIT_ENV)
         .ok()

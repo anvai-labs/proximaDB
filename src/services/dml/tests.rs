@@ -7812,6 +7812,29 @@ mod abac_relational_enforcement_tests {
         .with_abac_enforcer(Arc::new(enforcer()))
     }
 
+    /// The source of a copy is read past the caller's policy, so a governed
+    /// caller is refused; an internal one, and any other write, is not.
+    #[test]
+    fn a_copy_is_refused_for_a_governed_caller() {
+        let dml = dml_with_enforcer();
+        let statement = |sql: &str| {
+            crate::query::sql_frontend::SqlFrontendParser::new()
+                .parse_dml(sql)
+                .expect("parse")
+                .expect("a DML statement")
+        };
+        let copy = statement("INSERT INTO b SELECT * FROM a");
+        let error = dml
+            .refuse_governed_copy(&copy, identity(Some("alice"), Some(TENANT)))
+            .expect_err("a governed copy");
+        assert_eq!(dml3_sqlstate(&error), "0A000", "{error}");
+        dml.refuse_governed_copy(&copy, identity(None, Some(TENANT)))
+            .expect("an internal copy");
+        let insert = statement("INSERT INTO b (id) VALUES (1)");
+        dml.refuse_governed_copy(&insert, identity(Some("alice"), Some(TENANT)))
+            .expect("rows the caller wrote");
+    }
+
     #[test]
     fn permitted_subject_resolves_restricted() {
         let dml = dml_with_enforcer();

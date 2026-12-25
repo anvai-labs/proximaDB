@@ -221,8 +221,10 @@ These run, but the result can differ from what PostgreSQL would return:
   all-or-nothing (TD-PGOLTP-1). _Superseded 2026-12-24 (ADR-105 §3.2 R4):_ on `develop` it is
   all-or-nothing with no setting.
 * **`INSERT … SELECT` is not one atomic unit** — it writes in 1,024-row batches (TD-PGOLTP-1).
+  _Superseded 2026-12-25:_ on `develop` all its rows are written or none, after a crash too.
 * **`RETURNING` is not implemented** — the clause is not applied to DML results; sequences are
-  also missing (TD-PGOLTP-5).
+  also missing (TD-PGOLTP-5). _Superseded 2026-12-25 for `RETURNING`:_ on `develop` it returns
+  columns of the written rows; expressions are refused with `0A000`.
 
 === Not available
 
