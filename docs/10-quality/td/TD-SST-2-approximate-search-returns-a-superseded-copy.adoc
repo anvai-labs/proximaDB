@@ -85,9 +85,9 @@ once, to at most max(16k, k + 256).
 * Compaction can drop a deleted row while an older copy remains in a segment that it did not read. The
   older copy then answers. That is TD-MVCCRES-3, not this entry.
 * Segments in the Arrow and the old `.sst` format have no id index and are not asked.
-* A search can return fewer rows than asked for, or none, until a compaction: when more than 4096 older or
-  deleted copies are nearer to the query than the live rows, or when the cells that it reads hold too few
-  live rows.
+* A search for k rows can return fewer, or none, until a compaction: when fewer than k live rows are among
+  the best 4096 candidates (the best k, if k is larger) because older or deleted copies are nearer, or when
+  the cells that it reads hold too few live rows. The cost of widening past 266 candidates is not measured.
 * If a segment cannot be read, an approximate search logs it and goes on, as it does for the scan.
 * A segment that already holds two copies of a row, written before this change, can still answer with the
   older one. Compaction repairs it.
