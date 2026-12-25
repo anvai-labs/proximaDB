@@ -305,7 +305,7 @@ pub(super) fn date_days(text: &str) -> anyhow::Result<i32> {
 }
 
 /// The text PostgreSQL's output function gives `text` read as a DATE,
-/// TIMESTAMP, TIMESTAMPTZ or UUID. A literal or a parameter that states its type
+/// TIME, TIMESTAMP, TIMESTAMPTZ or UUID. A literal or a parameter that states its type
 /// (`TIMESTAMPTZ '… 10:00:00+05'`) is read by that type first and assigned to
 /// or compared with a column of another one afterwards, so it goes on in this
 /// form: the column's own reader then finds the value the type had.
@@ -331,14 +331,21 @@ pub(crate) fn canonical_text(
     }
     if !matches!(
         data_type,
-        ProximaType::Timestamp(_) | ProximaType::TimestampTz(_)
+        ProximaType::Time(_) | ProximaType::Timestamp(_) | ProximaType::TimestampTz(_)
     ) {
         return Ok(None);
     }
     let Some(micros) = temporal_microseconds(data_type, text).transpose()? else {
         return Ok(None);
     };
-    let mut canonical = calendar_text(micros, "%Y-%m-%d %H:%M:%S")?;
+    let mut canonical = if matches!(data_type, ProximaType::Time(_)) {
+        // 24:00:00 is a time of its own.
+        let seconds = micros.div_euclid(1_000_000);
+        let (minutes, hours) = (seconds / 60 % 60, seconds / 3_600);
+        format!("{hours:02}:{minutes:02}:{:02}", seconds % 60)
+    } else {
+        calendar_text(micros, "%Y-%m-%d %H:%M:%S")?
+    };
     let fraction = micros.rem_euclid(1_000_000);
     if fraction != 0 {
         canonical.push_str(format!(".{fraction:06}").trim_end_matches('0'));

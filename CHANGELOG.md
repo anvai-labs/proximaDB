@@ -157,6 +157,18 @@ now refused with `22P02`. A cast to `NUMERIC` reads `1_000` and `0x1F`. `CHAR 'a
 keeps its text, as in PostgreSQL, where `CAST('abc' AS CHAR)` is one character. A type's
 name before anything but a text (`INT 5`) is a syntax error, `42601`.
 
+**Breaking (SQL):** a write stored the text of some casts and typed literals as it was
+written. `'5.25'::numeric(5,1)` is now 5.3. These were accepted and are refused:
+
+* `'…'::interval`, `'…'::timetz`, `'…'::bit` and `'…'::bit varying`: `0A000`.
+* `'10:00:00.7'::time(0)` and `'2026-01-15 10:00:00.7'::timestamp(0)`, or any text with
+  more fraction digits than the type states: `0A000`.
+* A `numeric(p,s)` with `p` above 38, a negative `s` or `s` above `p`: `0A000`; a number
+  too large for its `numeric(p,s)`: `22003`.
+* A text that is no `time` (`22007`) or no `json` or `jsonb` (`22P02`).
+* A cast to a text type for a column of another type (`'12'::text` for an `INT`): `42804`.
+* A `numeric`, a float or a number with a fraction for a date or time column: `42804`.
+
 **Fixed (SQL):** `concat` skips a `NULL` argument on every route.
 
 **Fixed (SQL):** a `DELETE` failed with an internal error when another connection

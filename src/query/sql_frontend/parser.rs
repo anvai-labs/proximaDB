@@ -2031,23 +2031,20 @@ impl SqlFrontendParser {
                         | ExactPredicateCast::Integer
                         | ExactPredicateCast::BigInt),
                     ) => Self::integer_literal(target, &inner),
-                    Some(ExactPredicateCast::Numeric) => match numeric_literal(&inner) {
-                        Some(number) => Ok(SqlValueLiteral::NumericText(number)),
-                        None => match inner {
-                            SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) => {
-                                Err(invalid_numeric_text(&text))
-                            }
-                            SqlValueLiteral::Boolean(_) => Err(RelationalConstraintViolation::new(
-                                RelationalConstraintKind::CannotCoerce,
-                                "cannot cast type boolean to numeric",
-                            )
-                            .into()),
-                            other => Ok(other),
-                        },
+                    Some(ExactPredicateCast::Numeric) => Self::numeric_cast(inner),
+                    _ => match data_type {
+                        DataType::Numeric(size) | DataType::Decimal(size) | DataType::Dec(size) => {
+                            Self::sized_numeric(data_type, size, Self::numeric_cast(inner)?)
+                        }
+                        _ => Self::typed_literal(data_type, inner),
                     },
-                    _ => Self::typed_literal(data_type, inner),
                 }
             }
+            SqlExpr::Interval(_) => Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::FeatureNotSupported,
+                "an INTERVAL is not supported here",
+            )
+            .into()),
             SqlExpr::Identifier(ident) => {
                 // Could be DEFAULT or a column reference
                 if ident.value.eq_ignore_ascii_case("DEFAULT") {
@@ -2067,10 +2064,62 @@ impl SqlFrontendParser {
         }
     }
 
-    /// A text a DATE, TIMESTAMP, TIMESTAMPTZ or UUID literal or cast states the
-    /// type of, as that type reads and writes it: the zone of `TIMESTAMPTZ '… +05'`
-    /// counts whatever column takes the value, that of `TIMESTAMP '… +05'`
-    /// never does. Any other type leaves the literal as it is.
+    /// A cast to NUMERIC, of no stated precision.
+    fn numeric_cast(inner: SqlValueLiteral) -> Result<SqlValueLiteral> {
+        if let Some(number) = numeric_literal(&inner) {
+            return Ok(SqlValueLiteral::NumericText(number));
+        }
+        match inner {
+            SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) => {
+                Err(invalid_numeric_text(&text))
+            }
+            SqlValueLiteral::Boolean(_) => Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::CannotCoerce,
+                "cannot cast type boolean to numeric",
+            )
+            .into()),
+            other => Ok(other),
+        }
+    }
+
+    /// A number cast to `NUMERIC(precision, scale)`: rounded to its scale as a
+    /// column of that type rounds it, and 22003 past its precision.
+    fn sized_numeric(
+        data_type: &sqlparser::ast::DataType,
+        size: &sqlparser::ast::ExactNumberInfo,
+        number: SqlValueLiteral,
+    ) -> Result<SqlValueLiteral> {
+        use sqlparser::ast::ExactNumberInfo;
+
+        let SqlValueLiteral::NumericText(text) = &number else {
+            return Ok(number);
+        };
+        let (precision, scale) = match size {
+            ExactNumberInfo::None => return Ok(number),
+            ExactNumberInfo::Precision(precision) => (*precision, 0),
+            ExactNumberInfo::PrecisionAndScale(precision, scale) => (*precision, *scale),
+        };
+        let size = u8::try_from(precision).ok().zip(u8::try_from(scale).ok());
+        let Some((precision @ 1..=38, scale)) = size.filter(|(all, scale)| scale <= all) else {
+            return Err(unsupported_cast(data_type));
+        };
+        proximadb_storage_common::proxima_arrow::canonical_decimal_text(text, precision, scale)
+            .map(SqlValueLiteral::NumericText)
+            .ok_or_else(|| {
+                RelationalConstraintViolation::new(
+                    RelationalConstraintKind::NumericValueOutOfRange,
+                    "numeric field overflow",
+                )
+                .into()
+            })
+    }
+
+    /// A text a DATE, TIME, TIMESTAMP, TIMESTAMPTZ, UUID or JSON literal or cast
+    /// states the type of, as that type reads and writes it: the zone of
+    /// `TIMESTAMPTZ '… +05'` counts whatever column takes the value, that of
+    /// `TIMESTAMP '… +05'` never does. A type this reader does not evaluate is
+    /// refused where its text would be stored as if it had been; an array, a
+    /// vector, JSONB and BYTEA are read by the column that takes them.
     fn typed_literal(
         data_type: &sqlparser::ast::DataType,
         inner: SqlValueLiteral,
@@ -2078,22 +2127,57 @@ impl SqlFrontendParser {
         use proximadb_data_model::{ProximaType, TimeUnit};
         use sqlparser::ast::{DataType, TimezoneInfo};
 
-        let data_type = match data_type {
-            DataType::Date => ProximaType::Date,
-            DataType::Timestamp(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
-                ProximaType::TimestampTz(TimeUnit::Microsecond)
+        let stated = data_type;
+        let (data_type, precision) = match stated {
+            DataType::Date => (ProximaType::Date, None),
+            DataType::Time(precision, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
+                (ProximaType::Time(TimeUnit::Microsecond), *precision)
             }
-            DataType::Timestamp(..) | DataType::Datetime(..) => {
-                ProximaType::Timestamp(TimeUnit::Microsecond)
+            DataType::Timestamp(precision, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
+                (ProximaType::TimestampTz(TimeUnit::Microsecond), *precision)
             }
-            DataType::Uuid => ProximaType::Uuid,
+            DataType::Timestamp(precision, _) | DataType::Datetime(precision) => {
+                (ProximaType::Timestamp(TimeUnit::Microsecond), *precision)
+            }
+            DataType::Uuid => (ProximaType::Uuid, None),
+            DataType::JSON | DataType::JSONB => {
+                if let SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) = &inner
+                    && serde_json::from_str::<serde::de::IgnoredAny>(text).is_err()
+                {
+                    return Err(RelationalConstraintViolation::new(
+                        RelationalConstraintKind::InvalidTextRepresentation,
+                        "invalid input syntax for type json",
+                    )
+                    .into());
+                }
+                return Ok(inner);
+            }
+            DataType::Time(..)
+            | DataType::Interval { .. }
+            | DataType::Bit(_)
+            | DataType::BitVarying(_)
+            | DataType::VarBit(_)
+                if !is_null(&inner) =>
+            {
+                return Err(unsupported_cast(stated));
+            }
             _ => return Ok(inner),
         };
-        let SqlValueLiteral::String(text) = &inner else {
+        let (SqlValueLiteral::String(text) | SqlValueLiteral::Text(text)) = &inner else {
             return Ok(inner);
         };
-        let canonical = crate::services::dml::input_text::canonical_text(&data_type, text)?;
-        Ok(canonical.map_or(inner, SqlValueLiteral::String))
+        let Some(canonical) = crate::services::dml::input_text::canonical_text(&data_type, text)?
+        else {
+            return Ok(inner);
+        };
+        // `TIMESTAMP(0)` rounds, which is not done here.
+        let digits = canonical.split_once('.').map_or(0, |(_, fraction)| {
+            fraction.bytes().take_while(u8::is_ascii_digit).count()
+        });
+        if precision.is_some_and(|precision| digits as u64 > precision) {
+            return Err(unsupported_cast(stated));
+        }
+        Ok(SqlValueLiteral::String(canonical))
     }
 
     /// Fold constant `left op right` over DML literals, as PostgreSQL types
@@ -2445,14 +2529,8 @@ impl SqlFrontendParser {
             other => return Ok(other.clone()),
         };
         cast_text(data_type, &text)
-            .map(SqlValueLiteral::String)
-            .ok_or_else(|| {
-                RelationalConstraintViolation::new(
-                    RelationalConstraintKind::FeatureNotSupported,
-                    format!("a cast to {data_type} is not supported"),
-                )
-                .into()
-            })
+            .map(SqlValueLiteral::Text)
+            .ok_or_else(|| unsupported_cast(data_type))
     }
 
     /// A cast to boolean, read as PostgreSQL's boolean input function reads
@@ -2472,7 +2550,9 @@ impl SqlFrontendParser {
         };
         Ok(match inner {
             SqlValueLiteral::Boolean(value) => SqlValueLiteral::Boolean(*value),
-            SqlValueLiteral::String(text) => SqlValueLiteral::Boolean(parse(text)?),
+            SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) => {
+                SqlValueLiteral::Boolean(parse(text)?)
+            }
             SqlValueLiteral::Integer(value) => SqlValueLiteral::Boolean(*value != 0),
             SqlValueLiteral::Null => SqlValueLiteral::Null,
             other => other.clone(),
@@ -3314,10 +3394,7 @@ impl SqlFrontendParser {
                 if target == ExactPredicateCast::Text {
                     return Ok(match inner {
                         null if is_null(&null) => cast_null(&null, target.data_type())?,
-                        text => match Self::literal_as_text(data_type, &text)? {
-                            SqlValueLiteral::String(text) => SqlValueLiteral::Text(text),
-                            other => other,
-                        },
+                        text => Self::literal_as_text(data_type, &text)?,
                     });
                 }
                 if is_null(&inner) {
@@ -3619,6 +3696,15 @@ fn numeric_literal(literal: &SqlValueLiteral) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The refusal of a cast this reader does not evaluate.
+fn unsupported_cast(data_type: &sqlparser::ast::DataType) -> anyhow::Error {
+    RelationalConstraintViolation::new(
+        RelationalConstraintKind::FeatureNotSupported,
+        format!("a cast to {data_type} is not supported"),
+    )
+    .into()
 }
 
 /// PostgreSQL's refusal of a text NUMERIC does not read.
@@ -5277,7 +5363,7 @@ mod tests {
         ] {
             let got = value(expression).unwrap_or_else(|e| panic!("{expression}: {e}"));
             assert!(
-                matches!(&got, SqlValueLiteral::String(text) if text == expected),
+                matches!(&got, SqlValueLiteral::Text(text) if text == expected),
                 "{expression}: {got:?}"
             );
         }

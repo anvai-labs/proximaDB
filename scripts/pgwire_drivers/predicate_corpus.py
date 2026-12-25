@@ -273,6 +273,15 @@ TYPE_NAMES = ["NUMERIC", "SMALLINT", "INT", "BIGINT", "REAL", "DOUBLE PRECISION"
               "CHARACTER VARYING", "CHAR", "CHARACTER", "CHAR(2)", "BOOLEAN", "DATE", "TIMESTAMP", "UUID"]
 TYPED_TEXTS = ["'5'", "' 5 '", "'-1.50'", "'1_000'", "'0x1F'", "'inf'", "'abc'", "'ab  '", "''", "'true'",
                "'2026-01-15'", "'%s'" % UUID.upper(), "E'a\\x62c'", "$$5$$"]
+SIZED = [(name, text) for names, texts in (
+    (("CHAR", "CHAR(2)", "CHARACTER", "CHARACTER(2)", "VARCHAR", "VARCHAR(2)", "TEXT"), ("'abc'", "'a  '")),
+    (("BIT", "BIT(2)", "BIT VARYING", "BIT VARYING(2)"), ("'101'",)),
+    (("NUMERIC", "NUMERIC(5,1)", "NUMERIC(5)", "NUMERIC(2)", "DECIMAL(5,1)"), ("'5.25'", "'-5.25'", "'555'", "'x'")),
+    (("TIME", "TIME(0)", "TIME(6)", "TIME WITH TIME ZONE"), ("'5:00'", "'10:00:00.7'", "'x'")),
+    (("TIMESTAMP", "TIMESTAMP(0)", "TIMESTAMP(3)", "TIMESTAMP WITH TIME ZONE"),
+     ("'2026-01-15 05:00:00'", "'2026-01-15 10:00:00.7'", "'x'")),
+    (("FLOAT", "FLOAT(10)", "FLOAT(30)"), ("'1.23456789'",)),
+    (("INTERVAL",), ("'1 day'",)), (("JSON",), ("'{\"b\": 1}'", "'x'"))) for name in names for text in texts]
 AFTER_A_TYPE = [f"{name} {value}" for name in ("INT", "TEXT", "NUMERIC", "CHAR", "DATE")
                 for value in ("5", "5.4", "true", "NULL", '"5"', "X'5'")]
 OVERFLOW = "9223372036854775807 + 1"
@@ -686,6 +695,22 @@ def cases():
             yield "write", "t", f"({literal})::text", ""
             yield "where", "t", f"t = ({literal})::text", ""
             yield "where", "t", f"t NOT LIKE {literal}", ""
+    # A type with a length or a precision, stated and not, as a literal and as a cast.
+    for name, text in SIZED:
+        for value in (f"{name} {text}", f"CAST({text} AS {name})", f"({name} {text})::text"):
+            for column in ("t", "n", "ts", "tm", "tz"):
+                yield "write", column, value, ""
+                yield "assign", column, value, ""
+        for column in ("t", "n", "ts", "tm"):
+            yield "where", column, f"{column} = {name} {text}", ""
+            yield "where", column, f"{column} <> CAST({text} AS {name})", ""
+    # A cast of a text cast, and a text cast for a column of every type.
+    for column, text, name in (("o", "'true'", "BOOLEAN"), ("d", "'2026-01-15'", "DATE"), ("i", "'5'", "INT"), ("n", "'1.5'", "NUMERIC"),
+                               ("f", "'1.5'", "DOUBLE PRECISION"), ("u", "'%s'" % UUID, "UUID"), ("tm", "'10:00'", "TIME"),
+                               ("ts", "'2026-01-15 10:00'", "TIMESTAMP"), ("t", "'a'", "VARCHAR(3)")):
+        for value in (f"({text}::text)::{name}", f"{text}::text", f"{text}::varchar(20)", f"{text}::char(20)"):
+            yield "write", column, value, ""
+            yield "assign", column, value, ""
     # A typed literal beside a parameter.
     for column, literal, name, text in (("i", "INT '1'", "int4", "10"), ("t", "CHAR 'a'", "text", "abc"), ("d", "DATE '2026-01-15'", "date", "1999-12-31"),
                                         ("n", "NUMERIC ' 1.5 '", "numeric", "10")):

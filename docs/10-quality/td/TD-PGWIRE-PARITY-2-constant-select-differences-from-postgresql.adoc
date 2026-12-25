@@ -106,7 +106,6 @@ writes and the `WHERE` alike. What they leave, each a refusal or a limit:
 * A TIMESTAMP, TIMESTAMPTZ or TIME column keeps milliseconds. A literal with
   microseconds is stored cut to the millisecond, so `WHERE ts = '….123456'`
   does not find the row that literal wrote; PostgreSQL does.
-* `TIMESTAMP(0) '…'` is not rounded to its precision.
 * A TIME of `24:00:00` (or `23:59:60`, which PostgreSQL reads as the same) is
   refused with 0A000 in a write: an Arrow or Parquet time ends before 24:00.
 * PostgreSQL reads `0x10` in a REAL or DOUBLE PRECISION text, and `0xA` or `1_0`
@@ -120,19 +119,32 @@ writes and the `WHERE` alike. What they leave, each a refusal or a limit:
   `SELECT` PostgreSQL refuses there with 22P02, 42804 or 42883 is 0A000.
 * `INSERT INTO t AS o …` is 42601: the parser reads no alias there.
 * `'0x…'::numeric` beyond 128 bits is refused; PostgreSQL reads it.
-* A text column takes `TIME 'x'`, `JSON 'x'` and `BYTEA '\x6'` unchecked, where
-  PostgreSQL refuses them, and keeps `TIME '5:00'`, `JSONB` and `BYTEA 'abc'` as
-  they are written. `NUMERIC(5,1) '5.25'` is not rounded to its scale.
+* A write refuses a cast to `BIT`, `TIMETZ` or `INTERVAL`, and one to `TIME(n)` or
+  `TIMESTAMP(n)` of a text with more digits than `n`, with 0A000; PostgreSQL
+  evaluates them. A text column keeps a cast to `JSONB` or `BYTEA` as it is written:
+  PostgreSQL stores that type's own spelling.
 * `CASE WHEN length('a') = 1 THEN 1 ELSE 9223372036854775807 + 1 END` is 22003;
   PostgreSQL folds `length('a')` and answers 1. The engine's integers wrap, so
   an overflow in an operand that may be reached is refused.
 
 `scripts/pgwire_drivers/predicate_corpus.py` records what PostgreSQL 19.0
-answers to 15,605 predicates, assigned values and expressions in
+answers to 21,266 predicates, assigned values and expressions in
 `tests/fixtures/pgwire_predicate_corpus.tsv`;
-`tests/pgwire_sqlstate_e2e.rs` replays them in CI, in six parts. In 2,919 of them this
-server refuses, or refuses with another SQLSTATE, and the file names each one.
-An accepted answer that is not PostgreSQL's fails the test.
+`tests/pgwire_sqlstate_e2e.rs` replays them in CI, in six parts. 17,229
+answers are the same. In 947 cases PostgreSQL answers and this server refuses;
+in 3,090 both refuse, with another SQLSTATE. No accepted answer differs, and
+a test lets the first number only grow and the second only fall. The 947 refusals:
+
+* 170: a cast to a type with a length or a precision, in a `WHERE` or an aggregate
+* 150: a parameter of a type this server has no value for, or of one no operator here takes
+* 146: a comparison with a `CHAR`
+* 113: an expression in an aggregate query or an upsert
+* 102: a spelling of a date or a time
+* 76: `BIT`, `INTERVAL`, `TIMETZ` and `MONEY`
+* 52: a radix or a `_` in the text of a float or an integer
+* 52: other constant arithmetic and casts
+* 52: `TIME(n)` and `TIMESTAMP(n)`
+* 34: `NaN` and an infinity of `NUMERIC`
 
 Where the evaluation lives, 2026-12-19: the Component row above names
 `constant_select` in `src/query/execution/datafusion_engine.rs`. On develop

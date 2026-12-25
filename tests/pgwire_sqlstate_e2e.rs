@@ -7077,6 +7077,12 @@ async fn a_char_literal_keeps_its_text_and_a_type_names_only_a_text() {
                 .expect("reset");
         }
     }
+    // A CHAR is text: an integer column does not take it.
+    let into_int = simple(&client, "INSERT INTO charlit (id, i) VALUES (9, CHAR '12')").await;
+    assert_eq!(
+        into_int.error.map(|(code, _)| code).as_deref(),
+        Some("42804")
+    );
     for (predicate, expected) in [
         ("s LIKE CHAR 'ab%'", &[1][..]),
         ("s NOT LIKE CHAR 'ab%'", &[2, 3]),
@@ -10167,7 +10173,7 @@ async fn a_float_literal_out_of_range_is_refused_in_a_where() {
     }
 }
 
-/// PostgreSQL 19.0's recorded answers to more than fourteen thousand predicates, writes
+/// PostgreSQL 19.0's recorded answers to more than twenty thousand predicates, writes
 /// and constants, every column type against every spelling of its literals
 /// (`scripts/pgwire_drivers/predicate_corpus.py` writes the fixture and says
 /// how to read it). A SELECT, an UPDATE and a DELETE must touch the rows
@@ -10447,6 +10453,36 @@ async fn a_typed_parameter_is_read_over_a_published_table() {
             .collect();
         assert_eq!(rows, [expected.to_string()], "{sql} {values:?}");
     }
+}
+
+/// The recorded agreement with PostgreSQL only grows: a new recording that
+/// answers fewer cases as PostgreSQL does, or refuses more that it answers, is
+/// a regression. Raise the one and lower the other with a recording that is
+/// better.
+#[test]
+fn the_recorded_agreement_with_postgresql_only_grows() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/pgwire_predicate_corpus.tsv"
+    );
+    let corpus = std::fs::read_to_string(path).expect("the fixture");
+    let (mut agree, mut refused) = (0, 0);
+    for line in corpus.lines().skip_while(|line| !line.is_empty()).skip(1) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [.., postgresql, here] = fields[..] else {
+            panic!("a line of six fields: {line:?}");
+        };
+        if here.is_empty() {
+            agree += 1;
+        } else if !postgresql.starts_with('!') {
+            refused += 1;
+        }
+    }
+    assert!(agree >= 17_229, "{agree} cases answer as PostgreSQL does");
+    assert!(
+        refused <= 947,
+        "{refused} cases PostgreSQL answers are refused"
+    );
 }
 
 /// Replays every sixth line of the corpus, from line `part` on.

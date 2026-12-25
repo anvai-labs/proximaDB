@@ -8238,6 +8238,7 @@ impl DmlService {
                 | SqlValueLiteral::Float32(_)
                 | SqlValueLiteral::Boolean(_)
                 | SqlValueLiteral::String(_)
+                | SqlValueLiteral::Text(_)
                 | SqlValueLiteral::Null
                 | SqlValueLiteral::Array(_)),
             ) => Some(Ok(literal)),
@@ -11328,6 +11329,33 @@ impl DmlService {
         {
             return Err(datatype_mismatch(column_name, column_type, "boolean"));
         }
+        // So is a text of a stated type (`'12'::text`), where a quoted constant
+        // is read as the column's type.
+        if matches!(val, SqlValueLiteral::Text(_))
+            && !matches!(column.data_type, ProximaType::String)
+            && let Some(column_type) = pg_column_type_name(&column.data_type)
+        {
+            return Err(datatype_mismatch(column_name, column_type, "text"));
+        }
+        // And a number that is no integer, for a date or a time.
+        let number = match val {
+            SqlValueLiteral::NumericText(_) => Some("numeric"),
+            SqlValueLiteral::Float(_) => Some("double precision"),
+            SqlValueLiteral::Float32(_) => Some("real"),
+            _ => None,
+        };
+        if let Some(number) = number
+            && matches!(
+                column.data_type,
+                ProximaType::Date
+                    | ProximaType::Time(_)
+                    | ProximaType::Timestamp(_)
+                    | ProximaType::TimestampTz(_)
+            )
+            && let Some(column_type) = pg_column_type_name(&column.data_type)
+        {
+            return Err(datatype_mismatch(column_name, column_type, number));
+        }
 
         match &column.data_type {
             ProximaType::Boolean => match val {
@@ -12073,7 +12101,9 @@ impl DmlService {
             SqlValueLiteral::Float32(f) => serde_json::Number::from_f64(f64::from(*f))
                 .map(serde_json::Value::Number)
                 .ok_or_else(|| anyhow!("Invalid float value")),
-            SqlValueLiteral::String(s) => Ok(serde_json::Value::String(s.clone())),
+            SqlValueLiteral::String(s) | SqlValueLiteral::Text(s) => {
+                Ok(serde_json::Value::String(s.clone()))
+            }
             // A NUMERIC token too wide for i64: parse exactly (an f64 parse
             // would lose `4611686018427387904.5` to `…904`).
             SqlValueLiteral::NumericText(text) => {
