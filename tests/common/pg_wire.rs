@@ -229,6 +229,25 @@ impl Wire {
     }
 }
 
+/// Ask the server, on a connection of its own, to cancel what the connection
+/// that `startup` greeted is running.
+pub async fn request_cancel(server: &PgServer, startup: &[Msg]) {
+    let key = &startup
+        .iter()
+        .find(|message| message.0 == b'K')
+        .expect("BackendKeyData")
+        .1;
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.pg_port))
+        .await
+        .expect("connect to cancel");
+    let mut request = ((key.len() + 8) as i32).to_be_bytes().to_vec();
+    request.extend(80_877_102i32.to_be_bytes());
+    request.extend(key);
+    stream.write_all(&request).await.expect("cancel request");
+    // The server closes the connection once it has acted.
+    let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut Vec::new()).await;
+}
+
 pub fn cstr(text: &str) -> Vec<u8> {
     let mut bytes = text.as_bytes().to_vec();
     bytes.push(0);
