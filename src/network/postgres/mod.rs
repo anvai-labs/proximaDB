@@ -360,6 +360,9 @@ impl PostgresServer {
                     if let Err(e) = stream.set_nodelay(true) {
                         warn!("pgwire: failed to set TCP_NODELAY on {}: {}", addr, e);
                     }
+                    if let Err(e) = enable_keepalive(&stream) {
+                        warn!("pgwire: failed to set SO_KEEPALIVE on {}: {}", addr, e);
+                    }
                     let session_manager = self.session_manager.clone();
                     let collection_port = self.collection_port.clone();
                     let vector_ops = self.vector_ops.clone();
@@ -608,9 +611,29 @@ impl Default for PostgresConfig {
     }
 }
 
+/// Ask the kernel to probe an idle client, as PostgreSQL does: a client that
+/// vanished without closing the connection would otherwise keep the table locks
+/// of its open transaction until a restart.
+fn enable_keepalive(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    socket2::SockRef::from(stream).set_keepalive(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_client_socket_is_kept_alive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let _client = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        let (stream, _) = listener.accept().await.expect("accept");
+        enable_keepalive(&stream).expect("keepalive");
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().expect("SO_KEEPALIVE"));
+    }
 
     #[test]
     fn test_config_default() {

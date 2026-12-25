@@ -525,6 +525,7 @@ crc32fast = "1.4"  # Used for SST codebook checksum
 
 # System information
 libc = "0.2"
+socket2 = "0.6"
 cap-std = "4.0.3"
 cap-fs-ext = "4.0.3"
 

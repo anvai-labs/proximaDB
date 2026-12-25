@@ -94,6 +94,9 @@ pub enum AtomicTxnError {
     /// The client closed its connection while the statement waited for a table
     /// lock. Nothing was committed.
     ClientGone,
+    /// A cancel request came while the statement waited for a table lock.
+    /// Nothing was committed. SQLSTATE 57014.
+    Cancelled,
     /// Statement `index` (0-based) failed while staging. Nothing was committed.
     /// The error is the statement's own (constraint violations keep their type).
     Statement { index: usize, error: anyhow::Error },
@@ -150,7 +153,7 @@ impl AtomicTxnError {
                     .map(|violation| violation.sqlstate())
                     .unwrap_or(statement_fallback)
             }
-            Self::Timeout { .. } => "57014",
+            Self::Timeout { .. } | Self::Cancelled => "57014",
             Self::SerializationConflict(_) => "40001",
             Self::OutcomeUnknown { .. } => "08007",
         }
@@ -172,6 +175,9 @@ impl AtomicTxnError {
                 "the client closed the connection while the statement waited for a lock; \
                  nothing was committed"
                     .to_string()
+            }
+            Self::Cancelled => {
+                "canceling statement due to user request; nothing was committed".to_string()
             }
             Self::Statement { index, error } => {
                 format!(
@@ -260,15 +266,17 @@ pub(crate) async fn execute_atomically(
 pub const CONNECTION_LOCK_WAIT: Duration = Duration::from_secs(10);
 
 /// One statement's wait for its table locks, and what ends it: the lock
-/// timeout (55P03), a shorter statement timeout (57014), or the client closing
-/// its connection — a statement nobody can be answered about must not be
-/// applied once the lock comes.
+/// timeout (55P03), a shorter statement timeout (57014), a cancel request
+/// (57014), or the client closing its connection — a statement nobody can be
+/// answered about must not be applied once the lock comes.
 pub struct LockWait<'a> {
     pub lock_timeout: Duration,
     /// Covers the wait and then the staged statement's run.
     pub statement_timeout: Option<Duration>,
     /// Completes when the client has closed its connection.
     pub client_gone: BoxFuture<'a, ()>,
+    /// Completes when the client has asked to cancel the statement.
+    pub cancelled: BoxFuture<'a, ()>,
 }
 
 impl Default for LockWait<'_> {
@@ -277,6 +285,7 @@ impl Default for LockWait<'_> {
             lock_timeout: CONNECTION_LOCK_WAIT,
             statement_timeout: None,
             client_gone: futures::future::pending().boxed(),
+            cancelled: futures::future::pending().boxed(),
         }
     }
 }
@@ -300,6 +309,7 @@ impl LockWait<'_> {
                 permits.map_err(AtomicTxnError::Setup)
             }
             () = self.client_gone => Err(AtomicTxnError::ClientGone),
+            () = self.cancelled => Err(AtomicTxnError::Cancelled),
             () = tokio::time::sleep(statement_ends_it.unwrap_or(self.lock_timeout)) => {
                 if statement_ends_it.is_some() {
                     return Err(AtomicTxnError::Timeout { index });

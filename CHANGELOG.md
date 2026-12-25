@@ -6,9 +6,14 @@ All notable changes to ProximaDB will be documented in this file.
 
 **Breaking (WAL on disk, pgwire transactions):** a pgwire transaction, explicit or implicit,
 that holds more than one operation writes one WAL group frame, even with
-`[oltp] atomic_commit = false`. A binary from before group frames cannot read that WAL.
+`[oltp] atomic_commit = false`. So does any one write of several rows to a SQL table, over
+REST and gRPC too. A binary from before group frames cannot read that WAL.
 Rolling back across this change is unsupported: before upgrading, keep a copy of the data
 directory if you may need the older binary. There is no switch that turns it off.
+
+**Changed (REST, gRPC writes):** an open pgwire transaction holds the tables it has
+written until it ends. A REST or gRPC write to one of them waits at most 10 s, then
+gets the retryable lock conflict (HTTP 409, gRPC `ABORTED`) and writes nothing.
 
 **Changed (cost):** on S3 and Azure a flushed segment of up to 8 MiB is uploaded
 with one PUT per copy in place of a multipart upload, and the check for a due
@@ -157,13 +162,14 @@ FROM a` copied were found by key only: a scan or a count of `b` left them out.
 They are now rows of `b`. Values go to `b`'s columns by position (it was by name,
 and a value whose name `b` lacks was lost) or to the columns the statement lists,
 become those columns' types, and `DEFAULT`, `NOT NULL`, `CHECK`, `UNIQUE` and
-`FOREIGN KEY` apply. The statement writes all its rows or none; a large one could
-stop part way. It waits for a transaction that has written `b`. Rows an earlier
+`FOREIGN KEY` apply. The statement writes all its rows or none, after a crash
+too; a large one could stop part way. It waits for a transaction that has written `b`. Rows an earlier
 version copied stay hidden and keep their keys taken: `DELETE` them by key and
 copy them again (TD-INSSEL-1).
 
 **Changed (pgwire):** `INSERT … SELECT` from anything but `SELECT * FROM one_table`,
-and with `RETURNING`, is refused with `0A000`; the first said `XX000`, the second
+with `RETURNING`, or by a caller under a row or column access policy, is refused
+with `0A000`; the first said `XX000`, the second
 returned no rows. A `NOT NULL` violation in any `INSERT` is `23502`, not `XX000`.
 
 **Fixed (wrong row changed):** a `DELETE` or `UPDATE` of the row whose `TEXT` primary

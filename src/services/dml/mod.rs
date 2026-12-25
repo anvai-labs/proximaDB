@@ -2314,9 +2314,10 @@ impl DmlService {
                 Self::ensure_held(held, std::slice::from_ref(table_id))?;
                 Ok(None)
             }
-            None => Ok(Some(
-                self.catalog_manager.op_locks().acquire(table_id).await?,
-            )),
+            None => {
+                let tables = vec![table_id.clone()];
+                Ok(self.wait_for_op_locks(tables).await?.pop())
+            }
         }
     }
 
@@ -2330,8 +2331,56 @@ impl DmlService {
                 Self::ensure_held(held, &tables)?;
                 Ok(Vec::new())
             }
-            None => self.catalog_manager.op_locks().acquire_sorted(tables).await,
+            None => self.wait_for_op_locks(tables).await,
         }
+    }
+
+    /// The op-locks of a write that no pgwire session bounds (REST, gRPC,
+    /// embedded). An open pgwire transaction holds its tables until it ends, so
+    /// the wait ends after [`CONNECTION_LOCK_WAIT`] with a retryable conflict,
+    /// before anything is read or written.
+    ///
+    /// [`CONNECTION_LOCK_WAIT`]: crate::services::atomic_txn::CONNECTION_LOCK_WAIT
+    async fn wait_for_op_locks(
+        &self,
+        tables: Vec<TableIdentifier>,
+    ) -> Result<Vec<tokio::sync::OwnedSemaphorePermit>> {
+        let mut names: Vec<_> = tables.iter().map(|table| table.name.clone()).collect();
+        names.sort();
+        let locks = self.catalog_manager.op_locks().acquire_sorted(tables);
+        match tokio::time::timeout(crate::services::atomic_txn::CONNECTION_LOCK_WAIT, locks).await {
+            Ok(permits) => permits,
+            Err(_) => Err(crate::core::errors::ProximaDBError::DmlLockConflict {
+                resource: format!("{} (an open transaction has written it)", names.join(", ")),
+                holder: None,
+            }
+            .into()),
+        }
+    }
+
+    /// INSERT … SELECT reads its source with a system context, so a caller
+    /// under a row or column access policy could copy what the policy hides
+    /// into a table they may read: refused (TD-INSSEL-1).
+    pub(crate) fn refuse_governed_copy(
+        &self,
+        statement: &DmlStatement,
+        caller: PortIdentity<'_>,
+    ) -> Result<()> {
+        #[cfg(feature = "abac-policy")]
+        if matches!(
+            statement,
+            DmlStatement::InsertSelect { .. } | DmlStatement::InsertOverwrite { .. }
+        ) && self.relational_abac_required(caller)
+        {
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::FeatureNotSupported,
+                "INSERT … SELECT is not supported for a caller under a row or column access policy yet (TD-INSSEL-1)",
+            )
+            .into());
+        }
+        #[cfg(not(feature = "abac-policy"))]
+        let _ = (statement, caller);
+        Ok(())
     }
 
     fn ensure_held(
