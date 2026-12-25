@@ -1063,7 +1063,8 @@ impl SstEngine {
     /// `PROXIMADB_PAX_WRITE_CENTROID_DIRECTORY`). A publish failure is logged
     /// and never fails the flush — the same discipline as the compaction
     /// publish: the directory is a projection, so without one queries use the
-    /// per-segment footer path. The publish is awaited inline but bounded by
+    /// per-segment footer path. The publish and the hand-over of its listing are
+    /// awaited inline but together bounded by
     /// `PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH_TIMEOUT_MS` (default 5 s).
     ///
     /// Returns the live segments of the listing the publish fetched, or `None`
@@ -1098,6 +1099,7 @@ impl SstEngine {
         // (TD-PAXMETA-1 review M1). On timeout the publish is dropped; the
         // next flush or compaction publish reconciles.
         let bound = directory_at_flush_timeout();
+        let deadline = tokio::time::Instant::now() + bound;
         let listing_generation = crate::storage::engines::sst::search::segment_listing_generation();
         let Some(outcome) = publish_centroid_directory_bounded(fs.as_ref(), dir_url, bound).await
         else {
@@ -1132,9 +1134,9 @@ impl SstEngine {
                 ),
             );
         }
-        // Bounded as well: it can read the retirement ledger.
-        tokio::time::timeout(
-            bound,
+        // Under the same deadline: it can read the retirement ledger.
+        let adopted = tokio::time::timeout_at(
+            deadline,
             self.adopt_segment_listing(
                 fs.as_ref(),
                 dir_url,
@@ -1142,8 +1144,15 @@ impl SstEngine {
                 listing_generation,
             ),
         )
-        .await
-        .ok()
+        .await;
+        if adopted.is_err() {
+            tracing::warn!(
+                dir = dir_url,
+                bound_ms = bound.as_millis() as u64,
+                "segment listing not taken over after flush: the bound ran out"
+            );
+        }
+        adopted.ok()
     }
 
     /// Whether L0→base compaction should be triggered after this flush (TD-114,
@@ -3353,10 +3362,12 @@ mod tests {
         unsafe { std::env::remove_var("PROXIMADB_PAX_WRITE_A0_TRAIN") };
     }
 
-    /// A retirement ledger that never answers does not hold up the flush.
+    /// A retirement ledger that never answers does not hold up the directory
+    /// refresh. (An armed compaction check then lists for itself and reads the
+    /// same ledger, without a bound.)
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_hanging_ledger_read_does_not_hold_up_the_flush() {
+    async fn a_hanging_ledger_read_does_not_hold_up_the_directory_refresh() {
         const KNOB: &str = "PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH_TIMEOUT_MS";
         let (store, engine) = handover_engine().await;
         store.put_unrecorded(&format!("{HANDOVER_DIR}/retire-pending.json"), vec![]);
@@ -3369,7 +3380,7 @@ mod tests {
         )
         .await;
         unsafe { std::env::remove_var(KNOB) };
-        assert!(refreshed.expect("the flush goes on").is_none());
+        assert!(refreshed.expect("the refresh ends").is_none());
     }
 
     /// TD-PAXMETA-1 (ADR-098 D2): `PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH`

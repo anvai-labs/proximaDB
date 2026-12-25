@@ -734,6 +734,26 @@ pub(crate) mod test_support {
             );
         }
     }
+
+    /// A file that is longer than its length said is refused, after at most one
+    /// part and one byte of it, and nothing is uploaded. `/dev/zero` reports
+    /// length 0 and never ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_file_that_grew_is_refused_without_reading_it_all() {
+        use proximadb_object_store::fake_provider::FakeProvider;
+        let fake = FakeProvider::new();
+        let fs = over_store(crate::testing::fake_provider_store("uploads", &fake, None));
+        let error = fs
+            .write_local_file("s3://uploads/x", std::path::Path::new("/dev/zero"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, FilesystemError::InvalidOperation(text) if text.contains("8388609")),
+            "{error:?}"
+        );
+        assert_eq!(fake.received(), []);
+    }
 }
 
 #[cfg(all(test, any(feature = "aws", feature = "azure")))]
