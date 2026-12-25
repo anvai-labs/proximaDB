@@ -396,7 +396,6 @@ fn unsigned_type(operand: &SqlExpr) -> Option<proximadb_data_model::ProximaType>
             return Some(ProximaType::Boolean);
         }
         SqlExpr::Cast { data_type, .. } => data_type,
-        SqlExpr::TypedString(typed) => &typed.data_type,
         _ => return None,
     };
     if is_character_type(data_type) {
@@ -2030,12 +2029,7 @@ impl SqlFrontendParser {
                 }
             }
             SqlExpr::TypedString(typed) => {
-                // Typed string literals: DATE '1995-02-15', TIMESTAMP '...',
-                // TIME '...'. Carry the inner string; the target column's declared
-                // type drives coercion, and ISO-8601 values sort chronologically as
-                // strings. (TPC-H is dense with DATE literals in INSERT ... VALUES.)
-                let inner = self.convert_value_to_dml_literal(&typed.value.value)?;
-                Self::typed_literal(&typed.data_type, inner)
+                self.convert_expr_to_dml_literal(&typed_string_cast(typed))
             }
             SqlExpr::Identifier(ident) => {
                 // Could be DEFAULT or a column reference
@@ -2986,6 +2980,7 @@ impl SqlFrontendParser {
                     .fold_constant(left)?
                     .arithmetic(op.clone(), self.fold_constant(right)?);
             }
+            SqlExpr::TypedString(typed) => return self.fold_constant(&typed_string_cast(typed)),
             _ => FoldedConstant::NotConstant,
         })
     }
@@ -3193,7 +3188,6 @@ impl SqlFrontendParser {
             return Ok(literal);
         }
         let mut negative = false;
-        let mut contains_negation = false;
         let mut sign = None;
         loop {
             match operand {
@@ -3204,7 +3198,6 @@ impl SqlFrontendParser {
                 } => {
                     operand = expr;
                     negative = !negative;
-                    contains_negation = true;
                     sign = sign.or(Some("-"));
                 }
                 SqlExpr::UnaryOp {
@@ -3218,6 +3211,12 @@ impl SqlFrontendParser {
             }
         }
 
+        let typed_literal;
+        if let SqlExpr::TypedString(typed) = operand {
+            typed_literal = typed_string_cast(typed);
+            operand = &typed_literal;
+        }
+
         // A sign belongs to a number: PostgreSQL has no `- date` or `+ boolean`,
         // of a NULL no more than of a value (42883).
         let signed_type = sign.and_then(|sign| Some((sign, unsigned_type(operand)?)));
@@ -3229,13 +3228,13 @@ impl SqlFrontendParser {
         if sign.is_some() && matches!(operand, SqlExpr::Cast { .. }) {
             return Err(unsupported_operand(expression));
         }
-        let (lexical, cast) = match operand {
+        let (lexical, is_token) = match operand {
             SqlExpr::Value(value) => match &value.value {
                 Value::Number(number, _) => {
                     if crate::services::dml::DmlService::numeric_literal_overflows(number) {
                         return Err(crate::services::dml::DmlService::numeric_format_overflow());
                     }
-                    (number.clone(), None)
+                    (number.clone(), true)
                 }
                 _ => return self.convert_expr_to_dml_literal(expression),
             },
@@ -3332,97 +3331,24 @@ impl SqlFrontendParser {
                         ));
                     }
                 };
-                (lexical, Some(target))
-            }
-            SqlExpr::TypedString(typed) => {
-                let target = ExactPredicateCast::from_type(&typed.data_type);
-                let SqlValueLiteral::String(lexical) =
-                    self.convert_value_to_dml_literal(&typed.value.value)?
-                else {
-                    return Err(unsupported_in_where(
-                        "unsupported numeric predicate operand",
-                    ));
-                };
-                if let Some(data_type) = typed_text_type(&typed.data_type) {
-                    return Self::typed_text(data_type, &lexical);
+                let text = crate::services::dml::pg_trim_space(&lexical);
+                if numeric_text(text).is_none() {
+                    // NaN, an infinity and a radix or a `_` between digits are
+                    // NUMERIC to PostgreSQL and not read here.
+                    return Err(
+                        if text
+                            .trim_start_matches(['+', '-'])
+                            .starts_with(|first: char| "0123456789.nNiI".contains(first))
+                        {
+                            unsupported_in_where("unsupported numeric predicate operand")
+                        } else {
+                            invalid_numeric_text(&lexical)
+                        },
+                    );
                 }
-                let text = SqlValueLiteral::String(lexical);
-                if target == Some(ExactPredicateCast::Text) {
-                    return match Self::literal_as_text(&typed.data_type, &text)? {
-                        SqlValueLiteral::String(text) => Ok(SqlValueLiteral::Text(text)),
-                        other => Ok(other),
-                    };
-                }
-                if let Some(width) = FloatWidth::of(&typed.data_type) {
-                    return Self::predicate_float(width, &text, negative);
-                }
-                let (SqlValueLiteral::String(lexical), Some(target)) = (text, target) else {
-                    return Err(unsupported_in_where(
-                        "unsupported typed literal in WHERE predicate",
-                    ));
-                };
-                (lexical, Some(target))
+                (lexical, false)
             }
             _ => return self.convert_expr_to_dml_literal(expression),
-        };
-        let (lexical, is_integral_token) = if let Some(target) = cast {
-            let text = crate::services::dml::pg_trim_space(&lexical);
-            // An integer cast's text is read by the type's input function, as
-            // everywhere else (`1_000`, `0x1F`), and the negation of the
-            // width's minimum is that width's arithmetic overflow (22003).
-            let integer = match target {
-                ExactPredicateCast::SmallInt
-                | ExactPredicateCast::Integer
-                | ExactPredicateCast::BigInt => {
-                    let SqlValueLiteral::Integer(value) =
-                        Self::integer_literal(target, &SqlValueLiteral::String(text.to_owned()))?
-                    else {
-                        return Err(unsupported_in_where(
-                            "unsupported numeric predicate operand",
-                        ));
-                    };
-                    let (min, name) = match target {
-                        ExactPredicateCast::SmallInt => (i64::from(i16::MIN), "smallint"),
-                        ExactPredicateCast::Integer => (i64::from(i32::MIN), "integer"),
-                        _ => (i64::MIN, "bigint"),
-                    };
-                    Some((value, min, name))
-                }
-                ExactPredicateCast::Numeric if numeric_text(text).is_some() => None,
-                // Returned as a float, or as typed text, above.
-                ExactPredicateCast::Real
-                | ExactPredicateCast::Double
-                | ExactPredicateCast::Text => None,
-                // NaN, an infinity and a radix or a `_` between digits are
-                // NUMERIC to PostgreSQL and not read here.
-                ExactPredicateCast::Numeric
-                    if text
-                        .trim_start_matches(['+', '-'])
-                        .starts_with(|first: char| "0123456789.nNiI".contains(first)) =>
-                {
-                    return Err(unsupported_in_where(
-                        "unsupported numeric predicate operand",
-                    ));
-                }
-                ExactPredicateCast::Numeric => {
-                    return Err(invalid_numeric_text(text));
-                }
-            };
-            match integer {
-                Some((integer, min, type_name)) => {
-                    if contains_negation && integer == min {
-                        return Err(RelationalConstraintViolation::new(
-                            RelationalConstraintKind::NumericValueOutOfRange,
-                            format!("{type_name} out of range"),
-                        )
-                        .into());
-                    }
-                    (integer.to_string(), true)
-                }
-                None => (lexical, false),
-            }
-        } else {
-            (lexical, true)
         };
         let lexical = if negative {
             let lexical = lexical.trim();
@@ -3433,7 +3359,7 @@ impl SqlFrontendParser {
         } else {
             lexical
         };
-        if is_integral_token && let Ok(integer) = lexical.parse::<i64>() {
+        if is_token && let Ok(integer) = lexical.parse::<i64>() {
             return Ok(SqlValueLiteral::Integer(integer));
         }
         Ok(SqlValueLiteral::NumericText(lexical))
@@ -3668,6 +3594,16 @@ impl SqlFrontendParser {
             } => LogicalOperator::Or,
             _ => LogicalOperator::And, // Default to AND
         }
+    }
+}
+
+/// `T 'text'` as the cast of its text PostgreSQL reads it as.
+fn typed_string_cast(typed: &sqlparser::ast::TypedString) -> SqlExpr {
+    SqlExpr::Cast {
+        kind: sqlparser::ast::CastKind::Cast,
+        expr: Box::new(SqlExpr::Value(typed.value.clone())),
+        data_type: typed.data_type.clone(),
+        format: None,
     }
 }
 
@@ -5514,6 +5450,62 @@ mod tests {
         let violation = proximadb_catalog::relational::find_relational_constraint_violation(&error)
             .unwrap_or_else(|| panic!("{sql}: {error:#}"));
         (violation.sqlstate().to_string(), violation.message.clone())
+    }
+
+    /// `T 'text'` is `CAST('text' AS T)`, wherever a constant is read: a WHERE,
+    /// an assignment, and under a sign or another cast.
+    #[test]
+    fn a_typed_literal_is_a_cast_of_its_text() {
+        let parser = SqlFrontendParser::new();
+        let read = |value: &str| {
+            let sql = format!("SELECT id FROM t WHERE a = {value}");
+            let read = parser.parse_select_where_clause(&sql);
+            format!(
+                "{:?} | {:?}",
+                read.map(|clause| clause.expect("has WHERE").conditions)
+                    .map_err(|error| error.to_string()),
+                inserted_literal(&format!("INSERT INTO t (a) VALUES ({value})"))
+                    .map_err(|error| error.to_string()),
+            )
+        };
+        for data_type in [
+            "NUMERIC",
+            "SMALLINT",
+            "INTEGER",
+            "BIGINT",
+            "REAL",
+            "DOUBLE PRECISION",
+            "TEXT",
+            "BOOLEAN",
+            "DATE",
+            "TIMESTAMP",
+            "UUID",
+        ] {
+            for text in [
+                "5",
+                " 5 ",
+                "-5",
+                "1.50",
+                "1e1",
+                "inf",
+                " NaN ",
+                "x",
+                "",
+                "1_000",
+                "0x1F",
+                "true",
+                "99999999999999999999",
+                "2026-01-15",
+                " 2026-01-15 05:00:00 ",
+                "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
+            ] {
+                for around in ["{}", "({})::text", "(-({}))::text", "-({})", "({})::int"] {
+                    let typed = around.replace("{}", &format!("{data_type} '{text}'"));
+                    let cast = around.replace("{}", &format!("CAST('{text}' AS {data_type})"));
+                    assert_eq!(read(&typed), read(&cast), "{typed}");
+                }
+            }
+        }
     }
 
     /// A constant on the left of a comparison is folded before the column is

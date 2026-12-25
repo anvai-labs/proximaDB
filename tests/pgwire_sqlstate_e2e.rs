@@ -6972,6 +6972,58 @@ async fn exponent_literals_into_text_render_through_the_numeric_output_function(
     );
 }
 
+/// `NUMERIC ' 5 '` is the number 5 in a predicate and in an assignment, cast to
+/// text or not. The expected answers are PostgreSQL 19's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_typed_numeric_literal_is_its_number_and_not_its_text() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    client
+        .batch_execute(
+            "CREATE TABLE numlit (id INT PRIMARY KEY, n NUMERIC(10,2), s TEXT); \
+             INSERT INTO numlit VALUES (1, 5, '5'), (2, 7, '7'), (3, NULL, 'Infinity'), \
+             (4, 1.5, '1.50')",
+        )
+        .await
+        .expect("seed");
+    for (predicate, expected) in [
+        ("s = (NUMERIC ' 5 ')::text", &[1][..]),
+        ("s <> (NUMERIC ' 5 ')::text", &[2, 3, 4]),
+        ("s IN ((NUMERIC ' 5 ')::text, 'x')", &[1]),
+        ("s = CAST(NUMERIC 'inf' AS text)", &[3]),
+        ("s = (NUMERIC ' 1.50 ')::text", &[4]),
+        ("s <> (-(NUMERIC ' -5 '))::text", &[2, 3, 4]),
+        ("id = NUMERIC ' 1 '", &[1]),
+        ("n = NUMERIC ' 5 '", &[1]),
+        ("n < NUMERIC ' inf '", &[1, 2, 4]),
+    ] {
+        assert_matching_ids(&client, "numlit", predicate, expected).await;
+    }
+    for (value, expected) in [
+        ("(NUMERIC ' 5 ')::text", "5"),
+        ("NUMERIC ' 5 '", "5"),
+        ("CAST(NUMERIC 'inf' AS text)", "Infinity"),
+        ("(NUMERIC '1e1')::text", "10"),
+        ("(-(NUMERIC ' 5 '))::text", "-5"),
+    ] {
+        let write = format!("UPDATE numlit SET s = {value} WHERE id = 2");
+        let written = write_then_read(&client, &write, "s FROM numlit WHERE id = 2").await;
+        assert_eq!(written, stored(Some(expected)), "{write}");
+    }
+    let write = "INSERT INTO numlit (id, s) VALUES (9, (NUMERIC ' x ')::text)";
+    assert_eq!(
+        write_then_read(&client, write, "s FROM numlit WHERE id = 9").await,
+        refused("22P02", "invalid input syntax for type numeric: \" x \""),
+    );
+    let delete = simple(
+        &client,
+        "DELETE FROM numlit WHERE s <> (NUMERIC ' 5 ')::text",
+    )
+    .await;
+    assert_eq!(delete.error, None);
+    assert_matching_ids(&client, "numlit", "id > 0", &[1]).await;
+}
+
 /// Constant arithmetic in a VALUES list is folded: `1 / 0` is PostgreSQL's
 /// 22012 `division by zero`, not 42601 `Unsupported expression in VALUES`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
