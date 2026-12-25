@@ -639,10 +639,19 @@ pub async fn publish_centroid_directory(
 pub(crate) struct DirectoryPublication {
     /// The generation written, or `None` when nothing changed.
     pub generation: Option<u64>,
-    /// The data directory as listed by this publish, with the object it wrote
-    /// added and the generations it collected removed. `None` when concurrent
-    /// publishers won every attempt: the last listing is then stale.
-    pub listing: Option<Vec<DirEntry>>,
+    /// `None` when concurrent publishers won every attempt: the last listing is
+    /// then stale.
+    pub listing: Option<DirectoryListing>,
+}
+
+/// The data directory as the publish's last attempt listed it, with the object
+/// it wrote added and the generations it collected removed.
+#[derive(Debug)]
+pub(crate) struct DirectoryListing {
+    pub entries: Vec<DirEntry>,
+    /// The instant before the LIST was sent. A segment published later, by
+    /// another server too, may be missing.
+    pub listed_at: std::time::Instant,
 }
 
 /// [`publish_centroid_directory`], also handing back the listing it fetched,
@@ -659,6 +668,7 @@ pub(crate) async fn publish_centroid_directory_with_listing(
         std::collections::HashSet::new();
     let mut standings: HashMap<String, retry_backoff::Standing> = HashMap::new();
     for _ in 0..PUBLISH_ATTEMPTS {
+        let listed_at = std::time::Instant::now();
         let entries = fs.list(dir_url).await?;
         let pending = retirement_ledger::pending_paths();
         let mut live = Vec::new();
@@ -780,7 +790,7 @@ pub(crate) async fn publish_centroid_directory_with_listing(
         if !plan.changed && base_is_newest && !keys_to_drop && candidates.is_empty() {
             return Ok(DirectoryPublication {
                 generation: None,
-                listing: Some(entries),
+                listing: Some(DirectoryListing { entries, listed_at }),
             });
         }
         let mut a0_by_name = HashMap::new();
@@ -926,7 +936,7 @@ pub(crate) async fn publish_centroid_directory_with_listing(
         if !base_changed && base_is_newest && !keys_to_drop && !upgraded {
             return Ok(DirectoryPublication {
                 generation: None, // no candidate gained a key
-                listing: Some(entries),
+                listing: Some(DirectoryListing { entries, listed_at }),
             });
         }
         let bytes = dir.to_bytes()?;
@@ -963,9 +973,18 @@ pub(crate) async fn publish_centroid_directory_with_listing(
                         }
                     }
                 }
-                let mut listing = entries;
-                listing.retain(|entry| !collected.contains(&entry.url));
-                listing.push(DirEntry {
+                // Spelled as LIST spells it: a back-end reports one scheme for
+                // every alias (`s3a://` as `s3://`), and a reader reloads a
+                // directory whose URL changed.
+                let url = urls
+                    .values()
+                    .find_map(|(segment, _)| segment.rsplit_once('/'))
+                    .map_or(url, |(parent, _)| {
+                        format!("{parent}/{}", object_name(generation))
+                    });
+                let mut entries = entries;
+                entries.retain(|entry| !collected.contains(&entry.url));
+                entries.push(DirEntry {
                     name: object_name(generation),
                     metadata: FsFileMetadata {
                         path: url.clone(),
@@ -976,7 +995,7 @@ pub(crate) async fn publish_centroid_directory_with_listing(
                 });
                 return Ok(DirectoryPublication {
                     generation: Some(generation),
-                    listing: Some(listing),
+                    listing: Some(DirectoryListing { entries, listed_at }),
                 });
             }
             Err(FilesystemError::AlreadyExists(_)) => continue,
@@ -1354,6 +1373,44 @@ pub(crate) mod tests {
         let dir = &newest(&fs, &dir_url).await[0].1;
         assert_eq!(dir.generation, 5);
         assert_eq!(dir.covered_segments().count(), 1);
+    }
+
+    /// The listing a publish hands back is the one a LIST would answer now: the
+    /// directory it wrote is in it, the generation it collected is not, and every
+    /// URL is spelled as LIST spells it, also under a scheme alias.
+    #[tokio::test]
+    async fn the_returned_listing_is_what_a_list_answers_after_the_publish() {
+        use crate::storage::persistence::filesystem::object_store_fs::test_support::over_store;
+        let fs = over_store(Arc::new(object_store::memory::InMemory::new()));
+        let dir_url = "s3a://listing/7/data";
+        for name in [&object_name(1), &object_name(2)] {
+            fs.write(&format!("{dir_url}/{name}"), b"unreadable", None)
+                .await
+                .unwrap();
+        }
+        fs.write(
+            &format!("{dir_url}/L0_20261225T000001_00000001.pax"),
+            &[7u8; 64],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let publication = publish_centroid_directory_with_listing(&fs, dir_url)
+            .await
+            .unwrap();
+        assert_eq!(publication.generation, Some(3));
+        let facts = |entries: Vec<DirEntry>| {
+            let mut facts: Vec<_> = entries
+                .into_iter()
+                .map(|e| (e.name, e.url, e.metadata.size))
+                .collect();
+            facts.sort();
+            facts
+        };
+        let listed = facts(fs.list(dir_url).await.unwrap());
+        assert_eq!(listed.len(), 3, "generation 1 was collected: {listed:?}");
+        assert_eq!(facts(publication.listing.unwrap().entries), listed);
     }
 
     #[tokio::test]

@@ -115,12 +115,16 @@ pub(crate) fn segment_listing_generation() -> u64 {
         .generation
 }
 
-/// Cache one directory's live segments. Skipped when an invalidation fired
-/// since `generation_at_read`: a publish retired the entry during the LIST and
-/// this snapshot is already stale (the re-poisoning race).
+/// Cache one directory's live segments as of `listed_at`, the instant before
+/// their LIST was sent; the TTL runs from there. Skipped when an invalidation
+/// fired since `generation_at_read` (a publish retired the entry during the LIST
+/// and this snapshot is already stale), and when the cached entry is from a later
+/// LIST: another server's publish does not invalidate here, so an older listing
+/// could hide a segment this server has already served.
 fn cache_segment_listing(
     cache_key: Option<crate::storage::persistence::filesystem::DirectoryCacheIdentity>,
     generation_at_read: u64,
+    listed_at: std::time::Instant,
     files: &[DiscoveredSstFile],
 ) {
     let Some(cache_key) = cache_key else { return };
@@ -130,7 +134,12 @@ fn cache_segment_listing(
     let mut guard = segment_listing_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.generation != generation_at_read {
+    if guard.generation != generation_at_read
+        || guard
+            .entries
+            .get(&cache_key)
+            .is_some_and(|(cached_at, _)| *cached_at > listed_at)
+    {
         return;
     }
     // Bounded: drop an arbitrary entry at the cap.
@@ -139,9 +148,7 @@ fn cache_segment_listing(
     {
         guard.entries.remove(&key);
     }
-    guard
-        .entries
-        .insert(cache_key, (std::time::Instant::now(), files.to_vec()));
+    guard.entries.insert(cache_key, (listed_at, files.to_vec()));
 }
 
 /// Invalidate a collection's cached segment listing (called by the flush and
@@ -3826,8 +3833,9 @@ impl SstEngine {
         let files = if let Some(files) = cached_files {
             files
         } else {
+            let listed_at = std::time::Instant::now();
             let files = self.discover_sstable_files_listed(storage_url).await?;
-            cache_segment_listing(cache_key, generation_at_read, &files);
+            cache_segment_listing(cache_key, generation_at_read, listed_at, &files);
             files
         };
         if let Some(memo_key) = memo_key {
@@ -3904,16 +3912,16 @@ impl SstEngine {
         &self,
         fs: &dyn crate::storage::persistence::filesystem::FileSystem,
         data_url: &str,
-        entries: Vec<proximadb_storage_filesystem_types::DirEntry>,
+        listing: super::centroid_directory_publisher::DirectoryListing,
         generation_at_read: u64,
     ) -> Vec<DiscoveredSstFile> {
-        let files = Self::live_segments_of_listing(fs, data_url, entries).await;
+        let files = Self::live_segments_of_listing(fs, data_url, listing.entries).await;
         let cache_key = self
             .filesystem()
             .directory_cache_identity(data_url)
             .ok()
             .flatten();
-        cache_segment_listing(cache_key, generation_at_read, &files);
+        cache_segment_listing(cache_key, generation_at_read, listing.listed_at, &files);
         files
     }
 

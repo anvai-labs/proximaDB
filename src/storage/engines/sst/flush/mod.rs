@@ -1132,15 +1132,18 @@ impl SstEngine {
                 ),
             );
         }
-        Some(
+        // Bounded as well: it can read the retirement ledger.
+        tokio::time::timeout(
+            bound,
             self.adopt_segment_listing(
                 fs.as_ref(),
                 dir_url,
                 publication.listing?,
                 listing_generation,
-            )
-            .await,
+            ),
         )
+        .await
+        .ok()
     }
 
     /// Whether L0→base compaction should be triggered after this flush (TD-114,
@@ -3207,6 +3210,166 @@ mod tests {
             store.requests().iter().any(|r| r.kind == RequestKind::List
                 && r.owner == Some(("pax-flush".into(), String::new())))
         );
+    }
+
+    const HANDOVER_DIR: &str = "s3://handover/7/data";
+
+    fn handover_segment(number: usize) -> String {
+        format!("{HANDOVER_DIR}/L0_20261225T00000{number}_0000000{number}.pax")
+    }
+
+    /// An SST engine over an object store that holds segment 1, which this
+    /// server's flush has just published.
+    async fn handover_engine() -> (
+        Arc<crate::storage::persistence::filesystem::test_object_store::TestObjectStore>,
+        Arc<SstEngine>,
+    ) {
+        let store =
+            crate::storage::persistence::filesystem::test_object_store::TestObjectStore::new();
+        store.put_unrecorded(&handover_segment(1), vec![7; 64]);
+        let mut fs = FilesystemFactory::create(Default::default()).await.unwrap();
+        fs.register_test_backend("s3", store.clone());
+        let engine = SstEngine::new_with_config(
+            SstConfig::default(),
+            Arc::new(fs),
+            Arc::new(UnifiedDistanceCompute::default()),
+        )
+        .await
+        .unwrap();
+        (store, Arc::new(engine))
+    }
+
+    /// The directory publish of a flush that published segment 1.
+    async fn handover_refresh(
+        engine: &SstEngine,
+    ) -> Option<Vec<crate::storage::engines::sst::search::DiscoveredSstFile>> {
+        crate::observability::io_trace::with_collection_scope(
+            Some("handover"),
+            "bg:flush",
+            engine.refresh_directory_after_flush(&handover_segment(1)),
+        )
+        .await
+    }
+
+    fn handover_lists(
+        store: &crate::storage::persistence::filesystem::test_object_store::TestObjectStore,
+    ) -> usize {
+        use crate::storage::persistence::filesystem::test_object_store::RequestKind;
+        let requests = store.requests();
+        requests
+            .iter()
+            .filter(|r| r.kind == RequestKind::List)
+            .count()
+    }
+
+    /// A segment another flush of this server publishes after the LIST is not in
+    /// the listing handed over. That flush invalidated, so the listing is not
+    /// cached and the next query lists again.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_listing_that_raced_a_local_publish_is_not_cached() {
+        let (store, engine) = handover_engine().await;
+        let (peer, peer_engine) = (store.clone(), engine.clone());
+        store.after_next_list(move || async move {
+            peer.put_unrecorded(&handover_segment(2), vec![7; 64]);
+            crate::storage::engines::sst::search::invalidate_segment_listing_cache(
+                peer_engine.filesystem(),
+                HANDOVER_DIR,
+            );
+        });
+        let listed = handover_refresh(&engine).await.expect("listing");
+        assert_eq!(listed.len(), 1, "the premise: the LIST came first");
+        let live = engine.discover_sstable_files(HANDOVER_DIR).await.unwrap();
+        assert_eq!(live.len(), 2, "both acknowledged segments are served");
+    }
+
+    /// Another server's publish does not invalidate here. A query that already
+    /// served its segment cached a later LIST, which the flush's older listing
+    /// must not replace.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_older_flush_listing_does_not_hide_a_segment_already_served() {
+        let (store, engine) = handover_engine().await;
+        let (peer, reader) = (store.clone(), engine.clone());
+        store.after_next_list(move || async move {
+            peer.put_unrecorded(&handover_segment(2), vec![7; 64]);
+            let served = reader.discover_sstable_files(HANDOVER_DIR).await.unwrap();
+            assert_eq!(served.len(), 2, "the query sees the other server's segment");
+        });
+        let listed = handover_refresh(&engine).await.expect("listing");
+        assert_eq!(listed.len(), 1, "the premise: the flush listed first");
+        assert_eq!(handover_lists(&store), 2, "the flush and the query");
+        let live = engine.discover_sstable_files(HANDOVER_DIR).await.unwrap();
+        assert_eq!(live.len(), 2, "a served segment stays served");
+    }
+
+    /// A publish that loses the create-only race lists again and hands over that
+    /// second listing; one that loses every race hands over none.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_lost_publish_race_hands_over_the_winning_attempts_listing_or_none() {
+        use proximadb_storage_common::centroid_directory::object_name;
+        for (lost, expected) in [(1, Some(2)), (3, None)] {
+            crate::storage::engines::sst::search::clear_segment_listing_cache_for_tests();
+            let (store, engine) = handover_engine().await;
+            for generation in 1..=lost {
+                let winner = store.clone();
+                store.after_next_list(move || async move {
+                    winner.put_unrecorded(&handover_segment(2), vec![7; 64]);
+                    let directory = format!("{HANDOVER_DIR}/{}", object_name(generation));
+                    winner.put_unrecorded(&directory, b"unreadable".to_vec());
+                });
+            }
+            let listed = handover_refresh(&engine).await;
+            assert_eq!(listed.map(|files| files.len()), expected, "{lost} lost");
+            let live = engine.discover_sstable_files(HANDOVER_DIR).await.unwrap();
+            assert_eq!(live.len(), 2, "{lost} lost: both segments are served");
+        }
+    }
+
+    /// The compaction check counts the listing handed over, without a LIST.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_compaction_check_counts_the_listing_handed_over() {
+        // SAFETY: #[serial]; restored at the end. Off, only the count arm decides.
+        unsafe { std::env::set_var("PROXIMADB_PAX_WRITE_A0_TRAIN", "0") };
+        let tags = ["compaction:on".to_string(), "l0_threshold:2".to_string()];
+        for (segments, due) in [(1, None), (2, Some(2))] {
+            crate::storage::engines::sst::search::clear_segment_listing_cache_for_tests();
+            let (store, engine) = handover_engine().await;
+            store.put_unrecorded(&handover_segment(segments), vec![7; 64]);
+            let listed = handover_refresh(&engine).await;
+            // What the check would read if it listed for itself.
+            crate::storage::engines::sst::search::clear_segment_listing_cache_for_tests();
+            store.put_unrecorded(&handover_segment(8), vec![7; 64]);
+            store.put_unrecorded(&handover_segment(9), vec![7; 64]);
+            let decision = engine
+                .should_trigger_compaction(HANDOVER_DIR, &tags, Some(&Default::default()), listed)
+                .await
+                .unwrap();
+            assert_eq!(decision, due, "{segments} segments");
+            assert_eq!(handover_lists(&store), 1, "{segments} segments");
+        }
+        unsafe { std::env::remove_var("PROXIMADB_PAX_WRITE_A0_TRAIN") };
+    }
+
+    /// A retirement ledger that never answers does not hold up the flush.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_hanging_ledger_read_does_not_hold_up_the_flush() {
+        const KNOB: &str = "PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH_TIMEOUT_MS";
+        let (store, engine) = handover_engine().await;
+        store.put_unrecorded(&format!("{HANDOVER_DIR}/retire-pending.json"), vec![]);
+        store.hang_reads_of("retire-pending.json");
+        // SAFETY: #[serial]; restored at the end.
+        unsafe { std::env::set_var(KNOB, "250") };
+        let refreshed = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            handover_refresh(&engine),
+        )
+        .await;
+        unsafe { std::env::remove_var(KNOB) };
+        assert!(refreshed.expect("the flush goes on").is_none());
     }
 
     /// TD-PAXMETA-1 (ADR-098 D2): `PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH`

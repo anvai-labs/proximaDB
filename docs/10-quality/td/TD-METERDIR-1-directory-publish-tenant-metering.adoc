@@ -371,8 +371,9 @@ depends on both uploads, so the previous N+9 total applies only to the measured 
 **2026-12-25: a segment that fits one part is one PUT, and the flush lists once less.** Both
 uploads of a cloud PAX flush went through `write_local_file`, so a segment of up to 8 MiB cost two
 multipart uploads: six requests on S3. The shared S3 and Azure body now sends such a file as one
-PUT. The compaction check reuses the listing the directory publish fetched, and so does the next
-query. The first small flush of a collection on S3 now sends three PUTs, two LISTs, three GETs and one
+PUT. The compaction check reuses the listing the directory publish fetched. So does the next query
+on the same server, until the listing cache's time limit or the next publish; an older listing never
+replaces a newer one there. The first small flush of a collection on S3 now sends three PUTs, two LISTs, three GETs and one
 bulk delete, where it sent a multipart upload (three requests) for each copy and three LISTs. At the
 PUT price that is five requests in place of ten. The bulk delete is a `POST`; whether S3 bills it as a
 free DELETE is not confirmed, and it is sent before and after.
