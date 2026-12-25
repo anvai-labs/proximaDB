@@ -81,7 +81,7 @@ impl HelixExtractor {
             }
 
             // Deserialize block
-            match ProximaDataBlock::deserialize(&block_data, None) {
+            match super::readers::decode_block(&block_data, None) {
                 Ok(block) => {
                     // Dead records (tombstoned or TTL-expired) are never
                     // extracted (16a), decided on the canonical `valid_to_ns`.

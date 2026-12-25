@@ -222,6 +222,25 @@ pub fn newest_live_copy(
 }
 
 /// Decode every row from raw HELIX segment bytes, including dead copies.
+/// Marks a live row that has no vector. A block needs one dimension for all of its rows, so the
+/// writer gives such a row a stand-in vector (TD-FLUSH-9).
+pub(super) const NO_VECTOR: &str = "__proximadb_no_vector";
+
+/// Every read of a HELIX block goes through here: a stand-in vector never leaves the segment.
+pub(super) fn decode_block(
+    data: &[u8],
+    collection: Option<&crate::proto::proximadb_v1::Collection>,
+) -> Result<crate::storage::engines::core::formats::proximablocks::ProximaDataBlock> {
+    use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
+    let mut block = ProximaDataBlock::deserialize(data, collection)?;
+    for record in &mut block.records {
+        if record.props.remove(NO_VECTOR).is_some() {
+            record.embeddings.clear();
+        }
+    }
+    Ok(block)
+}
+
 pub(crate) fn decode_helix_sstable_records(
     file_data: &[u8],
 ) -> Result<Vec<proximadb_records::ProximaRecord>> {
@@ -268,8 +287,7 @@ pub(crate) fn decode_helix_sstable_records(
             .get_ref()
             .get(start..end)
             .context("truncated HELIX block")?;
-        use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
-        let block = ProximaDataBlock::deserialize(block_data, None)?;
+        let block = decode_block(block_data, None)?;
         cursor.set_position(end as u64);
 
         records.extend(block.records);
@@ -330,8 +348,7 @@ pub async fn find_vector_by_id(
         std::io::Read::read_exact(&mut cursor, &mut block_data)?;
 
         // Deserialize block
-        use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
-        let block = ProximaDataBlock::deserialize(&block_data, None)?;
+        let block = decode_block(&block_data, None)?;
 
         // Keep this file's NEWEST copy of the id, dead or alive: the caller
         // resolves across every SSTable and only then applies the dead filter

@@ -129,7 +129,6 @@ use crate::storage::traits::{
     StorageQueryContext, UnifiedStorageFormat,
 };
 use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
-use proximadb_records::conversions::proxima_record_to_vector;
 use proximadb_storage_common::storage_path::StoragePath;
 
 use self::clustering::{HilbertKey, PCAModel};
@@ -1245,12 +1244,19 @@ impl UnifiedStorageFormat for HelixEngine {
             newest.observe(&record.oid, record.version_key());
         }
         // Convert ProximaRecord → VectorRecord for HELIX engine internals (protocol adapter boundary)
-        let records: Vec<VectorRecord> = params
+        let written: Vec<(String, proximadb_records::ProximaRecord)> = params
             .vector_records
             .iter()
             .filter(|record| newest.is_newest(&record.oid, &record.version_key()))
-            .map(proxima_record_to_vector)
+            .map(|record| (record.oid.clone(), record.clone()))
             .collect();
+        let dimension = params
+            .collection_config
+            .as_ref()
+            .and_then(|c| c.config.as_ref())
+            .map_or(1, |c| (c.dimension as usize).max(1));
+        let (records, unusable) =
+            compaction::materialize_for_write(written, &HashMap::new(), dimension);
         let num_records = params.vector_records.len();
 
         if records.is_empty() {
@@ -1280,7 +1286,9 @@ impl UnifiedStorageFormat for HelixEngine {
         // This enables immediate query pruning even before compaction
         // For small batches (< 100 vectors), skip PCA/Hilbert - brute force is fast enough
 
-        let use_spatial_clustering = records.len() >= self.config.pca_skip_threshold;
+        // A stand-in vector must not shape the PCA model.
+        let trainable = compaction::pca_training_records(&records, &unusable);
+        let use_spatial_clustering = trainable.len() >= self.config.pca_skip_threshold;
 
         let hilbert_keys = if use_spatial_clustering {
             // Step 1a: Try to load existing PCA model from disk if not in memory
@@ -1310,17 +1318,17 @@ impl UnifiedStorageFormat for HelixEngine {
             let pca_model = if pca_model.is_none() {
                 info!(
                     "[HELIX] Training new PCA model with {} samples",
-                    records.len().min(1000)
+                    trainable.len().min(1000)
                 );
                 // Use a sample for training to speed up
-                let training_sample: Vec<VectorRecord> = if records.len() > 1000 {
-                    records
+                let training_sample: Vec<VectorRecord> = if trainable.len() > 1000 {
+                    trainable
                         .iter()
-                        .step_by(records.len() / 1000)
+                        .step_by(trainable.len() / 1000)
                         .cloned()
                         .collect()
                 } else {
-                    records.clone()
+                    trainable.to_vec()
                 };
                 self.update_pca_model(&training_sample).await?;
 

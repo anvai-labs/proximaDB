@@ -306,8 +306,10 @@ impl NovaSearchOperations {
                         .into_iter()
                         .filter_map(|record| {
                             let key = record.version_key();
-                            (local.is_newest(nova_hit_id(&record), &key) && !record.is_dead(now_ns))
-                                .then(|| (self.build_hit(record, query_vector, ctx), key))
+                            (local.is_newest(nova_hit_id(&record), &key)
+                                && !record.is_dead(now_ns)
+                                && record.has_vector())
+                            .then(|| (self.build_hit(record, query_vector, ctx), key))
                         })
                         .collect();
                 file_hits.sort_by(|a, b| {
@@ -406,7 +408,7 @@ impl NovaSearchOperations {
             {
                 continue;
             }
-            if record.is_dead(now_ns) {
+            if record.is_dead(now_ns) || !record.has_vector() {
                 continue;
             }
             let search_record = self.build_hit(record, query_vector, ctx);

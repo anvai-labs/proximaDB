@@ -54,7 +54,7 @@ impl ParquetSchemaBuilder {
                 Arc::new(Field::new("item", DataType::Float32, false)),
                 self.dimension as i32,
             ),
-            false,
+            true, // null: a row without a vector (TD-NOVA-1)
         );
         fields.push(vector_field);
 
