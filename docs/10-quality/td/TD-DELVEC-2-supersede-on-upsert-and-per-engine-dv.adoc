@@ -101,7 +101,8 @@ Each step ships default-OFF, mixed-read-safe and detected by a marker (#8).
 
 Observed on 2026-12-25 on `develop` `7e74b5be3`, with `--features cold-deletion-vectors`, in three
 tries out of three: two SST read-count tests find 4 waves of requests where they expect 3 (the
-LIST, the probed cells, the top-k blocks). Both count 13 GETs and 1 LIST.
+LIST, the probed cells, the top-k blocks). Both count 13 GETs and 1 LIST. Without the feature both
+pass: CI runs them on every PR.
 
 * `a_covered_segment_cold_query_takes_three_waves`
 * `the_server_search_path_plans_on_the_directory`

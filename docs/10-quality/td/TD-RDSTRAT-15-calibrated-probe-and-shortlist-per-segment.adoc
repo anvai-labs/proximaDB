@@ -153,15 +153,17 @@ Results are in link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc
 == Open question: fewer than `k` rows after a widened search
 
 Found by reading on 2026-12-25; not reproduced. When deleted or superseded copies leave fewer
-than `k` rows, the SST search runs again and asks for more. The number of cells a calibrated
-search reads does not grow with that request up to 100 neighbours, so the second pass can run
-out of rows in the cells it read while other cells hold more. `develop` widens once; the search of
-PR #2810 widens further, and stops when a pass offers fewer rows than it asked for. In both
-cases the answer could be short. It is never an old copy. The default rule takes no `k` at all
-(`geometric_nprobe_with` in `segment_format.rs`), so by reading it has the same limit, and a
-calibration that reads fewer cells than the rule meets it sooner. Above 100 neighbours a calibrated
-pass reads at least what the rule gives, so there a further pass could still find rows that the
-stop leaves unread.
+than `k` rows, the SST search runs again and asks for more. The second pass reads more cells only
+in some cases, so it can run out of rows in the cells it read while other cells hold more:
+
+* The default rule takes no `k` (`geometric_nprobe_with` in `segment_format.rs`): never more cells.
+* A calibrated search takes the 10-neighbour count up to 10, the 100-neighbour count up to 100, and
+  above that at least what the rule gives. Within one of these bands a larger request reads no
+  more cells.
+
+`develop` widens once. The search of PR #2810 widens further, up to a size bound, and after the
+first time stops when a pass offers fewer rows than it asked for. By reading, both can return
+fewer than `k` rows.
 
 == Done when
 
