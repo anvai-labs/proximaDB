@@ -15,9 +15,15 @@ An `eval` gate needs no gate name: it is deleted when its owning TD closes.
 Rows that lacked a field when the rule landed are listed by name in
 docs/12-design/ENV_GATE_EXIT_BASELINE.json. The guard fails when
 
-  * a row lacks a field and is not listed (a new or edited row must comply);
+  * a row lacks a field and is not listed (a new row must comply, and so must
+    a listed row once its name is taken off the list);
   * a listed name no longer lacks the field or is no longer in the catalog
-    (remove the name in the same change, so the list only gets shorter).
+    (remove the name in the same change);
+  * a line of the catalog table is not a row this guard can read, or a name
+    has two rows.
+
+The guard reads one tree. It cannot see a name added to the list by hand:
+review refuses that, as it does a raised Partial-TD ceiling.
 
 `--write-baseline` rewrites the list and refuses to add a name to an existing
 one. `--report` prints the counts and names.
@@ -37,10 +43,11 @@ BASELINE = ROOT / "docs/12-design/ENV_GATE_EXIT_BASELINE.json"
 
 KINDS = ("no_tier", "no_owner", "no_decide_by")
 CATALOG_START = "== Catalog"
+HEADER_ROW = "| Variable | "
 VAR_RE = re.compile(r"PROXIMADB_[A-Z0-9_]+")
-TIER_RE = re.compile(r"^\s*\**(eval|opt-in|kill-switch|config-mirror|test-only)\b", re.I)
+TIER_RE = re.compile(r"^\s*\**(eval|opt-in|kill-switch|config-mirror|test-only)(?![\w-])", re.I)
 OWNER_RE = re.compile(r"\b(TD-[A-Z0-9]+|ADR-\d+)")
-DECIDE_BY_RE = re.compile(r"\bdecide by G[1-4]\b")
+DECIDE_BY_RE = re.compile(r"\bdecide by G[1-4](?![\w\u2013-])")
 
 MESSAGES = {
     "no_tier": "names no lifecycle tier (eval, opt-in, kill-switch, config-mirror, test-only) "
@@ -50,23 +57,37 @@ MESSAGES = {
 }
 
 
-def catalog_rows(text: str) -> dict[str, str]:
-    """Map each catalog row's variable name to its "Tier; Owner" cell."""
+def catalog_rows(text: str) -> tuple[dict[str, str], list[str]]:
+    """Map each catalog row's variable name to its "Tier; Owner" cell.
+
+    Also returns the lines of the catalog table that are not a readable row,
+    and the names that have two rows: either would hide a row from the rule.
+    """
     rows: dict[str, str] = {}
+    problems: list[str] = []
     in_catalog = False
-    for line in text.splitlines():
+    for number, line in enumerate(text.splitlines(), start=1):
         if line.startswith("== "):
             in_catalog = line.startswith(CATALOG_START)
             continue
-        if not in_catalog or not line.startswith("| `PROXIMADB_"):
+        if not in_catalog or not line.startswith("|"):
+            continue
+        if line.startswith("|===") or line.startswith(HEADER_ROW):
+            continue
+        name = VAR_RE.search(line.split(" | ")[0]) if line.startswith("| `PROXIMADB_") else None
+        if name is None:
+            problems.append(
+                f"registry line {number} is in the catalog table but does not start "
+                "with \"| `PROXIMADB_\": the guard cannot read it as a row"
+            )
+            continue
+        if name.group(0) in rows:
+            problems.append(f"{name.group(0)} has two catalog rows (second at line {number})")
             continue
         cells = line[2:].split(" | ")
-        name = VAR_RE.search(cells[0])
-        if name is None:
-            continue
         # A row with fewer than four cells has no tier cell: it lacks a tier.
         rows[name.group(0)] = cells[3] if len(cells) >= 4 else ""
-    return rows
+    return rows, problems
 
 
 def lacking(rows: dict[str, str]) -> dict[str, set[str]]:
@@ -129,20 +150,24 @@ def main() -> int:
     action.add_argument("--report", action="store_true", help="print counts and names")
     action.add_argument("--write-baseline", action="store_true", help="rewrite the list")
     args = parser.parse_args()
-    rows = catalog_rows(REGISTRY.read_text(encoding="utf-8"))
+    return run(args.report, args.write_baseline, REGISTRY, BASELINE)
+
+
+def run(report: bool, write: bool, registry: Path, baseline: Path) -> int:
+    rows, unreadable = catalog_rows(registry.read_text(encoding="utf-8"))
     if not rows:
-        print(f"no catalog rows read from {REGISTRY}", file=sys.stderr)
+        print(f"no catalog rows read from {registry}", file=sys.stderr)
         return 1
     found = lacking(rows)
-    if args.report:
+    if report:
         for kind in KINDS:
             for name in sorted(found[kind]):
                 print(f"{kind}: {name}")
         print(f"{len(rows)} catalog rows; {counts(found)}")
         return 0
-    if args.write_baseline:
-        return write_baseline(found, BASELINE)
-    problems = check(found, read_baseline())
+    if write:
+        return write_baseline(found, baseline)
+    problems = unreadable + check(found, read_baseline(baseline))
     if problems:
         print(
             "Env-gate exit rule (docs/12-design/ENV_GATE_REGISTRY.adoc, 'How a gate ends'):",

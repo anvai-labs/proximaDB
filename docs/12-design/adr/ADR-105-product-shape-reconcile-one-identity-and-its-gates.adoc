@@ -319,7 +319,9 @@ _Accepted 2026-12-23, all five items. The dispositions of item 2 are recorded be
 . **The performance-claims guard covers every public directory**, including
   `docs/10-quality/benchmarks` and `docs/06-internals`, which it excludes today.
 . **The storage-format migration mandate (8) gains the pre-GA carve-out** the owner decided on 2026-11-20, and every default-OFF
-  gate gets an expiry: promote or delete (TD-ENVGATE-1). _Ruled 2026-12-24 (§3.2 R3): a per-collection
+  gate gets an expiry: promote or delete (TD-ENVGATE-1). _Ruled 2026-12-24 (§3.2, third ruling): the
+  expiry is by tier and is not a date — the owning TD's close for an eval gate, a roadmap gate for an
+  opt-in gate._ _Ruled 2026-12-24 (§3.2 R3): a per-collection
   tag that selects an on-disk format records, in its owning TD, the condition at which it becomes the
   default or is retired._
 
@@ -458,7 +460,7 @@ new ADR to name is one of the roadmap's gates G1 to G4; the `graduation_gate` se
 corridor contract are not what the `Gate` row names. _Env gates_ carry no calendar date: an
 `eval` gate is deleted when its owning TD closes, and an `opt-in` gate names its owning TD or
 ADR and the roadmap gate by whose close it is made the default or removed. The registry states
-the rule, a guard holds new and edited rows to it, and the rows that lack a field today (42
+the rule, a guard holds every row not on the list to it, and the rows that lack a field today (42
 without a tier, 44 opt-in or eval rows without an owner, 116 opt-in rows without a gate, of 351)
 are listed by name and filled under TD-ENVGATE-1 S4. _The AXIS readme_
 (`src/index/axis/README.adoc`), which described LSH and Annoy as production ready and printed

@@ -2,7 +2,7 @@
 
 AXIS holds the vector index implementations and the factory that builds them. This file says
 what the factory builds today; it makes no performance claim. Measured figures live in
-`BENCHMARK_EVIDENCE.toml`, and what is supported is stated in
+`docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`, and what is supported is stated in
 link:../../../docs/SUPPORTED_SURFACE.adoc[the support contract].
 
 == What the factory builds
@@ -15,11 +15,11 @@ link:../../../docs/SUPPORTED_SURFACE.adoc[the support contract].
 | Algorithm | Result
 
 | `HNSW` | Builds `AxisHnswIndex` from `m`, `ef_construction` and `ef_search`.
-| `IVF` | Builds `UnifiedIvfIndex` from `nlist` and `nprobe`. It needs training before use; `create_trained_index` does both.
+| `IVF` | Builds `UnifiedIvfIndex` from `nlist` and `nprobe`. It needs training before use; `create_trained_index` trains it when training data is passed.
 | `EDR` | Builds `EdrIndex`.
 | `LSH` | Error: "retired per ADR-097 D2". Test: `test_lsh_index_retired_returns_error`.
 | `Annoy` | Error: "retired per ADR-097 D2". Test: `test_annoy_index_retired_returns_error`.
-| `PQ` | Error: not built by this factory.
+| `PQ` | Error: "Product Quantization will be integrated in next phase".
 | any other | Error: not supported for vector search.
 |===
 
