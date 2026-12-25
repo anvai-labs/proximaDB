@@ -820,9 +820,12 @@ impl SstEngine {
         // kill switch PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH=0). The publish never fails
         // the flush — the directory is a projection, and without one readers
         // use the per-segment footer path.
-        if block_format == BlockFormat::PaxBlock {
-            self.refresh_directory_after_flush(&final_file_path).await;
-        }
+        // Its LIST is the one the compaction check below reads.
+        let listed = if block_format == BlockFormat::PaxBlock {
+            self.refresh_directory_after_flush(&final_file_path).await
+        } else {
+            None
+        };
 
         // Check if compaction should be triggered (per-collection tag cascade,
         // TD-WLP-2 — the global env stays the master kill-switch).
@@ -844,6 +847,7 @@ impl SstEngine {
                 storage_url,
                 collection_tags,
                 params.collection_properties.as_ref(),
+                listed,
             )
             .await?
         };
@@ -1061,7 +1065,13 @@ impl SstEngine {
     /// publish: the directory is a projection, so without one queries use the
     /// per-segment footer path. The publish is awaited inline but bounded by
     /// `PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH_TIMEOUT_MS` (default 5 s).
-    async fn refresh_directory_after_flush(&self, final_file_path: &str) {
+    ///
+    /// Returns the live segments of the listing the publish fetched, or `None`
+    /// when it fetched none that is still current.
+    async fn refresh_directory_after_flush(
+        &self,
+        final_file_path: &str,
+    ) -> Option<Vec<crate::storage::engines::sst::search::DiscoveredSstFile>> {
         use crate::storage::engines::sst::centroid_directory_publisher::{
             centroid_directory_write_enabled, directory_at_flush_timeout,
             directory_at_flush_write_enabled, publication_has_owner,
@@ -1070,26 +1080,25 @@ impl SstEngine {
         // The flush hook obeys the same master write kill-switch as the
         // compaction publish (`refresh_centroid_directory`).
         if !(centroid_directory_write_enabled() && directory_at_flush_write_enabled()) {
-            return;
+            return None;
         }
-        let Some((dir_url, _)) = final_file_path.rsplit_once('/') else {
-            return;
-        };
+        let (dir_url, _) = final_file_path.rsplit_once('/')?;
         if !publication_has_owner(dir_url) {
-            return;
+            return None;
         }
         let Ok(fs) = self.filesystem().get_filesystem(dir_url) else {
             tracing::warn!(
                 dir = dir_url,
                 "PAX segment directory not published after flush"
             );
-            return;
+            return None;
         };
         // Inline (so a reader right after the flush sees the directory) but
         // BOUNDED: a slow or hung object-store call must not stall the flush
         // (TD-PAXMETA-1 review M1). On timeout the publish is dropped; the
         // next flush or compaction publish reconciles.
         let bound = directory_at_flush_timeout();
+        let listing_generation = crate::storage::engines::sst::search::segment_listing_generation();
         let Some(outcome) = publish_centroid_directory_bounded(fs.as_ref(), dir_url, bound).await
         else {
             tracing::warn!(
@@ -1097,31 +1106,41 @@ impl SstEngine {
                 bound_ms = bound.as_millis() as u64,
                 "PAX segment directory publish after flush timed out; flush continues"
             );
-            return;
+            return None;
         };
-        match outcome {
-            Ok(Some(generation)) => {
-                tracing::debug!(
-                    dir = dir_url,
-                    generation,
-                    "published PAX segment directory after flush"
-                );
-                // TD-TIER-1 SC4-5: queries read the newest directory on every
-                // cold query; a granted collection makes it resident at once
-                // (detached; inert without a grant).
-                crate::storage::engines::sst::segment_io::spawn_warm_object(
-                    fs,
-                    format!(
-                        "{dir_url}/{}",
-                        proximadb_storage_common::centroid_directory::object_name(generation)
-                    ),
-                );
-            }
-            Ok(None) => {}
+        let publication = match outcome {
+            Ok(publication) => publication,
             Err(error) => {
-                tracing::warn!(dir = dir_url, %error, "PAX segment directory not published after flush")
+                tracing::warn!(dir = dir_url, %error, "PAX segment directory not published after flush");
+                return None;
             }
+        };
+        if let Some(generation) = publication.generation {
+            tracing::debug!(
+                dir = dir_url,
+                generation,
+                "published PAX segment directory after flush"
+            );
+            // TD-TIER-1 SC4-5: queries read the newest directory on every
+            // cold query; a granted collection makes it resident at once
+            // (detached; inert without a grant).
+            crate::storage::engines::sst::segment_io::spawn_warm_object(
+                fs.clone(),
+                format!(
+                    "{dir_url}/{}",
+                    proximadb_storage_common::centroid_directory::object_name(generation)
+                ),
+            );
         }
+        Some(
+            self.adopt_segment_listing(
+                fs.as_ref(),
+                dir_url,
+                publication.listing?,
+                listing_generation,
+            )
+            .await,
+        )
     }
 
     /// Whether L0→base compaction should be triggered after this flush (TD-114,
@@ -1153,6 +1172,7 @@ impl SstEngine {
         storage_url: &str,
         tags: &[String],
         loaded_properties: Option<&std::collections::HashMap<String, String>>,
+        listed: Option<Vec<crate::storage::engines::sst::search::DiscoveredSstFile>>,
     ) -> Result<Option<usize>> {
         if !proximadb_storage_common::resolve_compaction_armed(tags) {
             return Ok(None);
@@ -1232,10 +1252,13 @@ impl SstEngine {
         }
         let threshold =
             proximadb_storage_common::resolve_l0_threshold(tags, L0_COMPACTION_THRESHOLD);
-        let files = self
-            .discover_sstable_files(storage_url)
-            .await
-            .unwrap_or_default();
+        let files = match listed {
+            Some(files) => files,
+            None => self
+                .discover_sstable_files(storage_url)
+                .await
+                .unwrap_or_default(),
+        };
         // R6 (TD-FPRUNE-1 liveness): `files` counts EVERY level, while the
         // executor applies `threshold` to L0 files only. Once the levelled
         // ladder holds `threshold - 1` files, every flush armed the count arm,
@@ -2806,7 +2829,8 @@ mod tests {
                 .should_trigger_compaction(
                     storage_url,
                     &tags,
-                    Some(&std::collections::HashMap::new())
+                    Some(&std::collections::HashMap::new()),
+                    None,
                 )
                 .await
                 .unwrap(),
@@ -2830,7 +2854,8 @@ mod tests {
                 .should_trigger_compaction(
                     storage_url,
                     &tags,
-                    Some(&std::collections::HashMap::new())
+                    Some(&std::collections::HashMap::new()),
+                    None,
                 )
                 .await
                 .unwrap(),
@@ -2856,7 +2881,8 @@ mod tests {
                 .should_trigger_compaction(
                     storage_url,
                     &tags,
-                    Some(&std::collections::HashMap::new())
+                    Some(&std::collections::HashMap::new()),
+                    None,
                 )
                 .await
                 .unwrap(),

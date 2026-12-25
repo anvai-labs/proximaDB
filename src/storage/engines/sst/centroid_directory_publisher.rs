@@ -45,7 +45,7 @@ use proximadb_storage_common::coarse_directory::CoarseDirectory;
 use proximadb_storage_common::segment_layout::{
     SEG_HEADER_PREFIX_LEN, SegmentFooterIndex, SegmentHeaderPrefix, is_coalesced_segment,
 };
-use proximadb_storage_filesystem_types::{DirEntry, FileSystem, FilesystemError};
+use proximadb_storage_filesystem_types::{DirEntry, FileSystem, FilesystemError, FsFileMetadata};
 
 use crate::storage::engines::sst::retirement_ledger;
 
@@ -130,8 +130,8 @@ pub(crate) async fn publish_centroid_directory_bounded(
     fs: &dyn FileSystem,
     dir_url: &str,
     bound: std::time::Duration,
-) -> Option<anyhow::Result<Option<u64>>> {
-    tokio::time::timeout(bound, publish_centroid_directory(fs, dir_url))
+) -> Option<anyhow::Result<DirectoryPublication>> {
+    tokio::time::timeout(bound, publish_centroid_directory_with_listing(fs, dir_url))
         .await
         .ok()
 }
@@ -629,6 +629,28 @@ pub async fn publish_centroid_directory(
     fs: &dyn FileSystem,
     dir_url: &str,
 ) -> anyhow::Result<Option<u64>> {
+    Ok(publish_centroid_directory_with_listing(fs, dir_url)
+        .await?
+        .generation)
+}
+
+/// What one publish did, and the directory listing it leaves behind.
+#[derive(Debug, Default)]
+pub(crate) struct DirectoryPublication {
+    /// The generation written, or `None` when nothing changed.
+    pub generation: Option<u64>,
+    /// The data directory as listed by this publish, with the object it wrote
+    /// added and the generations it collected removed. `None` when concurrent
+    /// publishers won every attempt: the last listing is then stale.
+    pub listing: Option<Vec<DirEntry>>,
+}
+
+/// [`publish_centroid_directory`], also handing back the listing it fetched,
+/// so a caller that needs the live segments next does not LIST again.
+pub(crate) async fn publish_centroid_directory_with_listing(
+    fs: &dyn FileSystem,
+    dir_url: &str,
+) -> anyhow::Result<DirectoryPublication> {
     let dir_url = dir_url.trim_end_matches('/');
     // Per-publish state shared by the create-only retries: keyless entries
     // this publish already tried, and each entry's backoff standing (read
@@ -756,7 +778,10 @@ pub async fn publish_centroid_directory(
                 .as_ref()
                 .is_some_and(|d| d.segments.iter().any(|s| s.decode_key.is_some()));
         if !plan.changed && base_is_newest && !keys_to_drop && candidates.is_empty() {
-            return Ok(None);
+            return Ok(DirectoryPublication {
+                generation: None,
+                listing: Some(entries),
+            });
         }
         let mut a0_by_name = HashMap::new();
         // Segments whose key attempt this publish hit a READ error: retryable,
@@ -899,7 +924,10 @@ pub async fn publish_centroid_directory(
             candidates.iter().any(|c| keyed(&c.name))
         };
         if !base_changed && base_is_newest && !keys_to_drop && !upgraded {
-            return Ok(None); // no candidate gained a key
+            return Ok(DirectoryPublication {
+                generation: None, // no candidate gained a key
+                listing: Some(entries),
+            });
         }
         let bytes = dir.to_bytes()?;
         let url = format!("{dir_url}/{}", object_name(generation));
@@ -911,6 +939,7 @@ pub async fn publish_centroid_directory(
         ));
         match fs.write_if_absent(&url, &bytes, options).await {
             Ok(()) => {
+                let mut collected = std::collections::HashSet::new();
                 for (old, entry) in &objects {
                     // TD-TIER-1 SC4-5: g-1 is kept remotely for readers but is
                     // no longer what queries read — drop its resident copy so
@@ -923,7 +952,8 @@ pub async fn publish_centroid_directory(
                             // TD-TIER-1 SC4-5: a collected generation's resident
                             // copy must not keep charging the grant.
                             Ok(()) => {
-                                crate::storage::engines::sst::segment_io::forget_object(&entry.url)
+                                crate::storage::engines::sst::segment_io::forget_object(&entry.url);
+                                collected.insert(entry.url.clone());
                             }
                             Err(error) => tracing::debug!(
                                 url = %entry.url,
@@ -933,7 +963,21 @@ pub async fn publish_centroid_directory(
                         }
                     }
                 }
-                return Ok(Some(generation));
+                let mut listing = entries;
+                listing.retain(|entry| !collected.contains(&entry.url));
+                listing.push(DirEntry {
+                    name: object_name(generation),
+                    metadata: FsFileMetadata {
+                        path: url.clone(),
+                        size: bytes.len() as u64,
+                        ..Default::default()
+                    },
+                    url,
+                });
+                return Ok(DirectoryPublication {
+                    generation: Some(generation),
+                    listing: Some(listing),
+                });
             }
             Err(FilesystemError::AlreadyExists(_)) => continue,
             Err(error) => return Err(error.into()),
@@ -943,7 +987,7 @@ pub async fn publish_centroid_directory(
         dir_url,
         "centroid directory publish lost every race; next compaction repairs"
     );
-    Ok(None)
+    Ok(DirectoryPublication::default())
 }
 
 #[cfg(test)]

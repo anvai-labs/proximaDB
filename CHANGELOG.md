@@ -4,6 +4,11 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Changed (cost):** on S3 and Azure a flushed segment of up to 8 MiB is uploaded
+with one PUT per copy in place of a multipart upload, and a flush lists the
+collection's directory twice, not three times. A small flush on S3 sends five
+requests at the PUT price instead of ten (TD-METERDIR-1).
+
 **Fixed (lost writes):** a write that carried an older time than the row's last
 write was accepted and then not returned: a gRPC upsert without `updated_at_ms`
 and `timestamp_ms`, or a SQL UPDATE that set a column named `timestamp`. By

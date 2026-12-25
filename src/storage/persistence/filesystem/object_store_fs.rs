@@ -145,7 +145,7 @@ impl<B: ObjectStoreBackend> ObjectStoreFileSystem<B> {
     }
 
     /// How many stores are cached — one per bucket / container touched.
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "aws", feature = "azure")))]
     pub(crate) fn store_count(&self) -> usize {
         self.stores.len()
     }
@@ -280,6 +280,25 @@ where
         let attributes = fs.tier_attributes(options.as_ref());
         let mut file = tokio::fs::File::open(local_path).await?;
         let bytes = file.metadata().await?.len();
+        // A file that fits one part is one PUT. A multipart upload of it is
+        // three billed requests (create, part, complete) for the same bytes.
+        if bytes <= CHUNK_BYTES as u64 {
+            let mut data = Vec::with_capacity(bytes as usize);
+            file.read_to_end(&mut data).await?;
+            let written = data.len() as u64;
+            store
+                .put_opts(
+                    &ObjPath::from(key),
+                    PutPayload::from(data),
+                    PutOptions {
+                        attributes,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|error| Self::net(format!("{p} put local file"), error))?;
+            return Ok(written);
+        }
         let upload = store
             .put_multipart_opts(
                 &ObjPath::from(key),
@@ -585,6 +604,69 @@ where
             "streaming open_file is not supported on the {} backend",
             self.provider
         )))
+    }
+}
+
+/// The shared body over a caller's store, for tests that need its real request
+/// pattern without a cloud feature.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) struct Fixture;
+    impl private::Sealed for Fixture {}
+    impl ObjectStoreBackend for Fixture {
+        const TYPE_NAME: &'static str = "FixtureFileSystem";
+    }
+
+    /// `s3://<any bucket>/…` served by `store`.
+    pub(crate) fn over_store(store: Arc<dyn ObjectStore>) -> ObjectStoreFileSystem<Fixture> {
+        ObjectStoreFileSystem::from_spec(ObjectStoreBackendSpec {
+            schemes: &["s3://"],
+            naming: ("an", "s3", "key"),
+            provider: "S3",
+            identity: ("s3", "s3"),
+            append_error: "S3 objects do not support append",
+            storage_class: ObjectAccessTier::as_s3_storage_class,
+            build_store: Box::new(move |_| Ok(store.clone())),
+        })
+    }
+
+    /// A local file up to one part is one PUT on the wire; a larger one is a
+    /// multipart upload (create, one request per part, complete). Both leave
+    /// the file's exact bytes and report its length.
+    #[tokio::test]
+    async fn a_local_file_of_one_part_is_one_request() {
+        use proximadb_object_store::fake_provider::FakeProvider;
+        const PART: usize = 8 * 1024 * 1024;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes, methods) in [
+            ("empty", 0, vec!["PUT"]),
+            ("small", 1234, vec!["PUT"]),
+            ("one-part", PART, vec!["PUT"]),
+            ("two-parts", PART + 1, vec!["POST", "PUT", "PUT", "POST"]),
+        ] {
+            let fake = FakeProvider::new();
+            let fs = over_store(crate::testing::fake_provider_store("uploads", &fake, None));
+            let content: Vec<u8> = (0..bytes).map(|i| (i % 251) as u8).collect();
+            let local = dir.path().join(name);
+            std::fs::write(&local, &content).unwrap();
+
+            let written = fs
+                .write_local_file(&format!("s3://uploads/{name}"), &local, None)
+                .await
+                .unwrap();
+
+            assert_eq!(written, bytes as u64, "{name}");
+            let received = fake.received();
+            let sent: Vec<&str> = received.iter().map(|r| r.method.as_str()).collect();
+            assert_eq!(sent, methods, "{name}");
+            assert!(
+                fake.object(&format!("/uploads/{name}")).as_deref() == Some(content.as_slice()),
+                "{name}: the stored bytes are the file's"
+            );
+        }
     }
 }
 
