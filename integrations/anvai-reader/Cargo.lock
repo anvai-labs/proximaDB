@@ -53,9 +53,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvai-io-contracts"
+version = "0.1.0"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=345f0db7b942d9243a17c36d2a2292e6349df359#345f0db7b942d9243a17c36d2a2292e6349df359"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "anvai-io-plan"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=c5cd26839545f2a8cc3a9a8b3c75104c17ba3192#c5cd26839545f2a8cc3a9a8b3c75104c17ba3192"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=345f0db7b942d9243a17c36d2a2292e6349df359#345f0db7b942d9243a17c36d2a2292e6349df359"
 
 [[package]]
 name = "anyhow"
@@ -1716,14 +1726,16 @@ dependencies = [
 [[package]]
 name = "pgdatalake-core"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=c5cd26839545f2a8cc3a9a8b3c75104c17ba3192#c5cd26839545f2a8cc3a9a8b3c75104c17ba3192"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=345f0db7b942d9243a17c36d2a2292e6349df359#345f0db7b942d9243a17c36d2a2292e6349df359"
 dependencies = [
+ "anvai-io-contracts",
  "anvai-io-plan",
  "apache-avro",
  "arrow",
  "arrow-schema",
  "async-trait",
  "bytes",
+ "ctrlstep-graph",
  "flate2",
  "futures-util",
  "http-body",
