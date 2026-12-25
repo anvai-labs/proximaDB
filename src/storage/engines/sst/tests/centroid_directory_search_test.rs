@@ -1260,6 +1260,7 @@ mod tests {
                 unsafe {
                     std::env::remove_var("PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL");
                     std::env::remove_var("PROXIMADB_IVF_K");
+                    std::env::remove_var("PROXIMADB_PAX_RABITQ_POOL");
                 }
                 init_coarse_probe_settings(Some(&CoarseProbeConfig::default()));
             }
@@ -1280,6 +1281,10 @@ mod tests {
         unsafe {
             std::env::set_var("PROXIMADB_IVF_K", "64");
             std::env::set_var("PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL", "1");
+            // The collection's plan adds cells until they hold a shortlist's
+            // rows. The default shortlist needs more of these small cells than
+            // the calibration records.
+            std::env::set_var("PROXIMADB_PAX_RABITQ_POOL", "50");
         }
         let mut counts = Vec::new();
         for algorithm in ["sqrt", "calibrated"] {

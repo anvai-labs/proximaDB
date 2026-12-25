@@ -10,7 +10,7 @@
 [cols="1,3",options="header"]
 |===
 | Field | Value
-| Status | **Open, narrowed.** Since 2026-12-24 the default ranks cells in 64 dimensions (TD-IVF-3), which recovers part of the loss. The rest is TD-RDSTRAT-15's.
+| Status | **Open, narrowed.** Since 2026-12-24 the default ranks cells in 64 dimensions (TD-IVF-3), which recovers part of the loss. The rest is TD-RDSTRAT-15's: its calibrated cells reach 0.975 on this corpus, but they are default OFF.
 | Priority | **P1** (link:../../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] §3.2, ruling R1). The SST engine is Supported and the loss appears at its defaults, with no error and nothing in the answer to show it.
 | Component | `src/storage/engines/sst/block_cluster.rs` (`ivf_fine_cell_count`, `ivf_projection_dims`); the probe policy in `crates/storage/proximadb-storage-common/src/probe_policy.rs`
 | Relates to | link:TD-RDSTRAT-15-calibrated-probe-and-shortlist-per-segment.adoc[TD-RDSTRAT-15] (the proposed fix); link:TD-QTIER-9-stage-one-ranks-cosine-and-inner-product-by-the-metric.adoc[TD-QTIER-9] (where it was found); link:TD-IVF-3-coarse-pca-projection-width-miscalibrated.adoc[TD-IVF-3]
@@ -68,6 +68,12 @@ used 100 queries, which were easier than average.
 The corpus holds about 11,000 copies of other rows. Counting ids calls all but one copy wrong, so
 0.954 is the most this corpus shows by id with the uncompacted layout, and the floor below has to be
 read by distance.
+
+== What the calibrated cells recover (2026-12-25)
+
+With `algorithm = "calibrated"` (default OFF), 1,000 held-out queries, one compacted segment: 0.970
+by distance at a target of 0.95 for 16.6 MB per query, and 0.975 at 0.97 for 18.3 MB, against 0.952
+and 13.1 MB today. The defaults have not changed, so this stays open.
 
 == Done when
 

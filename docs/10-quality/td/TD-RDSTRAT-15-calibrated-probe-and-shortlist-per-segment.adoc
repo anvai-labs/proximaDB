@@ -1,7 +1,7 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
 = TD-RDSTRAT-15: Choose the cells read and the shortlist from each segment's own calibration
-:status: Proposed
+:status: Open
 :filed: 2026-12-24
 :priority: P2 (proposed); P1 for the part that fixes TD-QTIER-10
 :dim: D5 (object storage), D3 (compute-per-modality)
@@ -10,7 +10,7 @@
 [cols="1,3",options="header"]
 |===
 | Field | Value
-| Status | **Proposed.** The sweep below is measured. No code.
+| Status | **Open.** The cells are calibrated per segment since 2026-12-25, default OFF. Left: the shortlist, EXPLAIN, and the owner's decision on the default.
 | Order | The part that brings compacted text embeddings back to the recall floor comes first, because TD-QTIER-10 is a P1. Reading fewer rows where a corpus needs fewer is new scope and waits for that TD to close.
 | Component | `crates/storage/proximadb-storage-common/src/probe_policy.rs`; `src/storage/engines/sst/{shortlist_policy.rs, block_cluster.rs, compaction.rs, segment_format.rs}`
 | Builds on | link:TD-RDSTRAT-14-probe-policy-controller.adoc[TD-RDSTRAT-14]: the calibrated choice is one more algorithm of its probe policy, resolved through its chain. link:TD-QTIER-3-shortlist-policy.adoc[TD-QTIER-3]: the shortlist and the probe are already per-query values. Neither is superseded.
@@ -110,10 +110,44 @@ cascade does not read it.
 * Rows of a segment stand in for queries. Real queries can be distributed differently, and
   whether the calibration holds for them has to be measured.
 
+== What the first slice does (2026-12-25)
+
+* Under `algorithm = "calibrated"`, compaction records in the segment's coarse directory, and in the
+  collection's centroid directory, how many cells hold 80% to 99.5% of the true 10 and 100 nearest
+  rows. A segment without a calibration is read by `sqrt`.
+* `target_recall` (0.5 to 0.99, default 0.95) picks the count. Half of the allowed loss is left to
+  the codes.
+* The collection tag `recall_target:` is not read yet, because of its other effects.
+
+Results are in link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence record]
+(ledger entry `quant_calibrated_cells_per_segment`):
+
+* Both targets were met on all four corpora, NYTimes included, which was not used in the design. At
+  0.95 recall came out 0.015 to 0.020 above the target with one segment and k = 10.
+* The cost follows the data. SIFT reads 31% fewer bytes at 0.95. NYTimes reads 3.4 times as many,
+  and goes from 0.815 to 0.965.
+* Splitting the loss in half reads more cells than needed. The re-ranked rows are 65% to 80% of the
+  bytes in these runs, so calibrating the shortlist is the next and larger saving.
+* Every calibrated segment reads its own count of its own nearest non-empty cells. One count for the
+  collection would under-read when segments that share a cell space fill different cells, or when one
+  of them has no calibration. The segments without a calibration share the default count over their
+  own cells, as before.
+* `nprobe_min` and `nprobe_max` hold for each calibrated segment, so a search reads at least
+  `nprobe_min` cells in every one of them and skips none.
+* A search planned on the collection's directory still adds the nearest other cells until the chosen
+  cells hold a shortlist's rows, as before. With small cells it can read more than the recorded count.
+* The calibration measured searches without a filter, for up to 100 neighbours. A filtered search,
+  or one for more neighbours, reads at least as many cells as the rule gives. Filtered recall is not
+  measured.
+* A segment written with the partitioned layout (opt-in) is not calibrated and is read by `sqrt`.
+* The calibration runs inside the compaction worker, as the training of the cells does, and compares
+  256 rows with every row, so its time grows with the rows.
+
 == Done when
 
 * Default OFF, on held-out queries: the calibrated choice reaches a target of 0.95 and of 0.97
-  within 0.01 on all three corpora and on one corpus that was not used to design it.
+  within 0.01 on all three corpora and on one corpus that was not used to design it. (The targets are
+  reached; at 0.95 they are passed by more than 0.01.)
 * At equal recall it reads no more bytes than today's default on any of them.
 * The time it adds to compaction is measured and in the ledger.
 * EXPLAIN shows the cells, the shortlist and that they came from the calibration.
