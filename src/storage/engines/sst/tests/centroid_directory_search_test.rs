@@ -802,6 +802,90 @@ mod tests {
         );
     }
 
+    /// Delete `ids` the way a flush does: a segment that holds only tombstones.
+    fn write_tombstones(arm: &Arm, ids: &[String]) {
+        let ts = 1_800_000_000_000_000_000;
+        let tombstones: Vec<ProximaRecord> = ids
+            .iter()
+            .map(|id| ProximaRecord {
+                oid: id.clone(),
+                tenant_id: "t".into(),
+                created_at_ns: ts,
+                updated_at_ns: ts,
+                valid_to_ns: Some(0),
+                ..Default::default()
+            })
+            .collect();
+        write_pax_segment_compacted(
+            Path::new(&format!("{}/seg-deletes.pax", arm.storage_url)),
+            &tombstones,
+            &arm.collection.id,
+            1,
+            VectorQuant::RaBitQ,
+            VectorQuant::Sq8,
+            false,
+            Some(16 * 1024),
+            None,
+        )
+        .unwrap();
+        crate::storage::engines::sst::search::clear_segment_listing_cache_for_tests();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn probe_short_answers_after_deletes() {
+        enable_env();
+        let rows = corpus();
+        for directory in [false, true] {
+            for deleted in [0usize, 5, 10, 15, 20, 40, 100, 200, 400] {
+                set_directory_read(directory);
+                let arm = arm(&format!("short-{directory}-{deleted}"), &rows).await;
+                let query = rows[7].clone();
+                let nearest = exact_top_k(&rows, &query, deleted + TOP_K);
+                if deleted > 0 {
+                    write_tombstones(&arm, &nearest[..deleted]);
+                }
+                let params = Arc::new(SearchParams {
+                    vector: Some(query.clone()),
+                    top_k: Some(TOP_K as u16),
+                    distance_metric: Some(DistanceMetric::Euclidean),
+                    ..Default::default()
+                });
+                let ctx = StorageQueryContext::new(params, Arc::new(arm.collection.clone()));
+                let got: Vec<String> = arm
+                    .engine
+                    .fallback_to_direct_search(
+                        &ctx,
+                        &arm.collection.id,
+                        &arm.storage_url,
+                        &query,
+                        TOP_K,
+                        DistanceMetric::Euclidean,
+                        None,
+                        false,
+                        false,
+                    )
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
+                let dead = got
+                    .iter()
+                    .filter(|id| nearest[..deleted].contains(id))
+                    .count();
+                let right = got
+                    .iter()
+                    .filter(|id| nearest[deleted..].contains(id))
+                    .count();
+                println!(
+                    "SHORT directory={directory} deleted={deleted} returned={} right={right} dead={dead}",
+                    got.len()
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     #[serial]
     async fn segments_the_directory_does_not_cover_are_still_searched() {
