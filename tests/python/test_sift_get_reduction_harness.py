@@ -858,14 +858,17 @@ def test_the_epoch_wait_starts_over_after_an_unpublished_segment() -> None:
 
 def test_an_unpublished_segment_that_stays_is_named_in_the_timeout() -> None:
     for wait in (
-        lambda geometry: HARNESS.settled_inventory(geometry, 0.02),
+        lambda geometry: HARNESS.settled_inventory(geometry, 25),
         lambda geometry: HARNESS.wait_for_pax_epoch(
-            "http://server", "7", geometry, {"segments": []}, 0.02
+            "http://server", "7", geometry, {"segments": []}, 25
         ),
     ):
-        with patch.object(HARNESS.time, "sleep"):
-            with pytest.raises(RuntimeError, match="__compact/L1_0002.pax"):
-                wait(UnsettledAt(*range(1, 1_000_000)))
+        with (
+            patch.object(HARNESS.time, "sleep"),
+            patch.object(HARNESS.time, "monotonic", side_effect=range(0, 100, 10)),
+            pytest.raises(RuntimeError, match="__compact/L1_0002.pax"),
+        ):
+            wait(UnsettledAt(1, 2, 3))
 
 
 def test_the_inventory_before_a_flush_waits_for_a_settled_layout() -> None:
