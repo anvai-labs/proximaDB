@@ -1785,6 +1785,20 @@ fn a_cancel_request_ends_a_lock_wait() {
         tokio::time::sleep(WAIT).await;
         assert_eq!(labeled_ids(&mut b, &t).await, ["1|a"]);
         exec(&mut b, &row(3)).await;
+        // A request that comes too late ends no later statement.
+        for (extended, held, waiting) in [(false, 4, 5), (true, 6, 7)] {
+            exec(&mut a, &format!("BEGIN; {}", row(held))).await;
+            request_cancel(&server, &b.startup).await;
+            tokio::time::sleep(WAIT).await;
+            start_statement(&mut b, &row(waiting), extended).await;
+            tokio::time::sleep(WAIT).await;
+            exec(&mut a, "COMMIT").await;
+            assert_eq!(error(&b.until_ready().await), None, "extended {extended}");
+        }
+        assert_eq!(
+            labeled_ids(&mut b, &t).await,
+            ["1|a", "3|a", "4|a", "5|a", "6|a", "7|a"]
+        );
     });
 }
 
