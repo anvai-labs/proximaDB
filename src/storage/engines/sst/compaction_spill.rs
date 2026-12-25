@@ -1268,6 +1268,10 @@ pub(crate) fn cluster_external_mvcc(
     let cell_count = classifier.cell_count();
     let mut cell_rows = vec![0u64; cell_count];
     let mut radii_sq = vec![0f32; cell_count];
+    let calibration_started = std::time::Instant::now();
+    let mut calibrator = spill_calibrator(&winners, usable_rows)?;
+    let mut uncompared: Vec<(usize, Vec<f32>, usize)> = Vec::new();
+    let mut usable_index = 0usize;
     let mut builder =
         ExternalCellBuilder::new(scratch_root, max_run_buffer_bytes, max_merge_fan_in)?;
     winners.for_each_record(|spill| {
@@ -1278,6 +1282,13 @@ pub(crate) fn cluster_external_mvcc(
             cell_rows[assignment.source_cell] = cell_rows[assignment.source_cell].saturating_add(1);
             radii_sq[assignment.source_cell] =
                 radii_sq[assignment.source_cell].max(assignment.distance_sq);
+            if let Some(calibrator) = &mut calibrator {
+                uncompared.push((usable_index, vector.to_vec(), assignment.source_cell));
+                if uncompared.len() == super::probe_calibration::CHUNK {
+                    compare(calibrator, &mut uncompared);
+                }
+            }
+            usable_index += 1;
             (
                 u32::try_from(assignment.cell_rank).map_err(|_| {
                     SstError::Compaction("spill IVF cell rank exceeds u32".to_string())
@@ -1295,11 +1306,23 @@ pub(crate) fn cluster_external_mvcc(
     })?;
     // TD-PAXDIR-1 D3: a shared-model output keeps the space's trained radii.
     let radii_sq = frozen_radii_sq.unwrap_or(radii_sq);
-    let model = classifier
+    let calibration = calibrator.and_then(|mut calibrator| {
+        compare(&mut calibrator, &mut uncompared);
+        let calibration = calibrator.finish(&classifier, &cell_rows);
+        super::probe_calibration::log_calibration(
+            calibration.as_ref(),
+            usable_rows,
+            cell_count,
+            calibration_started,
+        );
+        calibration
+    });
+    let mut model = classifier
         .finish_model(&cell_rows, &radii_sq)
         .ok_or_else(|| {
             SstError::Compaction("spill IVF model dimensions disagree with assignments".to_string())
         })?;
+    model.calibration = calibration;
     builder.finish(
         model,
         winners.stats.output_records,
@@ -1307,6 +1330,42 @@ pub(crate) fn cluster_external_mvcc(
         trained_on,
         estimated_training_peak_bytes,
     )
+}
+
+/// The probe calibrator of a spilled output with its queries drawn (one extra
+/// sequential pass), or `None` when the write did not ask for a calibration.
+fn spill_calibrator(
+    winners: &ExternalMvccOutput,
+    usable_rows: usize,
+) -> Result<Option<super::probe_calibration::CellCalibrator>> {
+    use super::probe_calibration::CellCalibrator;
+    let Some(metric) = super::block_cluster::current_calibration_metric() else {
+        return Ok(None);
+    };
+    let mut queries = Vec::new();
+    let mut usable_index = 0usize;
+    winners.for_each_record(|item| {
+        if let Some(vector) = first_f32_embedding(&item.record) {
+            if CellCalibrator::samples(usable_index, usable_rows) {
+                queries.push((usable_index, vector.to_vec()));
+            }
+            usable_index += 1;
+        }
+        Ok(())
+    })?;
+    Ok(CellCalibrator::new(metric, queries))
+}
+
+fn compare(
+    calibrator: &mut super::probe_calibration::CellCalibrator,
+    rows: &mut Vec<(usize, Vec<f32>, usize)>,
+) {
+    let borrowed: Vec<super::probe_calibration::CellRow<'_>> = rows
+        .iter()
+        .map(|(ordinal, vector, cell)| (*ordinal, vector.as_slice(), *cell))
+        .collect();
+    calibrator.observe(&borrowed);
+    rows.clear();
 }
 
 /// TD-PAXDIR-1 D3: the collection's shared model as a spill classifier, or
@@ -2084,6 +2143,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn external_ivf_and_disk_writer_match_in_memory_pax_bytes() {
         let records = (0..128)
             .rev()
@@ -2184,6 +2244,7 @@ mod tests {
     /// lands in the same cell space); data that drifted outside the model's
     /// trained radii retrains instead.
     #[test]
+    #[serial_test::serial]
     fn external_ivf_reuses_the_shared_model_and_retrains_on_drift() {
         use crate::storage::engines::sst::block_cluster::{
             CollectionModelScope, cluster_plan_ivf_probe,
@@ -2221,7 +2282,7 @@ mod tests {
                 10_000,
             )
             .expect("MVCC winners");
-            let _scope = CollectionModelScope::enter(Some(std::sync::Arc::clone(&shared)));
+            let _scope = CollectionModelScope::enter(Some(std::sync::Arc::clone(&shared)), None);
             cluster_external_mvcc(winners, root.path(), 2_048, 2, 64 * 1024 * 1024, None)
                 .expect("cluster")
                 .model()
@@ -2236,6 +2297,55 @@ mod tests {
 
         let drifted = cluster(records(0, 50.0));
         assert_ne!(drifted.pca_mean, shared.model.pca_mean, "drift retrains");
+    }
+
+    /// TD-RDSTRAT-15: the spill executor sees its rows one at a time and records
+    /// the calibration the in-memory writer records for the same rows.
+    #[test]
+    #[serial_test::serial]
+    fn external_ivf_records_the_in_memory_calibration() {
+        use crate::storage::engines::sst::block_cluster::{
+            CollectionModelScope, cluster_plan_ivf_probe,
+        };
+        use proximadb_distance_kernel::engine::DistanceMetric;
+        let _cells = crate::storage::engines::sst::block_cluster::FixedCellCount::set(32);
+        // More rows than one comparison step, so the last, partial one counts.
+        // Values without a pattern: the neighbours of a row lie in many cells.
+        let records = || {
+            (0..2_500usize)
+                .map(|index| {
+                    let mut record = vector_record(&format!("oid-{index:04}"), index);
+                    if let Some(proximadb_records::EmbeddingValues::Fp32(values)) =
+                        record.embeddings.first_mut().map(|e| &mut e.values)
+                    {
+                        for (d, value) in values.iter_mut().enumerate() {
+                            *value = crate::storage::engines::sst::block_cluster::
+                                shared_model_tests::noise(index, d);
+                        }
+                    }
+                    record
+                })
+                .collect::<Vec<_>>()
+        };
+        let _scope = CollectionModelScope::enter(None, Some(DistanceMetric::Cosine));
+        let in_memory = cluster_plan_ivf_probe(&records(), 0, None)
+            .expect("in-memory plan")
+            .model;
+        let root = tempfile::tempdir().expect("test root");
+        let winners = resolve_external_mvcc(
+            root.path(),
+            spill(records()).into_iter().map(Ok),
+            64 * 1024,
+            4,
+            10_000,
+        )
+        .expect("MVCC winners");
+        let spilled =
+            cluster_external_mvcc(winners, root.path(), 64 * 1024, 4, 64 * 1024 * 1024, None)
+                .expect("cluster");
+        assert_eq!(spilled.model().cell_rows, in_memory.cell_rows);
+        assert!(in_memory.calibration.is_some());
+        assert_eq!(spilled.model().calibration, in_memory.calibration);
     }
 
     /// TD-IVF-3: a shared model narrower than the width floor is trained again
@@ -2275,7 +2385,7 @@ mod tests {
                 10_000,
             )
             .expect("MVCC winners");
-            let _scope = CollectionModelScope::enter(Some(std::sync::Arc::clone(&shared)));
+            let _scope = CollectionModelScope::enter(Some(std::sync::Arc::clone(&shared)), None);
             cluster_external_mvcc(winners, root.path(), 64 * 1024, 8, working_memory, None)
                 .expect("cluster")
                 .model()

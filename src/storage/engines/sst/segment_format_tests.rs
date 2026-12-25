@@ -677,6 +677,7 @@ fn probe_env_overrides_present() -> bool {
         "PROXIMADB_PAX_READ_PROBE_ALGORITHM",
         "PROXIMADB_PAX_READ_PROBE_BASE_MB",
         "PROXIMADB_PAX_READ_PROBE_CAP_MB",
+        "PROXIMADB_PAX_READ_PROBE_TARGET_RECALL",
         "PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL",
     ]
     .iter()
@@ -694,7 +695,91 @@ fn cp_cfg(mult: f32) -> crate::core::config::CoarseProbeConfig {
         algorithm: "sqrt".to_string(),
         base_mb: 4,
         cap_mb: 32,
+        target_recall: 0.95,
     }
+}
+
+/// TD-RDSTRAT-15: the per-segment probe reads the segment's own count, and at
+/// least the count by the rule where the calibration did not measure: under a
+/// filter and above 100 neighbours. The target comes from the environment, then
+/// the file; a value out of range is ignored.
+#[test]
+#[serial_test::serial]
+fn a_calibrated_segment_is_probed_by_its_own_count() {
+    use crate::core::config::CoarseProbeConfig;
+    use proximadb_storage_common::coarse_directory::{CoarseDirectory, CoarseModel};
+    use proximadb_storage_common::probe_calibration::ProbeCalibration;
+
+    const TARGET: &str = "PROXIMADB_PAX_READ_PROBE_TARGET_RECALL";
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: serialized with the tests that read these.
+            unsafe {
+                std::env::remove_var("PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL");
+                std::env::remove_var(TARGET);
+            }
+            init_coarse_probe_settings(Some(&CoarseProbeConfig::default()));
+        }
+    }
+    let _restore = Restore;
+    // SAFETY: serialized, and restored by the guard above.
+    unsafe { std::env::set_var("PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL", "1") };
+    let calibrated = CoarseProbeConfig {
+        algorithm: "calibrated".to_string(),
+        ..Default::default()
+    };
+    // Equal settings are no re-seed, and only a re-seed reads the environment.
+    let seed = || {
+        init_coarse_probe_settings(Some(&CoarseProbeConfig::default()));
+        init_coarse_probe_settings(Some(&calibrated));
+    };
+    seed();
+    // Of 1,000 neighbours, all but 20 lie in the five nearest cells.
+    let ranks = |far: u32| [vec![4; 980], vec![far; 20]].concat();
+    let segment = |far: u32| CoarseDirectory {
+        model: CoarseModel {
+            dim: 1,
+            n_comp: 1,
+            pca_mean: Vec::new(),
+            pca_components: Vec::new(),
+            centroids: Vec::new(),
+            radii: Vec::new(),
+            cell_rows: Vec::new(),
+            seed: 0,
+            trained_on: 0,
+            calibration: ProbeCalibration::from_ranks(1, [ranks(far), ranks(far)]),
+        },
+        cells: Vec::new(),
+    };
+    let read =
+        |far, k, filtered| coarse_probe_nprobe(64, k, "file:///s.pax", &segment(far), filtered);
+    assert_eq!(read(39, 10, false), 5, "0.975 of them");
+    assert_eq!(read(39, 10, true), 16, "a filter: the rule, 2 * sqrt(64)");
+    assert_eq!(read(39, 101, false), 16, "more neighbours than measured");
+    // SAFETY: as above.
+    unsafe { std::env::set_var(TARGET, "0.97") };
+    seed();
+    assert_eq!(read(39, 10, false), 40, "0.985 of them");
+    assert_eq!(read(39, 10, true), 40, "a filter keeps a larger count");
+    // SAFETY: as above.
+    unsafe { std::env::set_var(TARGET, "0.999") };
+    seed();
+    assert_eq!(read(39, 10, false), 5, "out of range: the file's 0.95");
+}
+
+/// The target is checked at boot under every algorithm: the environment can
+/// select `calibrated` over the file.
+#[test]
+#[serial_test::serial]
+fn a_target_recall_out_of_range_is_refused_at_boot() {
+    use crate::core::config::CoarseProbeConfig;
+    let refused = CoarseProbeConfig {
+        target_recall: 0.999,
+        ..Default::default()
+    };
+    assert!(refused.validate("s").unwrap_err().contains("target_recall"));
+    assert!(CoarseProbeConfig::default().validate("s").is_ok());
 }
 
 #[test]
@@ -878,6 +963,7 @@ async fn local_pax_seed_streams_regions_into_persistent_cache() {
         cell_rows: vec![2, 2],
         seed: 7,
         trained_on: 4,
+        calibration: None,
     };
     let mut writer = PaxSegmentWriter::new(
         &segment_path,

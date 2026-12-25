@@ -1924,11 +1924,7 @@ impl PaxSegmentWriter {
                         self.row_count
                     );
                 }
-                let length = CoarseDirectory::serialized_len(
-                    tl.model.k_c(),
-                    dim as usize,
-                    tl.model.n_comp as usize,
-                ) as u64;
+                let length = tl.model.directory_len() as u64;
                 (SEG_LAYOUT_VERSION, SEG_HEADER_PREFIX_LEN as u64, length)
             }
             None => (SEG_LAYOUT_VERSION, SEG_HEADER_PREFIX_LEN as u64, 0),
@@ -2436,11 +2432,7 @@ impl PaxSegmentWriter {
                         self.row_count
                     );
                 }
-                let a0_len = CoarseDirectory::serialized_len(
-                    tl.model.k_c(),
-                    dim as usize,
-                    tl.model.n_comp as usize,
-                ) as u64;
+                let a0_len = tl.model.directory_len() as u64;
                 (SEG_LAYOUT_VERSION, SEG_HEADER_PREFIX_LEN as u64, a0_len)
             }
             None => (SEG_LAYOUT_VERSION, SEG_HEADER_PREFIX_LEN as u64, 0),
@@ -3534,6 +3526,7 @@ mod tests {
             cell_rows: vec![8, 8],
             seed: 7,
             trained_on: 16,
+            calibration: None,
         };
         let writer = |path: &Path| {
             PaxSegmentWriter::new(
@@ -3600,6 +3593,7 @@ mod tests {
             cell_rows: vec![2, 2],
             seed: 7,
             trained_on: 4,
+            calibration: None,
         };
         let mut writer = PaxSegmentWriter::new(
             &path,
@@ -5036,6 +5030,7 @@ mod tests {
             cell_rows: cell_rows.clone(),
             seed: 42,
             trained_on: n_covered as u64,
+            calibration: None,
         };
         let write = |path: &Path| -> Result<SegmentMeta> {
             let mut writer = PaxSegmentWriter::new(
@@ -5210,6 +5205,7 @@ mod tests {
             cell_rows: cell_rows.clone(),
             seed: 7,
             trained_on: n_rows as u64,
+            calibration: None,
         };
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("giant.pax");
@@ -5343,6 +5339,7 @@ mod tests {
             cell_rows: vec![50, 50], // claims 100 rows; we feed 10
             seed: 7,
             trained_on: 10,
+            calibration: None,
         };
         let mut writer = PaxSegmentWriter::new(
             &path,
@@ -5393,6 +5390,7 @@ mod tests {
             cell_rows: vec![5, 5],
             seed: 7,
             trained_on: 10,
+            calibration: None,
         };
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("cells-rg.pax");

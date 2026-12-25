@@ -2798,7 +2798,9 @@ impl SstEngine {
     }
 
     /// Metrics the PAX RaBitQ cascade ranks; every other metric scans exactly.
-    fn is_pax_cascade_metric(distance_metric: DistanceMetric) -> bool {
+    pub(in crate::storage::engines::sst) fn is_pax_cascade_metric(
+        distance_metric: DistanceMetric,
+    ) -> bool {
         matches!(
             distance_metric,
             DistanceMetric::Euclidean | DistanceMetric::Cosine | DistanceMetric::DotProduct

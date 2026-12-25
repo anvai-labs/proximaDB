@@ -253,6 +253,7 @@ pub mod centroid_directory_reader; // TD-PAXDIR-1 D2: query-side global cell sel
 pub mod codebook_integration;
 pub mod collections;
 pub mod core;
+mod probe_calibration;
 #[cfg(feature = "cold-deletion-vectors")]
 pub use proximadb_sst_engine::deletion_vector_store; // extracted TD-DECOMP-82; TD-DELVEC-1 WI-3a-remaining-A: CAS'd per-segment DV store
 // TD-DELVEC-1 WI-3b: cold-delete → DV-bit integration test (in-crate, to read

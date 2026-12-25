@@ -4,16 +4,12 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
-**Documentation (security):** ProximaDB does not encrypt its data files or its
-WAL, and no setting turns that on. `config/production.toml`, the enterprise
-Kubernetes example and several documents said otherwise; they are corrected.
-Encrypt every volume and bucket that holds data (TD-ENC-1).
-
-**Changed (security, breaking):** the server no longer starts when security and
-audit logging are on and `[security.audit] encryption_enabled = true`. The
-setting only encoded sensitive fields as base64, which anyone can read. Set it
-to `false` and encrypt the volume that holds the audit log (TD-ENC-1). Fields
-that older audit files hold as base64 are their plain text; decode them as such.
+**Added (experimental, off by default):** a compacted SST segment can record how
+many of its cells a search has to read for a recall target
+(`[storage.sst_config.coarse_probe] algorithm = "calibrated"`, `target_recall`),
+in place of one rule for all data. It needs
+`PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL=1`, and applies to segments compacted
+while it is on (TD-RDSTRAT-15).
 
 **Fixed (lost writes):** a write that carried an older time than the row's last
 write was accepted and then not returned: a gRPC upsert without `updated_at_ms`
@@ -64,6 +60,17 @@ faster than it was. A collection compacted before gets the new width when a
 compaction rewrites most of its rows; small segments keep a narrow one. `ncomp_floor = 0` under
 `[storage.sst_config.coarse_probe]` turns this off for models trained from then
 on (TD-IVF-3).
+
+**Documentation (security):** ProximaDB does not encrypt its data files or its
+WAL, and no setting turns that on. `config/production.toml`, the enterprise
+Kubernetes example and several documents said otherwise; they are corrected.
+Encrypt every volume and bucket that holds data (TD-ENC-1).
+
+**Changed (security, breaking):** the server no longer starts when security and
+audit logging are on and `[security.audit] encryption_enabled = true`. The
+setting only encoded sensitive fields as base64, which anyone can read. Set it
+to `false` and encrypt the volume that holds the audit log (TD-ENC-1). Fields
+that older audit files hold as base64 are their plain text; decode them as such.
 
 **Fixed (configuration):** `[storage.sst_config.coarse_probe]` may name any
 subset of its keys. Leaving out `enable_read_probe` or `enable_write_train` was
