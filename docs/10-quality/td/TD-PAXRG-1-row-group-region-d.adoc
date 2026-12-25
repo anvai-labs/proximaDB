@@ -71,4 +71,4 @@ needs a second compaction path kept only for the override. Until then `off` is t
 the earlier layout, and the tests of both settings stay. The kill-switch has no entry yet in the
 env-gate registry's "Exit criteria for cutover kill-switches" section; this paragraph is its
 criterion until one is added there.
-The owner ruled that the condition is recorded (ADR-105 §3.2 R3); the condition itself is the author's proposal of 2026-12-24 and is not ruled.
+The owner ruled that the condition is recorded (ADR-105 §3.2 R3) and, on 2026-12-24, confirmed what this section says.

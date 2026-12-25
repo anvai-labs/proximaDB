@@ -1,5 +1,5 @@
 = TD-ENVGATE-1: env-gate rename/backfill/prune program (registry-governed, phased — NOT a mass rename)
-:status: Partial — S1 shipped (2026-07-25); open: S2 backfill-on-touch (continuous), S3 per-area prune (scheduled)
+:status: Partial — S1 shipped (2026-07-25); open: S2 backfill-on-touch (continuous), S3 per-area prune (scheduled), S4 exit-rule backfill (added 2026-12-24)
 :filed: 2026-07-25
 :priority: P2 (cognitive load / operational safety)
 
@@ -31,6 +31,20 @@ commands showing no live consumer, (b) the owning TD/ADR marked resolved.
 Registry rows move to a "Retired" section (names stay reserved — never
 repurpose). First candidates: gates owned by closed TDs whose evidence
 landed in BENCHMARK_EVIDENCE.toml.
+
+== S4 (ruled 2026-12-24): every gate says how it ends
+
+The owner ruled the exit rule on 2026-12-24 (ADR-105 §3.2; TD-SHAPE-1 S12), and the registry
+states it under "How a gate ends": an eval row names its owning TD or ADR and is deleted when
+that TD closes (S3 above); an opt-in row names its owner and the roadmap gate (G1 to G4) by
+whose close it is made the default or removed. `scripts/check_env_gate_exit_rules.py` holds new
+and edited rows to the rule.
+
+Open: fill the rows listed in `docs/12-design/ENV_GATE_EXIT_BASELINE.json` — 42 rows without one
+of the five tiers, 44 opt-in or eval rows without an owning TD or ADR, 116 opt-in rows without a
+roadmap gate (measured 2026-12-24 on 351 catalog rows) — per area, each name removed from the
+list in the change that fills its row. A row's gate comes from its owning TD's place on the
+roadmap, not from a guess: where the owner is unknown, find it before naming a gate.
 
 == Related
 

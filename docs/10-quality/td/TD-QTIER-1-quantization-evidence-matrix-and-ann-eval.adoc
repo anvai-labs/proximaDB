@@ -279,4 +279,4 @@ the tag and the gate when that kill-switch is removed. If Region B gains a selec
 before then, a finer value becomes the default only when this TD's matrix shows, on every corpus
 it carries, a recall@10 gain over SQ8 at the default shortlist together with the bytes read per
 query and the at-rest bytes it costs; gate G1 above is the question that run answers.
-The owner ruled that the condition is recorded (ADR-105 §3.2 R3); the condition itself is the author's proposal of 2026-12-24 and is not ruled.
+The owner ruled that the condition is recorded (ADR-105 §3.2 R3) and, on 2026-12-24, confirmed what this section says.

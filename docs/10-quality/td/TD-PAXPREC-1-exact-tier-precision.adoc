@@ -147,4 +147,4 @@ setting expresses both, and the default flip under Acceptance above is decided e
 the Decision direction above the tag is also the `fp32` opt-in if the default becomes fp16, so it
 cannot go before that decision. A collection that carries the tag at retirement keeps the same
 tier and the same route eligibility through the typed setting.
-The owner ruled that the condition is recorded (ADR-105 §3.2 R3); the condition itself is the author's proposal of 2026-12-24 and is not ruled.
+The owner ruled that the condition is recorded (ADR-105 §3.2 R3) and, on 2026-12-24, confirmed what this section says.

@@ -440,10 +440,12 @@ jobs:
               - 'scripts/check_td_adr_unique.py'
               - 'scripts/check_design_status_index.py'
               - 'scripts/check_partial_td_ceiling.py'
+              - 'scripts/check_env_gate_exit_rules.py'
               - 'scripts/__init__.py'
               - 'tests/scripts/test_check_doc_references.py'
               - 'tests/scripts/test_check_td_adr_unique.py'
               - 'tests/scripts/test_check_partial_td_ceiling.py'
+              - 'tests/scripts/test_check_env_gate_exit_rules.py'
               - 'docs/10-quality/PARTIAL_TD_CEILING.json'
               - 'docs/_internal/roadmap/DOC_REFERENCES_BASELINE.json'
             proto:
@@ -1023,6 +1025,10 @@ jobs:
       # docs-validation job would not see them.
       - name: Check env gates are registered
         run: python3 scripts/check_env_gates.py
+      # A Rust change that adds a gate adds its registry row in the same PR;
+      # the row must say how the gate ends.
+      - name: Check the env-gate exit rule
+        run: python3 scripts/check_env_gate_exit_rules.py
       # TD-METERDIR-1 step 14: every call site that creates a collection or a
       # catalog row is classified in scripts/check_ownerless_create_guard.py.
       # Runs here for the same reason as the env-gate check above: CI never
@@ -2478,6 +2484,11 @@ jobs:
         run: python3 scripts/check_td_status_consistency.py
       - name: Check the Partial-TD ceiling (ADR-105 R5)
         run: python3 scripts/check_partial_td_ceiling.py
+      # The registry is a document, so its exit rule is checked where document
+      # changes are checked: opt-in and eval rows name an owner, opt-in rows a
+      # roadmap gate (ADR-105 section 3.2, TD-SHAPE-1 S12).
+      - name: Check the env-gate exit rule
+        run: python3 scripts/check_env_gate_exit_rules.py
       # A TD that names a test which no longer exists sends the next engineer
       # looking for evidence that is not there. On #1957 one TD cited a renamed
       # test three times across six review rounds, each caught only by someone
@@ -2504,6 +2515,8 @@ jobs:
         run: python3 -m unittest discover -s tests/scripts -p 'test_check_td_adr_unique.py'
       - name: Partial-TD ceiling guard unit tests
         run: python3 -m unittest discover -s tests/scripts -p 'test_check_partial_td_ceiling.py'
+      - name: Env-gate exit rule guard unit tests
+        run: python3 -m unittest discover -s tests/scripts -p 'test_check_env_gate_exit_rules.py'
       # Advisory: status-of-record docs whose status-as-of tag is older than the
       # window. Time-driven, so it must never redden develop by itself; it
       # surfaces drift on every PR instead of only on a local make run.

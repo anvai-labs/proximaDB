@@ -133,6 +133,7 @@ clippy:
 env-gate-check:
 	@echo "🚪 Validating env-gate registry..."
 	python3 scripts/check_env_gates.py
+	python3 scripts/check_env_gate_exit_rules.py
 
 ci-lane-coverage-check:
 	@echo "🛬 Validating integration-test CI lane coverage..."
