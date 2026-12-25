@@ -404,6 +404,16 @@ def test_azure_inventory_scopes_prefix_and_records_stable_identity(
     )
 
 
+def test_an_unpublished_segment_means_the_layout_is_not_settled() -> None:
+    live = {"name": "data/t/n/c/L1_0001.pax"}
+    other = {"name": "data/t/n/c/centroids.pcd"}
+    staged = {"name": "data/t/n/c/__compact/L1_0002.pax"}
+
+    assert HARNESS.live_pax_objects([live, other]) == [live]
+    with pytest.raises(RuntimeError, match="unpublished segment present"):
+        HARNESS.live_pax_objects([live, staged])
+
+
 def test_azure_inventory_forwards_explicit_connection_string(tmp_path: Path) -> None:
     completed = SimpleNamespace(stdout="[]")
     geometry = HARNESS.AzureCliPaxGeometry("az://benchmarks/run-1", tmp_path)
