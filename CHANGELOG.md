@@ -26,6 +26,11 @@ the last write itself (TD-MVCCRES-4).
 embedded) is ignored, so record scans list rows in the order the server wrote
 them. The creation time still comes from the client.
 
+**Fixed (wrong search results, SST):** after an UPDATE moved a row's vector and
+both copies were flushed, the default search could still return the row at its old
+place, until a compaction. The same held for a deleted row, or one that no longer
+matched the filter, whose newer copy was flushed with other rows (TD-SST-2).
+
 **Fixed (lost updates):** compaction could bring back an older copy of an updated
 row, and drop a row that was written again after it expired. It now keeps the
 copy with the latest `updated_at_ns`, as reads do (TD-MVCCRES-1). Rows that
