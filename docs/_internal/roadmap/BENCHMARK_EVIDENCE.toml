@@ -2045,3 +2045,21 @@ artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and counts are the claim, latency is not)"
 date = "2026-12-24"
 version = "feat/quant-calibrated-probe @ f4e7dd268 (run before a rebase, as 51be4c00c) with PROXIMADB_IVF_NCOMP_FLOOR set as above (MiniLM, arXiv). SIFT: test quant_matrix_two_plane_compacted_eval of feat/quant-bitplane-tier1 @ 124fe837f, its default sign-plane arm, PROXIMADB_SIFT_N=300000, same variables; that test is not on this branch. cargo test --release --features io-trace"
+
+[[claims]]
+id = "quant_calibrated_cells_per_segment"
+claim = "Cells read chosen by each compacted SST segment's own calibration (256 of its rows against every row) for a recall target, against the default ceil(2*sqrt(cells)), default shortlist, about 300,000 rows, top-10, 1,000 held-out queries, local disk, one segment. Recall@10 by distance, today / target 0.95 / target 0.97: MiniLM 384-d 0.952 / 0.970 / 0.975, arXiv 768-d 0.974 / 0.969 / 0.975, SIFT 128-d 0.980 / 0.966 / 0.970, NYTimes 256-d (not used in the design) 0.815 / 0.965 / 0.975. MB per query: 13.1 / 16.6 / 18.3, 18.4 / 17.2 / 18.8, 9.1 / 6.3 / 6.9, 16.1 / 54.3 / 61.5. The calibration took 0.7 to 8.5 s per segment of 33,000 to 166,000 rows on a loaded machine. Default OFF."
+metric = "recall@10 by distance, bytes/query, calibration seconds"
+status = "measured"
+asserted_in = [
+  "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc",
+  "docs/10-quality/td/TD-RDSTRAT-15-calibrated-probe-and-shortlist-per-segment.adoc",
+  "docs/10-quality/td/TD-QTIER-10-compaction-lowers-recall-on-minilm.adoc",
+]
+bench_source = "tests/quant_matrix_eval.rs"
+bench_command = "PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL=1 PROXIMADB_PAX_READ_PROBE_ALGORITHM=<unset|calibrated> PROXIMADB_PAX_READ_PROBE_TARGET_RECALL=<0.95|0.97> PROXIMADB_QUANT_MATRIX_PARQUET=<corpus.parquet> PROXIMADB_SIFT_QUERIES=1000 PROXIMADB_SURVIVOR_CACHE_BUDGET_MB=0 cargo test --release --features io-trace -p proximadb --test quant_matrix_eval quant_matrix_parquet_shortlist_compacted_eval -- --ignored --exact --nocapture --test-threads=1"
+artifact = "docs/_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc"
+hardware = "Apple M1 Max, 64 GB, macOS 26.2 (shared development machine: recall and bytes are the claim; calibration seconds are indicative)"
+date = "2026-12-25"
+version = "feat/quant-segment-calibration, the commit that adds the calibration (one segment: run before a rebase, as 5a1137e73; three segments and the calibration seconds: at b6648230c, after each segment got its own count); cargo test --release --features io-trace"
+notes = "SIFT: quant_matrix_sift_shortlist_compacted_eval with PROXIMADB_SIFT_DATASET_DIR and PROXIMADB_SIFT_N=300000. Three segments: the *_three_segments_eval legs. Calibration seconds: RUST_LOG=proximadb=info."

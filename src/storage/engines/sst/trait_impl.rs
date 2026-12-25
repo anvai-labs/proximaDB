@@ -278,6 +278,8 @@ impl UnifiedStorageFormat for SstEngine {
         let vector_quant = Some(super::flush::resolve_pax_vector_quant(
             params.collection_config.as_ref(),
         ));
+        let distance_metric =
+            super::flush::collection_distance_metric(params.collection_config.as_ref());
         // TD-TIER-1 SC5: the output object carries the collection's tier.
         let access_tier = params
             .collection_config
@@ -308,6 +310,7 @@ impl UnifiedStorageFormat for SstEngine {
                     precision_hint,
                     rg_layout,
                     vector_quant,
+                    distance_metric,
                     access_tier,
                     timeout,
                     rg_tags,
@@ -416,6 +419,7 @@ impl UnifiedStorageFormat for SstEngine {
                 precision_hint,
                 rg_layout,
                 vector_quant,
+                distance_metric,
                 access_tier,
                 rg_tags,
             ),

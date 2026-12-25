@@ -947,6 +947,7 @@ impl SstEngine {
                             // sq8 / `pax_vector_format:off` collection is not
                             // silently rewritten as RaBitQ.
                             Some(resolve_pax_vector_quant(params.collection_config.as_ref())),
+                            collection_distance_metric(params.collection_config.as_ref()),
                             // TD-TIER-1 SC5: the output object carries the collection's tier
                             // (a `tier_by_level:` tag re-resolves it by output level).
                             params
@@ -1633,6 +1634,16 @@ pub(crate) fn resolve_pax_vector_quant(
             _ => VectorQuant::RaBitQ,
         },
     }
+}
+
+/// The distance metric a collection names, or `None` when it names none.
+pub(crate) fn collection_distance_metric(
+    collection_config: Option<&crate::proto::proximadb_v1::Collection>,
+) -> Option<proximadb_distance_kernel::engine::DistanceMetric> {
+    let named = collection_config?.config.as_ref()?.distance_metric?;
+    proximadb_distance_kernel::engine::DistanceMetric::try_from(named)
+        .ok()
+        .filter(|metric| *metric != proximadb_distance_kernel::engine::DistanceMetric::Unspecified)
 }
 
 /// Tag prefix encoding the per-collection f32-tier opt-in on

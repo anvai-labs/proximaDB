@@ -1335,23 +1335,43 @@ impl Corpus {
             .await
     }
 
-    /// [`Corpus::flush`], then the operator's full compaction into one segment.
-    /// A background compaction bounds its inputs by the memory free at that
+    /// [`Corpus::flush`], then the operator's full compaction into `segments`
+    /// segments of about the same size. A background compaction bounds its inputs by the memory free at that
     /// moment, so two arms can end in different layouts; this cannot.
     pub async fn flush_and_compact(
         &self,
         metric: DistanceMetric,
         storage_base: String,
         batch_size: usize,
+        segments: usize,
     ) -> Result<Flushed> {
+        ensure!(
+            segments > 0,
+            "a collection is compacted into at least one segment"
+        );
+        // A merge takes inputs until they reach the target size. A row holds
+        // about 5.1 bytes per dimension; half an input less than an equal share
+        // makes the last input of a share the one that reaches it.
+        let flushed_segments = self
+            .base
+            .len()
+            .div_ceil(segment_batch_size(self.base.len(), batch_size));
+        let share =
+            (flushed_segments as f64 / segments as f64 - 0.5).max(1.0) / flushed_segments as f64;
+        let bytes = self.base.len() as f64 * self.dimension() as f64 * 5.1 * share;
+        let target_mb = if segments == 1 {
+            1 << 20
+        } else {
+            (bytes / 1_048_576.0) as u64
+        };
         // Compaction accepts a decimal object id only.
-        let engine = harness_engine()
+        let engine = harness_engine(target_mb.max(1))
             .await
             .with_context(|| format!("start the SST engine for '{}'", self.name))?;
         let mut flushed = self
             .flush_on(engine, "1", metric, storage_base, batch_size)
             .await?;
-        flushed.compact_to_one_segment().await?;
+        flushed.compact_to(segments).await?;
         Ok(flushed)
     }
 
@@ -1399,22 +1419,23 @@ impl Corpus {
             engine,
             collection,
             flush_s,
+            compaction_s: None,
             l0_segments: rows.div_ceil(batch),
         })
     }
 }
 
 /// The default engine, except that a compaction takes every segment it is given
-/// in one pass. By default it admits what a share of the free memory allows and
+/// up to `target_mb` in one pass. By default it admits what a share of the free memory allows and
 /// stops a group at a target size, so what the merged segment is made of would
 /// depend on the load of the machine and on the size of a row.
-async fn harness_engine() -> Result<SstEngine> {
+async fn harness_engine(target_mb: u64) -> Result<SstEngine> {
     let config = SstConfig {
         compaction_config: Some(CompactionConfig {
             memory_amplification_factor: 1.0,
             memory_budget_fraction: 1.0,
             available_memory_fraction: 1.0,
-            consolidate_target_file_size_mb: Some(1 << 20),
+            consolidate_target_file_size_mb: Some(target_mb),
             ..Default::default()
         }),
         ..Default::default()
@@ -1559,12 +1580,15 @@ pub struct Flushed {
     pub engine: SstEngine,
     pub collection: Collection,
     pub flush_s: f64,
+    /// Wall time of the compaction, when the harness ran one.
+    pub compaction_s: Option<f64>,
     pub l0_segments: usize,
 }
 
 impl Flushed {
-    /// Run the operator's full compaction and check that one segment is left.
-    pub async fn compact_to_one_segment(&mut self) -> Result<()> {
+    /// Run the operator's full compaction and check that `segments` are left.
+    pub async fn compact_to(&mut self, segments: usize) -> Result<()> {
+        let started = Instant::now();
         let result = self
             .engine
             .do_compact(&CompactionParameters {
@@ -1574,7 +1598,7 @@ impl Flushed {
                 timeout_ms: Some(1_800_000),
                 collection_config: Some(self.collection.clone()),
                 full: true,
-                full_target_segments: Some(1),
+                full_target_segments: Some(segments),
                 ..Default::default()
             })
             .await
@@ -1586,11 +1610,14 @@ impl Flushed {
                 .and_then(|value| value.as_u64())
         };
         ensure!(
-            result.success && count("segments_after") == Some(1) && count("passes") == Some(1),
-            "expected one pass into one segment: {:?}",
+            result.success
+                && count("segments_after") == Some(segments as u64)
+                && (segments > 1 || count("passes") == Some(1)),
+            "expected {segments} segments, a single one in one pass: {:?}",
             result.engine_metrics
         );
-        self.l0_segments = 1;
+        self.compaction_s = Some(started.elapsed().as_secs_f64());
+        self.l0_segments = segments;
         Ok(())
     }
 }
@@ -1772,6 +1799,7 @@ pub fn cell_header(
         top_k,
         pool_m: Some(pool),
         flush_s: Some(flushed.flush_s),
+        compaction_s: flushed.compaction_s,
         cache: Some(cache.into()),
         l0_segments: Some(flushed.l0_segments),
         survivor_cache: Some(survivor_cache_armed()),

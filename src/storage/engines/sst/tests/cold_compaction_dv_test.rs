@@ -261,6 +261,7 @@ mod tests {
             vector_quant: Some(VectorQuant::RawF32),
             access_tier: None,
             min_live_segments: None,
+            distance_metric: None,
         }
     }
 

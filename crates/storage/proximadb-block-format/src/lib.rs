@@ -89,9 +89,9 @@ pub mod writer;
 
 pub use coalesced_rabitq::{
     CoalescedRaBitQHeader, PreparedProbeRank, ProbedRun, RABITQ_SEED_BASE, RABITQ_SEED_BASE_V1,
-    RABITQ_SEED_BASE_V2, REGION_FIXED_HEADER_LEN, RaBitQRegion, code_stride, encode_region,
-    plan_rank_morsels, probed_score_compare, rank_probed_rows, rank_probed_rows_allowed,
-    rank_run_group_top, region_header_len, region_len,
+    RABITQ_SEED_BASE_V2, REGION_FIXED_HEADER_LEN, RaBitQRegion, code_stride, encode_pool_threads,
+    encode_region, plan_rank_morsels, probed_score_compare, rank_probed_rows,
+    rank_probed_rows_allowed, rank_run_group_top, region_header_len, region_len,
 };
 pub use coalesced_sq8::{
     CoalescedSq8Header, REGION_SQ8_FIXED_HEADER_LEN, Sq8Region, codes_offset as sq8_codes_offset,
