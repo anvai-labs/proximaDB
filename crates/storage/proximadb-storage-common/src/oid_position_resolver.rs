@@ -14,52 +14,88 @@
 //! additive primitive; the write-path population and footer/sidecar persistence
 //! are later F3v slices — this type is wired to nothing yet.
 
-use std::collections::HashMap;
-
 use crate::bitmap::BitmapError;
 
 /// Versioned magic prefix for a serialized oid→position resolver.
 const OPR_MAGIC: &[u8; 4] = b"ORP1";
 
-/// Immutable oid ↔ position map for one cold segment.
+/// Immutable oid ↔ position map for one cold segment: the oids in one string, and the positions
+/// sorted by oid. A row takes the bytes of its oid and 12 more.
 #[derive(Debug, Clone, Default)]
 pub struct OidPositionResolver {
-    /// Position → oid, dense: index `i` is the oid at stream position `i`.
-    oids: Vec<String>,
-    /// oid → position, for delete-time lookup.
-    by_oid: HashMap<String, u32>,
+    /// The oids in stream order, one after the other.
+    text: String,
+    /// Position → the end of its oid in `text`.
+    ends: Vec<usize>,
+    /// The positions, sorted by oid and then by position.
+    by_oid: Vec<u32>,
 }
 
 impl OidPositionResolver {
     /// Build from the segment's oids in **stream (write) order** — position `i`
-    /// is `oids[i]`. If an oid repeats (it should not within a segment), the
-    /// first (lowest) position wins.
+    /// is `oids[i]`.
     pub fn from_stream_order(oids: Vec<String>) -> Self {
-        let mut by_oid = HashMap::with_capacity(oids.len());
-        for (i, oid) in oids.iter().enumerate() {
-            by_oid.entry(oid.clone()).or_insert(i as u32);
+        let mut ends = Vec::with_capacity(oids.len());
+        let mut end = 0;
+        for oid in &oids {
+            end += oid.len();
+            ends.push(end);
         }
-        Self { oids, by_oid }
+        Self::sorted(oids.concat(), ends)
     }
 
-    /// The stream position of `oid` within this segment, if present.
+    fn sorted(text: String, ends: Vec<usize>) -> Self {
+        let mut resolver = Self {
+            text,
+            by_oid: Vec::new(),
+            ends,
+        };
+        let mut by_oid: Vec<u32> = (0..resolver.len()).collect();
+        by_oid.sort_unstable_by_key(|&position| (resolver.oid_at(position), position));
+        resolver.by_oid = by_oid;
+        resolver
+    }
+
+    /// The stream position of `oid` within this segment, if present. If an oid repeats (it
+    /// should not within a segment), the first (lowest) position wins.
     pub fn position_of(&self, oid: &str) -> Option<u32> {
-        self.by_oid.get(oid).copied()
+        self.positions_of(oid).first().copied()
+    }
+
+    /// Every stream position of `oid`, lowest first.
+    pub fn positions_of(&self, oid: &str) -> &[u32] {
+        let from = |start: usize| &self.by_oid[start..];
+        let start = self
+            .by_oid
+            .partition_point(|&position| self.oid_at(position) < Some(oid));
+        let len = from(start).partition_point(|&position| self.oid_at(position) == Some(oid));
+        &from(start)[..len]
     }
 
     /// The oid at `position`, if in range.
     pub fn oid_at(&self, position: u32) -> Option<&str> {
-        self.oids.get(position as usize).map(String::as_str)
+        let position = position as usize;
+        let end = *self.ends.get(position)?;
+        let start = match position {
+            0 => 0,
+            _ => *self.ends.get(position - 1)?,
+        };
+        self.text.get(start..end)
+    }
+
+    /// The bytes that the map holds in memory.
+    pub fn memory_bytes(&self) -> usize {
+        self.text.len() + self.ends.len() * size_of::<usize>() + self.by_oid.len() * 4
     }
 
     /// Number of rows (positions) covered.
     pub fn len(&self) -> u32 {
-        self.oids.len() as u32
+        self.ends.len() as u32
     }
 
     /// Whether the resolver covers no rows.
     pub fn is_empty(&self) -> bool {
-        self.oids.is_empty()
+        self.ends.is_empty()
     }
 
     /// Serialize as `[OPR_MAGIC | count u32 | (oid_len u32, utf8 bytes)* | crc32 u32]`
@@ -67,17 +103,23 @@ impl OidPositionResolver {
     /// preceding body) lets a loader reject a correct-magic-but-corrupt sidecar
     /// instead of mapping a delete to the wrong position (TD-DELVEC-1 §9 / WI-2b).
     pub fn serialize(&self) -> Result<Vec<u8>, BitmapError> {
+        let oids = (0..self.len()).filter_map(|position| self.oid_at(position));
+        Ok(Self::serialize_stream_order(self.len(), oids))
+    }
+
+    /// [`Self::serialize`] for a writer, which has the `count` oids and needs no map.
+    pub fn serialize_stream_order<'a>(count: u32, oids: impl Iterator<Item = &'a str>) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(OPR_MAGIC);
-        out.extend_from_slice(&(self.oids.len() as u32).to_le_bytes());
-        for oid in &self.oids {
+        out.extend_from_slice(&count.to_le_bytes());
+        for oid in oids {
             let bytes = oid.as_bytes();
             out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             out.extend_from_slice(bytes);
         }
         let crc = crc32fast::hash(&out);
         out.extend_from_slice(&crc.to_le_bytes());
-        Ok(out)
+        out
     }
 
     /// Deserialize, rejecting an absent/unknown magic (so a caller can fall back
@@ -112,7 +154,8 @@ impl OidPositionResolver {
                 .map_err(|_| err("oid-position resolver: invalid count slice"))?,
         ) as usize;
         off += 4;
-        let mut oids = Vec::with_capacity(count);
+        let mut text = String::with_capacity(body.len().saturating_sub(off + 4 * count));
+        let mut ends = Vec::with_capacity(count.min(body.len() / 4));
         for _ in 0..count {
             if off + 4 > body.len() {
                 return Err(err("oid-position resolver: truncated length"));
@@ -127,12 +170,12 @@ impl OidPositionResolver {
                 return Err(err("oid-position resolver: truncated oid"));
             }
             let oid = std::str::from_utf8(&body[off..off + len])
-                .map_err(|_| err("oid-position resolver: invalid utf8 oid"))?
-                .to_string();
+                .map_err(|_| err("oid-position resolver: invalid utf8 oid"))?;
             off += len;
-            oids.push(oid);
+            text.push_str(oid);
+            ends.push(text.len());
         }
-        Ok(Self::from_stream_order(oids))
+        Ok(Self::sorted(text, ends))
     }
 }
 
@@ -167,6 +210,9 @@ mod tests {
         let r =
             OidPositionResolver::from_stream_order(vec!["dup".into(), "x".into(), "dup".into()]);
         assert_eq!(r.position_of("dup"), Some(0));
+        assert_eq!(r.positions_of("dup"), [0, 2]);
+        assert_eq!(r.positions_of("x"), [1]);
+        assert!(r.positions_of("e").is_empty());
         assert_eq!(r.oid_at(2), Some("dup"));
     }
 

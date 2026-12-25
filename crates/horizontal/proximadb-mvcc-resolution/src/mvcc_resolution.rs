@@ -76,10 +76,7 @@ impl MvccResolver {
     }
 }
 
-#[inline]
-pub fn is_append_only_oid(oid: &str) -> bool {
-    oid.is_empty() || oid == "null" || oid == "none" || oid.trim().is_empty()
-}
+pub use proximadb_records::is_append_only_oid;
 
 impl Default for MvccResolver {
     fn default() -> Self {

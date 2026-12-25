@@ -122,6 +122,11 @@ impl BloomFilter {
         true
     }
 
+    /// The bytes that the filter holds in memory.
+    pub fn memory_bytes(&self) -> usize {
+        self.bits.len() * 8
+    }
+
     fn hash(&self, item: &str, seed: u32) -> usize {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};

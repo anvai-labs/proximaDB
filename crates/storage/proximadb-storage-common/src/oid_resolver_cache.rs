@@ -14,14 +14,22 @@
 //! invalidates on retire. This is the mechanism that makes the TD's O(segments)
 //! delete-time scan tolerable across repeat deletes — in-memory `position_of`
 //! probes instead of per-segment GETs.
+//!
+//! Beside each index the cache keeps a filter of its oids, about 2.4 bytes a row. A search asks for
+//! oids that most segments do not hold (TD-SST-2); the filter answers that when the index itself,
+//! some 20 times larger, had to make room.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
+use crate::id_index::BloomFilter;
 use crate::oid_position_resolver::OidPositionResolver;
 
 const OID_RESOLVER_CACHE_SHARDS: usize = 16;
+
+/// How often the filter of a segment lets an oid pass that the segment does not hold.
+const FILTER_FALSE_POSITIVES: f64 = 1e-4;
 
 /// Sharded, byte-budgeted, recency-LRU cache of per-segment OID→position
 /// resolvers, keyed by segment path.
@@ -34,19 +42,32 @@ pub struct OidResolverCache {
 }
 
 struct ResolverEntry {
-    resolver: Arc<OidPositionResolver>,
+    /// `None` once the index had to make room.
+    resolver: Option<Arc<OidPositionResolver>>,
+    filter: BloomFilter,
     /// Tick of the last `get`/`put` touch (recency for eviction). Atomic so a
     /// hit updates it under the shard READ lock.
     last_hit: AtomicU64,
 }
 
-/// Rough in-memory footprint of a resident resolver (the `oids: Vec<String>` +
-/// `by_oid: HashMap`). Exact sizing needs the resolver's private fields; this
-/// bounds the budget (the `SegmentInvariantsCache` template uses the same
-/// approximate approach with saturating arithmetic).
-fn resolver_bytes(r: &OidPositionResolver) -> usize {
-    // ~88 B/row: ~24 B String overhead + ~64 B HashMap bucket estimate.
-    r.len() as usize * 88
+impl ResolverEntry {
+    fn new(resolver: Arc<OidPositionResolver>, tick: u64) -> Self {
+        let rows = resolver.len();
+        let mut filter = BloomFilter::new(rows.max(1) as usize, FILTER_FALSE_POSITIVES);
+        for oid in (0..rows).filter_map(|position| resolver.oid_at(position)) {
+            filter.insert(oid);
+        }
+        Self {
+            resolver: Some(resolver),
+            filter,
+            last_hit: AtomicU64::new(tick),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        let index = self.resolver.as_ref().map_or(0, |r| r.memory_bytes());
+        index + self.filter.memory_bytes()
+    }
 }
 
 impl OidResolverCache {
@@ -92,7 +113,18 @@ impl OidResolverCache {
         let shard = self.shard_for(path).read().ok()?;
         let entry = shard.get(path)?;
         entry.last_hit.store(self.next_tick(), Ordering::Relaxed);
-        Some(entry.resolver.clone())
+        entry.resolver.clone()
+    }
+
+    /// Whether the segment is known not to hold `oid`, without its index.
+    pub fn rules_out(&self, path: &str, oid: &str) -> bool {
+        let shard = self.shard_for(path).read();
+        shard.is_ok_and(|shard| {
+            shard.get(path).is_some_and(|entry| {
+                entry.last_hit.store(self.next_tick(), Ordering::Relaxed);
+                !entry.filter.contains(oid)
+            })
+        })
     }
 
     /// Resident bytes currently held.
@@ -104,7 +136,11 @@ impl OidResolverCache {
     pub fn len(&self) -> usize {
         self.shards
             .iter()
-            .map(|s| s.read().map(|shard| shard.len()).unwrap_or(0))
+            .map(|s| {
+                s.read().map_or(0, |shard| {
+                    shard.values().filter(|e| e.resolver.is_some()).count()
+                })
+            })
             .sum()
     }
 
@@ -112,72 +148,76 @@ impl OidResolverCache {
         self.len() == 0
     }
 
-    /// Insert (replacing any existing entry for `path`); while over budget, evict
-    /// the least-recently-touched entry. An entry larger than the whole budget is
-    /// admitted anyway (mirrors the template's admit-anyway fallback) — eviction
-    /// only helps when the entry itself fits.
+    /// Insert (replacing any existing entry for `path`), then make room: the other indexes go,
+    /// least recently touched first, and leave their filters. An index never costs another
+    /// segment its filter: a put never drops its own index, even when that alone exceeds the
+    /// budget (a concurrent put may), and filters go only when they fill the budget themselves.
+    /// So the cache holds at most its budget and one index.
     ///
     /// Victim scan: per-shard READ locks to find the global recency minimum, then
     /// confirm-and-remove under that shard's WRITE lock (no lock held across
     /// shards; a racing removal retries via the `while` loop).
     pub fn put(&self, path: String, resolver: Arc<OidPositionResolver>) {
-        let entry_bytes = resolver_bytes(&resolver);
+        let index_bytes = resolver.memory_bytes();
+        let entry = ResolverEntry::new(resolver, self.next_tick());
         {
             let Some(mut shard) = self.shard_for(&path).write().ok() else {
                 return; // poisoned — best-effort cache, skip
             };
-            if let Some(old) = shard.insert(
-                path,
-                ResolverEntry {
-                    resolver,
-                    last_hit: AtomicU64::new(self.next_tick()),
-                },
-            ) {
-                self.sub_bytes(resolver_bytes(&old.resolver));
+            self.add_bytes(entry.bytes());
+            if let Some(old) = shard.insert(path.clone(), entry) {
+                self.sub_bytes(old.bytes());
             }
         }
-        self.add_bytes(entry_bytes);
-        // Evict only if the entry itself fits the budget (oversize ⇒ admit anyway).
-        if entry_bytes < self.byte_budget {
-            while self.bytes_used.load(Ordering::Relaxed) > self.byte_budget {
-                if !self.evict_one() {
-                    break;
-                }
-            }
-        }
+        while self.bytes_used() > self.byte_budget && self.drop_an_index(&path) {}
+        let limit = self.byte_budget.saturating_add(index_bytes);
+        while self.bytes_used() > limit && self.drop_a_filter(&path) {}
     }
 
-    /// Find + remove the least-recent entry across all shards. Returns false if
-    /// the cache is empty.
-    fn evict_one(&self) -> bool {
-        let mut victim_key: Option<String> = None;
-        let mut victim_tick = u64::MAX;
-        let mut victim_shard_idx: Option<usize> = None;
+    /// The least recently touched entry that `may_go`, except that of `keep`.
+    fn least_recent(
+        &self,
+        keep: &str,
+        may_go: impl Fn(&ResolverEntry) -> bool,
+    ) -> Option<(usize, String)> {
+        let mut victim: Option<(u64, usize, String)> = None;
         for (i, shard_lock) in self.shards.iter().enumerate() {
-            if let Ok(shard) = shard_lock.read() {
-                for (k, e) in shard.iter() {
-                    let t = e.last_hit.load(Ordering::Relaxed);
-                    if t < victim_tick {
-                        victim_tick = t;
-                        victim_key = Some(k.clone());
-                        victim_shard_idx = Some(i);
-                    }
+            let Ok(shard) = shard_lock.read() else {
+                continue;
+            };
+            for (path, entry) in shard.iter() {
+                let touched = entry.last_hit.load(Ordering::Relaxed);
+                if path != keep
+                    && may_go(entry)
+                    && victim.as_ref().is_none_or(|(least, _, _)| touched < *least)
+                {
+                    victim = Some((touched, i, path.clone()));
                 }
             }
         }
-        let (idx, key) = match (victim_shard_idx, victim_key) {
-            (Some(i), Some(k)) => (i, k),
-            _ => return false,
+        victim.map(|(_, i, path)| (i, path))
+    }
+
+    /// Returns false if no other segment has an index. A racing change is seen by the next round.
+    fn drop_an_index(&self, keep: &str) -> bool {
+        let Some((i, path)) = self.least_recent(keep, |entry| entry.resolver.is_some()) else {
+            return false;
         };
-        let Some(mut shard) = self.shards[idx].write().ok() else {
-            return false; // poisoned — caller retries
+        let Some(mut shard) = self.shards[i].write().ok() else {
+            return false; // poisoned
         };
-        if let Some(entry) = shard.remove(&key) {
-            self.sub_bytes(resolver_bytes(&entry.resolver));
-            true
-        } else {
-            false // raced — the while loop retries
-        }
+        let index = shard.get_mut(&path).and_then(|e| e.resolver.take());
+        self.sub_bytes(index.map_or(0, |index| index.memory_bytes()));
+        true
+    }
+
+    /// Returns false if there is no other entry.
+    fn drop_a_filter(&self, keep: &str) -> bool {
+        let Some((_, path)) = self.least_recent(keep, |_| true) else {
+            return false;
+        };
+        self.invalidate(&path);
+        true
     }
 
     /// Remove a single entry (compaction invalidation on segment retire).
@@ -186,7 +226,7 @@ impl OidResolverCache {
             return; // poisoned — best-effort, skip
         };
         if let Some(entry) = shard.remove(path) {
-            self.sub_bytes(resolver_bytes(&entry.resolver));
+            self.sub_bytes(entry.bytes());
         }
     }
 
@@ -205,7 +245,7 @@ impl OidResolverCache {
                 .collect();
             for key in to_remove {
                 if let Some(entry) = shard.remove(&key) {
-                    self.sub_bytes(resolver_bytes(&entry.resolver));
+                    self.sub_bytes(entry.bytes());
                 }
             }
         }
@@ -237,14 +277,22 @@ mod tests {
 
     #[test]
     fn evicts_least_recent_under_budget() {
-        // 10 rows × 88 B = 880 B; budget 1000 B fits one resolver.
-        let cache = OidResolverCache::new(1000);
+        // Ten rows take 170 B for the index and 24 B for the filter: the budget fits one index.
+        let cache = OidResolverCache::new(300);
         cache.put("seg-a".into(), resolver(10));
         assert!(cache.get("seg-a").is_some()); // touch a → most recent
         cache.put("seg-b".into(), resolver(10)); // over budget → evict least-recent (a)
         assert!(cache.get("seg-a").is_none(), "least-recent seg-a evicted");
         assert!(cache.get("seg-b").is_some(), "seg-b resident");
         assert_eq!(cache.len(), 1);
+        assert!(cache.bytes_used() <= 300);
+
+        // The filter of the evicted index still answers.
+        assert!(cache.rules_out("seg-a", "another"));
+        assert!(!cache.rules_out("seg-a", "oid-3"));
+        assert!(!cache.rules_out("seg-missing", "oid-3"));
+        cache.invalidate("seg-a");
+        assert!(!cache.rules_out("seg-a", "another"));
     }
 
     #[test]
@@ -292,13 +340,31 @@ mod tests {
     }
 
     #[test]
-    fn oversize_entry_admitted_anyway() {
-        // Budget 100 B; a 10-row resolver = 880 B (>> budget) is admitted.
-        let cache = OidResolverCache::new(100);
-        cache.put("seg-big".into(), resolver(10));
-        assert!(
-            cache.get("seg-big").is_some(),
-            "oversize entry admitted even though it exceeds the budget"
-        );
+    fn an_oversize_index_leaves_the_filters_of_the_others() {
+        // The budget holds the ten filters, 72 B each, but no index beside them.
+        let cache = OidResolverCache::new(720);
+        for i in 0..10 {
+            cache.put(format!("seg-{i}"), resolver(30));
+        }
+        assert_eq!(cache.len(), 1, "one index");
+        assert!(cache.get("seg-9").is_some(), "the last");
+        for i in 0..10 {
+            let path = format!("seg-{i}");
+            assert!(cache.rules_out(&path, "another"), "{path}");
+            assert!(!cache.rules_out(&path, "oid-3"), "{path}");
+        }
+    }
+
+    #[test]
+    fn filters_go_by_their_last_use_when_they_fill_the_budget() {
+        // One filter of ten rows takes 24 B.
+        let cache = OidResolverCache::new(48);
+        cache.put("seg-a".into(), resolver(10));
+        cache.put("seg-b".into(), resolver(10));
+        assert!(cache.rules_out("seg-a", "another"));
+        cache.put("seg-c".into(), resolver(10));
+        assert!(cache.rules_out("seg-a", "another"), "used last");
+        assert!(!cache.rules_out("seg-b", "another"), "gone");
+        assert!(cache.rules_out("seg-c", "another"));
     }
 }

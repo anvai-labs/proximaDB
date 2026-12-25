@@ -1,7 +1,8 @@
 //! ADR-042 (amended 2026-11-20) / TD-PAXMETA-1: a FILTERED vector query on a
 //! directory-covered collection prunes segments and then blocks from the
 //! collection segment directory (PXCD v3 per-block prune statistics) alone —
-//! no header or footer read — and fetches only the surviving block extents.
+//! no header or footer read — and fetches only the surviving block extents. The first
+//! search may then ask a segment written after its hits for newer copies (TD-SST-2).
 //!
 //! Every physical read is recorded at the backend (below the factory's
 //! decorators), so "no footer read" is checked against each segment's real
@@ -133,7 +134,8 @@ mod tests {
     /// Segment `s`: `bucket = s` everywhere; `band` 0..6 correlated with the
     /// vector cluster (so the writer's clustering keeps blocks band-pure);
     /// `color` by band; `note` absent on odd rows, null every 10th row, a
-    /// long string otherwise.
+    /// long string otherwise; `pad` makes a segment of the default layout, whose blocks hold at
+    /// least 256 KiB, one of many blocks.
     fn segment_records(s: usize, rows: usize) -> Vec<ProximaRecord> {
         let mut gauss = gauss_stream(0x9E37_79B9 ^ (s as u64 * 7919));
         let centers: Vec<Vec<f32>> = (0..BANDS)
@@ -161,6 +163,7 @@ mod tests {
                 );
                 r.props
                     .insert("color".into(), str_prop(["red", "green", "blue"][band % 3]));
+                r.props.insert("pad".into(), str_prop(&"p".repeat(6_000)));
                 if i % 10 == 0 {
                     r.props
                         .insert("note".into(), ProximaTreeNode::Value(PV::Null));
@@ -196,7 +199,7 @@ mod tests {
             Some(4 * 1024),
             &shred_spec(),
             None,
-            Some(false),
+            None,
         )
         .unwrap();
     }
@@ -262,13 +265,14 @@ mod tests {
     }
 
     async fn arm(id: &str) -> Arm {
-        arm_with(id, true).await
+        let segments: Vec<_> = (0..SEGMENTS).map(|s| segment_records(s, ROWS)).collect();
+        arm_with(id, &segments).await
     }
 
-    /// With `write_segments`, the arm holds `SEGMENTS` shredded segments and
-    /// a published directory; without, an empty collection directory (the
-    /// flush test ingests through `do_flush`).
-    async fn arm_with(id: &str, write_segments: bool) -> Arm {
+    /// With `segments`, the arm holds them shredded and a published
+    /// directory; without, an empty collection directory (the flush test
+    /// ingests through `do_flush`).
+    async fn arm_with(id: &str, segments: &[Vec<ProximaRecord>]) -> Arm {
         let temp = TempDir::new().unwrap();
         let base = temp.path().to_str().unwrap().to_string();
         let collection = Collection {
@@ -331,12 +335,9 @@ mod tests {
         );
         let storage_url = ctx.collection_storage_path().unwrap();
         tokio::fs::create_dir_all(&storage_url).await.unwrap();
-        if write_segments {
-            for s in 0..SEGMENTS {
-                write_segment(
-                    Path::new(&format!("{storage_url}/seg-{s}.pax")),
-                    &segment_records(s, ROWS),
-                );
+        if !segments.is_empty() {
+            for (s, records) in segments.iter().enumerate() {
+                write_segment(Path::new(&format!("{storage_url}/seg-{s}.pax")), records);
             }
             let fs = factory.get_filesystem(&storage_url).unwrap();
             assert!(
@@ -495,9 +496,10 @@ mod tests {
         out
     }
 
-    /// (a) + (d): a filtered query on a covered collection reads no header
-    /// and no footer of any segment, never touches a segment no block of
-    /// which can match, and fetches no block the stats pruned; with the kill
+    /// (a) + (d): the scan of a filtered query on a covered collection reads no
+    /// header and no footer, never touches a segment no block of which can match,
+    /// and fetches no block the stats pruned. Only a segment written after the hits is
+    /// asked, once, whether it holds newer copies of them. With the kill
     /// switch the same query reads every segment's footer (the positive
     /// control) and returns the identical answer.
     async fn footerless_filtered_query(trained: bool) {
@@ -551,25 +553,30 @@ mod tests {
             .filter(|r| matches!(r, Read::Whole(p) if p.ends_with(".pxcd")))
             .count();
         assert_eq!(dir_reads, 1, "one directory GET: {reads_on:?}");
-        for s in 0..SEGMENTS {
-            let c = classify(&reads_on, &on.segment_url(s), &layouts[s]);
-            assert_eq!(
-                c.header, 0,
-                "segment {s}: header read with the directory: {c:?}"
-            );
-            assert_eq!(
-                c.footer, 0,
-                "segment {s}: footer read with the directory: {c:?}"
-            );
-            assert_eq!(c.whole, 0, "segment {s}: whole-object read: {c:?}");
-            assert_eq!(
-                c.pruned_block_bytes, 0,
-                "segment {s}: a pruned block was fetched: {c:?}"
-            );
-            if s != 2 {
-                assert_eq!(c.total, 0, "pruned segment {s} was read: {c:?}");
+        // Segment 3 was written after the hits: the first search reads its header, footer and id
+        // index to learn that it holds no newer copy of them (TD-SST-2, TD-SST-3). The next
+        // search knows its ids.
+        search(&on, &q, &filter).await;
+        let reads_again = on.take_reads();
+        for (search, reads) in [("first", &reads_on), ("second", &reads_again)] {
+            for s in 0..SEGMENTS {
+                let c = classify(reads, &on.segment_url(s), &layouts[s]);
+                let asked = usize::from(search == "first" && s == 3);
+                let at = format!("{search} search, segment {s}: {c:?}");
+                assert_eq!(c.header, asked, "header reads with the directory: {at}");
+                assert_eq!(c.footer, asked, "footer reads with the directory: {at}");
+                assert_eq!(c.whole, 0, "whole-object read: {at}");
+                assert_eq!(c.pruned_block_bytes, 0, "a pruned block was fetched: {at}");
+                if s != 2 {
+                    assert_eq!(c.total, 3 * asked, "reads of a pruned segment: {at}");
+                }
             }
         }
+        let on_shape: Vec<SegmentReads> = (0..SEGMENTS)
+            .map(|s| classify(&reads_on, &on.segment_url(s), &layouts[s]))
+            .collect();
+        let footers_on: usize = on_shape.iter().map(|c| c.footer).sum();
+        let read_on = on_shape.iter().filter(|c| c.total > 0).count();
         let mut footers_off = 0;
         for s in 0..SEGMENTS {
             let off_layout = layout(&off.segment_url(s), &filter);
@@ -586,7 +593,7 @@ mod tests {
                 "adr042_filtered_query_counts": {
                     "trained": trained,
                     "segments": SEGMENTS,
-                    "on": {"gets": gets_on, "footer_reads": 0, "segments_read": 1},
+                    "on": {"gets": gets_on, "footer_reads": footers_on, "segments_read": read_on},
                     "off": {"gets": gets_off, "footer_reads": footers_off, "segments_read": SEGMENTS},
                 }
             })
@@ -596,14 +603,70 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn filtered_query_reads_no_footer_on_a_trained_collection() {
+    async fn filtered_query_scans_without_a_footer_on_a_trained_collection() {
         footerless_filtered_query(true).await;
     }
 
     #[tokio::test]
     #[serial]
-    async fn filtered_query_reads_no_footer_on_an_untrained_collection() {
+    async fn filtered_query_scans_without_a_footer_on_an_untrained_collection() {
         footerless_filtered_query(false).await;
+    }
+
+    /// [`search`], and what its query trace counted.
+    async fn traced_search(
+        arm: &Arm,
+        q: &[f32],
+        filter: &FilterExpression,
+    ) -> (
+        Vec<(String, u32)>,
+        crate::observability::io_trace::IoTraceSnapshot,
+    ) {
+        let trace = Arc::new(crate::observability::io_trace::IoTrace::new());
+        let found = search(arm, q, filter);
+        let got = crate::observability::io_trace::scope_with_handle(Arc::clone(&trace), found);
+        (got.await, trace.snapshot())
+    }
+
+    /// TD-SST-2: the plan skips segment 3, which holds a copy of the best hit that does not match
+    /// the filter. The hit answers only if that copy is the older one.
+    #[tokio::test]
+    #[serial]
+    async fn a_copy_in_a_skipped_segment_hides_the_hit_only_when_it_is_newer() {
+        for trained in [true, false] {
+            enable_env(trained);
+            let filter = cmp("bucket", Op::Equals, json!(2));
+            let q = query(17);
+            let best = search(&arm("dbp-best").await, &q, &filter).await[0]
+                .0
+                .clone();
+            for newer in [true, false] {
+                let mut segments: Vec<_> =
+                    (0..SEGMENTS).map(|s| segment_records(s, ROWS)).collect();
+                let mut copy = segments[2].iter().find(|r| r.oid == best).unwrap().clone();
+                copy.updated_at_ns += if newer { 20_000 } else { -15_000 };
+                copy.props
+                    .insert("bucket".into(), ProximaTreeNode::Value(PV::Int64(3)));
+                segments[3].push(copy);
+                let arm = arm_with("dbp-copy", &segments).await;
+                let (got, trace) = traced_search(&arm, &q, &filter).await;
+                let pruned = trace.pax_directory_segments_pruned;
+                assert!(
+                    pruned >= 3,
+                    "segment 3 is planned on the directory: {pruned}"
+                );
+                assert_eq!(
+                    got.len(),
+                    TOP_K,
+                    "trained {trained}, newer {newer}: {got:?}"
+                );
+                assert_eq!(
+                    got.iter().all(|(id, _)| *id != best),
+                    newer,
+                    "trained {trained}: {got:?}"
+                );
+            }
+        }
     }
 
     /// (c): a segment rewritten in place after the publish (its listed size
@@ -636,15 +699,20 @@ mod tests {
             stale.footer >= 1,
             "stale entry must read its footer: {stale:?}"
         );
-        for s in [0, 2, 3] {
-            let c = classify(
-                &reads,
-                &arm.segment_url(s),
-                &layout(&arm.segment_url(s), &filter),
-            );
-            assert_eq!(c.footer, 0, "segment {s}: {c:?}");
-            if s != 2 {
-                assert_eq!(c.total, 0, "segment {s} prunes from the directory: {c:?}");
+        // Segments 2 and 3 were written after the rewritten rows: the first search asks them for
+        // newer copies of its hits, the next one knows their ids (TD-SST-2).
+        let again = search(&arm, &q, &filter).await;
+        assert_eq!(got, again);
+        let reads_again = arm.take_reads();
+        for (search, reads) in [("first", &reads), ("second", &reads_again)] {
+            for s in [0, 2, 3] {
+                let url = arm.segment_url(s);
+                let c = classify(reads, &url, &layout(&url, &filter));
+                let asked = usize::from(search == "first" && s != 0);
+                assert_eq!(c.footer, asked, "{search} search, segment {s}: {c:?}");
+                if s != 2 {
+                    assert_eq!(c.total, 3 * asked, "{search} search, segment {s}: {c:?}");
+                }
             }
         }
         // The rewritten rows are found (they now match), and every hit matches.
@@ -782,7 +850,7 @@ mod tests {
     async fn flushed_segments_publish_prune_stats_and_filtered_queries_skip_segments() {
         use crate::storage::traits::{FlushParameters, UnifiedStorageEngine};
         enable_env(false);
-        let arm = arm_with("dbp-flush", false).await;
+        let arm = arm_with("dbp-flush", &[]).await;
         const FLUSHES: usize = 3;
         for s in 0..FLUSHES {
             let records: Vec<crate::proto::proximadb_v1::VectorRecord> = segment_records(s, 200)
@@ -875,13 +943,7 @@ mod tests {
 
         let filter = cmp("bucket", Op::Equals, json!(1));
         let q = query(77);
-        let trace = Arc::new(crate::observability::io_trace::IoTrace::new());
-        let got = crate::observability::io_trace::scope_with_handle(
-            Arc::clone(&trace),
-            search(&arm, &q, &filter),
-        )
-        .await;
-        let snapshot = trace.snapshot();
+        let (got, snapshot) = traced_search(&arm, &q, &filter).await;
         assert_eq!(snapshot.pax_directory_segments_planned, FLUSHES as u64);
         assert_eq!(
             snapshot.pax_directory_segments_pruned,

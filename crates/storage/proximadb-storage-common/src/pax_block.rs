@@ -225,7 +225,8 @@ impl BlockZoneSummary {
         })
     }
 
-    fn i64_bounds(&self, column_id: i32) -> Option<(i64, i64)> {
+    /// The lowest and highest value of a canonical time column, when known.
+    pub fn i64_bounds(&self, column_id: i32) -> Option<(i64, i64)> {
         match column_id {
             col_id::CREATED_AT if self.present & ZONE_CREATED_AT != 0 => Some(self.created_at),
             col_id::UPDATED_AT if self.present & ZONE_UPDATED_AT != 0 => Some(self.updated_at),
@@ -1173,9 +1174,10 @@ impl PaxSegmentWriter {
                 "disk-backed OID resolver is finalized only with the segment".to_string(),
             ));
         }
-        let bytes =
-            crate::oid_position_resolver::OidPositionResolver::from_stream_order(self.oids.clone())
-                .serialize()?;
+        let bytes = crate::oid_position_resolver::OidPositionResolver::serialize_stream_order(
+            self.oids.len() as u32,
+            self.oids.iter().map(String::as_str),
+        );
         Ok(Some(bytes))
     }
 

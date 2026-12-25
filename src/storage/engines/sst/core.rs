@@ -92,7 +92,6 @@ pub async fn purge_warm_tier_prefix(path_prefix: &str) -> usize {
     // TD-DELVEC-1 C3: invalidate the OID resolver cache entries under this prefix
     // (collection-drop) — BEFORE the warm_caches guard (the resolver cache is
     // independent of the warm-tier pair). Mirrors C2's compaction-retire placement.
-    #[cfg(feature = "cold-deletion-vectors")]
     if let Some(cache) = get_global_oid_resolver_cache() {
         cache.invalidate_prefix(path_prefix);
     }
@@ -108,14 +107,12 @@ pub async fn purge_warm_tier_prefix(path_prefix: &str) -> usize {
 /// path (`purge_retired_segment_cache_entries`) can invalidate entries for
 /// compacted-away segments via `get_global_oid_resolver_cache()`. `None` inner =
 /// cache disabled (`PROXIMADB_OID_RESOLVER_CACHE_MB == 0`).
-#[cfg(feature = "cold-deletion-vectors")]
 static GLOBAL_OID_RESOLVER_CACHE: std::sync::OnceLock<
     Option<Arc<crate::storage::engines::sst::oid_resolver_cache::OidResolverCache>>,
 > = std::sync::OnceLock::new();
 
 /// The process-global OID resolver cache, if an engine armed one (mb > 0).
 /// Borrowed (not cloned) — `invalidate` only needs `&self`.
-#[cfg(feature = "cold-deletion-vectors")]
 pub fn get_global_oid_resolver_cache()
 -> Option<&'static Arc<crate::storage::engines::sst::oid_resolver_cache::OidResolverCache>> {
     GLOBAL_OID_RESOLVER_CACHE.get().and_then(Option::as_ref)
@@ -365,10 +362,9 @@ pub struct SstEngine {
     pub(crate) segment_invariants_cache:
         Option<Arc<crate::storage::engines::sst::segment_format::SegmentInvariantsCache>>,
 
-    /// TD-DELVEC-1 WI-3c: per-segment OID→position resolver cache. Feature-gated
-    /// `cold-deletion-vectors`. Empty on boot; lazy-filled by the resolve path
+    /// TD-DELVEC-1 WI-3c: per-segment OID→position resolver cache, for deletes and for the
+    /// newer copies of a search's hits (TD-SST-2). Empty on boot; lazy-filled by the resolve path
     /// (`read_resolver` on cache miss). Compaction invalidates on retire.
-    #[cfg(feature = "cold-deletion-vectors")]
     pub(crate) oid_resolver_cache:
         Option<Arc<crate::storage::engines::sst::oid_resolver_cache::OidResolverCache>>,
 
@@ -739,8 +735,7 @@ impl SstEngine {
         }
 
         // TD-DELVEC-1 WI-3c: process-global OID resolver cache (sibling to the
-        // invariants cache). Feature-gated; 0 disables (lazy-load on each delete).
-        #[cfg(feature = "cold-deletion-vectors")]
+        // invariants cache). 0 disables it: each use loads the region.
         let oid_resolver_cache = GLOBAL_OID_RESOLVER_CACHE
             .get_or_init(|| {
                 let mb = std::env::var("PROXIMADB_OID_RESOLVER_CACHE_MB")
@@ -777,7 +772,6 @@ impl SstEngine {
             pca_model_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             segment_invariants_cache,
             survivor_cache,
-            #[cfg(feature = "cold-deletion-vectors")]
             oid_resolver_cache,
             #[cfg(feature = "cold-deletion-vectors")]
             deletion_vector_store,

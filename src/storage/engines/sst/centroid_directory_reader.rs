@@ -11,7 +11,7 @@
 //!    global `nprobe` nearest ([`PaxCentroidDirectory::plan_probe`]);
 //! 3. hands each usable segment its selected A0 cells (the coarse probe uses
 //!    them instead of ranking its own A0), and skips usable segments that own
-//!    none of the selected cells with **zero reads**.
+//!    none of the selected cells: its scan reads nothing.
 //!
 //! A usable segment is one the directory covers and that is still live with
 //! the recorded size. Every other segment — new flushes, untrained or legacy
@@ -31,7 +31,7 @@
 //! ADR-042 / TD-PAXMETA-1 (filtered queries, [`plan_filtered_segments`]): a
 //! FILTERED query on a segment whose v3 entry matches the listing's `(size,
 //! ETag)` binding evaluates the entry's per-block prune statistics in RAM. A
-//! segment none of whose blocks can match is skipped with zero reads; a
+//! segment none of whose blocks can match is not scanned; a
 //! surviving segment's Stage F takes its block table, shred field map and
 //! surviving blocks from the entry (no header or footer read) and fetches only
 //! the surviving blocks, and its cascade and rehydration take their metadata
@@ -44,6 +44,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use proximadb_storage_common::centroid_directory::{LiveSegment, PaxCentroidDirectory};
+use proximadb_storage_common::segment_layout::SegmentFooterIndex;
 use proximadb_storage_filesystem_types::{DirEntry, FileSystem};
 
 use crate::storage::engines::sst::centroid_directory_publisher::directory_objects_newest_first;
@@ -123,6 +124,15 @@ impl DirectoryChoice {
         }
     }
 
+    /// The segment's row blocks with their write times, as the directory states them, or `None`
+    /// where the scan reads the footer itself. It does not say where the segment's id index is.
+    pub(crate) fn footer(&self) -> Option<SegmentFooterIndex> {
+        if let Some(plan) = &self.filtered {
+            return Some(plan.footer.clone());
+        }
+        SegmentFooterIndex::parse(&self.decode_invariants()?.footer_bytes).ok()
+    }
+
     /// D6: keep a top-k block the cascade fetched for this query's
     /// rehydration.
     pub(crate) fn stash_block(&self, offset: u64, bytes: Arc<[u8]>) {
@@ -141,7 +151,7 @@ impl DirectoryChoice {
 
     /// Whether the query scans this segment at all: an unfiltered choice
     /// with no selected cell, or a filtered one with no surviving block, is
-    /// skipped with zero reads.
+    /// not scanned. It may still be asked for newer copies of the hits (TD-SST-2).
     pub(crate) fn keeps_segment(&self) -> bool {
         match &self.filtered {
             Some(plan) => !plan.candidate_blocks.is_empty(),
