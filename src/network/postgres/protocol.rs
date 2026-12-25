@@ -3430,8 +3430,11 @@ impl PostgresProtocol {
     /// What bounds a statement's wait for its table locks: the session's
     /// `lock_timeout` when set, else the default
     /// ([`crate::services::atomic_txn::CONNECTION_LOCK_WAIT`]); its
-    /// `statement_timeout`; and the client closing the connection.
+    /// `statement_timeout`; the client closing the connection; and a cancel
+    /// request.
     async fn lock_wait(&self) -> LockWait<'_> {
+        let cancellation_flag = self.session.read().await.cancellation_flag.clone();
+        cancellation_flag.store(false, Ordering::Relaxed);
         LockWait {
             lock_timeout: self
                 .session_timeout("lock_timeout")
@@ -3439,6 +3442,13 @@ impl PostgresProtocol {
                 .unwrap_or(crate::services::atomic_txn::CONNECTION_LOCK_WAIT),
             statement_timeout: self.session_timeout("statement_timeout").await,
             client_gone: Self::client_gone(&self.stream).boxed(),
+            cancelled: async move {
+                const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+                while !cancellation_flag.load(Ordering::Relaxed) {
+                    tokio::time::sleep(POLL).await;
+                }
+            }
+            .boxed(),
         }
     }
 
@@ -3465,7 +3475,8 @@ impl PostgresProtocol {
     }
 
     /// Before a statement that writes past the staged unit (DDL, TRUNCATE,
-    /// COPY, `EXPLAIN ANALYZE` of a write, INSERT … SELECT) in an implicit
+    /// COPY, `EXPLAIN ANALYZE` of a write, INSERT … SELECT, a write to a table
+    /// whose record store cannot commit atomically) in an implicit
     /// unit: commit what is staged and release its table locks. The statement
     /// then sees those rows, and cannot wait for a lock its own connection
     /// holds. The unit is not atomic across such a statement (TD-PGOLTP-9).
@@ -5352,6 +5363,12 @@ impl PostgresProtocol {
                 )
                 .await
             };
+        }
+        let caller = self.select_identity().await;
+        if is_analyze
+            && let Err(error) = dml_service.refuse_governed_copy(&statement, caller.as_borrowed())
+        {
+            return self.send_dml_statement_error(DmlVerb::Insert, error).await;
         }
         if is_analyze
             && !self
@@ -7336,8 +7353,8 @@ impl PostgresProtocol {
                 // whose record store cannot commit atomically (a vector
                 // profile) cannot join an explicit transaction: refused here,
                 // at the statement, with nothing written. In an implicit unit
-                // it keeps the direct path — the unit's other writes are still
-                // undone on a later error; this one is not (documented).
+                // it commits what was staged before it and writes directly: a
+                // later error undoes neither (TD-PGOLTP-9).
                 // The returned rows do not pass the read policy a SELECT
                 // applies, so a caller under one is refused, not answered
                 // with rows or columns the policy hides (TD-PGOLTP-5).
@@ -7353,6 +7370,12 @@ impl PostgresProtocol {
                             "RETURNING is not supported for a caller under a row or column access policy yet (TD-PGOLTP-5)",
                         )
                         .await;
+                }
+                let caller = self.select_identity().await;
+                if let Err(error) =
+                    dml_service.refuse_governed_copy(&statement, caller.as_borrowed())
+                {
+                    return self.send_dml_statement_error(verb, error).await;
                 }
                 // The RETURNING list is resolved BEFORE the write: a column the
                 // table does not have refuses the statement, and nothing is
@@ -7418,6 +7441,11 @@ impl PostgresProtocol {
                                     ),
                                 )
                                 .await;
+                        }
+                        // Its foreign keys must see the rows staged before it,
+                        // and its lock wait must not be for this connection.
+                        if !self.close_unit_before_direct_write(verb.as_str()).await? {
+                            return Ok(());
                         }
                     } else {
                         let staged = AtomicStatement::new(statement, tenant_ctx.clone(), &table)

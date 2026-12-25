@@ -4061,11 +4061,20 @@ impl TableRecordStore for DirectWalTableRecordStore {
         // index i of this vec is the LSN for `storage_actions[i]`.
         // Held until the entries are applied to their partitions (TD-SEAM-12).
         let _inflight = self.reserve_inflight();
-        let wal_entries = self
-            .wal_appender
-            .append_operations(operations, tenant_id)
-            .await
-            .map_err(|error| self.classify_wal_append_error(error))?;
+        // The rows of one statement are one unit: after a crash all of them are
+        // recovered or none. A single row is one frame either way.
+        let wal_entries = if operations.len() > 1 {
+            let operations = operations
+                .into_iter()
+                .map(|operation| (operation, tenant_id.clone()))
+                .collect();
+            self.wal_appender.append_operations_atomic(operations).await
+        } else {
+            self.wal_appender
+                .append_operations(operations, tenant_id)
+                .await
+        }
+        .map_err(|error| self.classify_wal_append_error(error))?;
         count_ingested_rows(table_schema, &tenant_scope, &storage_actions);
         // Defensive, not decorative: a future appender that reorders or coalesces
         // would make the positional mapping silently wrong — and a wrong LSN here
@@ -5258,6 +5267,16 @@ mod tests {
                 .extend(entries.clone());
             Ok(entries)
         }
+
+        async fn append_operations_atomic(
+            &self,
+            operations: Vec<(CanonicalOperation, Option<String>)>,
+        ) -> Result<Vec<CanonicalWalEntry>> {
+            let tenant_id = operations.first().and_then(|(_, tenant)| tenant.clone());
+            let operations = operations.into_iter().map(|(operation, _)| operation);
+            self.append_operations(operations.collect(), tenant_id)
+                .await
+        }
     }
 
     struct ApplyFenceWal {
@@ -5290,6 +5309,43 @@ mod tests {
             }
             self.inner.ensure_writer_authority()
         }
+    }
+
+    /// A crash in the middle of one write's append leaves none of its rows, and
+    /// the rows of the write before it. It left the first half.
+    #[tokio::test]
+    async fn a_write_of_several_rows_torn_in_the_log_leaves_none() -> Result<()> {
+        use crate::services::canonical_wal::FramedTableWalAppender;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("torn.wal");
+        let write = |from: usize, to: usize| {
+            (from..to)
+                .map(|id| {
+                    let record = ProximaRecord {
+                        oid: format!("r{id}"),
+                        ..Default::default()
+                    };
+                    TableRecordMutation::new(TableRecordMutationKind::Insert, record)
+                })
+                .collect::<Vec<_>>()
+        };
+        let schema = CatalogTableSchema::new("accounts");
+        let (before, after) = {
+            let wal = Arc::new(FramedTableWalAppender::open(&path).await?);
+            let store = DirectWalTableRecordStore::new_partitioned(wal);
+            store.write_mutations(&schema, write(0, 3), None).await?;
+            let before = std::fs::metadata(&path)?.len();
+            store.write_mutations(&schema, write(3, 103), None).await?;
+            (before, std::fs::metadata(&path)?.len())
+        };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len(before + (after - before) / 2)?;
+        let reopened = FramedTableWalAppender::open(&path).await?;
+        assert_eq!(reopened.read_entries().await?.len(), 3);
+        Ok(())
     }
 
     #[tokio::test]
