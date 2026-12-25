@@ -55,6 +55,12 @@ jobs:
       !contains(needs.changes.outputs.reused, ',mlflow-conformance,')
     steps:
       - run: echo mlflow
+  ci-success:
+    needs:
+      - other-lane
+      - rust-integration-test-frozen
+    steps:
+      - run: echo done
 """
 
 
@@ -132,6 +138,19 @@ class FrozenTestLanes(unittest.TestCase):
         start = text.index("  spark-jni-smoke:")
         text = text[:start] + text[text.index("  mlflow-conformance:"):]
         self.assertEqual(errors(text), ["job `spark-jni-smoke` is missing from ci.yml"])
+
+    def test_a_step_of_the_frozen_job_that_is_skipped_or_may_fail_fails(self):
+        for escape in ("        if: false", "        continue-on-error: true"):
+            text = workflow().replace("      - name: frozen\n", f"      - name: frozen\n{escape}\n")
+            found = errors(text)
+            self.assertEqual(len(found), 1, escape)
+            self.assertIn(f"a step carries `{escape.strip()}`", found[0])
+        dashed = workflow().replace("      - name: frozen\n", "      - if: always()\n        name: frozen\n")
+        self.assertIn("a step carries `- if: always()`", errors(dashed)[0])
+
+    def test_the_frozen_job_outside_the_aggregator_fails(self):
+        found = errors(workflow().replace("      - rust-integration-test-frozen\n", ""))
+        self.assertEqual(found, ["job `rust-integration-test-frozen` is not in the needs of `ci-success`, so it gates nothing"])
 
     def test_the_condition_is_read_in_every_yaml_form(self):
         block = ["    runs-on: x", "    if: |", "      a == 'true' &&", "      # why", "      b == 'true'", "    steps:"]

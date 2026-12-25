@@ -445,8 +445,8 @@ Moved so far (2026-12-25):
 * the connectors contract gates, the Spark JNI smoke test and the MLflow conformance suite run at
   qa→main.
 
-Each of these also runs on a pull request that changes the surface's own code or tests. That is
-the author's reading, not ruled: R6 lets a fix into a frozen surface when a failing test shows the
+Each of these also runs on a pull request that changes the surface's own code or tests, or the
+job's own CI definition. That is the author's reading, not ruled: R6 lets a fix into a frozen surface when a failing test shows the
 defect, and that test has to run on the fix's pull request. The consequence of the ruling itself:
 a change elsewhere that breaks a frozen surface (for example an OpenAPI change the connectors do
 not follow) is found at qa→main, not on the pull request that made it.

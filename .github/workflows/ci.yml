@@ -147,7 +147,10 @@ jobs:
       #   * develop -> qa = MEDIUM: the above plus the qa-gate conformance
       #     suites (TPC-H/TPC-DS over pgwire, ANN recall ratchets incl. the
       #     SIFT PAX N=10k ratchet in this file), and the specialised suites
-      #     above run UNCONDITIONALLY (`medium_tier` bypasses their path filter).
+      #     above run UNCONDITIONALLY (`medium_tier` bypasses their path filter),
+      #     EXCEPT MLflow conformance: MLflow is a frozen surface (ADR-105 D3),
+      #     so it and the other frozen-surface tests are unconditional only at
+      #     qa -> main (`extensive`); see rust-integration-test-frozen.
       #   * qa -> main = FULL (`extensive`): MEDIUM + docker-build,
       #     python multi-version, cross integration-test, benchmarks, CodeQL.
       #     The heaviest, pre-promotion gate. (Rust coverage moved to qa-gate's
@@ -203,7 +206,9 @@ jobs:
       object_store_cloud_changes: ${{ steps.filter.outputs.object_store_cloud_changes }}
       object_store_restart_changes: ${{ steps.filter.outputs.object_store_restart_changes == 'true' || steps.selfdef.outputs.object_store_restart_changes == 'true' }}
       # Specialised heavy suites path-scoped on feat->develop (unconditional at
-      # develop->qa via `medium_tier`). Each is true when its path filter
+      # develop->qa via `medium_tier`; the two frozen-surface ones,
+      # `mlflow_changes` and `frozen_surface_changes`, only at qa->main via
+      # `extensive`). Each is true when its path filter
       # matches OR the PR edits that suite's own CI definition (`selfdef` step:
       # its job block, its filter, this job outside the filter bodies, the
       # workflow header) —
@@ -702,6 +707,7 @@ jobs:
             mlflow_changes:
               - 'src/network/rest/mlflow/**'
               - 'src/services/mlflow_*'
+              - 'crates/control/proximadb-catalog/src/run_store.rs'
               - 'third_party/mlflow-ui/**'
               - 'scripts/vendor_mlflow_ui.sh'
               - 'clients/python/tests/*mlflow*'
@@ -714,6 +720,7 @@ jobs:
               - 'src/query/rl_planner/**'
               - 'crates/query/proximadb-rl-reward/**'
               - 'src/services/mlflow_run_store.rs'
+              - 'crates/control/proximadb-catalog/src/run_store.rs'
               - 'tests/cluster_integration_test.rs'
               - 'tests/distributed_search_test.rs'
               - 'tests/mlflow_run_store_test.rs'
@@ -2328,7 +2335,8 @@ jobs:
     name: Spark Connector JNI Smoke (TD-097)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    # NOT measured: path-gated on spark_jni, so it is absent from the sample.
+    # NOT measured: path-gated on spark_jni (and, since 2026-12-25, run at
+    # qa->main), so it is absent from the sample.
     # `clients/jvm/spark-connector/run-smoke.sh:14` builds
     # `--manifest-path $REPO_ROOT/Cargo.toml -p proximadb-spark-jni`: ONE package,
     # but `crates/binding/proximadb-spark-jni` carries a non-optional
@@ -3737,12 +3745,18 @@ jobs:
           save-if: false
           add-job-id-key: false
           apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+          install-nextest: 'true'
       - name: Run frozen-surface integration tests
         run: |
-          for test_name in cluster_integration_test distributed_search_test rl_planner_integration_test; do
+          for test_name in cluster_integration_test distributed_search_test; do
             echo "Running $test_name..."
             cargo test --test "$test_name" -- --test-threads=1
           done
+      - name: Run the RL planner test
+        # One process per test, as in the burn-down lane it ran in before: the
+        # planner is a process-global OnceCell, and six of the nine tests
+        # initialise it with their own configuration.
+        run: cargo nextest run -p proximadb --profile integration --retries 0 --test rl_planner_integration_test
       - name: Run the MLflow run-store test
         # Same stack setting as the storage lane it ran in before.
         env:

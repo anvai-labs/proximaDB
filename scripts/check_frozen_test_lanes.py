@@ -17,11 +17,23 @@ WHAT IT CHECKS
     ruling R6 lets a fix into a frozen surface when a failing test shows the
     defect, and that test has to run on the fix's pull request.
 
+  * No step of `rust-integration-test-frozen` carries its own `if:` or
+    `continue-on-error`, and the job is in the needs of `ci-success`: a step
+    that is skipped or allowed to fail, or a job outside the aggregator, runs
+    the tests without gating anything.
+
 WHAT IT DOES NOT CHECK
   * Whether the list is complete: a test of a frozen surface that is not
-    listed runs wherever its lane puts it. Unit tests inside the crates, the
-    Python and JVM suites and the qa-gate workflow are not read.
-  * Scripts that a `run:` block invokes.
+    listed runs wherever its lane puts it. Unit tests inside the crates and the
+    Python and JVM suites are not read.
+  * Execution it cannot see by name: a script or composite action that a step
+    invokes, a matrix or shell variable that expands to a target, a nextest
+    filter expression (`-E 'binary(...)'`), a quoted glob after `--test`, and a
+    whole-package run with no `--test` at all. Workflows named `*.yaml`.
+  * `run:` written as a flow mapping, with a quoted key, with an indentation
+    indicator (`|2`) or as a multi-line plain scalar; a job header followed by
+    a comment on the same line.
+  * A command made unable to fail (`|| true`).
   * Whether the path filters behind `frozen_surface_changes`,
     `src_connectors`, `spark_jni` and `mlflow_changes` name only the surface's
     own paths.
@@ -61,6 +73,10 @@ JOB_CONDITIONS = {
 
 JOB_HEADER_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$")
 JOB_KEY_RE = re.compile(r"^    [A-Za-z0-9_-]+:")
+# A key that skips a step or lets it fail, at step depth or deeper (the
+# job-level `if:` sits at four spaces and is compared with JOB_CONDITIONS).
+STEP_ESCAPE_RE = re.compile(r"^\s{6,}(?:-\s+)?(?:if|continue-on-error):")
+AGGREGATOR_JOB = "ci-success"
 
 
 def frozen_names(text: str) -> tuple[list[str], list[str]]:
@@ -139,6 +155,15 @@ def check(names: list[str], workflows: dict[str, str], existing: set[str]) -> li
                 )
         if ("ci.yml", FROZEN_JOB) not in runners:
             errors.append(f"{name}: not executed by `{FROZEN_JOB}` of ci.yml")
+    frozen_body = jobs.get(("ci.yml", FROZEN_JOB), [])
+    for line in frozen_body:
+        if STEP_ESCAPE_RE.match(line):
+            errors.append(
+                f"job `{FROZEN_JOB}`: a step carries `{line.strip()}`; its steps run "
+                "unconditionally and may not be allowed to fail"
+            )
+    if frozen_body and f"      - {FROZEN_JOB}" not in jobs.get(("ci.yml", AGGREGATOR_JOB), []):
+        errors.append(f"job `{FROZEN_JOB}` is not in the needs of `{AGGREGATOR_JOB}`, so it gates nothing")
     for job, expected in JOB_CONDITIONS.items():
         body = jobs.get(("ci.yml", job))
         if body is None:
