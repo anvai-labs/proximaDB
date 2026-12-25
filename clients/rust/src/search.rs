@@ -54,7 +54,7 @@
 //! ```
 
 use crate::error::{ProximaError, Result, SearchError};
-use crate::filter::{Filter, FilterBuilder};
+use crate::filter::{Filter, FilterBuilder, TypedFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -114,12 +114,11 @@ pub struct SearchBuilder<'a> {
     vector: Option<Vec<f32>>,
     top_k: usize,
     filter: Option<String>,
+    prebuilt_filter: Option<Filter>,
     filter_builder: Option<FilterBuilder>,
     mode: SearchMode,
     include_vectors: bool,
-    include_metadata: bool,
     min_score: Option<f32>,
-    timeout_ms: Option<u64>,
 }
 
 impl<'a> SearchBuilder<'a> {
@@ -132,12 +131,11 @@ impl<'a> SearchBuilder<'a> {
             vector: None,
             top_k: 10,
             filter: None,
+            prebuilt_filter: None,
             filter_builder: None,
             mode: SearchMode::default(),
             include_vectors: false,
-            include_metadata: true,
             min_score: None,
-            timeout_ms: None,
         }
     }
 
@@ -213,9 +211,9 @@ impl<'a> SearchBuilder<'a> {
         self
     }
 
-    /// Include metadata in results
-    pub fn include_metadata(mut self, include: bool) -> Self {
-        self.include_metadata = include;
+    /// The search route always returns a result's fields and has no parameter
+    /// to leave them out. Kept for source compatibility; it sends nothing.
+    pub fn include_metadata(self, _include: bool) -> Self {
         self
     }
 
@@ -225,21 +223,21 @@ impl<'a> SearchBuilder<'a> {
         self
     }
 
-    /// Set request timeout in milliseconds
-    pub fn timeout_ms(mut self, timeout: u64) -> Self {
-        self.timeout_ms = Some(timeout);
+    /// The search route has no per-request timeout parameter; the client's
+    /// own request timeout applies. Kept for source compatibility; it sends
+    /// nothing.
+    pub fn timeout_ms(self, _timeout: u64) -> Self {
         self
     }
 
-    /// Set timeout in seconds (convenience method)
-    pub fn timeout_secs(mut self, secs: u64) -> Self {
-        self.timeout_ms = Some(secs * 1000);
+    /// See [`SearchBuilder::timeout_ms`].
+    pub fn timeout_secs(self, _secs: u64) -> Self {
         self
     }
 
     /// Apply a pre-built filter
     pub fn with_filter(mut self, filter: Filter) -> Self {
-        self.filter = Some(filter.to_expression());
+        self.prebuilt_filter = Some(filter);
         self
     }
 
@@ -345,26 +343,33 @@ impl<'a> SearchBuilder<'a> {
         }
     }
 
-    /// Build the final filter expression (combines string filter and builder)
-    fn build_filter(&self) -> Option<String> {
-        // If there's a filter builder, use its expression
-        if let Some(ref fb) = self.filter_builder {
-            let filter = fb.clone().build();
-            return Some(filter.to_expression());
+    /// Lower the filter to the search route's typed list.
+    ///
+    /// An expression string set through [`SearchBuilder::filter`] has no route
+    /// parameter, and neither has a filter the list cannot express; both are an
+    /// error, because a search sent without them returns unfiltered rows.
+    fn build_filters(&self) -> Result<Option<Vec<TypedFilter>>> {
+        if self.filter.is_some() {
+            return Err(ProximaError::Search(SearchError::InvalidFilter {
+                reason: "expression strings are not supported by the REST search route; \
+                         use the filter_eq/filter_gt/... methods"
+                    .to_string(),
+            }));
         }
-        // Otherwise use the string filter
-        self.filter.clone()
+        let invalid = |reason| ProximaError::Search(SearchError::InvalidFilter { reason });
+        let mut filters = Vec::new();
+        if let Some(ref filter) = self.prebuilt_filter {
+            filters.extend(filter.to_typed_filters().map_err(invalid)?);
+        }
+        if let Some(ref fb) = self.filter_builder {
+            filters.extend(fb.clone().build().to_typed_filters().map_err(invalid)?);
+        }
+        Ok((!filters.is_empty()).then_some(filters))
     }
 
-    /// Execute the search (async, client mode)
-    #[cfg(feature = "client")]
-    pub async fn execute(self) -> Result<Vec<SearchResult>> {
-        let client = self
-            .client
-            .ok_or_else(|| ProximaError::Internal("No client reference for search".to_string()))?;
-
-        // Build the filter expression before moving self.vector
-        let filter_expr = self.build_filter();
+    /// Validate the builder and produce the request body.
+    fn into_request(self) -> Result<SearchRequest> {
+        let filters = self.build_filters()?;
 
         let vector = self.vector.ok_or_else(|| {
             ProximaError::Search(SearchError::InvalidFilter {
@@ -379,16 +384,33 @@ impl<'a> SearchBuilder<'a> {
             }));
         }
 
-        let request = SearchRequest {
+        // The route has one mode parameter: `nprobe`, which selects the
+        // approximate cascade with that many cells. Every other mode is the
+        // server's choice.
+        let nprobe = match self.mode {
+            SearchMode::Approximate { nprobe: Some(n) } => Some(n),
+            _ => None,
+        };
+
+        Ok(SearchRequest {
             collection: self.collection,
             vector,
             top_k: self.top_k,
-            filter: filter_expr,
-            search_mode: Some(self.mode.as_str()),
-            include_vectors: self.include_vectors,
-            include_metadata: self.include_metadata,
-            timeout_ms: self.timeout_ms,
-        };
+            filters,
+            nprobe,
+            include_vector: self.include_vectors,
+        })
+    }
+
+    /// Execute the search (async, client mode)
+    #[cfg(feature = "client")]
+    pub async fn execute(self) -> Result<Vec<SearchResult>> {
+        let client = self
+            .client
+            .ok_or_else(|| ProximaError::Internal("No client reference for search".to_string()))?;
+
+        let min_score = self.min_score;
+        let request = self.into_request()?;
 
         let url = format!(
             "{}/api/v2/collections/{}/search",
@@ -397,10 +419,14 @@ impl<'a> SearchBuilder<'a> {
         );
         let response: SearchResponse = client.post(&url, &request).await?;
 
-        let mut results = response.results;
+        let mut results: Vec<SearchResult> = response
+            .results
+            .into_iter()
+            .map(SearchResult::from)
+            .collect();
 
         // Apply min_score filter if set
-        if let Some(min) = self.min_score {
+        if let Some(min) = min_score {
             results.retain(|r| r.score >= min);
         }
 
@@ -461,20 +487,47 @@ struct SearchRequest {
     vector: Vec<f32>,
     top_k: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    filter: Option<String>,
+    filters: Option<Vec<TypedFilter>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    search_mode: Option<String>,
-    #[serde(default)]
-    include_vectors: bool,
-    #[serde(default)]
-    include_metadata: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    timeout_ms: Option<u64>,
+    nprobe: Option<usize>,
+    include_vector: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct SearchResponse {
-    results: Vec<SearchResult>,
+    results: Vec<WireSearchResult>,
+}
+
+/// A result as the search route sends it: fields arrive under `props`.
+#[derive(Debug, Deserialize)]
+struct WireSearchResult {
+    id: String,
+    score: f32,
+    #[serde(default)]
+    props: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    vector: Option<Vec<f32>>,
+}
+
+impl From<WireSearchResult> for SearchResult {
+    fn from(wire: WireSearchResult) -> Self {
+        // `metadata` is a string map: a string keeps its text, any other JSON
+        // value keeps its JSON spelling.
+        let metadata = wire
+            .props
+            .into_iter()
+            .map(|(k, v)| match v {
+                serde_json::Value::String(s) => (k, s),
+                other => (k, other.to_string()),
+            })
+            .collect();
+        SearchResult {
+            id: wire.id,
+            score: wire.score,
+            metadata,
+            vector: wire.vector,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -514,63 +567,133 @@ mod tests {
         assert_eq!(result.get_meta("missing"), None);
     }
 
-    #[test]
-    fn search_builder_chain_sets_request_shape_without_network() {
-        let client = ProximaClient::for_tests("http://localhost:5678");
-        let builder = SearchBuilder::new_client(&client, "products")
-            .vector(&[0.1, 0.2, 0.3])
-            .top_k(25)
-            .filter("category = 'books'")
-            .approximate_with_nprobe(8)
-            .include_vectors(true)
-            .include_metadata(false)
-            .min_score(0.8)
-            .timeout_secs(3);
+    fn body(builder: SearchBuilder<'_>) -> serde_json::Value {
+        serde_json::to_value(builder.into_request().expect("request")).expect("json")
+    }
 
-        assert_eq!(builder.collection, "products");
-        assert_eq!(builder.vector, Some(vec![0.1, 0.2, 0.3]));
-        assert_eq!(builder.top_k, 25);
-        assert_eq!(
-            builder.build_filter().as_deref(),
-            Some("category = 'books'")
+    fn refusal(builder: SearchBuilder<'_>) -> String {
+        match builder.into_request() {
+            Err(e) => e.to_string(),
+            Ok(request) => panic!("accepted: {}", serde_json::to_string(&request).unwrap()),
+        }
+    }
+
+    /// The body carries only keys the search route reads. Before this test it
+    /// carried `filter`, `search_mode`, `include_vectors`, `include_metadata`
+    /// and `timeout_ms`; the route ignored all five.
+    #[test]
+    fn request_body_has_only_the_routes_keys() {
+        let client = ProximaClient::for_tests("http://localhost:5678");
+        let sent = body(
+            SearchBuilder::new_client(&client, "products")
+                .vector(&[0.5, 0.25])
+                .top_k(25)
+                .approximate_with_nprobe(8)
+                .include_vectors(true)
+                .include_metadata(false)
+                .min_score(0.8)
+                .timeout_secs(3)
+                .filter_eq("category", "books"),
         );
-        assert_eq!(builder.mode.as_str(), "approximate:8");
-        assert!(builder.include_vectors);
-        assert!(!builder.include_metadata);
-        assert_eq!(builder.min_score, Some(0.8));
-        assert_eq!(builder.timeout_ms, Some(3000));
+
+        assert_eq!(
+            sent,
+            json!({
+                "vector": [0.5, 0.25],
+                "top_k": 25,
+                "nprobe": 8,
+                "include_vector": true,
+                "filters": [{"field": "category", "op": "eq", "value": "books"}],
+            })
+        );
     }
 
     #[test]
-    fn fluent_filter_builder_takes_precedence_over_raw_filter_string() {
+    fn builder_filters_are_sent_as_the_typed_list() {
         let client = ProximaClient::for_tests("http://localhost:5678");
-        let builder = SearchBuilder::new_client(&client, "products")
-            .filter("raw_filter")
-            .filter_eq("category", "tech")
-            .filter_ne("status", "draft")
-            .filter_gt("rating", 3)
-            .filter_gte("price", 10)
-            .filter_lt("price", 100)
-            .filter_lte("discount", 50)
-            .filter_range("year", 2020, 2024)
-            .filter_in("tag", vec!["ai", "db"])
-            .filter_contains("title", "vector")
-            .filter_exists("thumbnail");
+        let sent = body(
+            SearchBuilder::new_client(&client, "products")
+                .vector(&[0.5])
+                .filter_eq("category", "tech")
+                .filter_ne("status", "draft")
+                .filter_gt("rating", 3)
+                .filter_gte("price", 10)
+                .filter_lt("price", 100)
+                .filter_lte("discount", 50)
+                .filter_range("year", 2020, 2024)
+                .filter_in("tag", vec!["ai", "db"])
+                .filter_contains("title", "vector"),
+        );
 
-        let expression = builder.build_filter().unwrap();
+        assert_eq!(
+            sent["filters"],
+            json!([
+                {"field": "category", "op": "eq", "value": "tech"},
+                {"field": "status", "op": "neq", "value": "draft"},
+                {"field": "rating", "op": "gt", "value": 3},
+                {"field": "price", "op": "gte", "value": 10},
+                {"field": "price", "op": "lt", "value": 100},
+                {"field": "discount", "op": "lte", "value": 50},
+                {"field": "year", "op": "gte", "value": 2020},
+                {"field": "year", "op": "lte", "value": 2024},
+                {"field": "tag", "op": "in", "value": ["ai", "db"]},
+                {"field": "title", "op": "contains", "value": "vector"},
+            ])
+        );
+    }
 
-        assert!(expression.contains("category = 'tech'"));
-        assert!(expression.contains("status != 'draft'"));
-        assert!(expression.contains("rating > 3"));
-        assert!(expression.contains("price >= 10"));
-        assert!(expression.contains("price < 100"));
-        assert!(expression.contains("discount <= 50"));
-        assert!(expression.contains("year >= 2020"));
-        assert!(expression.contains("year <= 2024"));
-        assert!(expression.contains("tag IN ['ai', 'db']"));
-        assert!(expression.contains("title CONTAINS 'vector'"));
-        assert!(expression.contains("thumbnail EXISTS"));
-        assert!(!expression.contains("raw_filter"));
+    #[test]
+    fn a_prebuilt_filter_is_sent_and_no_filter_sends_no_key() {
+        let client = ProximaClient::for_tests("http://localhost:5678");
+        let filter = FilterBuilder::new().eq("a", 1).build();
+        let sent = body(
+            SearchBuilder::new_client(&client, "c")
+                .vector(&[0.5])
+                .with_filter(filter),
+        );
+        assert_eq!(
+            sent["filters"],
+            json!([{"field": "a", "op": "eq", "value": 1}])
+        );
+
+        let bare = body(SearchBuilder::new_client(&client, "c").vector(&[0.5]));
+        assert!(bare.get("filters").is_none(), "{bare}");
+        assert!(bare.get("nprobe").is_none(), "{bare}");
+    }
+
+    /// A filter the typed list cannot express is refused; sent without it, the
+    /// search would return unfiltered rows.
+    #[test]
+    fn filters_the_route_cannot_express_are_refused() {
+        let client = ProximaClient::for_tests("http://localhost:5678");
+        let base = || SearchBuilder::new_client(&client, "c").vector(&[0.5]);
+
+        let msg = refusal(base().filter("category = 'books'"));
+        assert!(
+            msg.contains("expression strings are not supported"),
+            "{msg}"
+        );
+
+        let msg = refusal(base().filter_exists("thumbnail"));
+        assert!(msg.contains("'exists'"), "{msg}");
+
+        let or = FilterBuilder::new().eq("a", 1).or().eq("b", 2).build();
+        let msg = refusal(base().with_filter(or));
+        assert!(msg.contains("OR groups are not supported"), "{msg}");
+    }
+
+    #[test]
+    fn results_read_props_into_metadata() {
+        let wire: SearchResponse = serde_json::from_value(json!({
+            "results": [{"id": "r1", "score": 0.5, "props": {"tag": "a", "n": 2}, "vector": [1.0]}],
+            "latency_ms": 1,
+            "request_id": "rq"
+        }))
+        .unwrap();
+        let result = SearchResult::from(wire.results.into_iter().next().unwrap());
+        assert_eq!(result.get_meta("tag"), Some("a"));
+        assert_eq!(result.get_meta("n"), Some("2"));
+        assert_eq!(result.vector, Some(vec![1.0]));
     }
 
     #[test]
@@ -593,42 +716,12 @@ mod tests {
     }
 
     #[test]
-    fn search_request_serialization_omits_collection_and_empty_optionals() {
-        let request = SearchRequest {
-            collection: "items".to_string(),
-            vector: vec![1.0, 2.0],
-            top_k: 10,
-            filter: None,
-            search_mode: Some("exact".to_string()),
-            include_vectors: false,
-            include_metadata: true,
-            timeout_ms: None,
-        };
-
-        let value = serde_json::to_value(request).unwrap();
-
-        assert_eq!(
-            value,
-            json!({
-                "vector": [1.0, 2.0],
-                "top_k": 10,
-                "search_mode": "exact",
-                "include_vectors": false,
-                "include_metadata": true
-            })
-        );
-    }
-
-    #[test]
-    fn search_response_and_result_metadata_round_trip() {
+    fn search_result_metadata_round_trip() {
         let result = SearchResult::new("vec_1", 0.91).with_metadata(HashMap::from([(
             "category".to_string(),
             "tech".to_string(),
         )]));
-        let response = SearchResponse {
-            results: vec![result.clone()],
-        };
-        let encoded = serde_json::to_value(&response.results).unwrap();
+        let encoded = serde_json::to_value(vec![result.clone()]).unwrap();
         let decoded: Vec<SearchResult> = serde_json::from_value(encoded).unwrap();
 
         assert_eq!(decoded[0].id, result.id);

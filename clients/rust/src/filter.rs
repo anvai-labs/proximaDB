@@ -172,6 +172,75 @@ impl Filter {
     }
 }
 
+/// One entry of the search route's `filters` list. The server combines the
+/// entries with AND.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TypedFilter {
+    /// Field name
+    pub field: String,
+    /// Operator, in the server's spelling
+    pub op: &'static str,
+    /// Comparison value
+    pub value: Value,
+}
+
+/// SDK operation name to the operator the search route accepts.
+fn wire_op(operation: &str) -> Option<&'static str> {
+    Some(match operation {
+        "equals" => "eq",
+        "not_equals" => "neq",
+        "gt" => "gt",
+        "gte" => "gte",
+        "lt" => "lt",
+        "lte" => "lte",
+        "in" => "in",
+        "contains" => "contains",
+        "starts_with" => "starts_with",
+        "ends_with" => "ends_with",
+        _ => return None,
+    })
+}
+
+impl Filter {
+    /// Lower the filter to the flat list the search route takes.
+    ///
+    /// A filter the list cannot express (an OR group, `not_in`, `exists`,
+    /// `is_null`) is an error naming the reason: sending the search without it
+    /// would return unfiltered rows.
+    pub fn to_typed_filters(&self) -> std::result::Result<Vec<TypedFilter>, String> {
+        let mut out = Vec::new();
+        self.root.push_typed_filters(&mut out)?;
+        Ok(out)
+    }
+}
+
+impl FilterGroup {
+    fn push_typed_filters(&self, out: &mut Vec<TypedFilter>) -> std::result::Result<(), String> {
+        if self.operator != "and" && self.conditions.len() > 1 {
+            return Err("OR groups are not supported by the REST search route".to_string());
+        }
+        for node in &self.conditions {
+            match node {
+                FilterNode::Condition(c) => {
+                    let (Some(op), Some(value)) = (wire_op(&c.operation), c.value.as_ref()) else {
+                        return Err(format!(
+                            "operation '{}' on field '{}' is not supported by the REST search route",
+                            c.operation, c.field
+                        ));
+                    };
+                    out.push(TypedFilter {
+                        field: c.field.clone(),
+                        op,
+                        value: value.clone(),
+                    });
+                }
+                FilterNode::Group(g) => g.push_typed_filters(out)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 impl FilterGroup {
     /// Convert group to expression string
     fn to_expression(&self) -> String {
