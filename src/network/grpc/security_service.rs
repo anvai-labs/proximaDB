@@ -432,10 +432,11 @@ impl SecurityServiceImpl {
             require_password_confirmation: false,
             audit_all_operations: true,
             encryption_policy: Some(proximadb_v1::DataEncryptionPolicy {
-                encrypt_at_rest: true,
+                // Stored data is not encrypted (TD-ENC-1).
+                encrypt_at_rest: false,
                 encrypt_in_transit: true,
                 key_id: String::new(),
-                key_rotation_days: 90,
+                key_rotation_days: 0,
             }),
         };
 

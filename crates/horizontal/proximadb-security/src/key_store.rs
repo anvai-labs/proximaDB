@@ -1,7 +1,8 @@
 //! Key Store for Field-Level Encryption
 //!
 //! Manages encryption keys with support for key rotation, versioning,
-//! and secure storage. Keys are stored encrypted at rest using a master key.
+//! and import. Keys live in memory only; the configured master key is parsed and
+//! not used yet.
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};

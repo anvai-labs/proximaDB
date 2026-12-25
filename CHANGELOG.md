@@ -66,6 +66,17 @@ compaction rewrites most of its rows; small segments keep a narrow one. `ncomp_f
 `[storage.sst_config.coarse_probe]` turns this off for models trained from then
 on (TD-IVF-3).
 
+**Documentation (security):** ProximaDB does not encrypt its data files or its
+WAL, and no setting turns that on. `config/production.toml`, the enterprise
+Kubernetes example and several documents said otherwise; they are corrected.
+Encrypt every volume and bucket that holds data (TD-ENC-1).
+
+**Changed (security, breaking):** the server no longer starts when security and
+audit logging are on and `[security.audit] encryption_enabled = true`. The
+setting only encoded sensitive fields as base64, which anyone can read. Set it
+to `false` and encrypt the volume that holds the audit log (TD-ENC-1). Fields
+that older audit files hold as base64 are their plain text; decode them as such.
+
 **Fixed (configuration):** `[storage.sst_config.coarse_probe]` may name any
 subset of its keys. Leaving out `enable_read_probe` or `enable_write_train` was
 a start-up error.

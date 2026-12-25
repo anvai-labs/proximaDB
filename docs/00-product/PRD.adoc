@@ -178,7 +178,8 @@ link:../06-internals/contributing.md[the contributing guide].
 
 == Compliance
 
-* **SOC 2** — access control, audit logging, and encryption at rest and in transit.
+* **SOC 2** — access control, audit logging, and encryption at rest and in transit. Encryption of stored data is
+  not available yet (TD-ENC-1).
 * **GDPR** — deletion that is honoured on every read surface (the read-after-write invariant) and per-tenant data
   placement.
 * Sector-specific requirements (MiFID II, SEC 17a-4) belong to the use cases that need them.

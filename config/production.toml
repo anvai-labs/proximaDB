@@ -139,7 +139,9 @@ permission_cache_ttl_minutes = 15
 
 [security.audit]
 enable_audit_logging = true
-encryption_enabled = true
+# Audit events cannot be encrypted yet: `true` stops the server at startup (TD-ENC-1).
+# Encrypt the volume that holds them.
+encryption_enabled = false
 retention_days = 2555  # 7 years for compliance
 enable_real_time_alerts = true
 # alert_webhook_url = "${PROXIMADB_SECURITY_WEBHOOK}"
@@ -159,5 +161,7 @@ ca_file = "/etc/proximadb/tls/ca.crt"
 [security.compliance]
 frameworks = ["SOC2", "GDPR", "HIPAA"]
 data_residency = "US"  # Configure based on requirements
-encryption_at_rest = true
+# ProximaDB does not encrypt its data files or WAL, and no setting turns that on (TD-ENC-1).
+# Nothing reads this value. Encrypt every volume and bucket that holds data.
+encryption_at_rest = false
 encryption_in_transit = true

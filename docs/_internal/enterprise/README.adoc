@@ -174,7 +174,7 @@ ProximaDB provides comprehensive enterprise security capabilities aligned with i
 
 * **Authentication**: SSO, OAuth2, JWT, API keys, mTLS with enterprise identity provider integration
 * **Authorization**: Role-based access control (RBAC) with granular permissions and tenant isolation
-* **Encryption**: TLS 1.3 for data in transit, AES-256 for data at rest, key management integration
+* **Encryption**: TLS 1.3 for data in transit, no encryption of stored data yet (TD-ENC-1)
 * **Audit Logging**: Comprehensive audit trails for all data access and administrative operations
 * **Network Security**: VPC isolation, private endpoints, IP allowlisting, and firewall integration
 
