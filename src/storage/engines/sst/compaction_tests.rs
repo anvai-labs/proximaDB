@@ -2233,23 +2233,57 @@ async fn ownerless_compaction_skips_publication_before_listing() -> anyhow::Resu
     Ok(())
 }
 
-/// TD-PAXDIR-1 D3: with the shared-model and directory write gates on, a
-/// compaction classifies its output with the collection's shared cell space
-/// (read from the published centroid directory beside the inputs) instead of
-/// training a new model, and republishes the directory for the output.
-#[tokio::test]
-#[serial]
-async fn shared_model_gate_classifies_compaction_output_with_the_collection_model()
--> anyhow::Result<()> {
-    use crate::storage::engines::sst::centroid_directory_publisher::{
-        load_newest_directory, publish_centroid_directory, read_segment_a0,
-    };
-    use crate::storage::engines::sst::segment_format::write_pax_segment_compacted;
-    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
-    use proximadb_block_format::VectorQuant;
-    use proximadb_records::{EmbeddingCell, ProximaRecord};
-    use proximadb_storage_filesystem_types::FileSystem;
+use crate::storage::engines::sst::centroid_directory_publisher::{
+    load_newest_directory, publish_centroid_directory, read_segment_a0,
+};
+use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
+use proximadb_storage_filesystem_types::FileSystem;
 
+/// The same vectors under different oids: every output row lies inside the
+/// shared model's trained radii, so no drift retrain can fire.
+fn shared_model_records(prefix: &str, rows: usize) -> Vec<proximadb_records::ProximaRecord> {
+    (0..rows)
+        .map(|i| proximadb_records::ProximaRecord {
+            oid: format!("{prefix}-{i:04}"),
+            tenant_id: "t".into(),
+            created_at_ns: 1_000 + i as i64,
+            updated_at_ns: 1_000 + i as i64,
+            embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
+                "",
+                "dense",
+                16,
+                (0..16)
+                    .map(|d| (((i * 131 + d * 17) % 251) as f32) * 0.01)
+                    .collect(),
+            )],
+            ..proximadb_records::ProximaRecord::default()
+        })
+        .collect()
+}
+
+fn write_shared_model_segment(
+    path: &std::path::Path,
+    prefix: &str,
+    rows: usize,
+) -> anyhow::Result<()> {
+    use proximadb_block_format::VectorQuant;
+    crate::storage::engines::sst::segment_format::write_pax_segment_compacted(
+        path,
+        &shared_model_records(prefix, rows),
+        "collection-7",
+        1,
+        VectorQuant::RaBitQ,
+        VectorQuant::Sq8,
+        false,
+        Some(16 * 1024),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Coalesced segments with four trained cells, the centroid directory, and the
+/// shared collection model.
+fn enable_shared_model_gates() {
     // SAFETY: nextest runs each test in its own process.
     unsafe {
         for (gate, value) in [
@@ -2262,42 +2296,108 @@ async fn shared_model_gate_classifies_compaction_output_with_the_collection_mode
             std::env::set_var(gate, value);
         }
     }
+}
+
+fn shared_model_task(
+    input_files: Vec<std::path::PathBuf>,
+    output: &std::path::Path,
+) -> CompactionTask {
+    CompactionTask {
+        collection_object_id: 7,
+        collection_identity: crate::core::stable_id::CollectionIdentity::default(),
+        level: 0,
+        input_files,
+        input_bytes: 0,
+        output_file: output.to_path_buf(),
+        priority: CompactionPriority::High,
+        block_size_kb: None,
+        compression_config: None,
+        precision_hint: None,
+        rg_layout: None,
+        vector_quant: None,
+        access_tier: None,
+        min_live_segments: None,
+    }
+}
+
+/// TD-IVF-3: beside a large segment with a narrow cell model, small compactions
+/// keep classifying into that model. Training there would give each output a
+/// cell space of its own and never replace the collection's model. The
+/// compaction that rewrites the large segment trains the wide model, and later
+/// small ones use it.
+#[tokio::test]
+#[serial]
+async fn small_compactions_keep_a_narrow_model_until_the_large_segment_is_rewritten()
+-> anyhow::Result<()> {
+    enable_shared_model_gates();
     let dir = tempfile::tempdir()?;
-    // The same vectors under different oids: every output row lies inside
-    // the shared model's trained radii, so no drift retrain can fire.
-    let records = |prefix: &str| -> Vec<ProximaRecord> {
-        (0..300)
-            .map(|i| ProximaRecord {
-                oid: format!("{prefix}-{i:04}"),
-                tenant_id: "t".into(),
-                created_at_ns: 1_000 + i as i64,
-                updated_at_ns: 1_000 + i as i64,
-                embeddings: vec![EmbeddingCell::new_fp32(
-                    "",
-                    "dense",
-                    16,
-                    (0..16)
-                        .map(|d| (((i * 131 + d * 17) % 251) as f32) * 0.01)
-                        .collect(),
-                )],
-                ..ProximaRecord::default()
-            })
-            .collect()
+    let fs = LocalFileSystem::new(LocalConfig::default()).await?;
+    let dir_url = dir.path().to_string_lossy().to_string();
+    let config = SstConfig::default();
+    let compaction = Compaction::new(config.clone()).await?;
+    let write_narrow = |name: &str, rows: usize| -> anyhow::Result<std::path::PathBuf> {
+        let path = dir.path().join(format!("segment_{name}.pax"));
+        // SAFETY: as above; the width a collection had before the floor.
+        unsafe { std::env::set_var("PROXIMADB_IVF_NCOMP", "2") };
+        write_shared_model_segment(&path, name, rows)?;
+        unsafe { std::env::remove_var("PROXIMADB_IVF_NCOMP") };
+        Ok(path)
     };
+    let compact = async |inputs: Vec<std::path::PathBuf>, name: &str| -> anyhow::Result<_> {
+        publish_centroid_directory(&fs, &dir_url).await?;
+        let output = dir.path().join(format!("segment_{name}.pax"));
+        let task = shared_model_task(inputs, &output);
+        crate::observability::io_trace::with_collection_scope(
+            Some("t"),
+            "bg:compaction",
+            compaction.perform_compaction_enhanced(&task, &config, None, None),
+        )
+        .await?;
+        let url = output.to_string_lossy().to_string();
+        let size = fs.metadata(&url).await?.size;
+        let a0 = read_segment_a0(&fs, &url, size).await?;
+        Ok((output, a0.expect("the output carries an A0").model))
+    };
+
+    let large = write_narrow("L2_large", 3_000)?;
+    let mut rewritten = vec![large];
+    for round in 0..2 {
+        let inputs = vec![
+            write_narrow(&format!("L0_{round}a"), 1_000)?,
+            write_narrow(&format!("L0_{round}b"), 1_000)?,
+        ];
+        let (output, model) = compact(inputs, &format!("L1_{round}")).await?;
+        assert_eq!(model.n_comp, 2, "round {round} classifies, not trains");
+        rewritten.push(output);
+        let directory = load_newest_directory(&fs, &dir_url).await;
+        let models = directory.map(|d| d.models.len());
+        assert_eq!(models, Some(1), "round {round}: one cell space");
+    }
+
+    let (_, wide) = compact(rewritten, "L2_rewritten").await?;
+    assert_eq!(wide.n_comp, 16, "the rewrite trains at the floor");
+
+    let inputs = vec![write_narrow("L0_2a", 1_000)?, write_narrow("L0_2b", 1_000)?];
+    let (_, after) = compact(inputs, "L1_2").await?;
+    assert_eq!(after.pca_components, wide.pca_components);
+    assert_eq!(after.centroids, wide.centroids, "one cell space again");
+    Ok(())
+}
+
+/// TD-PAXDIR-1 D3: with the shared-model and directory write gates on, a
+/// compaction classifies its output with the collection's shared cell space
+/// (read from the published centroid directory beside the inputs) instead of
+/// training a new model, and republishes the directory for the output.
+#[tokio::test]
+#[serial]
+async fn shared_model_gate_classifies_compaction_output_with_the_collection_model()
+-> anyhow::Result<()> {
+    enable_shared_model_gates();
+    let dir = tempfile::tempdir()?;
     let input_a = dir.path().join("segment_L0_a.pax");
     let input_b = dir.path().join("segment_L0_b.pax");
     for (path, prefix) in [(&input_a, "a"), (&input_b, "b")] {
-        write_pax_segment_compacted(
-            path,
-            &records(prefix),
-            "collection-7",
-            1,
-            VectorQuant::RaBitQ,
-            VectorQuant::Sq8,
-            false,
-            Some(16 * 1024),
-            None,
-        )?;
+        write_shared_model_segment(path, prefix, 300)?;
     }
     let fs = LocalFileSystem::new(LocalConfig::default()).await?;
     let dir_url = dir.path().to_string_lossy().to_string();
@@ -2316,22 +2416,7 @@ async fn shared_model_gate_classifies_compaction_output_with_the_collection_mode
     let output = dir.path().join("segment_L1_compacted.pax");
     let config = SstConfig::default();
     let compaction = Compaction::new(config.clone()).await?;
-    let task = CompactionTask {
-        collection_object_id: 7,
-        collection_identity: crate::core::stable_id::CollectionIdentity::default(),
-        level: 0,
-        input_files: vec![input_a, input_b],
-        input_bytes: 0,
-        output_file: output.clone(),
-        priority: CompactionPriority::High,
-        block_size_kb: None,
-        compression_config: None,
-        precision_hint: None,
-        rg_layout: None,
-        vector_quant: None,
-        access_tier: None,
-        min_live_segments: None,
-    };
+    let task = shared_model_task(vec![input_a, input_b], &output);
     crate::observability::io_trace::with_collection_scope(
         Some("t"),
         "bg:compaction",

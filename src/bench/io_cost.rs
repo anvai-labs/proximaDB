@@ -336,6 +336,35 @@ pub fn exact_ground_truth(
     Ok((sets, fallbacks.load(Ordering::Relaxed)))
 }
 
+/// Two distances this close are one distance: copies of a vector that were
+/// embedded separately differ by a few units in the last place of an `f32`.
+/// Relative to the distance, and absolute below 1.
+const SAME_DISTANCE: f32 = 1e-6;
+
+/// How many of the first `k` returned rows are no farther from `query` than the
+/// farthest true neighbour, each row counted once. `returned` and `truth` are row
+/// indices into `base`.
+fn hits_within_kth_distance(
+    base: &[Vec<f32>],
+    query: &[f32],
+    metric: DistanceMetric,
+    truth: impl Iterator<Item = usize>,
+    returned: impl Iterator<Item = usize>,
+    k: usize,
+) -> Result<u64> {
+    let distance = |row: usize| exact_distance(metric, query, &base[row]);
+    let mut kth = f32::NEG_INFINITY;
+    for row in truth {
+        kth = kth.max(distance(row)?);
+    }
+    let kth = kth + SAME_DISTANCE * kth.abs().max(1.0);
+    let mut near = 0;
+    for row in returned.take(k).collect::<HashSet<usize>>() {
+        near += u64::from(distance(row)? <= kth);
+    }
+    Ok(near)
+}
+
 /// `percentile` of an ascending-sorted sample (0..=100); 0 when empty.
 pub fn percentile_us(sorted: &[u64], percentile: usize) -> u64 {
     if sorted.is_empty() {
@@ -631,6 +660,10 @@ pub struct IoCostCell {
     pub nprobe: Option<usize>,
     pub budget_target_bytes: Option<u64>,
     pub recall_at_k: f64,
+    /// Recall that accepts any row as near as the k-th true neighbour, see
+    /// [`CellAccumulator::recall_by_distance`]. Above `recall_at_k` when the
+    /// corpus holds copies of a vector.
+    pub recall_by_distance: Option<f64>,
     pub queries: usize,
     pub gets_per_query: f64,
     pub range_gets_per_query: f64,
@@ -778,6 +811,8 @@ pub struct CellAccumulator {
     gt_total: u64,
     filter_violations: u64,
     hits_outside_corpus: u64,
+    /// Hits as near as the k-th neighbour, and the queries they were counted for.
+    hits_by_distance: (u64, usize),
     routes: HashMap<String, usize>,
     fewest_cascades: Option<u64>,
     tier_bytes: [u64; PAX_TIER_COUNT],
@@ -867,6 +902,21 @@ impl CellAccumulator {
         }
     }
 
+    /// Count one query's `near` hits, from [`hits_within_kth_distance`].
+    fn record_by_distance(&mut self, near: u64) {
+        self.hits_by_distance.0 = self.hits_by_distance.0.saturating_add(near);
+        self.hits_by_distance.1 += 1;
+    }
+
+    /// Hits no farther than the k-th true neighbour, divided by `k × queries`.
+    /// The truth set names `k` ids, so where several rows tie for the last
+    /// places it holds an arbitrary few of them and [`Self::recall_at_k`] counts
+    /// the others as misses. `None` unless every recorded query was counted.
+    pub fn recall_by_distance(&self) -> Option<f64> {
+        (self.gt_total > 0 && self.hits_by_distance.1 == self.elapsed_us.len())
+            .then(|| self.hits_by_distance.0 as f64 / self.gt_total as f64)
+    }
+
     pub fn filter_violations(&self) -> u64 {
         self.filter_violations
     }
@@ -939,6 +989,7 @@ impl CellAccumulator {
             nprobe: header.nprobe,
             budget_target_bytes: header.budget_target_bytes,
             recall_at_k: self.recall_at_k(),
+            recall_by_distance: self.recall_by_distance(),
             queries: self.elapsed_us.len(),
             gets_per_query,
             range_gets_per_query: self.per_query(self.range_gets),
@@ -1645,6 +1696,18 @@ async fn measure_queries(
             check,
             &corpus_rows,
         );
+        let row = |id: &str| corpus_rows.get(id).copied();
+        let returned = measured.hits.iter().take(top_k);
+        accumulator.record_by_distance(hits_within_kth_distance(
+            &corpus.base,
+            &corpus.queries[query_index],
+            metric,
+            ground_truth[query_index].iter().filter_map(|id| row(id)),
+            returned
+                .filter(|hit| passes.as_ref().is_none_or(|passes| passes(hit)))
+                .filter_map(|hit| row(&hit.id)),
+            top_k,
+        )?);
     }
     Ok(accumulator)
 }
@@ -1764,6 +1827,42 @@ mod tests {
         );
         // A metric the oracle does not implement is an error, not an L2 fallback.
         assert!(exact_distance(DistanceMetric::Hamming, &[0.0], &[1.0]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_of_the_last_neighbour_counts_by_distance_and_a_farther_row_does_not() -> Result<()> {
+        // Rows 1 and 2 are copies; a truth of two rows can name only one of them.
+        let base = vec![vec![0.0], vec![1.0], vec![1.0], vec![5.0]];
+        let near = |returned: &[usize], k| {
+            hits_within_kth_distance(
+                &base,
+                &[0.0],
+                DistanceMetric::Euclidean,
+                [0, 1].into_iter(),
+                returned.iter().copied(),
+                k,
+            )
+        };
+        assert_eq!(near(&[0, 2], 2)?, 2);
+        assert_eq!(near(&[0, 3], 2)?, 1);
+        // A copy that differs in the last place of an f32 is a copy; one that
+        // differs by far more is not.
+        let moved = |by: f32| {
+            hits_within_kth_distance(
+                &[vec![0.0], vec![1.0], vec![1.0 + by]],
+                &[0.0],
+                DistanceMetric::Euclidean,
+                [0, 1].into_iter(),
+                [0, 2].into_iter(),
+                2,
+            )
+        };
+        assert_eq!(moved(f32::EPSILON)?, 2);
+        assert_eq!(moved(1e-3)?, 1);
+        // One row returned twice is one row, and only the first k count.
+        assert_eq!(near(&[2, 2], 2)?, 1);
+        assert_eq!(near(&[3, 0, 1], 2)?, 1);
         Ok(())
     }
 

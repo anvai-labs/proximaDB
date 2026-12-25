@@ -51,17 +51,19 @@ link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence r
 |The same cascade at top-100|0.9946 at N=10k, 0.9925 at 100k, 0.9922 at 1M|Unfiltered, engine caches as shipped|`quant_matrix_sift_top100`
 |The same cascade on a 384-d text-embedding corpus (Hacker News MiniLM, cosine)|0.9810|299,900 rows, 100 held-out queries, 108.1 GETs and 97.03 MB per query warm|`quant_matrix_hn_minilm_384d_cosine`
 |The same cascade on a 384-d text-embedding corpus (Hacker News MiniLM, cosine)|0.9810|299,900 rows, 100 held-out queries, 108.2 GETs and 95.82 MB per query warm; measured again 2026-12-23 after TD-QTIER-9|`quant_matrix_hn_minilm_384d_cosine_after_qtier9`
-|The same cascade on a 768-d text-embedding corpus (InstructorXL embeddings of arXiv abstracts, cosine), compacted into one segment|0.9720|299,900 rows, 100 held-out queries, the default shortlist, survivor range cache disarmed: 55.3 GETs and 19.54 MB per query warm; 100 survivors keep 0.972 in 40.4 GETs and 8.68 MB|`quant_matrix_cosine_stage1_arxiv_768d`
+|The same cascade on a 768-d text-embedding corpus (InstructorXL embeddings of arXiv abstracts, cosine), compacted into one segment|0.9720|Measured before the cell-ranking width became 64 (TD-IVF-3); 299,900 rows, 100 held-out queries, the default shortlist, survivor range cache disarmed: 55.3 GETs and 19.54 MB per query warm; 100 survivors keep 0.972 in 40.4 GETs and 8.68 MB|`quant_matrix_cosine_stage1_arxiv_768d`
 |Under a metadata filter, filter-first cascade (N=100k)|0.9940 at 1% selectivity, 0.9880 at 12.5% selectivity, 0.9880 at 50% selectivity|Filter-column region off; with it written the recall is the same and a warm query reads 37% to 39% fewer bytes|`quant_matrix_filter_region_g4`
 |RaBitQ scan → SQ8 rerank, the default cascade as the ratchet harness read it on 2026-06-30|0.9905 at N=100k; 0.9920 at N=1M|L0-only, uncompacted layout of that build, its own flush batches and engine defaults; a different build and layout from the rows above, so this is a record of that reading and not a second figure for the rows above (TD-SIFTCOMPACT-1 records the layout caveat)|`pax_rabitq_sq8_sift1m_recall_at_10`
 |RaBitQ scan → SQ8 rerank, IVF off (the production flush path)|0.985 at N=1M|One segment for the whole corpus, 100 queries, 40 GETs per query; flush 35 s, against about 47 min with IVF at flush|`coalesced_rabitq_noivf_decisive_sift1m`
 |===
 
 Not measured, so not listed: the FP16 rerank tier on the engine's default path (the cascade cannot
-select it), INT8, TurboQuant, product quantization, any 768-d corpus and the compacted layout.
+select it), INT8 and TurboQuant. Compacted layouts at the current defaults, SIFT among them, are in
+ledger entry `quant_cell_ranking_width_64_default`.
 The INT8 distance is a real number since the scalar-kernels change (TD-QTIER-7) and is
-not on the engine's default cascade; it has no measured row. The product-quantization encoder
-still assigns its codes by hashing, and it has no measured row.
+not on the engine's default cascade; it has no measured row. Product-quantization
+is measured on its own and is not a path a collection can select: 0.440 recall@10 with 8-byte codes
+on 100,000 SIFT rows (`quant_pq8_recall_sift100000`, TD-QTIER-7).
 The matrix is produced by the `proximadb-ann-bench io-cost` harness:
 link:../td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1].
 

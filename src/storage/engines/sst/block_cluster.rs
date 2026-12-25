@@ -298,15 +298,6 @@ fn default_train_sample(k: usize) -> usize {
         .min(IVF_TRAIN_SAMPLE_CAP)
 }
 
-/// Compiled-in default for the coarse-PCA projection-width floor. **`0` =
-/// disabled**, i.e. the legacy formula below is used unchanged.
-///
-/// TD-IVF-3 measured the GET/query optimum at 32 (128-d) and 64 (384-d, 768-d)
-/// against a formula that yields 10–14, so this constant is the seam that will
-/// carry the widened default once the bake completes. It ships at `0` so the
-/// plumbing lands bit-identical and the flip is a one-line, revertible change.
-const IVF_NCOMP_FLOOR_DEFAULT: usize = 0;
-
 /// Ceiling applied to the *floor* (never to the legacy value, and never to the
 /// explicit `PROXIMADB_IVF_NCOMP` eval override).
 ///
@@ -337,12 +328,8 @@ const IVF_NCOMP_FLOOR_CEILING: usize = 64;
 /// `PROXIMADB_IVF_NCOMP` remains an **absolute** override, clamped only to `dim`:
 /// the bench harness sweeps widths (e.g. 128) deliberately outside the shipped
 /// policy band, and capping it would silently truncate those measurements.
-fn ivf_projection_dims(dim: usize, k: usize) -> usize {
-    if let Some(explicit) = std::env::var("PROXIMADB_IVF_NCOMP")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-    {
+fn ivf_projection_dims(dim: usize, k: usize, rows: usize) -> usize {
+    if let Some(explicit) = explicit_projection_dims() {
         return explicit.clamp(1, dim);
     }
     let ivf_a = std::env::var("PROXIMADB_IVF_NCOMP_A")
@@ -355,7 +342,40 @@ fn ivf_projection_dims(dim: usize, k: usize) -> usize {
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|x| *x > 0.0)
         .unwrap_or(1.5);
-    projection_dims_with_floor(dim, k, ivf_a, ivf_b, ivf_ncomp_floor())
+    let floor = affordable_floor(ivf_ncomp_floor(), dim, k, rows);
+    projection_dims_with_floor(dim, k, ivf_a, ivf_b, floor)
+}
+
+/// The absolute width override of the bench harness.
+fn explicit_projection_dims() -> Option<usize> {
+    std::env::var("PROXIMADB_IVF_NCOMP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+}
+
+/// A widened directory may take this share (1/32) of the segment's SQ8 bytes.
+const A0_WIDENING_SHARE: usize = 32;
+
+/// The part of `floor` a segment of `rows` rows can carry. Components and
+/// centroids take `(dim + k)·4` bytes per unit of width whatever the row count,
+/// so on a small segment the widened directory would cost a search more than the
+/// cells it skips. At `k << dim` the full 64 needs about 8,200 rows.
+fn affordable_floor(floor: usize, dim: usize, k: usize, rows: usize) -> usize {
+    let per_component = dim.saturating_add(k).saturating_mul(4 * A0_WIDENING_SHARE);
+    let affordable = rows.saturating_mul(dim) / per_component.max(1);
+    floor.min(IVF_NCOMP_FLOOR_CEILING).min(affordable).min(dim)
+}
+
+/// The width below which the collection's model is retrained when an output of
+/// `rows` rows is written. Only the floor counts, not the formula, whose value
+/// moves with the cell count. 0 while the harness overrides the width.
+fn shared_model_min_width(dim: usize, rows: usize, destination: Option<&str>) -> usize {
+    if explicit_projection_dims().is_some() || rows == 0 {
+        return 0;
+    }
+    let k = ivf_fine_cell_count(rows, dim, destination).min(rows);
+    affordable_floor(ivf_ncomp_floor(), dim, k, rows)
 }
 
 /// Pure width policy, split out so the floor can be tested across dimensions
@@ -363,8 +383,7 @@ fn ivf_projection_dims(dim: usize, k: usize) -> usize {
 /// edition 2024 precisely because they race across threads).
 ///
 /// The ceiling binds only `floor`, never the legacy term — so `floor == 0`
-/// reproduces the pre-TD-IVF-3 value exactly and this function is bit-identical
-/// until the default is flipped.
+/// reproduces the pre-TD-IVF-3 value exactly.
 fn projection_dims_with_floor(dim: usize, k: usize, a: f64, b: f64, floor: usize) -> usize {
     let dim_term = a * (dim as f64).log2();
     let k_term = b * (k.max(2) as f64).log2();
@@ -373,10 +392,10 @@ fn projection_dims_with_floor(dim: usize, k: usize, a: f64, b: f64, floor: usize
 }
 
 /// Resolved projection-width floor. Precedence: env `PROXIMADB_IVF_NCOMP_FLOOR`
-/// → TOML `[storage.sst_config.coarse_probe] ncomp_floor` → compiled-in
-/// [`IVF_NCOMP_FLOOR_DEFAULT`], mirroring [`ivf_probe_enabled`]. A malformed env
+/// → TOML `[storage.sst_config.coarse_probe] ncomp_floor` → the default of
+/// `CoarseProbeConfig` (64), mirroring [`ivf_probe_enabled`]. A malformed env
 /// value falls through to config rather than being read as `0`, so a typo cannot
-/// silently disable the widened default once it ships.
+/// silently disable the widened default.
 fn ivf_ncomp_floor() -> usize {
     std::env::var("PROXIMADB_IVF_NCOMP_FLOOR")
         .ok()
@@ -494,7 +513,7 @@ pub(crate) fn ivf_training_shape(
         .min(usable_rows);
     Some(IvfTrainingShape {
         k,
-        n_components: ivf_projection_dims(dim, k),
+        n_components: ivf_projection_dims(dim, k, usable_rows),
         train_sample,
         sample_step: usable_rows.div_ceil(train_sample).max(1),
     })
@@ -792,13 +811,20 @@ pub(crate) enum SharedModelVerdict {
     Outgrown(usize),
     /// The collection now needs this many cells; the model has more than twice.
     Oversized(usize),
+    /// The model ranks cells in fewer components than this, the width floor.
+    Narrow(usize),
 }
 
-/// The checks that need no classification: dimension, and whether the
-/// model's cell count still suits the collection. Cells are sized on the
-/// collection's rows (the rows the space covers, or the output if larger),
-/// not on one output — a minor compaction classifying into collection-sized
-/// cells is intended: the directory plans over distinct cells.
+/// The checks that need no classification: dimension, whether the model's cell
+/// count still suits the collection, and the width that ranks the cells. Cells
+/// are sized on the collection's rows (the rows the space covers, or the output
+/// if larger), not on one output — a minor compaction classifying into
+/// collection-sized cells is intended: the directory plans over distinct cells.
+///
+/// The width is a reason to retrain only for an output that becomes the
+/// collection's model (TD-IVF-3), and is sized on that output. A smaller output
+/// would train a cell space of its own, the next compaction would find the same
+/// narrow model, and every compaction would train again.
 pub(crate) fn shared_model_precheck(
     space: &proximadb_storage_common::centroid_directory::SharedCellSpace,
     output_rows: usize,
@@ -819,6 +845,12 @@ pub(crate) fn shared_model_precheck(
     }
     if needed.saturating_mul(SHARED_MODEL_MAX_GROWTH) < k {
         return SharedModelVerdict::Oversized(needed);
+    }
+    if output_rows as u64 > space.rows_after_retiring {
+        let width = shared_model_min_width(dim, output_rows, destination);
+        if (model.n_comp as usize) < width {
+            return SharedModelVerdict::Narrow(width);
+        }
     }
     SharedModelVerdict::Accept
 }
@@ -965,7 +997,7 @@ pub fn cluster_plan_pca_ivf(
     // recall@10 flat 0.989 for n_comp ∈ [4,128]); the k-term is the high-k
     // hedge. Clustering-only — search-time PCA keeps its own cap.
     let k = ivf_fine_cell_count(usable.len(), dim, destination);
-    let n_components = ivf_projection_dims(dim, k);
+    let n_components = ivf_projection_dims(dim, k, usable.len());
     // TD-WLP-4b sample-train: fit PCA + train k-means on a deterministic
     // ~SAMPLE subset (the covariance / centroids converge far before N=1M),
     // then project + assign ALL rows. Cuts pca_fit + kmeans ~N/sample (~20x at
@@ -2035,7 +2067,9 @@ mod kmeans_seed_gate_tests {
 /// TD-IVF-3: the coarse-PCA projection-width floor.
 #[cfg(test)]
 mod ncomp_floor_tests {
-    use super::{IVF_NCOMP_FLOOR_CEILING, parse_ncomp_floor, projection_dims_with_floor};
+    use super::{
+        IVF_NCOMP_FLOOR_CEILING, affordable_floor, parse_ncomp_floor, projection_dims_with_floor,
+    };
     use serial_test::serial;
 
     /// The three geometries the width study measured. With the floor disabled
@@ -2068,6 +2102,22 @@ mod ncomp_floor_tests {
                 assert!(got >= legacy, "the floor must never narrow the projection");
             }
         }
+    }
+
+    /// The widened directory stays within 1/32 of the segment's SQ8 bytes, so a
+    /// small segment keeps the narrow width and the measured ones get all 64.
+    #[test]
+    fn the_floor_is_only_as_wide_as_the_segment_can_carry() {
+        for dim in [128usize, 384, 768] {
+            assert_eq!(affordable_floor(64, dim, 256, 300_000), 64, "dim={dim}");
+            for rows in [0usize, 512, 2_000, 5_000] {
+                let width = affordable_floor(64, dim, 16, rows);
+                assert!(width < 64, "dim={dim} rows={rows}");
+                assert!(width * (dim + 16) * 4 * 32 <= rows * dim, "rows={rows}");
+            }
+        }
+        assert_eq!(affordable_floor(0, 384, 256, 300_000), 0);
+        assert_eq!(affordable_floor(64, 32, 1, 300_000), 32, "never above dim");
     }
 
     /// The ceiling sits at the measured optimum, and both constraints on it (A0
@@ -2107,8 +2157,8 @@ mod ncomp_floor_tests {
         }
     }
 
-    /// A malformed value must fall through to config, NOT read as 0. Once the
-    /// default ships widened, parsing a typo as 0 would silently restore the
+    /// A malformed value must fall through to config, NOT read as 0:
+    /// parsing a typo as 0 would silently restore the
     /// under-projecting formula on every segment written — the exact regression
     /// this floor exists to remove, with no error anywhere.
     #[test]
@@ -2217,6 +2267,8 @@ mod shared_model_tests {
         Arc::new(SharedCellSpace {
             model,
             covered_rows,
+            // The compaction rewrites every segment of the collection.
+            rows_after_retiring: 0,
         })
     }
 
@@ -2250,6 +2302,57 @@ mod shared_model_tests {
         assert_eq!(runs, non_empty);
     }
 
+    /// TD-IVF-3: a collection whose model is narrower than the width floor is
+    /// retrained at its next compaction; a wide model is kept.
+    #[test]
+    #[serial]
+    fn a_model_narrower_than_the_floor_is_retrained_and_a_wide_one_is_kept() {
+        const ROWS: usize = 4000;
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("PROXIMADB_IVF_NCOMP", "6") };
+        let narrow = space(train(&rows(ROWS, 0.0)));
+        unsafe { std::env::remove_var("PROXIMADB_IVF_NCOMP") };
+        assert_eq!(narrow.model.n_comp, 6);
+        assert_eq!(
+            shared_model_precheck(&narrow, ROWS, 16, None),
+            SharedModelVerdict::Narrow(16)
+        );
+        // An output that leaves a larger narrow space behind would not become
+        // the collection's model, so it does not train one.
+        let beside = |rows_after_retiring: usize| SharedCellSpace {
+            rows_after_retiring: rows_after_retiring as u64,
+            ..(*narrow).clone()
+        };
+        assert_eq!(
+            shared_model_precheck(&beside(ROWS), ROWS, 16, None),
+            SharedModelVerdict::Accept
+        );
+        assert_eq!(
+            shared_model_precheck(&beside(ROWS - 1), ROWS, 16, None),
+            SharedModelVerdict::Narrow(16)
+        );
+        // An output too small to carry the wider directory keeps the model.
+        assert_eq!(
+            shared_model_precheck(&narrow, 400, 16, None),
+            SharedModelVerdict::Accept
+        );
+        let wide = {
+            let _scope = CollectionModelScope::enter(Some(Arc::clone(&narrow)));
+            space(train(&rows(ROWS, 0.0)))
+        };
+        assert_eq!(wide.model.n_comp, 16, "retrained at the floor");
+        let kept = {
+            let _scope = CollectionModelScope::enter(Some(Arc::clone(&wide)));
+            train(&rows(ROWS, 0.0))
+        };
+        assert_eq!(kept.pca_components, wide.model.pca_components);
+        // With the floor off, the narrow model is kept too.
+        unsafe { std::env::set_var("PROXIMADB_IVF_NCOMP_FLOOR", "0") };
+        let verdict = shared_model_precheck(&narrow, ROWS, 16, None);
+        unsafe { std::env::remove_var("PROXIMADB_IVF_NCOMP_FLOOR") };
+        assert_eq!(verdict, SharedModelVerdict::Accept);
+    }
+
     #[test]
     #[serial]
     fn retrain_triggers_fire_on_drift_size_and_dimension() {
@@ -2277,6 +2380,7 @@ mod shared_model_tests {
         let grown = Arc::new(SharedCellSpace {
             model: shared.model.clone(),
             covered_rows: rows_needing(3 * k) as u64,
+            rows_after_retiring: 0,
         });
         assert!(matches!(
             shared_model_precheck(&grown, 400, 16, None),

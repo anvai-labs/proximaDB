@@ -1277,6 +1277,7 @@ pub(crate) fn cluster_external_mvcc(
         dim,
         usable_rows,
         destination_url,
+        estimated_training_peak_bytes <= max_working_memory_bytes,
     )? {
         Some(shared) => shared,
         None => {
@@ -1365,7 +1366,9 @@ pub(crate) fn cluster_external_mvcc(
 }
 
 /// TD-PAXDIR-1 D3: the collection's shared model as a spill classifier, or
-/// `None` when none is set for this write or a retrain trigger fires.
+/// `None` when none is set for this write or a retrain trigger fires. A model
+/// that is only too narrow is kept when training does not fit the working set
+/// (`can_train`): a wider ranking is a gain, not a reason to fail.
 /// Returns the classifier, the space's trained radii (squared) for the
 /// output to keep, and 0 rows trained. The
 /// dimension and cell-count checks run before any pass over the rows; drift
@@ -1376,6 +1379,7 @@ fn shared_spill_classifier(
     dim: usize,
     usable_rows: usize,
     destination_url: Option<&str>,
+    can_train: bool,
 ) -> Result<
     Option<(
         crate::storage::engines::sst::block_cluster::IvfProbeClassifier,
@@ -1399,7 +1403,12 @@ fn shared_spill_classifier(
         );
     };
     let verdict = shared_model_precheck(&space, usable_rows, dim, destination_url);
-    if verdict != SharedModelVerdict::Accept {
+    let keep = match verdict {
+        SharedModelVerdict::Accept => true,
+        SharedModelVerdict::Narrow(_) => !can_train,
+        _ => false,
+    };
+    if !keep {
         retrain(verdict);
         return Ok(None);
     }
@@ -2254,6 +2263,7 @@ mod tests {
         let shared = std::sync::Arc::new(
             proximadb_storage_common::centroid_directory::SharedCellSpace {
                 covered_rows: model.rows_covered(),
+                rows_after_retiring: 0,
                 model,
             },
         );
@@ -2282,6 +2292,53 @@ mod tests {
 
         let drifted = cluster(records(0, 50.0));
         assert_ne!(drifted.pca_mean, shared.model.pca_mean, "drift retrains");
+    }
+
+    /// TD-IVF-3: a shared model narrower than the width floor is trained again
+    /// on this path too, over the same rows, so neither drift nor size is why.
+    #[test]
+    #[serial_test::serial]
+    fn external_ivf_retrains_a_shared_model_narrower_than_the_floor() {
+        use crate::storage::engines::sst::block_cluster::{
+            CollectionModelScope, cluster_plan_ivf_probe,
+        };
+        let records = || {
+            (0..4_000)
+                .map(|index| vector_record(&format!("oid-{index:04}"), index))
+                .collect::<Vec<_>>()
+        };
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("PROXIMADB_IVF_NCOMP", "2") };
+        let narrow = cluster_plan_ivf_probe(&records(), 0, None)
+            .expect("train the narrow model")
+            .model;
+        unsafe { std::env::remove_var("PROXIMADB_IVF_NCOMP") };
+        assert_eq!(narrow.n_comp, 2);
+        let shared = std::sync::Arc::new(
+            proximadb_storage_common::centroid_directory::SharedCellSpace {
+                covered_rows: narrow.rows_covered(),
+                rows_after_retiring: 0,
+                model: narrow,
+            },
+        );
+        let width_with = |working_memory: u64| {
+            let root = tempfile::tempdir().expect("test root");
+            let winners = resolve_external_mvcc(
+                root.path(),
+                spill(records()).into_iter().map(Ok),
+                64 * 1024,
+                8,
+                10_000,
+            )
+            .expect("MVCC winners");
+            let _scope = CollectionModelScope::enter(Some(std::sync::Arc::clone(&shared)));
+            cluster_external_mvcc(winners, root.path(), 64 * 1024, 8, working_memory, None)
+                .expect("cluster")
+                .model()
+                .n_comp
+        };
+        assert_eq!(width_with(64 * 1024 * 1024), 8, "trained at the full 8-d");
+        assert_eq!(width_with(1024), 2, "training does not fit: model kept");
     }
 
     #[test]

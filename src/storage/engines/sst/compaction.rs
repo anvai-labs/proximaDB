@@ -19,6 +19,7 @@
 //! Implements level-based compaction strategy to prevent unbounded growth
 //! of SST files. Uses background workers to merge files when thresholds are exceeded.
 
+use super::block_cluster::CollectionModelScope;
 use super::block_format::BlockFormat;
 use super::compactor_impl::{SstCompactor, ZeroCopyCompactionStats};
 use super::retirement_ledger;
@@ -2672,15 +2673,39 @@ impl Compaction {
         present
     }
 
+    /// What a PAX output takes over from its inputs and its collection: the shred
+    /// spec and schema fingerprint (TD-FPRUNE-1 A1), and the shared cell model to
+    /// classify with (TD-PAXDIR-1 D3).
+    async fn pax_output_inheritance(
+        &self,
+        task: &CompactionTask,
+        collection_id: &str,
+    ) -> (
+        Vec<proximadb_block_format::ShredColumn>,
+        u64,
+        Option<Arc<proximadb_storage_common::centroid_directory::SharedCellSpace>>,
+    ) {
+        let (shred_spec, schema_fingerprint) =
+            Self::extract_shred_spec_and_fingerprint_from_inputs(
+                &self.filesystem_port(),
+                &task.input_files,
+                collection_id,
+            )
+            .await;
+        let collection_model = self.shared_collection_model(task).await;
+        (shred_spec, schema_fingerprint, collection_model)
+    }
+
     /// TD-PAXDIR-1 D3: the collection's shared cell space for an output in
     /// `output`'s directory — the space covering the most rows in the newest
     /// valid centroid directory — when `PROXIMADB_PAX_WRITE_SHARED_MODEL` is
     /// on. It needs a published directory, so it also requires the directory
     /// write gate (no LIST or GET otherwise). `None` trains as before; the
-    /// writer still retrains on drift, growth or a dimension mismatch.
+    /// writer still retrains on drift, growth, a dimension mismatch, or a model
+    /// narrower than the width floor that this output replaces.
     async fn shared_collection_model(
         &self,
-        output: &Path,
+        task: &CompactionTask,
     ) -> Option<Arc<proximadb_storage_common::centroid_directory::SharedCellSpace>> {
         use super::centroid_directory_publisher::{
             centroid_directory_write_enabled, load_newest_directory,
@@ -2688,11 +2713,16 @@ impl Compaction {
         if !super::block_cluster::shared_model_enabled() || !centroid_directory_write_enabled() {
             return None;
         }
-        let dir_url = output.parent()?.to_string_lossy().into_owned();
+        let dir_url = task.output_file.parent()?.to_string_lossy().into_owned();
         let fs = self.filesystem_factory.get_filesystem(&dir_url).ok()?;
+        let retiring: Vec<&str> = task
+            .input_files
+            .iter()
+            .filter_map(|input| input.file_name()?.to_str())
+            .collect();
         load_newest_directory(fs.as_ref(), &dir_url)
             .await?
-            .collection_model()
+            .collection_model_for_compaction(&retiring)
             .map(Arc::new)
     }
 
@@ -3117,11 +3147,8 @@ impl Compaction {
                     ))
                 })?;
             // TD-PAXDIR-1 D3: classify with the collection's shared model.
-            let collection_model = self.shared_collection_model(&task.output_file).await;
-            let model_scope =
-                crate::storage::engines::sst::block_cluster::CollectionModelScope::enter(
-                    collection_model,
-                );
+            let collection_model = self.shared_collection_model(task).await;
+            let model_scope = CollectionModelScope::enter(collection_model);
             let clustered = cluster_external_mvcc(
                 winners,
                 &scratch_root,
@@ -3945,20 +3972,10 @@ impl Compaction {
                     // / schema in hand at compaction). The merged records keep their
                     // `props` (ADR-055), so re-shred with the same spec reproduces
                     // the columns. Empty (legacy/non-shredded inputs) ⇒ byte-identical.
-                    let (shred_spec, schema_fingerprint) =
-                        Self::extract_shred_spec_and_fingerprint_from_inputs(
-                            &self.filesystem_port(),
-                            &task.input_files,
-                            &collection_id,
-                        )
-                        .await;
-                    // TD-PAXDIR-1 D3: classify with the collection's shared
-                    // model (scoped to the synchronous write below).
-                    let collection_model = self.shared_collection_model(&task.output_file).await;
-                    let model_scope =
-                        crate::storage::engines::sst::block_cluster::CollectionModelScope::enter(
-                            collection_model,
-                        );
+                    let (shred_spec, schema_fingerprint, collection_model) =
+                        self.pax_output_inheritance(task, &collection_id).await;
+                    // Scoped to the synchronous write below.
+                    let model_scope = CollectionModelScope::enter(collection_model);
                     if cache_on_write.includes_invariants() {
                         let write = crate::storage::engines::sst::segment_format::
                             write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
@@ -4137,20 +4154,10 @@ impl Compaction {
                     // TD-FPRUNE-1 A1: preserve shredded filterable-tag columns across
                     // compaction (see the atomic arm above) — rebuild the spec from an
                     // input segment's self-describing footer.
-                    let (shred_spec, schema_fingerprint) =
-                        Self::extract_shred_spec_and_fingerprint_from_inputs(
-                            &self.filesystem_port(),
-                            &task.input_files,
-                            &collection_id,
-                        )
-                        .await;
-                    // TD-PAXDIR-1 D3: classify with the collection's shared
-                    // model (scoped to the synchronous write below).
-                    let collection_model = self.shared_collection_model(&task.output_file).await;
-                    let model_scope =
-                        crate::storage::engines::sst::block_cluster::CollectionModelScope::enter(
-                            collection_model,
-                        );
+                    let (shred_spec, schema_fingerprint, collection_model) =
+                        self.pax_output_inheritance(task, &collection_id).await;
+                    // Scoped to the synchronous write below.
+                    let model_scope = CollectionModelScope::enter(collection_model);
                     if cache_on_write.includes_invariants() {
                         let write = crate::storage::engines::sst::segment_format::
                             write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(

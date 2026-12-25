@@ -141,14 +141,12 @@ fn kmeans_clustering_with_rng<R: Rng + ?Sized>(
     centroids.push(first_centroid);
 
     for _ in 1..k {
-        // Reuse distances buffer — reset to INFINITY.
-        distances.iter_mut().for_each(|d| *d = f32::INFINITY);
-
-        // Distance to the nearest existing centroid for each point.
-        for (i, vector) in vectors.iter().enumerate() {
-            for centroid in &centroids {
-                let dist = sq_l2(vector, centroid);
-                distances[i] = distances[i].min(dist);
+        // Distance to the nearest existing centroid for each point. The buffer
+        // already holds the minimum over the earlier centroids, so only the
+        // newest can lower it: O(n·k) for the whole initialization.
+        if let Some(newest) = centroids.last() {
+            for (distance, vector) in distances.iter_mut().zip(vectors) {
+                *distance = distance.min(sq_l2(vector, newest));
             }
         }
 
@@ -259,6 +257,59 @@ pub fn nearest_centroid(vector: &[f32], centroids: &[Vec<f32>]) -> Option<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// k-means++ as its definition reads: every point's distance to every
+    /// centroid chosen so far, computed afresh for each new centroid.
+    fn plus_plus_from_scratch(vectors: &[Vec<f32>], k: usize, seed: u64) -> Vec<Vec<f32>> {
+        use rand::seq::SliceRandom;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut centroids = vec![vectors.choose(&mut rng).unwrap().clone()];
+        for _ in 1..k {
+            let distances: Vec<f32> = vectors
+                .iter()
+                .map(|v| {
+                    centroids
+                        .iter()
+                        .map(|c| sq_l2(v, c))
+                        .fold(f32::INFINITY, f32::min)
+                })
+                .collect();
+            let total: f32 = distances.iter().sum();
+            if total <= 0.0 {
+                centroids.push(vectors.choose(&mut rng).unwrap().clone());
+                continue;
+            }
+            let threshold = rng.r#gen::<f32>() * total;
+            let mut cumulative = 0.0;
+            for (i, distance) in distances.iter().enumerate() {
+                cumulative += distance;
+                if cumulative >= threshold {
+                    centroids.push(vectors[i].clone());
+                    break;
+                }
+            }
+        }
+        centroids
+    }
+
+    #[test]
+    fn initialization_picks_the_centroids_its_definition_picks() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let spread: Vec<Vec<f32>> = (0..400)
+            .map(|_| (0..9).map(|_| rng.r#gen::<f32>() * 4.0 - 2.0).collect())
+            .collect();
+        // Fewer distinct points than centroids reaches the all-zero branch.
+        let repeated: Vec<Vec<f32>> = (0..60).map(|i| vec![(i % 3) as f32; 9]).collect();
+        for (vectors, k) in [(&spread, 40), (&repeated, 12)] {
+            for seed in 0..5 {
+                assert_eq!(
+                    kmeans_clustering_seeded(vectors, k, 0, 1e-3, seed).unwrap(),
+                    plus_plus_from_scratch(vectors, k, seed),
+                    "k {k}, seed {seed}"
+                );
+            }
+        }
+    }
 
     /// Three well-separated 2-D clusters: k-means must place one centroid in
     /// each cluster's neighbourhood and assignment must group members.
