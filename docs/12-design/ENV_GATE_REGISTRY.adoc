@@ -93,7 +93,7 @@ review refuses that. Filling the rows is TD-ENVGATE-1 S4.
 | `PROXIMADB_CORPUS_VERSION_PATH` | Filesystem path for plan-cache corpus_version durability store. | unset = in-memory only (restart resets versions to 1) | opt-in; — | src/database.rs
 | `PROXIMADB_COUNT_FS_IO` | counting-FS physical GET/byte meters | OFF (eval) | ADR-027/030 | `crates/storage/proximadb-storage-filesystem-types/src/counting.rs (+1)`
 | `PROXIMADB_CROSS_MODEL_TX_ENABLED` | Enable the cross-model (graph+vector) transaction coordinator. | OFF (false) | opt-in; — | src/services/transaction/cross_model_coordinator.rs
-| `PROXIMADB_CRYPTO_MASTER_KEY` | Names the env var holding the WAL/file master encryption key | config-mirror default of `master_key_env_var`; key itself unset ⇒ no key material | config-mirror; — | `src/storage/persistence/write_ahead_log/config.rs`
+| `PROXIMADB_CRYPTO_MASTER_KEY` | Names the env var holding the WAL/file master encryption key. No effect today: only tests read a key (TD-ENC-1) | config-mirror default of `master_key_env_var`; key itself unset ⇒ no key material | config-mirror; — | `src/storage/persistence/write_ahead_log/config.rs`
 | `PROXIMADB_DATA_DIR` | Base data directory for the native engine / pgwire protocol handler. | "./data" | config-mirror; — | src/network/postgres/protocol.rs
 | `PROXIMADB_DF_BLOOM_SEMIJOIN` | Enable bloom-filter semijoin pushdown (fact-scan pruning vs dimension in-lists). | ON (true); `=0` opts out | kill-switch; TD-OLAP-3 | src/datafusion/engine_adapters/object_store_parquet_reader.rs
 | `PROXIMADB_DF_BLOOM_SEMIJOIN_MIN_KEYS` | Min in-list cardinality above which the bloom semijoin engages. | 256 | opt-in; TD-OLAP-3 | src/datafusion/engine_adapters/object_store_parquet_reader.rs

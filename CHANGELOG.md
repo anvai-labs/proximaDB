@@ -7,7 +7,12 @@ All notable changes to ProximaDB will be documented in this file.
 **Documentation (security):** ProximaDB does not encrypt its data files or its
 WAL, and no setting turns that on. `config/production.toml`, the enterprise
 Kubernetes example and several documents said otherwise; they are corrected.
-Encrypt the volume or the bucket (TD-ENC-1).
+Encrypt every volume and bucket that holds data (TD-ENC-1).
+
+**Changed (security, breaking):** the server no longer starts when security and
+audit logging are on and `[security.audit] encryption_enabled = true`. The
+setting only encoded sensitive fields as base64, which anyone can read. Set it
+to `false` and encrypt the volume that holds the audit log (TD-ENC-1).
 
 **Fixed (lost writes):** a write that carried an older time than the row's last
 write was accepted and then not returned: a gRPC upsert without `updated_at_ms`

@@ -3,7 +3,7 @@
 //! This module centralizes all disk I/O operations, removing them from batch strategies.
 //! It handles writing WAL data to disk, reading it back, and managing WAL files.
 //!
-//! TD-016: Integrated with WALEncryptionLayer for AES-256-GCM encryption at rest.
+//! It accepts a `WALEncryptionLayer`, which only tests pass: the WAL is not encrypted (TD-ENC-1).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};

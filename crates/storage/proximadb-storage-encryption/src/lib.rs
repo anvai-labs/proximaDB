@@ -1,17 +1,8 @@
-// Encryption at rest for ProximaDB
+// Encryption at rest for ProximaDB: AES-256-GCM building blocks and an
+// encrypting `FileSystem` wrapper.
 //
-// Provides AES-256-GCM encryption for all data at rest:
-// - WAL files
-// - SST files
-// - Parquet files
-// - Vector storage
-//
-// Features:
-// - AES-256-GCM authenticated encryption
-// - Hardware acceleration via AES-NI
-// - Per-file key derivation via HKDF
-// - Key rotation support
-// - <5% performance overhead
+// Not wired into the server: only tests turn it on, so stored data is not
+// encrypted. TD-ENC-1 lists what is missing, including faults of the wrapper.
 //
 // Extracted from the root crate's `src/storage/encryption` as a slice of the root-crate
 // decomposition (see `docs/history/planning/ROOT_CRATE_DECOMPOSITION_PLAN_2026_06_21.adoc`). The

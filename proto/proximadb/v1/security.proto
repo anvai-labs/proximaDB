@@ -356,7 +356,7 @@ message TenantSecurityPolicy {
 
 // Data encryption policy
 message DataEncryptionPolicy {
-  // Encrypt data at rest
+  // Encrypt data at rest. Not implemented: always false in answers (TD-ENC-1).
   bool encrypt_at_rest = 3;
 
   // Encrypt data in transit

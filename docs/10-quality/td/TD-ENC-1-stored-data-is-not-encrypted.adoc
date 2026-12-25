@@ -17,11 +17,19 @@ This was found by reading the code, not by inspecting the files of a running ser
 
 * **Data files.** `FilesystemFactory::maybe_wrap_with_encryption` wraps a store when
   `global_options.encryption` names an environment variable with a key. Only two tests in that
-  file set it. The server and the engines build their factories from `FilesystemConfig::default()`,
-  where it is unset, and no field of the server configuration reaches it.
+  file set it. The server and the engines build their factories from configurations that leave it
+  unset, and no field of the server configuration reaches it.
 * **WAL.** `WALEncryptionLayer::new` has no caller outside tests. The WAL configuration built from
   the server's settings leaves encryption at its default, which is off.
-* **The setting.** `[security.compliance] encryption_at_rest` is parsed and never read.
+* **Stores that no wrapper covers.** `ProximaObjectStore` (materialized Iceberg tables, cold graph
+  data) goes to the provider without a `FilesystemFactory`. The local disk cache and the policy
+  stores write their files directly.
+* **The setting.** `[security.compliance] encryption_at_rest` has a field and no reader.
+* **Audit log.** `[security.audit] encryption_enabled = true` drew a random key, returned the
+  plaintext and stored it as base64. That code is removed and the setting is now refused.
+* **The production file.** By reading, `config/production.toml` does not load as shipped: its
+  authentication section lacks the required `sso` table. A storage test already removes
+  `[security]` for that reason. Not confirmed by starting a server; not fixed here.
 
 == What is wrong with the wrapper itself
 
@@ -30,16 +38,18 @@ This was found by reading the code, not by inspecting the files of a running ser
   derives the key from the path alone.
 * A ranged read fetches and decrypts the whole file.
 * A missing encrypted file falls back to a plaintext one, without an error.
-* The file header is not authenticated.
+* The file header is not authenticated. By reading, a header edited to zero chunks makes a read
+  return the stored bytes without an error, and an empty file reads back as its 37-byte header.
 
 == What closes this
 
-. One server setting that turns encryption on for every factory the process builds, the WAL
-  included. When it is on and the key cannot be loaded, the server does not start.
+. One server setting that turns encryption on for every store the process writes: every factory,
+  the WAL, `ProximaObjectStore`, the disk cache, the policy stores and the audit log. When it is on and the key cannot be loaded, the server does not start.
 . A key per collection, wrapped by a key per tenant, with rotation that yields a new key, and
   deletion of a collection that destroys its key.
 . Ranged reads that fetch only the encrypted chunks they touch.
 . A plaintext file is refused unless a migration setting allows it.
 . A test that starts the server with the setting on, writes rows through a public interface, and
-  finds none of their bytes in any file or object it stored, the WAL included.
+  finds none of their bytes in any file or object it stored: the WAL, segments, a materialized
+  table, cold graph data, the disk cache and the audit log.
 . The claims corrected here change back only together with that test.

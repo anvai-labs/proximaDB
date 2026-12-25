@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Encryption-at-rest for ProximaDB: AES-256-GCM data/WAL encryption, HKDF key derivation/rotation, and a transparent encrypting FileSystem decorator"
+description = "Encryption-at-rest building blocks for ProximaDB (not wired into the server yet): AES-256-GCM, HKDF key derivation, and an encrypting FileSystem decorator"
 
 [lib]
 name = "proximadb_storage_encryption"
