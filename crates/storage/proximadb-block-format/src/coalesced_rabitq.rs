@@ -137,7 +137,7 @@ impl CoalescedRaBitQHeader {
 /// never starves concurrent queries (the search morsels own the other half —
 /// co-design headroom, mirroring TD-SEARCH-2's adaptive degree).
 /// `PROXIMADB_PAX_ENCODE_THREADS` overrides (1 = sequential).
-pub(crate) fn encode_pool_threads() -> usize {
+pub fn encode_pool_threads() -> usize {
     if let Ok(v) = std::env::var("PROXIMADB_PAX_ENCODE_THREADS")
         && let Ok(n) = v.trim().parse::<usize>()
         && n > 0

@@ -824,3 +824,47 @@ compiled-in seed and 11, shown as first / second.
 time is the engine's own trace (`PROXIMADB_TRACE_IVF_FLUSH=1`), with the k-means++ change, on a shared machine. The
 uncompacted layouts read 0.954 by id and 0.990 by distance with 119.7 GETs on MiniLM, and 0.985 by
 either count with 242.7 GETs on arXiv. Ledger entry `quant_cell_ranking_width_64_default`; reading: TD-IVF-3 and TD-QTIER-10.
+
+== Cells calibrated per segment (2026-12-25, TD-RDSTRAT-15)
+
+Compaction compares 256 of a segment's rows with every row and records how many cells hold a given
+share of their nearest neighbours; a search reads the count for its recall target. Default shortlist,
+1,000 held-out queries, 299,000 rows (SIFT 300,000, NYTimes 288,761), warm, survivor range cache
+disarmed, local disk. Each cell shows recall@k by distance, then MB per query. NYTimes (256-d,
+cosine) was not used to design the rule.
+
+[cols="2,1,1,1,1",options="header"]
+|===
+| Segments, k | Corpus | Today (`sqrt`) | Target 0.95 | Target 0.97
+| one, 10 | MiniLM | 0.952 / 13.1 | 0.970 / 16.6 | 0.975 / 18.3
+| | arXiv | 0.974 / 18.4 | 0.969 / 17.2 | 0.975 / 18.8
+| | SIFT | 0.980 / 9.1 | 0.966 / 6.3 | 0.970 / 6.9
+| | NYTimes | 0.815 / 16.1 | 0.965 / 54.3 | 0.975 / 61.5
+| one, 100 | MiniLM | 0.933 / 18.8 | 0.977 / 40.4 | 0.981 / 45.7
+| | arXiv | 0.964 / 27.3 | 0.973 / 33.0 | 0.978 / 37.5
+| | SIFT | 0.989 / 13.1 | 0.979 / 9.3 | 0.982 / 10.0
+| three, 10 | MiniLM | 0.950 / 23.1 | 0.976 / 34.0 | 0.981 / 36.9
+| | arXiv | 0.974 / 30.8 | 0.974 / 32.1 | 0.977 / 34.5
+| | SIFT | 0.987 / 18.6 | 0.978 / 11.7 | 0.980 / 12.7
+| | NYTimes | 0.829 / 26.8 | 0.971 / 68.3 | 0.974 / 69.6
+|===
+
+By id, MiniLM reads 0.917, 0.934 and 0.939 for one segment at k = 10, and NYTimes 0.795, 0.946 and
+0.957: both corpora hold copies of rows. Every target was met, and most were passed by 0.01 to 0.03,
+because half of the allowed loss is kept for the codes, which lose less than that.
+
+=== Time added to compaction
+
+The engine's own log of the step, two runs, four corpora side by side on a shared machine (load
+average about 30), so an upper estimate:
+
+[cols="2,^1,^1,^1",options="header"]
+|===
+| Corpus | 33,000 rows | 100,000 rows | 166,000 rows
+| MiniLM, 384-d | 1.1 to 1.7 | 1.9 to 2.9 | 3.4 to 6.8
+| arXiv, 768-d | 1.6 to 2.6 | 3.3 to 7.1 | 4.6 to 8.5
+| SIFT, 128-d | 0.7 to 1.4 | 2.4 to 2.7 | 4.1 to 4.7
+| NYTimes, 256-d | 1.3 to 1.5 | 1.6 to 3.0 | 5.4 to 5.5
+|===
+
+Ledger entry `quant_calibrated_cells_per_segment`; reading: TD-RDSTRAT-15 and TD-QTIER-10.

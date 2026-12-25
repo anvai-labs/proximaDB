@@ -198,6 +198,10 @@ pub struct SstCompactionTask {
     /// RaBitQ, silently re-encoding an sq8 or RawF32 collection on its first
     /// compaction.
     pub vector_quant: Option<proximadb_block_format::VectorQuant>,
+    /// The collection's distance metric, resolved by the task producer; the probe
+    /// calibration finds true neighbours with it (TD-RDSTRAT-15). `None` = not
+    /// known, and the output is not calibrated.
+    pub distance_metric: Option<proximadb_distance_kernel::engine::DistanceMetric>,
     /// TD-TIER-1 SC5: the collection's access tier for the compaction OUTPUT
     /// object, resolved by the task producer from the collection config.
     /// `None` = the account default (also what config-free producers set).
@@ -213,6 +217,15 @@ pub struct SstCompactionTask {
 }
 
 impl SstCompactionTask {
+    /// The metric to calibrate the output's probe under: the collection's, when
+    /// the server's probe policy reads calibrations and the cascade ranks it.
+    fn calibration_metric(&self) -> Option<proximadb_distance_kernel::engine::DistanceMetric> {
+        self.distance_metric.filter(|metric| {
+            super::segment_format::probe_calibration_requested()
+                && super::core::SstEngine::is_pax_cascade_metric(*metric)
+        })
+    }
+
     /// The collection's resolved base quant for this task's PAX output.
     fn resolved_vector_quant(&self) -> proximadb_block_format::VectorQuant {
         self.vector_quant
@@ -273,6 +286,7 @@ impl SstCompactionTask {
         self.collection_identity = origin.collection_identity;
         self.rg_layout = origin.rg_layout;
         self.vector_quant = origin.vector_quant;
+        self.distance_metric = origin.distance_metric;
         self.precision_hint = origin.precision_hint;
         self.block_size_kb = origin.block_size_kb;
         self.compression_config = origin.compression_config.clone();
@@ -1362,6 +1376,7 @@ impl Compaction {
         precision_hint: Option<proximadb_records::EmbeddingScalarType>,
         rg_layout: Option<bool>,
         vector_quant: Option<proximadb_block_format::VectorQuant>,
+        distance_metric: Option<proximadb_distance_kernel::engine::DistanceMetric>,
         access_tier: Option<proximadb_storage_filesystem_types::ObjectAccessTier>,
         collection_tags: &[String],
     ) -> Result<bool> {
@@ -1378,6 +1393,7 @@ impl Compaction {
         };
         task.rg_layout = rg_layout;
         task.vector_quant = vector_quant;
+        task.distance_metric = distance_metric;
         // TD-TIER-1 SC5: a `tier_by_level:` tag re-resolves the output tier by
         // the task's OUTPUT level; without it the collection's flat tier is
         // exactly today's behavior.
@@ -1412,6 +1428,7 @@ impl Compaction {
         precision_hint: Option<proximadb_records::EmbeddingScalarType>,
         rg_layout: Option<bool>,
         vector_quant: Option<proximadb_block_format::VectorQuant>,
+        distance_metric: Option<proximadb_distance_kernel::engine::DistanceMetric>,
         access_tier: Option<proximadb_storage_filesystem_types::ObjectAccessTier>,
         timeout: std::time::Duration,
         collection_tags: &[String],
@@ -1604,6 +1621,7 @@ impl Compaction {
                 precision_hint,
                 rg_layout,
                 vector_quant,
+                distance_metric,
                 // TD-TIER-1 SC5: full passes publish L1 outputs by design
                 // (re-pairing; see the filename comment above), so a
                 // `tier_by_level:` policy always resolves its first entry
@@ -2005,6 +2023,7 @@ impl Compaction {
                 precision_hint,
                 rg_layout: None,
                 vector_quant: None,
+                distance_metric: None,
                 access_tier: None,
                 min_live_segments: None,
             }));
@@ -3027,7 +3046,7 @@ impl Compaction {
         };
 
         enum SpillOrdering {
-            Ivf(ExternalClusterOutput),
+            Ivf(Box<ExternalClusterOutput>),
             Mvcc(ExternalMvccOutput),
         }
 
@@ -3195,7 +3214,8 @@ impl Compaction {
                 })?;
             // TD-PAXDIR-1 D3: classify with the collection's shared model.
             let collection_model = self.shared_collection_model(task).await;
-            let model_scope = CollectionModelScope::enter(collection_model);
+            let model_scope =
+                CollectionModelScope::enter(collection_model, task.calibration_metric());
             let clustered = cluster_external_mvcc(
                 winners,
                 &scratch_root,
@@ -3205,11 +3225,11 @@ impl Compaction {
                 task.output_file.to_str(),
             );
             drop(model_scope);
-            SpillOrdering::Ivf(clustered.map_err(|error| {
+            SpillOrdering::Ivf(Box::new(clustered.map_err(|error| {
                 crate::core::StorageError::SstEngine(format!(
                     "local-spill IVF ordering failed: {error}"
                 ))
-            })?)
+            })?))
         } else {
             SpillOrdering::Mvcc(winners)
         };
@@ -4040,7 +4060,8 @@ impl Compaction {
                     let (shred_spec, schema_fingerprint, collection_model) =
                         self.pax_output_inheritance(task, &collection_id).await;
                     // Scoped to the synchronous write below.
-                    let model_scope = CollectionModelScope::enter(collection_model);
+                    let model_scope =
+                        CollectionModelScope::enter(collection_model, task.calibration_metric());
                     if cache_on_write.includes_invariants() {
                         let write = crate::storage::engines::sst::segment_format::
                             write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
@@ -4222,7 +4243,8 @@ impl Compaction {
                     let (shred_spec, schema_fingerprint, collection_model) =
                         self.pax_output_inheritance(task, &collection_id).await;
                     // Scoped to the synchronous write below.
-                    let model_scope = CollectionModelScope::enter(collection_model);
+                    let model_scope =
+                        CollectionModelScope::enter(collection_model, task.calibration_metric());
                     if cache_on_write.includes_invariants() {
                         let write = crate::storage::engines::sst::segment_format::
                             write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
@@ -4906,6 +4928,7 @@ mod compaction_format_tests {
             vector_quant,
             access_tier: None,
             min_live_segments: None,
+            distance_metric: None,
         }
     }
 
