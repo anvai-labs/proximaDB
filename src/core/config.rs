@@ -1993,7 +1993,7 @@ impl CoarseProbeConfig {
             ));
         }
         let targets = proximadb_storage_common::probe_policy::TARGET_RECALL_RANGE;
-        if algorithm == ProbeAlgorithm::Calibrated && !targets.contains(&self.target_recall) {
+        if !targets.contains(&self.target_recall) {
             return Err(format!(
                 "{section}.target_recall must be between {} and {} (got {})",
                 targets.start(),

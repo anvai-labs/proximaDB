@@ -35,6 +35,8 @@
 
 use std::collections::HashMap;
 
+use crate::probe_calibration::ProbeCalibration;
+
 /// The named probe-band algorithms. Each is one pure fn below; the policy
 /// selects by name (`sqrt|cbrt|fourth_root|log|fixed|byte_budget|calibrated`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -130,6 +132,31 @@ impl ProbePolicy {
     /// of the allowed loss is left to the codes that rank the rows in them.
     pub fn target_cell_recall(&self) -> f64 {
         1.0 - (1.0 - self.target_recall) / 2.0
+    }
+
+    /// Cells to read in one segment of `pool` non-empty cells under `Calibrated`.
+    /// The calibration measured unfiltered searches of up to
+    /// [`ProbeCalibration::MAX_K`] neighbours. Matching rows lie farther out, and
+    /// so do more neighbours: there the count by the rule is the least.
+    pub fn calibrated_cells(
+        &self,
+        calibration: Option<&ProbeCalibration>,
+        k: usize,
+        pool: usize,
+        filtered: bool,
+    ) -> usize {
+        let by_rule = resolve_probe_plan(self, pool, 0, 0, 0).cells;
+        match calibration.and_then(|c| c.cells_for(k, self.target_cell_recall())) {
+            None => by_rule,
+            Some(cells) => {
+                let measured = self.bound(cells, pool);
+                if filtered || k > ProbeCalibration::MAX_K {
+                    measured.max(by_rule)
+                } else {
+                    measured
+                }
+            }
+        }
     }
 
     /// The configured floor and ceiling, then the cells there are.

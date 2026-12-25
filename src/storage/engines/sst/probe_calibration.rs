@@ -181,3 +181,38 @@ pub(crate) fn log_calibration(
         "calibrated the cells a search of this segment reads"
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The nearest rows are the ones a search of the collection's metric returns:
+    /// under the inner product the largest product, not the smallest.
+    #[test]
+    fn the_nearest_rows_follow_the_metric() {
+        let rows = [[1.0f32, 0.0], [9.0, 1.0], [1.1, 0.0], [-5.0, 0.0]];
+        for (metric, nearest) in [
+            (DistanceMetric::DotProduct, [1, 2, 3]),
+            (DistanceMetric::Euclidean, [2, 3, 1]),
+            (DistanceMetric::Cosine, [2, 1, 3]),
+        ] {
+            let mut calibrator =
+                CellCalibrator::new(metric, [(0, rows[0].to_vec())]).expect("a pool");
+            let rows: Vec<CellRow<'_>> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (i, &row[..], i))
+                .collect();
+            calibrator.observe(&rows);
+            let found: Vec<usize> = calibrator
+                .queries
+                .remove(0)
+                .nearest
+                .into_sorted_vec()
+                .iter()
+                .map(|n| n.ordinal)
+                .collect();
+            assert_eq!(found, nearest, "{metric:?}");
+        }
+    }
+}

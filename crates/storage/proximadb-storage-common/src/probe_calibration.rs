@@ -48,10 +48,13 @@ impl ProbeCalibration {
         Some(Self { queries, cells })
     }
 
+    /// The largest neighbour count measured. Above it, [`Self::cells_for`] is a
+    /// lower bound.
+    pub const MAX_K: usize = K_POINTS[K_POINTS.len() - 1];
+
     /// Cells that hold at least `recall` of the `k` nearest rows, or `None` when
     /// `recall` is above the last point measured. A `k` between two measured
-    /// ones takes the larger, which needs more cells; so does one above them all,
-    /// where the count is a lower bound.
+    /// ones takes the larger, which needs more cells.
     pub fn cells_for(&self, k: usize, recall: f64) -> Option<usize> {
         let curve = K_POINTS
             .iter()

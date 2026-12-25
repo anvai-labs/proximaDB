@@ -528,6 +528,18 @@ fn sc5_duplicate_tier_by_level_tag_last_wins() {
     );
 }
 
+/// TD-RDSTRAT-15: a follow-up task compacts under the collection's metric too,
+/// so its output is calibrated like the first.
+#[test]
+fn a_follow_up_task_keeps_the_collections_metric() {
+    use proximadb_distance_kernel::engine::DistanceMetric;
+    let mut origin = sc5_tier_task("/nonexistent/L1_a.pax", None);
+    origin.distance_metric = Some(DistanceMetric::Cosine);
+    let mut follow_up = sc5_tier_task("/nonexistent/L2_a.pax", None);
+    follow_up.inherit_collection_intent(&origin);
+    assert_eq!(follow_up.distance_metric, Some(DistanceMetric::Cosine));
+}
+
 /// Shared builder for the TD-TIER-1 SC5 tier-adoption tests: a task for one
 /// fixed collection dir whose output file and tier the test overrides.
 fn sc5_tier_task(output: &str, access_tier: Option<ObjectAccessTier>) -> CompactionTask {

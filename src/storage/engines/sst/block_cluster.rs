@@ -2435,6 +2435,7 @@ pub(crate) mod shared_model_tests {
     /// (same PCA and centroids, rows cell-contiguous in its cell order);
     /// outside the scope it trains as before.
     #[test]
+    #[serial]
     fn the_in_memory_plan_reuses_the_scoped_model() {
         let shared = space(train(&rows(400, 0.0)));
         let plan = {

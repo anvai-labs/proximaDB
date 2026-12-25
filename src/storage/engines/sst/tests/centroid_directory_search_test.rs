@@ -1313,22 +1313,22 @@ mod tests {
                 .expect("the compaction published a directory");
             assert_eq!(dir.segments.len(), 1);
             let segment = &dir.segments[0];
-            let asked = std::cell::Cell::new(0);
             let live = [LiveSegment {
                 name: segment.name.clone(),
                 size_bytes: segment.size_bytes,
             }];
-            dir.plan_probe(
-                &corpus.queries[0],
-                &live,
-                |usable| {
-                    asked.set(centroid_directory_nprobe_for(&url, usable, TOP_K));
-                    asked.get()
-                },
-                |_| 0,
-            )
-            .unwrap();
-            counts.push((segment.calibration, asked.get()));
+            let plan = dir
+                .plan_probe(
+                    &corpus.queries[0],
+                    &live,
+                    |usable| centroid_directory_nprobe_for(&url, usable, TOP_K),
+                    |_| 0,
+                )
+                .unwrap();
+            counts.push((
+                segment.calibration,
+                plan.cells_by_segment[&segment.name].len(),
+            ));
         }
         let (without, by_rule) = counts[0];
         assert_eq!(without, None, "the default policy measures nothing");

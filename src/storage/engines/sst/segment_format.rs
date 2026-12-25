@@ -4558,6 +4558,7 @@ fn coarse_probe_nprobe(
     k: usize,
     path: &str,
     dir: &proximadb_storage_common::coarse_directory::CoarseDirectory,
+    filtered: bool,
 ) -> usize {
     std::env::var("PROXIMADB_PAX_READ_COARSE_NPROBE")
         .ok()
@@ -4578,12 +4579,9 @@ fn coarse_probe_nprobe(
             let policy = cached_probe_policy();
             if policy.algorithm
                 == proximadb_storage_common::probe_policy::ProbeAlgorithm::Calibrated
-                && let Some(cells) = dir
-                    .model
-                    .calibration
-                    .and_then(|c| c.cells_for(k, policy.target_cell_recall()))
             {
-                return policy.bound(cells, k_c);
+                let calibration = dir.model.calibration.as_ref();
+                return policy.calibrated_cells(calibration, k, k_c, filtered);
             }
             if policy.algorithm
                 != proximadb_storage_common::probe_policy::ProbeAlgorithm::ByteBudget
@@ -4625,25 +4623,27 @@ pub(crate) fn centroid_directory_nprobe_for(
     first_url: &str,
     usable: &proximadb_storage_common::centroid_directory::UsableCells<'_>,
     k: usize,
-) -> usize {
-    std::env::var("PROXIMADB_PAX_READ_CENTROID_DIRECTORY_NPROBE")
+) -> proximadb_storage_common::centroid_directory::CellCount {
+    let total = std::env::var("PROXIMADB_PAX_READ_CENTROID_DIRECTORY_NPROBE")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n > 0)
+        .filter(|n| *n > 0);
+    // Policy read ONCE; the rowgroup budget (registry + env scan) is
+    // resolved ONLY for byte_budget — every other algorithm ignores
+    // it, and this runs per directory-planned query (#2419 review
+    // round 19; same rule as the per-segment path).
+    let policy = cached_probe_policy();
+    if total.is_none()
+        && policy.algorithm == proximadb_storage_common::probe_policy::ProbeAlgorithm::Calibrated
+        && let Some(cells) = usable.per_segment(|calibration, cells| {
+            // Filtered queries are planned per segment, never here.
+            policy.calibrated_cells(calibration, k, cells, false)
+        })
+    {
+        return cells;
+    }
+    total
         .unwrap_or_else(|| {
-            // Policy read ONCE; the rowgroup budget (registry + env scan) is
-            // resolved ONLY for byte_budget — every other algorithm ignores
-            // it, and this runs per directory-planned query (#2419 review
-            // round 19; same rule as the per-segment path).
-            let policy = cached_probe_policy();
-            if policy.algorithm
-                == proximadb_storage_common::probe_policy::ProbeAlgorithm::Calibrated
-                && let Some(cells) = usable.calibrated(k, policy.target_cell_recall(), |cells| {
-                    geometric_nprobe_with(&policy, cells, 0, 0, 0)
-                })
-            {
-                return policy.bound(cells, usable.cells);
-            }
             let rowgroup_bytes = if policy.algorithm
                 == proximadb_storage_common::probe_policy::ProbeAlgorithm::ByteBudget
             {
@@ -4661,6 +4661,7 @@ pub(crate) fn centroid_directory_nprobe_for(
             )
         })
         .min(usable.cells.max(1))
+        .into()
 }
 
 tokio::task_local! {
@@ -5105,7 +5106,7 @@ async fn coarse_probe_survivors(
     // ADR-104 D4: a count the request or the collection named is the probe's width;
     // otherwise the cost-derived rule.
     let nprobe = shortlist.coarse_nprobe().map_or_else(
-        || coarse_probe_nprobe(k_c, k, path, &dir),
+        || coarse_probe_nprobe(k_c, k, path, &dir, row_allow.is_some()),
         |n| n.get() as usize,
     );
     // TD-PAXDIR-1 D2: the collection directory already ranked this segment's
