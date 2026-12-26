@@ -212,9 +212,9 @@ async fn check_retirement_listing(pending: bool) -> anyhow::Result<()> {
     let input_url = format!("file://{}", input.display());
     if pending {
         super::retirement_ledger::record_pending(root.path(), &output, &[input_url]).await?;
-        let (files, lists) = traced_listing(&engine, &directory).await?;
-        assert_eq!(files, [output.clone()].into_iter().collect());
-        assert_eq!(lists, 0, "pending inputs are filtered on a cache hit");
+        // The cached listing might lack the output: listed anew, once.
+        assert_listing_refreshes_then_hits(&engine, &directory, std::slice::from_ref(&output))
+            .await?;
         compaction.drain_pending_for_dir(root.path()).await?;
     } else {
         assert!(

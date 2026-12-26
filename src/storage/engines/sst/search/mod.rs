@@ -223,7 +223,19 @@ tokio::task_local! {
     /// count and the scan share one LIST (the P5b gate run measured them as
     /// two sequential round trips on every query). Within one query both see
     /// the same segment set.
-    static DISCOVERY_MEMO: std::sync::Mutex<std::collections::HashMap<crate::storage::persistence::filesystem::DirectoryCacheIdentity, Vec<DiscoveredSstFile>>>;
+    static DISCOVERY_MEMO: DiscoveryMemo;
+}
+
+#[derive(Default)]
+struct DiscoveryMemo {
+    listings: std::sync::Mutex<
+        std::collections::HashMap<
+            crate::storage::persistence::filesystem::DirectoryCacheIdentity,
+            Vec<DiscoveredSstFile>,
+        >,
+    >,
+    /// The segments whose reading failed.
+    unread: std::sync::Mutex<Vec<String>>,
 }
 
 /// Run one search with a per-query discovery memo (see [`DISCOVERY_MEMO`]).
@@ -234,6 +246,22 @@ async fn scope_discovery_memo<F: std::future::Future>(search: F) -> F::Output {
             super::query_body::QueryBodies::default().scope(search),
         )
         .await
+}
+
+/// [`scope_discovery_memo`], also returning the segments the search could not read.
+async fn scope_search<T>(search: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
+    scope_discovery_memo(async {
+        let result = search.await;
+        let unread = DISCOVERY_MEMO.with(|memo| {
+            let mut unread = memo
+                .unread
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *unread)
+        });
+        (result, unread)
+    })
+    .await
 }
 
 /// The live segment data files in one LIST of a collection data directory:
@@ -1328,7 +1356,7 @@ impl SstEngine {
         // holding a concrete `SstEngine` (inherent method wins) are covered
         // too. An unidentified context is left unattributed.
         let collection_id = ctx.collection_id();
-        let search = scope_discovery_memo(self.search_vectors_unified_inner(ctx));
+        let search = self.search_live_segments(ctx);
         if collection_id.is_empty() {
             return search.await;
         }
@@ -1337,6 +1365,39 @@ impl SstEngine {
             search,
         )
         .await
+    }
+
+    /// How often a search is tried when segments it listed are gone.
+    const SEARCH_ATTEMPTS: usize = 3;
+
+    /// One search over segments that a compaction, here or on another server, may
+    /// replace while it runs. Compaction publishes its output before it deletes its
+    /// inputs, so a search that could not read a segment, because it is gone, runs
+    /// again on a new listing. A segment that is still there keeps the search's own
+    /// answer: a new listing would not help.
+    async fn search_live_segments(
+        &self,
+        ctx: &StorageQueryContext,
+    ) -> Result<Vec<OptimizedSearchRecord>> {
+        for _ in 0..Self::SEARCH_ATTEMPTS {
+            let (result, unread) = scope_search(self.search_vectors_unified_inner(ctx)).await;
+            let gone = join_all(unread.iter().map(|url| self.is_gone(url))).await;
+            if !gone.contains(&true) {
+                return result;
+            }
+            if let Some(directory) = ctx.collection_storage_path() {
+                invalidate_segment_listing_cache(self.filesystem(), &directory);
+            }
+            tracing::debug!(?unread, "a listed segment is gone; searching again");
+        }
+        anyhow::bail!("SST search: compaction kept replacing the segments being read")
+    }
+
+    async fn is_gone(&self, url: &str) -> bool {
+        match self.filesystem().get_filesystem(url) {
+            Ok(fs) => matches!(fs.exists(url).await, Ok(false)),
+            Err(_) => false,
+        }
     }
 
     async fn search_vectors_unified_inner(
@@ -2941,6 +3002,12 @@ impl SstEngine {
         if Self::scan_needs_reingest(error) {
             anyhow::bail!("SST search cannot rank segment '{sstable_path}': {error:#}");
         }
+        let _ = DISCOVERY_MEMO.try_with(|memo| {
+            memo.unread
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(sstable_path.to_string())
+        });
         if require_complete_scan {
             anyhow::bail!("SST exact scan failed for segment '{sstable_path}': {error}");
         }
@@ -3827,9 +3894,9 @@ impl SstEngine {
         &self,
         storage_url: &str,
     ) -> Result<Vec<DiscoveredSstFile>> {
-        // TD-PAXDIR-1 D7: within one search, reuse its first listing — minus
-        // anything retired since (the TD-COMPACT-13 pending set is re-read,
-        // as a fresh listing would filter it).
+        // TD-PAXDIR-1 D7: within one search, reuse its first listing, whole. A
+        // segment retired since then is still listed: its replacement is not in
+        // this listing, so without it its rows would be missing.
         let cache_key = self
             .filesystem()
             .directory_cache_identity(storage_url)
@@ -3837,20 +3904,19 @@ impl SstEngine {
             .flatten();
         let memo_key = cache_key.clone();
         if let Some(memo_key) = &memo_key
-            && let Ok(Some(mut files)) = DISCOVERY_MEMO.try_with(|memo| {
-                memo.lock()
+            && let Ok(Some(files)) = DISCOVERY_MEMO.try_with(|memo| {
+                memo.listings
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(memo_key)
                     .cloned()
             })
         {
-            let pending = crate::storage::engines::sst::retirement_ledger::pending_paths();
-            files.retain(|f| !pending.contains(&f.url));
             return Ok(files);
         }
         // TD-PAXDIR-2 (L1): a live cross-query listing avoids the LIST entirely.
-        // The retirement filter is applied below (same as the per-query memo
-        // path) so superseded segments stop serving immediately.
+        // One that names a segment retired since is not used: it may lack the
+        // replacement. A new LIST has it, and leaves the retired segment out.
         let (generation_at_read, cached_files) = {
             let cache = segment_listing_cache();
             let mut guard = cache
@@ -3871,6 +3937,10 @@ impl SstEngine {
                 .map(|(_, f)| f.clone());
             (generation, files)
         };
+        let cached_files = cached_files.filter(|files| {
+            let pending = crate::storage::engines::sst::retirement_ledger::pending_paths();
+            !files.iter().any(|file| pending.contains(&file.url))
+        });
         let files = if let Some(files) = cached_files {
             files
         } else {
@@ -3881,16 +3951,12 @@ impl SstEngine {
         };
         if let Some(memo_key) = memo_key {
             let _ = DISCOVERY_MEMO.try_with(|memo| {
-                memo.lock()
+                memo.listings
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(memo_key, files.clone())
             });
         }
-        // The retirement filter: the cache may hold segments whose compaction
-        // published between the listing and this query.
-        let pending = crate::storage::engines::sst::retirement_ledger::pending_paths();
-        let mut files = files;
-        files.retain(|f| !pending.contains(&f.url));
         Ok(files)
     }
 
@@ -4492,8 +4558,8 @@ mod tests {
         check(relative.clone(), "rooted.pax", 0).await?;
 
         // Legacy ledgers retain file://./ references, while LIST now returns
-        // absolute URLs. A warm listing must apply the same pending filter as
-        // a fresh listing and the residency inventory, regardless of root_dir.
+        // absolute URLs. A warm listing that names a pending input is listed
+        // anew, once, and agrees with the residency inventory, regardless of root_dir.
         use crate::storage::engines::sst::{retirement_ledger, segment_io};
         let legacy_input = format!("file://./{relative}/cwd.pax");
         retirement_ledger::record_pending(
@@ -4507,11 +4573,11 @@ mod tests {
         retirement_ledger::register_collection_dir(cwd_collection.path()).await;
         let directory = format!("file://./{relative}");
         io_trace::scope(async {
-            assert!(engine.discover_sstable_files(&directory).await?.is_empty());
-            assert_eq!(
-                io_trace::snapshot().expect("warm listing trace").list_ops,
-                0
-            );
+            for _ in 0..2 {
+                assert!(engine.discover_sstable_files(&directory).await?.is_empty());
+                let trace = io_trace::snapshot().expect("warm listing trace");
+                assert_eq!(trace.list_ops, 1);
+            }
             Ok::<_, anyhow::Error>(())
         })
         .await?;
@@ -5514,6 +5580,137 @@ mod tests {
             ),
             "the error names the segment: {outcome}"
         );
+    }
+
+    /// A search whose listing names a segment that a compaction, say on another
+    /// server, has replaced since: it answers from the replacement, exact or not.
+    #[tokio::test]
+    async fn a_search_survives_the_replacement_of_a_segment_it_listed() {
+        let dim = 16usize;
+        for exact in [false, true] {
+            let cid = if exact { "replaced_exact" } else { "replaced" };
+            let (engine, collection) = file_backed_test_engine(cid, dim, Some("pax")).await;
+            for batch in legacy_rotation_records(480, dim, 7).chunks(240) {
+                flush_into(&engine, cid, &collection, batch.to_vec()).await;
+            }
+            let query: Vec<f32> = (0..dim).map(|d| (d * 5 % 97) as f32 * 0.01).collect();
+            let ctx = approximate_ctx(cid, &collection, &query, 10, None);
+            let directory = ctx.collection_storage_path().expect("a directory");
+            let listed = engine.discover_sstable_files(&directory).await;
+            assert_eq!(listed.expect("list").len(), 2, "now in the listing cache");
+            for (n, segment) in flushed_segments(&collection).iter().enumerate() {
+                let replacement = segment.with_file_name(format!("L1_replacement_{n}.pax"));
+                std::fs::rename(segment, replacement).expect("replace");
+            }
+            let metric = DistanceMetric::Euclidean;
+            assert_eq!(
+                search_outcome(&engine, cid, &collection, &query, metric, exact).await,
+                "10 rows",
+                "exact = {exact}"
+            );
+        }
+    }
+
+    /// A segment that is there but cannot be read: the search answers as it did
+    /// before, at once, and the listing stays cached. One that stays gone from
+    /// under every listing (here a link to nothing) ends in an error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_search_starts_over_only_for_a_segment_that_is_gone() {
+        let cases = [
+            (false, false, "10 rows"),
+            (false, true, "SST exact scan failed"),
+            (true, false, "compaction kept replacing the segments"),
+        ];
+        for (n, (gone, exact, expected)) in cases.into_iter().enumerate() {
+            let cid = format!("unread_{n}");
+            let (engine, collection) = file_backed_test_engine(&cid, 16, Some("pax")).await;
+            for batch in legacy_rotation_records(480, 16, 7).chunks(240) {
+                flush_into(&engine, &cid, &collection, batch.to_vec()).await;
+            }
+            let segment = &flushed_segments(&collection)[0];
+            if gone {
+                std::fs::remove_file(segment).expect("remove");
+                std::os::unix::fs::symlink("nothing", segment).expect("link");
+            } else {
+                std::fs::write(segment, b"no segment").expect("overwrite");
+            }
+            let query = [0.3; 16];
+            let metric = DistanceMetric::Euclidean;
+            let outcome = search_outcome(&engine, &cid, &collection, &query, metric, exact).await;
+            assert!(outcome.contains(expected), "{expected}: {outcome}");
+
+            let ctx = approximate_ctx(&cid, &collection, &query, 10, None);
+            let directory = ctx.collection_storage_path().expect("a directory");
+            let identity = engine.filesystem().directory_cache_identity(&directory);
+            let key = identity.expect("identity").expect("a cached directory");
+            let cache = segment_listing_cache().lock().expect("listing cache");
+            assert_eq!(cache.entries.contains_key(&key), !gone, "{expected}");
+        }
+    }
+
+    /// A compaction whose inputs could not be deleted: they are pending, and its
+    /// output is live. No listing may lack both.
+    #[tokio::test]
+    async fn a_listing_never_lacks_a_retired_segment_and_its_replacement() {
+        let cid = "retired";
+        let (engine, collection) = file_backed_test_engine(cid, 16, Some("pax")).await;
+        flush_into(
+            &engine,
+            cid,
+            &collection,
+            legacy_rotation_records(64, 16, 7),
+        )
+        .await;
+        let segment = flushed_segment(&collection).0;
+        let ctx = approximate_ctx(cid, &collection, &[0.3; 16], 10, None);
+        let directory = ctx.collection_storage_path().expect("a directory");
+        let list = || async {
+            let files = engine.discover_sstable_files(&directory).await;
+            let urls = files.expect("list").into_iter().map(|file| file.url);
+            urls.collect::<Vec<_>>()
+        };
+        let retired = scope_discovery_memo(async {
+            let first = list().await;
+            assert_eq!(first.len(), 1);
+            std::fs::copy(&segment, segment.with_file_name("L1_output.pax")).expect("publish");
+            crate::storage::engines::sst::retirement_ledger::mark_pending(&first);
+            assert_eq!(list().await, first, "one listing per search");
+            first
+        })
+        .await;
+        let next = list().await;
+        assert!(
+            next.len() == 1 && next[0].ends_with("L1_output.pax"),
+            "{next:?}"
+        );
+        crate::storage::engines::sst::retirement_ledger::mark_drained(&retired);
+    }
+
+    /// A lookup by id whose segments are replaced between its listing and its
+    /// first read. Every request takes 100 ms, so 150 ms is between the two.
+    #[tokio::test]
+    async fn a_lookup_by_id_survives_the_replacement_of_a_segment_it_listed() {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("PROXIMADB_TEST_FS_LATENCY_MS", "100") };
+        let cid = "replaced_lookup";
+        let (engine, collection) = file_backed_test_engine(cid, 16, Some("pax")).await;
+        let records = legacy_rotation_records(240, 16, 7);
+        let ids = [records[5].oid.clone()];
+        flush_into(&engine, cid, &collection, records).await;
+        let segment = flushed_segment(&collection).0;
+        let assignment = collection.storage_assignment.as_ref();
+        let identity =
+            crate::storage::trait_components::path_resolver::typed_identity_from_storage_assignment(
+                assignment,
+            );
+        let base = &assignment.expect("storage assignment").base_location;
+        let (found, ()) = tokio::join!(engine.point_lookup(cid, base, &ids, identity), async {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let replacement = segment.with_file_name("L1_replacement.pax");
+            std::fs::rename(&segment, replacement).expect("replace");
+        });
+        assert_eq!(found.expect("lookup").len(), 1);
     }
 
     /// TD-QTIER-2, a collection of which only one segment is legacy: the other
