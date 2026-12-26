@@ -556,19 +556,15 @@ pub(crate) fn run_restore(config: &Config, from: &Path, force: bool) -> anyhow::
              same absolute layout; relocation is not supported yet)\n{table}"
         );
     }
-    for cache in &target {
-        if cache.content != RootContent::ExcludedCache {
-            continue;
-        }
-        for file in &manifest.files {
-            let path = manifest.root(file.root)?.path.join(&file.path);
-            anyhow::ensure!(
-                !path.starts_with(&cache.path),
-                "the target configuration's cache {} would hold the backup's file {}",
-                cache.path.display(),
-                path.display()
-            );
-        }
+    // A forced restore empties the roots, and must not empty its own source.
+    let source = absolute(from)?;
+    for root in &target {
+        anyhow::ensure!(
+            !source.starts_with(&root.path) && !root.path.starts_with(&source),
+            "the backup {} must not be inside (or contain) storage root {}: move it first",
+            source.display(),
+            root.path.display()
+        );
     }
     let target_remote: Vec<UncoveredRoot> = root_plan(config)
         .remote
@@ -598,7 +594,7 @@ pub(crate) fn run_restore(config: &Config, from: &Path, force: bool) -> anyhow::
             continue;
         }
         anyhow::ensure!(
-            force,
+            force || root.content == RootContent::ExcludedCache,
             "storage root {} ({:?}) is not empty; refusing to overwrite it — re-run with --force \
              to replace its contents with the backup",
             root.path.display(),
@@ -636,11 +632,18 @@ pub(crate) fn run_restore(config: &Config, from: &Path, force: bool) -> anyhow::
     }
     for file in &manifest.files {
         let root = manifest.root(file.root)?;
+        let dst = root.path.join(&file.path);
+        // A version or shell that did not know the cache backed it up as data.
+        if roots
+            .iter()
+            .any(|root| root.content == RootContent::ExcludedCache && dst.starts_with(&root.path))
+        {
+            continue;
+        }
         let src = from
             .join(ROOTS_DIR)
             .join(file.root.to_string())
             .join(&file.path);
-        let dst = root.path.join(&file.path);
         let (size, sha256) = copy_hashing(&src, &dst).map_err(|e| {
             anyhow::anyhow!(
                 "{e:#} — the target roots are partially restored (the server will refuse to \
@@ -744,6 +747,7 @@ fn wipe_root(root: &Path, nested: &BTreeSet<PathBuf>, keep: &Path) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proximadb::core::config::LOCAL_DISK_CACHE_DIR;
 
     fn local_config(base: &Path) -> Config {
         let mut config = Config::default();
@@ -956,7 +960,11 @@ mod tests {
             ..Default::default()
         });
         seed(&config);
-        std::fs::write(base.join("cache/warm.bin"), b"derived").expect("write");
+        let warm = base
+            .join("cache")
+            .join(LOCAL_DISK_CACHE_DIR)
+            .join("warm.bin");
+        std::fs::write(warm, b"derived").expect("write");
 
         let backup = temp.path().join("bk");
         run_backup(&config, &backup).expect("backup");
@@ -1006,23 +1014,51 @@ mod tests {
         };
 
         backup(&on, "before the first start of a version with the cache");
-        let from_old = backup(&old, "old");
-        run_restore(&on, &from_old, true).expect("restore where the cache is new");
-
-        std::fs::write(base.join("server_data/pax-cache/left-behind"), b"cached").expect("write");
+        let entry = base
+            .join("server_data/pax-cache")
+            .join(LOCAL_DISK_CACHE_DIR)
+            .join("left-behind");
+        std::fs::write(&entry, b"cached").expect("write");
         let from_off = backup(&off, "off");
         let manifest = std::fs::read_to_string(from_off.join(MANIFEST_FILE)).expect("manifest");
-        assert!(
-            !manifest.contains("left-behind"),
-            "a cache left behind is not data"
-        );
-        run_restore(&old, &from_off, true).expect("restore where there is no cache");
+        assert!(!manifest.contains("left-behind"), "not data");
 
-        let mut over_data = on.clone();
-        let sst = over_data.storage.sst_config.get_or_insert_default();
-        sst.cache_local_disk_path = Some(base.join("server_data/pgwire").display().to_string());
-        let refused = run_restore(&over_data, &from_old, true).expect_err("cache over data");
-        assert!(refused.to_string().contains("would hold"), "{refused:#}");
+        let from_old = backup(&old, "a version that takes the cache for data");
+        run_restore(&on, &from_old, true).expect("restore where the cache is known");
+        assert!(!entry.exists(), "a restore starts with an empty cache");
+        run_restore(&old, &from_off, true).expect("restore where there is no cache");
+    }
+
+    /// The cache's path may be a shared directory, even the one with the backup.
+    #[test]
+    fn a_forced_restore_never_removes_what_is_not_the_servers() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = temp.path().join("live");
+        let mut config = local_config(&base);
+        seed(&config);
+        let shared = temp.path().join("shared");
+        let backup = shared.join("bk");
+        std::fs::create_dir_all(shared.join(LOCAL_DISK_CACHE_DIR)).expect("mkdir");
+        let cached = shared.join(LOCAL_DISK_CACHE_DIR).join("entry");
+        std::fs::write(&cached, b"cached").expect("write");
+        std::fs::write(shared.join("other"), b"another program's").expect("write");
+        run_backup(&config, &backup).expect("backup from a shell without the cache's path");
+
+        config.storage.default_cache_local_disk_path = Some(shared.display().to_string());
+        std::fs::remove_dir_all(&base).expect("empty roots");
+        run_restore(&config, &backup, false).expect("a cache does not call for --force");
+        assert!(!cached.exists());
+
+        std::fs::write(&cached, b"cached").expect("write");
+        run_restore(&config, &backup, true).expect("restore");
+        assert!(!cached.exists(), "only the cache is emptied");
+        assert!(shared.join("other").exists() && backup.join(MANIFEST_FILE).exists());
+
+        let inside = base.join("collections/bk");
+        std::fs::rename(&backup, &inside).expect("move into a storage root");
+        let refused = run_restore(&config, &inside, true).expect_err("source inside a root");
+        assert!(refused.to_string().contains("move it first"), "{refused:#}");
+        assert!(inside.join(MANIFEST_FILE).exists());
     }
 
     #[test]
@@ -1209,6 +1245,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let base = temp.path().join("live");
         let mut config = local_config(&base);
+        // Only the cache's own directory is excluded, so that is where it bites.
         let cache = base.join("collections").join("cache");
         config.storage.sst_config = Some(proximadb::core::config::SstConfig {
             data_directory: base.join("sst").display().to_string(),
@@ -1216,7 +1253,7 @@ mod tests {
             ..Default::default()
         });
         seed(&config);
-        let warehouse = cache.join("warehouse");
+        let warehouse = cache.join(LOCAL_DISK_CACHE_DIR).join("warehouse");
         std::fs::create_dir_all(&warehouse).expect("mkdir");
         std::fs::write(warehouse.join("part-0.parquet"), b"parquet").expect("part");
         durable_locations::write_record(
