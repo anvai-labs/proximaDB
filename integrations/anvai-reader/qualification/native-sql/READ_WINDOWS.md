@@ -94,3 +94,18 @@ At SF10 with 123 manifests, budgeted avoided 969 data GETs at a cost of
 metadata GETs independently. The auto and budgeted arms read identical
 byte counts on this projection. Compare wider projections and partial
 consumption before inferring an advantage of one over the other.
+
+### Evidence identity for the historical table
+
+The timed table above was produced from source
+`b460e926034808055aff2f7282c7b45d3f084547` (reachable only from the
+local `bench/reader-get-ladder` branch) with release executable SHA-256
+`cefe3173ef9fb184ff77f6c6cdd58fe1c96044608071f37d08b32e9f264d95eb`.
+The later review fixes in merged revision `9d058a215932a22c7d853b6eb170d2e1303d64c5`
+changed environment-gate coverage and tests; they did not rerun this table.
+The publication tickets and fixture digests of that run were not committed,
+so the per-scale counts in that table cannot be re-derived from this
+repository. Treat them as the recorded observation of that run.
+
+The current shared-default pin is a later revision. Its qualification uses
+new output directories and does not reuse these timings as its own evidence.

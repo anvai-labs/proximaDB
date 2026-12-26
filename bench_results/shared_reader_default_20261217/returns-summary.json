@@ -1,0 +1,107 @@
+{
+  "scale": 10,
+  "reference_binding": "live",
+  "live_checks_sha256": "e4c3ca9e5e99b033585853886aa042dfaaacc5e66a7e8e6a399aaf867e34afdd",
+  "arrow_manifest_sha256": "82921a91795c1b7b04ef0062974fe76140f9b6936d70209a54e04fc20c3a1918",
+  "binary_sha256": "40b46ebf67e5191ac5d70d56bca9be199bba2eedb547320112ae61e4e6676367",
+  "assignment_sha256": "f7e03eefed3248003fc9be90a20ef9ab0befa9c0455300716c9029b0f0857ffb",
+  "reader": "345f0db7b942d9243a17c36d2a2292e6349df359",
+  "attempts_sha256": "ee14893adaa97f9426abaf49d09ec9fe74c59cac8042db27e1442f5471622fd4",
+  "receipts_sha256": "a9139c072f1f0eb48f946c9c525e814888f7d67d1ac1b6f7b6f2e670e8c72bb4",
+  "plan_sha256": "2b0255ba45fb9912d61705bf5efeb71c4a9c0f6f93be544d679d88023d267928",
+  "summary": [
+    {
+      "suite": "pg103",
+      "statements": 2,
+      "routes": {
+        "native": 2
+      },
+      "results": {
+        "independent_match": 2
+      },
+      "metadata": {
+        "match": 2
+      },
+      "seconds": 2.128,
+      "rows": 200,
+      "scans": 14,
+      "hints": 4,
+      "postgres_label_differences": 0,
+      "filter_bindings": {
+        "bound": 4,
+        "declined": 0,
+        "unreported": 0
+      }
+    }
+  ],
+  "records": [
+    {
+      "key": "pg103.001",
+      "sql_sha256": "85ad09031d1f4d3768f241b784304a9c13585d1a470a78cee97be9da71d08e58",
+      "route": "native",
+      "seconds": 1.179944,
+      "output_sha256": "404fef17ec27dafbee515123029e337c54f67b04389b6c831af380833c979070",
+      "metadata": "match",
+      "rows": 100,
+      "scans": 6,
+      "hinted_scans": 2,
+      "candidate_pairs": 1647957,
+      "fields": 16,
+      "rows_read": 6386238,
+      "delivered_arrow_bytes": 251473807,
+      "peak_reserved": 64926782,
+      "filter_bindings": {
+        "bound": 2,
+        "declined": 0,
+        "unreported": 0
+      },
+      "references": {
+        "postgres": {
+          "source": "PostgreSQL 19",
+          "initial": "timeout",
+          "result": "reference_timeout"
+        },
+        "independent": {
+          "source": "Python integer arithmetic over pinned Iceberg",
+          "digest": "404fef17ec27dafbee515123029e337c54f67b04389b6c831af380833c979070",
+          "result": "match"
+        }
+      },
+      "result": "independent_match"
+    },
+    {
+      "key": "pg103.085",
+      "sql_sha256": "e87244fb3133bde974a03d6e12a8072e01e56d4e7954312e932bd533130bd08e",
+      "route": "native",
+      "seconds": 0.948179,
+      "output_sha256": "cc64c3c93e471b97515cdf6e9f27afdaccae687998df79e3dd93a853577dea69",
+      "metadata": "match",
+      "rows": 100,
+      "scans": 8,
+      "hinted_scans": 2,
+      "candidate_pairs": 1431753,
+      "fields": 34,
+      "rows_read": 4263520,
+      "delivered_arrow_bytes": 193613626,
+      "peak_reserved": 34710456,
+      "filter_bindings": {
+        "bound": 2,
+        "declined": 0,
+        "unreported": 0
+      },
+      "references": {
+        "postgres": {
+          "source": "PostgreSQL 19",
+          "initial": "timeout",
+          "result": "reference_timeout"
+        },
+        "independent": {
+          "source": "Python integer arithmetic over pinned Iceberg",
+          "digest": "cc64c3c93e471b97515cdf6e9f27afdaccae687998df79e3dd93a853577dea69",
+          "result": "match"
+        }
+      },
+      "result": "independent_match"
+    }
+  ]
+}

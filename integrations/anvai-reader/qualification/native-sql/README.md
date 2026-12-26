@@ -18,6 +18,9 @@ compared with published TPC-DS or TPC-H benchmark results.
 | `pg103` | 103 | PostgreSQL 19 on the pgdatalake dialect, with two parts each for 14, 23, 24 and 39 |
 | `h22` | 22 | Both DuckDB Arrow and PostgreSQL 19 on the 22 TPC-H templates |
 
+The current shared-default reader has [complete native PGWire evidence](SHARED_DEFAULT.md)
+for both scales, with the two SF10 reference timeouts reported separately.
+
 The two DS suites express the same 99 templates in different SQL. There are
 121 distinct templates and 224 input statements per scale. A suite position
 such as `pg103.085` is an ordinal. Use `index.csv` from the corpus tool to map
@@ -322,7 +325,9 @@ returns queries timed out and the two independent derivations matched.
 It runs the byte-identical SQL once in DuckDB on those snapshots and
 requires exact equality of the labels and ordered, unrounded cell strings,
 including NULLs. No alternate answer changes a strict gate or serves as
-evidence of a ProximaDB execution. The input digests and the attempted
+evidence of a ProximaDB execution. The offline alternate verifier does not
+resubmit statements. A targeted rerun creates separate live evidence without
+changing the original corpus or timeout status. The input digests and the attempted
 engine remain separate in both supplemental files.
 
 ```bash
@@ -342,8 +347,32 @@ reference directory and omit the capture and scratch options. The exact
 decimal capture records a digest for every answer CSV and its PostgreSQL
 status file. Keep the original capture digest separately. Replay
 verifies the receipt and input digests without submitting SQL to either
-server. Keep supplemental reports beside the matching ledger. The workload
-driver obtains each type OID in an independent Describe. Simple-query
+server. Keep supplemental reports beside the matching ledger.
+
+### Bind independent answers
+
+A fresh fixture needs independent answers bound to its own snapshot IDs
+before either the corpus or the targeted rerun can record `independent_match`.
+Run `derive_fee.py` once per fixture. Both paths below require it; without
+the bound answers the verifier rejects the result after the queries have
+already run.
+
+Run the two `derive_fee.py` commands from the earlier block if the answers
+are not already bound. They open their outputs exclusively, so skip them for
+a fixture that already carries the answers.
+
+For the pre-run path, follow the main SF10 procedure above. The runner then
+compares the two statements against the bound answers and records
+`independent_match`.
+
+```bash
+# Post-run: create separate live evidence for only the two timeout queries.
+"$py" alternate_returns.py "$fixture" "$fixture/native-returns" \
+    "$binary" "$STOCK19" "$fixture/alternate-returns" \
+    "$run/alternate-returns.json" --timeout 1800
+```
+
+The workload driver obtains each type OID in an independent Describe. Simple-query
 `psql --csv` records labels and values, without the raw RowDescription
 OIDs. The extended-protocol controls verify both Describe and Execute OIDs
 on their own SQL statements.

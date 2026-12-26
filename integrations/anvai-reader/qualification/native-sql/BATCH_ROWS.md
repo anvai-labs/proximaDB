@@ -26,6 +26,11 @@ result. A dash indicates the DuckDB control used its own defaults.
 
 ## Interpretation
 
+The PG19 FDW rows used their existing `budgeted` GUC default. ProximaDB's
+native rows used the reader's historical `off` policy. The current inherited
+`budgeted` native policy needs a fresh timing matrix; the correctness and
+physical-batch observations remain historical evidence for that earlier revision.
+
 Keep 1,024 by default. At SF10 the first native scan made 2,069 range
 requests at all four settings and each subsequent full scan made 248.
 Investigate first-touch range latency and per-file work before tuning decode
