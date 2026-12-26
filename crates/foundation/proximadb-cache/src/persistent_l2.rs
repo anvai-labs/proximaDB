@@ -2169,6 +2169,8 @@ fn join_error(error: tokio::task::JoinError) -> std::io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{
         CHECKSUM_CHUNK_BYTES, L2Class, PersistentByteStore, ProtectionGroup, canonical_location,
         object_key, stored_len,
