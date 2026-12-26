@@ -115,7 +115,7 @@ a simple Query message / an extended Sync group, a lone statement included) stag
 read path goes through the unit's staged view); and DML `RETURNING` columns are delivered. The
 contract and PostgreSQL's answers are in link:ADR-018-pgwire-sql-parity-roadmap.adoc[ADR-018],
 amendments 2026-12-15 and 2026-12-21. `[oltp] atomic_commit` no longer selects a pgwire COMMIT
-path (it keeps the direct-path multi-row append frame). D4's snapshots, REPEATABLE READ and row
+path, nor the frame of one write of several rows, which is always one group (it governs only a writer that appends to the shared WAL itself (a graph branch merge, a table drop)). D4's snapshots, REPEATABLE READ and row
 locks (TD-PGOLTP-4) remain open: a unit still holds its tables' op-locks until it ends.
 
 **Reading:** the storage spine (WAL → memtable → PAX/Parquet on object store, LSN-tracked
@@ -404,8 +404,9 @@ caller and a connection driving one statement at a time.
   configuration while those paths and same-unit reads are qualified.
   _Superseded 2026-12-24 (ADR-105 §3.2 R4): "Preserve the opt-in atomic WAL
   configuration" no longer holds for pgwire. A pgwire unit always commits as one
-  group frame, whatever `[oltp] atomic_commit` says; the setting governs only the
-  multi-row append of a direct write. Same-unit reads go through the staged view.
+  group frame, whatever `[oltp] atomic_commit` says, and so does one direct write
+  of several rows; the setting governs only a writer that appends to the shared WAL
+  itself (a graph branch merge, a table drop). Same-unit reads go through the staged view.
   DDL, COPY and multi-batch writes are not admitted into a unit: they are refused
   in an explicit transaction, and in an implicit unit they run after what it staged
   is committed (TD-PGOLTP-9)._
@@ -745,7 +746,8 @@ sequenceDiagram
   pre-GA directive. _Superseded 2026-12-24 for pgwire (ADR-105 §3.2 R4): a pgwire unit of more
   than one operation writes the group frame even with `atomic_commit = false`, and before that
   ratchet is green. A binary from before group frames cannot read such a WAL, so rolling back
-  across it is unsupported. The setting and its default stay for the direct append path._
+  across it is unsupported. So does any one write of several rows to a table (2026-12-25). The
+  setting and its default stay for a writer that appends to the shared WAL itself._
 * **Docs:** `SUPPORTED_SURFACE.adoc` keeps "PostgreSQL-style OLTP parity" under Experimental until
   PG-OLTP-1 is green. ADR-018 P3.B points here.
 

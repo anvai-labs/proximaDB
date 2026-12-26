@@ -4,6 +4,56 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Breaking (WAL on disk, pgwire transactions):** a pgwire transaction, explicit or implicit,
+that holds more than one operation writes one WAL group frame, even with
+`[oltp] atomic_commit = false`. So does any one write of several rows to a SQL table, over
+REST and gRPC too. A binary from before group frames cannot read that WAL.
+Rolling back across this change is unsupported: before upgrading, keep a copy of the data
+directory if you may need the older binary. There is no switch that turns it off.
+
+**Changed (REST, gRPC writes):** an open pgwire transaction holds the tables it has
+written until it ends. A REST or gRPC write to one of them waits at most 10 s, then
+gets the retryable lock conflict (HTTP 409, gRPC `ABORTED`) and writes nothing.
+
+**Changed (pgwire transactions):** a simple Query message, or the statements between two Syncs,
+is one implicit transaction, a lone statement included: an error undoes all of it. A
+transaction reads its own writes, its command tags count the rows it touched, and
+`RETURNING` returns columns. A transaction holds each table it writes until it ends. A write
+that waits for one ends at `lock_timeout` (now 10 s when unset, `55P03`) or
+`statement_timeout` (`57014`), and then acts on the rows that transaction left; a write whose
+client has gone while it waited is not applied. A transaction that already holds 64 MiB of
+staged rows takes no more (`54000`).
+
+**Changed (pgwire session settings):** `RESET` and `DISCARD ALL` reset session parameters (they
+did nothing), `SET default_transaction_read_only` takes effect, a `SET` in a transaction
+that does not commit is undone, and `SET LOCAL` ends with its transaction. A pool that
+sends `DISCARD ALL` must set `proximadb.write.tenant_id` again.
+
+**Changed (write buffer):** the size estimate that triggers flushes, back-pressure and the bulk
+write lane counts text, binary and nested property values. It charged 96 bytes for each,
+whatever its length, so collections with long text now flush earlier.
+
+**Fixed (missing rows, wrong data):** over pgwire, the rows `INSERT INTO b SELECT *
+FROM a` copied were found by key only: a scan or a count of `b` left them out.
+They are now rows of `b`. Values go to `b`'s columns by position (it was by name,
+and a value whose name `b` lacks was lost) or to the columns the statement lists,
+become those columns' types, and `DEFAULT`, `NOT NULL`, `CHECK`, `UNIQUE` and
+`FOREIGN KEY` apply. The statement writes all its rows or none, after a crash
+too; a large one could stop part way. It waits for a transaction that has written `b`. Rows an earlier
+version copied stay hidden and keep their keys taken: `DELETE` them by key and
+copy them again (TD-INSSEL-1).
+
+**Changed (pgwire):** `INSERT … SELECT` from anything but `SELECT * FROM one_table`,
+with `RETURNING`, or by a caller under a row or column access policy, is refused
+with `0A000`; the first said `XX000`, the second
+returned no rows. An `INSERT` that leaves a `NOT NULL` column without a default empty is
+`23502`, not `XX000`. A NULL in a JSON or JSONB column is copied as the JSON value
+`null`, as `INSERT … VALUES` writes it (TD-JSONNULL-1).
+
+**Fixed (wrong row changed):** a `DELETE` or `UPDATE` of the row whose `TEXT` primary
+key is the empty string changed the row whose key is `unknown`, if there was one,
+and never its own.
+
 ## [0.8.0] - 2026-12-26
 
 **Upgrade:** start 0.8.0 with an empty data directory or object-store prefix and
