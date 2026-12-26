@@ -28,6 +28,25 @@ table is 42P01, and one without a primary key is 42704.
 A table made before this keeps no trace of the constraint, so nothing can restore it. Add it
 with `ALTER TABLE … ADD CONSTRAINT`.
 
+== To do before this lands (found 2026-12-26)
+
+. **What a CHECK may say.** The evaluator (`evaluate_simple_check_expression`,
+  `crates/control/proximadb-catalog/src/relational.rs`) splits the text at blanks and knows
+  `column op literal` and `column op column`, joined by AND and OR. By reading, any other form,
+  `status IN ('a', 'b')` or `length(s) > 3`, is accepted by CREATE TABLE and then fails every write.
+  A column's CHECK was ignored until now, so such a table would stop taking rows. The CHECK is
+  to be read and evaluated by the reader of a write's WHERE, and one that reader cannot evaluate
+  is to be refused by the DDL with 0A000.
+. **ALTER TABLE … ADD CONSTRAINT** keeps a CHECK or a FOREIGN KEY in `properties` only
+  (`SchemaChange::AddConstraint`, `schema.rs`), which no write reads; a run showed that an added CHECK
+  is not enforced. Two unnamed CHECKs share one key, so the second replaces the first. Each constraint needs
+  a name (PostgreSQL's `t_b_check`, `t_r_fkey`), and one entry that writes read and
+  DROP CONSTRAINT removes.
+. **DROP COLUMN and RENAME COLUMN** leave a CHECK and a FOREIGN KEY over the column as they were
+  (by reading, `drop_column_from_identity`, `rename_column_in_identity`).
+. **Rows already in the table** are not checked when a constraint is added (by reading). PostgreSQL refuses
+  the ALTER.
+
 == Still dropped
 
 By reading, not run: `convert_column_def` accepts and ignores these, which PostgreSQL applies:
