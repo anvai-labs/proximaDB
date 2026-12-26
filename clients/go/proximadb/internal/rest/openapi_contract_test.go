@@ -607,7 +607,7 @@ func TestSearchRecordsRequestMatchesSpec(t *testing.T) {
 // the adapter sent no filter at all and the server answered unfiltered rows.
 func TestSearchRecordsSendsFiltersAndReadsProps(t *testing.T) {
 	srv, cap := newCapturingServer(t,
-		`{"results":[{"id":"r1","score":0.5,"props":{"tag":"a"},"vector":[1,2]}],"latency_ms":7,"total_matches":3,"request_id":"rq"}`)
+		`{"results":[{"id":"r1","score":0.5,"props":{"tag":{"type":"string","value":"a"},"n":{"type":"int","value":2}},"vector":[1,2]}],"latency_ms":7,"total_matches":3,"request_id":"rq"}`)
 	a := newTestAdapter(t, srv.URL)
 
 	q := &SearchQuery{
@@ -643,8 +643,9 @@ func TestSearchRecordsSendsFiltersAndReadsProps(t *testing.T) {
 		t.Fatalf("`ne` must be sent as the server's `neq`: %v", body.Filters[1])
 	}
 
-	if len(resp.Results) != 1 || resp.Results[0].Metadata["tag"] != "a" {
-		t.Fatalf("props must be read into Metadata: %+v", resp.Results)
+	// The route sends typed cells; Metadata holds the plain values.
+	if len(resp.Results) != 1 || resp.Results[0].Metadata["tag"] != "a" || resp.Results[0].Metadata["n"] != float64(2) {
+		t.Fatalf("props must be read into Metadata as plain values: %+v", resp.Results)
 	}
 	if len(resp.Results[0].Vector) != 2 || resp.TookMs != 7 || resp.TotalCount != 3 {
 		t.Fatalf("vector, latency_ms and total_matches must be read: %+v", resp)

@@ -132,7 +132,7 @@ async fn main() -> proximadb_sdk::Result<()> {
         .search()
         .vector(&query)
         .top_k(5)
-        .filter("category = 'programming'")
+        .filter_eq("category", "programming")
         .execute()
         .await?;
 

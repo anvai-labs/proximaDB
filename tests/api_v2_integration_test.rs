@@ -1447,7 +1447,12 @@ async fn test_search_refuses_an_undeclared_key() {
         let parsed: JsonValue = serde_json::from_str(&body)
             .unwrap_or_else(|e| panic!("400 body is JSON ({e}): {body}"));
         let message = parsed["error"]["message"].as_str().unwrap_or_default();
-        assert!(message.contains(key), "the error must name `{key}`: {body}");
+        // The whole phrase, not the bare key: the list of expected keys that
+        // follows contains `filters`, which a search for `filter` would match.
+        assert!(
+            message.contains(&format!("unknown field `{key}`")),
+            "the error must name `{key}` as the unknown field: {body}"
+        );
     }
 
     // The declared keys are still accepted together.
@@ -1456,10 +1461,13 @@ async fn test_search_refuses_an_undeclared_key() {
         "top_k": 10,
         "shortlist_multiplier": 2,
         "nprobe": 4,
-        "filters": [{"field": "category", "op": "eq", "value": "test"}],
-        "include_text": false,
+        "filters": [
+            {"field": "category", "op": "eq", "value": "test"},
+            {"field": "rank", "op": "between", "value": 0, "value_upper": 10}
+        ],
+        "include_text": true,
         "include_vector": true,
-        "debug": false
+        "debug": true
     });
     let status = harness.post_status(url, &request).await;
     assert_eq!(

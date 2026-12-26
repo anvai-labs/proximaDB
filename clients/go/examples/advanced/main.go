@@ -169,7 +169,9 @@ func main() {
 		fmt.Printf("Complex filter (category=A AND price>50): %d results\n", len(resp.Results))
 	}
 
-	// Filter: category IN ("A", "B") OR rating >= 4
+	// Filter: category IN ("A", "B") OR rating >= 4.
+	// The REST search route takes conditions that all have to hold, so over
+	// REST the SDK refuses an OR filter with an error and sends nothing.
 	orFilter := proximadb.Or(
 		proximadb.In("category", "A", "B"),
 		proximadb.Gte("rating", 4),

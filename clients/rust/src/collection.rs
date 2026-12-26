@@ -315,7 +315,7 @@ impl<'a> CollectionBuilder<'a> {
 ///     .search()
 ///     .vector(&query)
 ///     .top_k(10)
-///     .filter("category = 'tech'")
+///     .filter_eq("category", "tech")
 ///     .execute()
 ///     .await?;
 /// ```

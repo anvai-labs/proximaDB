@@ -548,10 +548,17 @@ pub fn range<V: Into<Value> + Clone>(field: impl Into<String>, min: V, max: V) -
 
 /// Create an AND filter combining multiple filters
 pub fn and_filters(filters: Vec<Filter>) -> Filter {
-    let conditions: Vec<FilterNode> = filters
-        .into_iter()
-        .flat_map(|f| f.root.conditions)
-        .collect();
+    // An AND child's conditions join this group. Any other child stays a
+    // group of its own: flattening it would turn `(a OR b) AND c` into
+    // `a AND b AND c`.
+    let mut conditions: Vec<FilterNode> = Vec::new();
+    for f in filters {
+        if f.root.operator == "and" {
+            conditions.extend(f.root.conditions);
+        } else {
+            conditions.push(FilterNode::Group(f.root));
+        }
+    }
 
     Filter {
         root: FilterGroup {

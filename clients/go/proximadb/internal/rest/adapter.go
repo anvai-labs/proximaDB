@@ -608,6 +608,27 @@ func typedFilters(f *Filter) ([]genrest.TypedFilter, error) {
 	return out, nil
 }
 
+// unwrapProps takes the value out of each typed cell. The route sends a field
+// as {"type": …, "value": …}; the SDK's metadata holds the plain value.
+func unwrapProps(props map[string]interface{}) map[string]interface{} {
+	if props == nil {
+		return nil
+	}
+	out := make(map[string]interface{}, len(props))
+	for k, v := range props {
+		if cell, ok := v.(map[string]interface{}); ok && len(cell) == 2 {
+			if value, hasValue := cell["value"]; hasValue {
+				if _, hasType := cell["type"]; hasType {
+					out[k] = value
+					continue
+				}
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
 // searchResponseFromWire maps the route's response onto the SDK's result type.
 func searchResponseFromWire(wire *genrest.TypedSearchResponse) *SearchResponse {
 	out := &SearchResponse{
@@ -618,7 +639,7 @@ func searchResponseFromWire(wire *genrest.TypedSearchResponse) *SearchResponse {
 		out.TotalCount = *wire.TotalMatches
 	}
 	for _, r := range wire.Results {
-		res := SearchResult{ID: r.Id, Score: r.Score, Metadata: r.Props}
+		res := SearchResult{ID: r.Id, Score: r.Score, Metadata: unwrapProps(r.Props)}
 		if r.Vector != nil {
 			res.Vector = *r.Vector
 		}

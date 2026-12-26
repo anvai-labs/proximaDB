@@ -1419,11 +1419,14 @@ class ProximaDBClientV1:
             ],
         }
 
-        if accuracy_threshold is not None:
-            payload["accuracy_threshold"] = accuracy_threshold
-
-        if search_params:
-            payload["search_params"] = search_params
+        # The route reads neither of these and refuses a key it does not
+        # declare, so they are not sent.
+        if accuracy_threshold is not None or search_params:
+            warnings.warn(
+                "accuracy_threshold and search_params are not supported by the "
+                "REST search route and are not sent",
+                stacklevel=3,
+            )
 
         try:
             response = requests.post(

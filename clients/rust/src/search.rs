@@ -18,12 +18,12 @@
 //!     .execute()
 //!     .await?;
 //!
-//! // Search with string filter
+//! // Search with a filter on one field
 //! let results = client.collection("products")
 //!     .search()
 //!     .vector(&query)
 //!     .top_k(10)
-//!     .filter("category = 'electronics'")
+//!     .filter_eq("category", "electronics")
 //!     .execute()
 //!     .await?;
 //!
@@ -98,7 +98,7 @@ impl SearchMode {
 ///     .search()
 ///     .vector(&query_embedding)
 ///     .top_k(10)
-///     .filter("category = 'tech'")
+///     .filter_eq("category", "tech")
 ///     .mode(SearchMode::Approximate { nprobe: Some(5) })
 ///     .execute()
 ///     .await?;
@@ -162,12 +162,13 @@ impl<'a> SearchBuilder<'a> {
         self.top_k(k)
     }
 
-    /// Set a filter expression
+    /// Set a filter expression string.
     ///
-    /// Supports simple expressions like:
-    /// - `"category = 'tech'"`
-    /// - `"timestamp > 1704067200"`
-    /// - `"price >= 100 AND price <= 500"`
+    /// The REST search route takes a typed list of conditions and cannot take
+    /// an expression string, so [`execute`](Self::execute) refuses a search
+    /// that carries one with `InvalidFilter` instead of sending it without
+    /// the filter. Use the typed methods (`filter_eq`, `filter_gte`,
+    /// `filter_range`, `filter_in`, …) or [`with_filter`](Self::with_filter).
     pub fn filter(mut self, filter: impl Into<String>) -> Self {
         self.filter = Some(filter.into());
         self
@@ -509,14 +510,28 @@ struct WireSearchResult {
     vector: Option<Vec<f32>>,
 }
 
+/// The value of a typed cell (`{"type": …, "value": …}`), or the value itself
+/// when it is not one.
+fn unwrap_cell(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(mut cell)
+            if cell.len() == 2 && cell.contains_key("type") && cell.contains_key("value") =>
+        {
+            cell.remove("value").unwrap_or(serde_json::Value::Null)
+        }
+        other => other,
+    }
+}
+
 impl From<WireSearchResult> for SearchResult {
     fn from(wire: WireSearchResult) -> Self {
-        // `metadata` is a string map: a string keeps its text, any other JSON
-        // value keeps its JSON spelling.
+        // The route sends each field as a typed cell, `{"type": …, "value": …}`.
+        // `metadata` is a string map: the cell's value is taken, a string keeps
+        // its text, any other JSON value keeps its JSON spelling.
         let metadata = wire
             .props
             .into_iter()
-            .map(|(k, v)| match v {
+            .map(|(k, v)| match unwrap_cell(v) {
                 serde_json::Value::String(s) => (k, s),
                 other => (k, other.to_string()),
             })
@@ -678,14 +693,38 @@ mod tests {
         assert!(msg.contains("'exists'"), "{msg}");
 
         let or = FilterBuilder::new().eq("a", 1).or().eq("b", 2).build();
-        let msg = refusal(base().with_filter(or));
+        let msg = refusal(base().with_filter(or.clone()));
         assert!(msg.contains("OR groups are not supported"), "{msg}");
+
+        // `(a OR b) AND c` must not be sent as `a AND b AND c`.
+        let combined = crate::filter::and_filters(vec![or, crate::filter::eq("c", 3)]);
+        let msg = refusal(base().with_filter(combined));
+        assert!(msg.contains("OR groups are not supported"), "{msg}");
+    }
+
+    #[test]
+    fn and_filters_joins_and_children_into_one_list() {
+        let combined = crate::filter::and_filters(vec![
+            crate::filter::eq("a", 1),
+            FilterBuilder::new().eq("b", 2).eq("c", 3).build(),
+        ]);
+        let fields: Vec<String> = combined
+            .to_typed_filters()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.field)
+            .collect();
+        assert_eq!(fields, vec!["a", "b", "c"]);
     }
 
     #[test]
     fn results_read_props_into_metadata() {
         let wire: SearchResponse = serde_json::from_value(json!({
-            "results": [{"id": "r1", "score": 0.5, "props": {"tag": "a", "n": 2}, "vector": [1.0]}],
+            "results": [{"id": "r1", "score": 0.5, "props": {
+                "tag": {"type": "string", "value": "a"},
+                "n": {"type": "int", "value": 2},
+                "plain": "p"
+            }, "vector": [1.0]}],
             "latency_ms": 1,
             "request_id": "rq"
         }))
@@ -693,6 +732,7 @@ mod tests {
         let result = SearchResult::from(wire.results.into_iter().next().unwrap());
         assert_eq!(result.get_meta("tag"), Some("a"));
         assert_eq!(result.get_meta("n"), Some("2"));
+        assert_eq!(result.get_meta("plain"), Some("p"));
         assert_eq!(result.vector, Some(vec![1.0]));
     }
 

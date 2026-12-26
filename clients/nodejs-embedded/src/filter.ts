@@ -260,7 +260,13 @@ export function range(field: string, min: JsonValue, max: JsonValue): Filter {
 }
 
 export function andFilters(filters: Filter[]): Filter {
-  const conditions: FilterNode[] = filters.flatMap((f) => f.conditions);
+  // An AND child's conditions join this group. Any other child stays a group
+  // of its own: flattening it would turn `(a OR b) AND c` into `a AND b AND c`.
+  const conditions: FilterNode[] = filters.flatMap((f): FilterNode[] =>
+    f.operator === LogicalOp.And
+      ? f.conditions
+      : [{ operator: f.operator, conditions: f.conditions }],
+  );
   return { operator: LogicalOp.And, conditions };
 }
 
@@ -317,6 +323,10 @@ function groupToTypedFilters(group: FilterGroup, out: TypedFilterWire[]): void {
       out.push({ field: node.field, op, value: node.value });
     } else if (isFilterGroup(node)) {
       groupToTypedFilters(node, out);
+    } else {
+      throw new Error(
+        "search filter: an entry that is neither a condition nor a group cannot be sent",
+      );
     }
   }
 }

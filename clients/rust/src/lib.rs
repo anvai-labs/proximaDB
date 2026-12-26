@@ -45,7 +45,7 @@
 //!         .search()
 //!         .vector(&query)
 //!         .top_k(10)
-//!         .filter("type = 'conversation'")
+//!         .filter_eq("type", "conversation")
 //!         .execute()
 //!         .await?;
 //!

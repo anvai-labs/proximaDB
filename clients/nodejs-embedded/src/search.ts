@@ -34,8 +34,36 @@ interface SearchRequest {
 interface WireSearchResult {
   id: string;
   score: number;
-  props?: Metadata;
+  props?: Record<string, unknown>;
   vector?: number[];
+}
+
+/**
+ * The route sends each field as a typed cell, `{"type": …, "value": …}`.
+ * Metadata holds the plain value.
+ */
+function unwrapProps(
+  props: Record<string, unknown> | undefined,
+): Metadata | undefined {
+  if (props === undefined || props === null) {
+    return undefined;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, cell] of Object.entries(props)) {
+    if (
+      typeof cell === "object" &&
+      cell !== null &&
+      !Array.isArray(cell) &&
+      Object.keys(cell).length === 2 &&
+      "type" in cell &&
+      "value" in cell
+    ) {
+      out[key] = (cell as { value: unknown }).value;
+    } else {
+      out[key] = cell;
+    }
+  }
+  return out as Metadata;
 }
 
 /**
@@ -351,7 +379,7 @@ export class SearchBuilder {
     let results: SearchResult[] = response.results.map((r) => ({
       id: r.id,
       score: r.score,
-      metadata: r.props,
+      metadata: unwrapProps(r.props),
       vector: r.vector,
     }));
 

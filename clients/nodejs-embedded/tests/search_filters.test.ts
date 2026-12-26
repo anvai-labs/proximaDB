@@ -11,7 +11,8 @@ import * as path from "node:path";
 import * as YAML from "yaml";
 import { SearchBuilder } from "../src/search";
 import type { SearchHttpClient } from "../src/search";
-import { FilterBuilder } from "../src/filter";
+import { FilterBuilder, andFilters, eq } from "../src/filter";
+import type { Filter } from "../src/types";
 
 type AnyObj = Record<string, unknown>;
 
@@ -114,6 +115,11 @@ describe("filters the route cannot express are refused, and nothing is sent", ()
       b.withFilter(
         FilterBuilder.new().eq("a", 1).group((g) => g.eq("b", 2).or().eq("c", 3)).build(),
       )],
+    // `(a OR b) AND c` must not be sent as `a AND b AND c`.
+    ["an OR filter combined with andFilters", (b) =>
+      b.withFilter(
+        andFilters([FilterBuilder.new().eq("a", 1).or().eq("b", 2).build(), eq("c", 3)]),
+      )],
     ["not_in", (b) => b.withFilter(FilterBuilder.new().notIn("a", [1]).build())],
     ["exists", (b) => b.filterExists("a")],
     ["is_null", (b) => b.withFilter(FilterBuilder.new().isNull("a").build())],
@@ -127,6 +133,18 @@ describe("filters the route cannot express are refused, and nothing is sent", ()
     });
   }
 
+  it("an entry that is neither a condition nor a group", async () => {
+    const { client, bodies } = capturing();
+    const malformed = {
+      operator: "and",
+      conditions: [{ field: "x", op: "eq", value: 1 }],
+    } as unknown as Filter;
+    await expect(
+      new SearchBuilder(client, "c").vector([0.1]).withFilter(malformed).execute(),
+    ).rejects.toThrow(/neither a condition nor a group/);
+    expect(bodies.length).toBe(0);
+  });
+
   it("an expression string", () => {
     const { client } = capturing();
     expect(() => new SearchBuilder(client, "c").filter("a = 1")).toThrow(
@@ -138,11 +156,20 @@ describe("filters the route cannot express are refused, and nothing is sent", ()
 describe("search results", () => {
   it("reads the route's `props` into metadata", async () => {
     const { client } = capturing([
-      { id: "r1", score: 0.5, props: { tag: "a" }, vector: [1, 2] },
+      {
+        id: "r1",
+        score: 0.5,
+        // The wire shape: each field is a typed cell.
+        props: {
+          tag: { type: "string", value: "a" },
+          n: { type: "int", value: 2 },
+        },
+        vector: [1, 2],
+      },
     ]);
     const out = await new SearchBuilder(client, "c").vector([0.1]).execute();
     expect(out).toEqual([
-      { id: "r1", score: 0.5, metadata: { tag: "a" }, vector: [1, 2] },
+      { id: "r1", score: 0.5, metadata: { tag: "a", n: 2 }, vector: [1, 2] },
     ]);
   });
 });
