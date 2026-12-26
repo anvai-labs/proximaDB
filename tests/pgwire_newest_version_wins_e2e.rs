@@ -327,11 +327,20 @@ async fn an_expired_unflushed_row_hides_the_stored_copy() {
     }
 }
 
-/// A compaction that does not read the segment with a row's older copy keeps the expired copy that
-/// hides it (TD-MVCCRES-3). A compaction of every segment removes both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_expired_row_does_not_come_back_after_a_compaction_of_some_segments() {
-    let table = Table::create("some_segments").await;
+    a_compaction_of_some_segments_keeps_the_newest_copy("expired").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_row_does_not_come_back_after_a_compaction_of_some_segments() {
+    a_compaction_of_some_segments_keeps_the_newest_copy("deleted").await;
+}
+
+/// A compaction that does not read the segment with a row's older copy keeps the dead copy that
+/// hides it (TD-MVCCRES-3). A compaction of every segment removes both.
+async fn a_compaction_of_some_segments_keeps_the_newest_copy(how: &str) {
+    let table = Table::create(how).await;
     // The segment with the older copy is the largest, so the compaction leaves it alone.
     // The other rows lie on the opposite side of the origin: the segment's one-bit codes would not
     // tell row a from rows on its own side.
@@ -349,8 +358,12 @@ async fn an_expired_row_does_not_come_back_after_a_compaction_of_some_segments()
     let every_read = ["search", "by key", "scan", "filtered scan"];
     assert_eq!(table.who_returns_a().await, every_read);
 
-    let in_2001 = Some(1_000_000_000_000);
-    table.grpc_upsert("a", "1", [1.0, 0.0], 0, in_2001).await;
+    if how == "deleted" {
+        table.run("DELETE FROM {t} WHERE id = 'a'").await;
+    } else {
+        let in_2001 = Some(1_000_000_000_000);
+        table.grpc_upsert("a", "1", [1.0, 0.0], 0, in_2001).await;
+    }
     table.flush().await;
     table
         .run("INSERT INTO {t} VALUES ('c', '1', '[2,0]')")

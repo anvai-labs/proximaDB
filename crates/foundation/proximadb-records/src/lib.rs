@@ -1222,8 +1222,8 @@ mod version_key_tests {
 }
 
 impl ProximaRecord {
-    /// Whether the record has a vector, so a flush can publish it to a segment. Tombstones
-    /// and rows without a vector stay in the write-ahead log.
+    /// Whether the record has a vector. A tombstone has none, and neither has a row whose
+    /// vector column is NULL.
     pub fn has_vector(&self) -> bool {
         self.embeddings
             .first()

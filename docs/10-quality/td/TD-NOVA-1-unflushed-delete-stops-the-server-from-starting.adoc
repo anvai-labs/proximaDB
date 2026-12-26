@@ -5,10 +5,10 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open** (filed 2026-12-24)
+| Status | **Resolved** (filed 2026-12-24, fixed 2026-12-25)
 | Priority | **P1** (owner, 2026-12-24): the server does not start, so none of its tables can be read. NOVA is Beta.
 | Component | `crates/storage/proximadb-engine-core/src/parquet_write_engine/streaming_writer.rs`, `src/storage/persistence/write_ahead_log/recovery_manager.rs`
-| Relates to | TD-SST-1
+| Relates to | TD-SST-1, TD-FLUSH-9
 |===
 
 == Who it is for, and the rule it rests on
@@ -29,5 +29,10 @@ A row inserted without a vector takes the same path; it was tested only together
 
 == Fix
 
-Store a row without a vector as a NULL in the vector column, and let every reader of the column accept
-it. Test with a restart in a new process, on every engine.
+A row without a vector is a null in the segment's vector column, which is now nullable. The engine's
+readers give such a row back without a vector, and search skips it. A segment written before this
+still opens (`a_row_without_a_vector_is_read_back_and_an_old_file_still_opens`). An older server that
+opens a new segment reads zeros in place of the null, by reading.
+
+The restart is tested in a new process, on every engine:
+`tests/pgwire_flush_rows_without_a_vector_e2e.rs`.

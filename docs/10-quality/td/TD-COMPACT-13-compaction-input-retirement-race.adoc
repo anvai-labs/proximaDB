@@ -46,6 +46,17 @@
   `DISCOVERY_MEMO` is scoped per search, so a retry re-lists). Either needs a
   deterministic race test through the `PROXIMADB_TEST_FS_*` fault hooks (delete
   between list and read). Code path verified; the timing window is unmeasured.
+  **Seen 2026-12-26** on a local disk: a REST search with `nprobe`, sent right after the flush that started
+  a compaction of five small segments, answered with no rows at all in 25 of 90 runs (debug logging on, six
+  runs at a time; 2 of 48 without logging). The log of one of them shows this path: five segments listed,
+  all deleted before the read.
+  By reading, the query cache keeps such an answer: the same search gets it again for up to 300 s, or until the
+  next write. A compaction does not clear that cache.
+* **Follow-up (found 2026-12-26), the same race in the listing:** `LocalFileSystem::list` fails as a whole when
+  a file goes away between `read_dir` and its `metadata()` call. `discover_sstable_files_listed` takes any
+  "No such file or directory" for a collection without a directory, and answers with no segments. In 13 of
+  the 25 runs above the log has its warning "Directory doesn't exist yet". The listing should leave out the
+  file that is gone.
 
 == Hardening (2026-10-19)
 

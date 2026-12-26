@@ -34,6 +34,20 @@ result is `{id, score, metadata, vector}`; the raw `props` key is gone. In Rust
 a filter set with `with_filter` and the `filter_*` methods now apply together;
 the methods used to replace the other.
 
+**Fixed (flush, restart):** rows without a vector, and deletes, are flushed with the
+rows beside them. One INSERT with and without a vector blocked every later flush of
+its table (TD-FLUSH-9), and one unflushed DELETE on a NOVA table stopped the server
+from starting again (TD-NOVA-1). The in-memory index (AXIS, opt-in) drops the
+deleted rows of a flush; an IVF index saved to disk still has them. `remove` works on
+its IVF index, and on its HNSW index no longer cuts off the older rows. A search of
+an HNSW index during an insert no longer misses the older rows.
+**Changed (`block_format = "ArrowBlock"`, not the default):** a flush of a delete or of
+a row without a vector fails with an error that says so (TD-SST-4).
+**Changed (NOVA segment format):** the vector column of a new segment allows nulls.
+Existing segments still open. Do not open new ones with an older server: it reads
+a row without a vector as a vector of zeros. The same holds for HELIX segments, where
+an older server shows a stand-in vector and the property `__proximadb_no_vector`.
+
 **Changed (cost):** on S3 and Azure a flushed segment of up to 8 MiB is uploaded
 with one PUT per copy in place of a multipart upload, and the check for a due
 compaction reuses the listing the flush already fetched. The first small flush of a

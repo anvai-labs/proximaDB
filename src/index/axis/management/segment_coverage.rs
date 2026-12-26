@@ -55,7 +55,8 @@ impl IndexedSegments {
         }
     }
 
-    /// Call after the rows were removed, before anyone can read what is left.
+    /// Call after rows were removed: a fill that began before that does not count. Call it before
+    /// as well if a search could read what is left in the meantime.
     pub(crate) fn forget(&self, collection: &str) {
         self.fills().by_collection.remove(collection);
     }

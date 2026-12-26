@@ -879,7 +879,7 @@ pub async fn search_helix_sstable(
         let block_data = &chunk_data[4..4 + exact_size as usize];
 
         // Deserialize block with collection config for type-safe metadata
-        let block = ProximaDataBlock::deserialize(block_data, collection)?;
+        let block = super::readers::decode_block(block_data, collection)?;
 
         // Search within block
         for record in &block.records {
@@ -890,7 +890,8 @@ pub async fn search_helix_sstable(
             versions.observe(&record.oid, key);
             // Dead records (tombstoned or TTL-expired) are never results (16a)
             // and never take a top-k slot.
-            if record.is_dead(now_ns) {
+            // Neither is a row without a vector.
+            if record.is_dead(now_ns) || !record.has_vector() {
                 continue;
             }
             let wire_record = crate::proto::proximadb_v1::VectorRecord::from(record);

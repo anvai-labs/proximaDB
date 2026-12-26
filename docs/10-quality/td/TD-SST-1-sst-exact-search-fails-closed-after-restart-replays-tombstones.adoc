@@ -117,7 +117,8 @@ Neither has been run.
 
 Mechanism, a code reading and not a measurement: a storage hit is suppressed
 only by a tombstone in the WAL delta (`is_wal_tombstone` in
-`src/core/search/merge.rs`; "flush keeps tombstone-only batches", TD-USUB-1),
+`src/core/search/merge.rs`; "flush keeps tombstone-only batches", TD-USUB-1; since TD-FLUSH-9 a flush
+writes them to a segment),
 never by a tombstone that lives in a segment. If the point lookup saw the
 tombstone and the vector search did not, that points at the vector search's
 WAL-delta lookup, not at durability.
