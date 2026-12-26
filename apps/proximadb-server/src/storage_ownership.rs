@@ -104,9 +104,10 @@ pub(crate) fn root_plan(config: &Config) -> RootPlan {
     }
     if let Some(sst) = config.storage.sst_config.as_ref() {
         push_root(&mut plan, RootRole::SstData, &sst.data_directory);
-        if let Some(path) = sst.cache_local_disk_path.as_deref() {
-            push_root(&mut plan, RootRole::SstCache, path);
-        }
+    }
+    // As the engine resolves it, so a cache placed by default is owned too.
+    if let Some(path) = config.storage.effective_sst_config().cache_local_disk_path {
+        push_root(&mut plan, RootRole::SstCache, &path);
     }
     plan
 }

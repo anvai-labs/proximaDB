@@ -867,7 +867,7 @@ def write_config(
     # only registrations), which degrades every grant ("no persistent local
     # store is configured" — READY unreachable) and starves the idle clock
     # (read hits come only from store reads), so the reclaim sweep would
-    # release BOTH grants on age alone. The default budget (100 GiB) is
+    # release BOTH grants on age alone. The default budget (half of the free disk, at most 100 GiB) is
     # non-zero, so the path alone arms the store. Real local disk, not
     # tmpfs (runbook "what NOT to do").
     cache_local_disk = root / "local-disk-cache"
@@ -933,7 +933,7 @@ survivor_cache_mb = 1024
 cache_on_write = "all"
 # TD-TIER-1 SC6 (2b): the process residency store — REQUIRED for grants to
 # reach READY and for idle-reclaim's read-hit clock. Budget defaults to
-# cache_local_disk_max_gb (100 GiB); the path alone arms the store.
+# cache_local_disk_max_gb (half of the free disk, at most 100 GiB); the path alone arms the store.
 cache_local_disk_path = "{cache_local_disk}"
 
 {chr(10).join(pool_lines)}
