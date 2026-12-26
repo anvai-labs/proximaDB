@@ -76,7 +76,7 @@ zero-hit population gap.
 === D3 — configuration and defaults
 
 The persistent tier is on by default when a storage location is on an object store (TD-CACHE-9,
-2026-12-25), and optional otherwise:
+2026-12-26), and optional otherwise:
 
 ----
 [storage.sst_config]

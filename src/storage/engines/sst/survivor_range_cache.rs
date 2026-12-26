@@ -661,7 +661,8 @@ impl SurvivorRangeCache {
         if len == parent_len
             && let Ok((region, CacheReadOutcome::Loaded)) = &result
         {
-            self.store_region(path, parent_off, region.clone()).await;
+            self.store_region(path, parent_off, len, || region.clone())
+                .await;
         }
         match &result {
             // CHANGED (TD-CACHEC-1): the real outcome, for io_trace too. A
@@ -676,13 +677,19 @@ impl SurvivorRangeCache {
     }
 
     /// Put the whole region a query read on disk, unless it is there.
-    pub async fn store_region(&self, path: &str, off: u64, region: Arc<[u8]>) {
-        let key = Self::parent_key(path, off, region.len() as u64);
+    pub async fn store_region(
+        &self,
+        path: &str,
+        off: u64,
+        len: u64,
+        region: impl FnOnce() -> Arc<[u8]>,
+    ) {
+        let key = Self::parent_key(path, off, len);
         if let Some(store) = &self.l2_store
             && store.entry_len(&key).is_none()
         {
             // The disk is optional: the query has its bytes.
-            let _ = store.put(key, L2Class::Survivor, region).await;
+            let _ = store.put(key, L2Class::Survivor, region()).await;
         }
     }
 
@@ -995,8 +1002,15 @@ impl SurvivorRangeCache {
     /// TD-CACHE-1 S2: replay a warm entry — a coalesced read-through load of
     /// the range so post-restart queries hit DRAM. The caller supplies the
     /// loader (a ranged GET); a missing/compacted-away segment simply errors
-    /// into a skip. Returns whether the entry loaded.
-    pub async fn replay_entry<F, Fut>(&self, entry: &WarmKey, loader: F) -> bool
+    /// into a skip. `region` is the offset and length of the segment's quantized
+    /// vectors: a range of them comes from the disk when the region is there.
+    /// Returns whether the entry loaded.
+    pub async fn replay_entry<F, Fut>(
+        &self,
+        entry: &WarmKey,
+        region: Option<(u64, u64)>,
+        loader: F,
+    ) -> bool
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = FsResult<Vec<u8>>>,
@@ -1006,11 +1020,19 @@ impl SurvivorRangeCache {
         } else {
             CacheKind::Other
         };
-        // An SQ8 range overlaps others: DRAM only, as in `get_or_fetch_in_parent`.
-        let on_disk = kind == CacheKind::Other;
-        self.load_exact(kind, &entry.p, entry.o, entry.l, on_disk, loader)
-            .await
-            .is_ok()
+        let (path, off, len) = (&entry.p, entry.o, entry.l);
+        match region {
+            Some((region_off, region_len)) if kind == CacheKind::QuantizedCodes => {
+                self.get_or_fetch_in_parent(kind, path, off, len, region_off, region_len, loader)
+                    .await
+            }
+            // An SQ8 range overlaps others: DRAM only.
+            _ => {
+                let on_disk = kind == CacheKind::Other;
+                self.load_exact(kind, path, off, len, on_disk, loader).await
+            }
+        }
+        .is_ok()
     }
 
     /// TD-METRICS-1: mirror the `TenantCache` hit/miss/bytes atomics into the
@@ -1229,7 +1251,7 @@ pub(crate) mod tests {
         };
         assert!(
             cache
-                .replay_entry(&warm, || async { Ok(vec![7; 40]) })
+                .replay_entry(&warm, Some((100, 64)), || async { Ok(vec![7; 40]) })
                 .await
         );
         assert_eq!(store.entry_count(), 0, "overlapping ranges stay in DRAM");
@@ -1244,7 +1266,7 @@ pub(crate) mod tests {
         assert_eq!(store.entry_count(), 0, "nor a region read in parts");
         assert!(!cache.is_region_resident("seg.pax", 100, 64).await);
         cache
-            .store_region("seg.pax", 100, Arc::from(vec![7; 64]))
+            .store_region("seg.pax", 100, 64, || Arc::from(vec![7; 64]))
             .await;
         assert!(cache.is_region_resident("seg.pax", 100, 64).await);
         assert_eq!(store.entry_count(), 1, "until its reader has all of it");
@@ -1486,14 +1508,14 @@ pub(crate) mod tests {
         let entry = keys[0].clone();
         assert!(
             fresh
-                .replay_entry(&entry, || async { Ok(vec![9u8; 8]) })
+                .replay_entry(&entry, None, || async { Ok(vec![9u8; 8]) })
                 .await
         );
         let loaded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let l2 = loaded.clone();
         assert!(
             fresh
-                .replay_entry(&entry, move || {
+                .replay_entry(&entry, None, move || {
                     let l = l2.clone();
                     async move {
                         l.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -1031,15 +1031,16 @@ impl StorageConfig {
                 }
                 local
             });
-        sst.cache_local_disk_max_gb = env("PROXIMADB_CACHE_LOCAL_DISK_MAX_GB")
-            .and_then(|value| value.trim().parse().ok())
-            .or(sst.cache_local_disk_max_gb);
+        let budget = env("PROXIMADB_CACHE_LOCAL_DISK_MAX_GB").and_then(|value| {
+            let gb = value.trim().parse().ok();
+            if gb.is_none() {
+                tracing::warn!(%value, "PROXIMADB_CACHE_LOCAL_DISK_MAX_GB ignored: not a whole number");
+            }
+            gb
+        });
+        sst.cache_local_disk_max_gb = budget.or(sst.cache_local_disk_max_gb);
         if sst.cache_local_disk_max_gb == Some(0) {
             sst.cache_local_disk_path = None;
-        }
-        // Reads put only whole regions on disk, and a write has them at hand.
-        if sst.cache_on_write == CacheOnWritePolicy::Auto && sst.cache_local_disk_path.is_some() {
-            sst.cache_on_write = CacheOnWritePolicy::All;
         }
     }
 
@@ -1981,6 +1982,16 @@ impl CacheOnWritePolicy {
         }
     }
 
+    /// Settle an unset policy once the disk cache has opened, or has not. Reads
+    /// put only whole regions on disk, and a write has them at hand.
+    pub fn settled(self, disk_cache: bool) -> Self {
+        match self {
+            Self::Auto if disk_cache => Self::All,
+            Self::Auto => Self::Invariant,
+            set => set,
+        }
+    }
+
     pub fn includes_invariants(self) -> bool {
         matches!(self, Self::Auto | Self::Invariant | Self::All)
     }
@@ -2489,9 +2500,6 @@ mod sst_config_validation_tests {
                 "PROXIMADB_CACHE_LOCAL_DISK_PATH" => env.0.map(str::to_string),
                 _ => env.1.map(|gb| gb.to_string()),
             });
-            let filled = sst.cache_on_write.includes_survivors();
-            assert_eq!(filled, sst.cache_local_disk_path.is_some());
-            assert!(sst.cache_on_write.includes_invariants());
             (sst.cache_local_disk_path, sst.cache_local_disk_max_gb)
         };
         let unset = (None, None);
@@ -2524,6 +2532,16 @@ mod sst_config_validation_tests {
             resolve(s3, (None, Some(0)), (None, Some(50))),
             on("/data/pax-cache", Some(50))
         );
+    }
+
+    #[test]
+    fn a_write_fills_the_disk_cache_only_when_there_is_one() {
+        use super::CacheOnWritePolicy::{All, Auto, Invariant, None};
+        assert_eq!(Auto.settled(true), All);
+        assert_eq!(Auto.settled(false), Invariant);
+        for set in [None, Invariant, All] {
+            assert_eq!([set.settled(true), set.settled(false)], [set, set]);
+        }
     }
 
     #[test]

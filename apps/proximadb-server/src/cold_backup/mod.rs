@@ -791,6 +791,41 @@ mod tests {
         std::fs::write(collections.join("c1/seg-0.pax"), vec![7u8; 4096]).expect("write");
     }
 
+    fn sst_with_cache(base: &Path, cache: &Path) -> proximadb::core::config::SstConfig {
+        proximadb::core::config::SstConfig {
+            data_directory: base.join("sst").display().to_string(),
+            cache_local_disk_path: Some(cache.display().to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// The record of a server whose environment put the warehouse at this path.
+    fn record_warehouse(config: &Config, warehouse: &Path) {
+        let locations = durable_locations::effective_durable_locations(config, |key| {
+            (key == "PROXIMADB_WAREHOUSE_ROOT_URL")
+                .then(|| format!("file://{}", warehouse.display()))
+        });
+        durable_locations::write_record(&config.server.data_dir, &locations).expect("record");
+    }
+
+    fn manifest_of(backup: &Path) -> Manifest {
+        let file = File::open(backup.join(MANIFEST_FILE)).expect("open");
+        serde_json::from_reader(file).expect("parse")
+    }
+
+    fn assert_warehouse_refused(err: &anyhow::Error, backup: &Path) {
+        let message = format!("{err:#}");
+        assert!(message.contains("ownership lease"), "{message}");
+        assert!(
+            message.contains("PROXIMADB_WAREHOUSE_ROOT_URL"),
+            "names the variable: {message}"
+        );
+        assert!(
+            !backup.join(MANIFEST_FILE).exists(),
+            "a refused backup must leave no manifest"
+        );
+    }
+
     fn wipe_all(base: &Path) {
         for name in ["server_data", "metadata", "collections", "wal"] {
             let _ = std::fs::remove_dir_all(base.join(name));
@@ -845,9 +880,7 @@ mod tests {
         let backup = temp.path().join("bk");
         run_backup(&config, &backup).expect("backup");
 
-        let manifest: Manifest =
-            serde_json::from_reader(File::open(backup.join(MANIFEST_FILE)).expect("open"))
-                .expect("parse");
+        let manifest = manifest_of(&backup);
         let victim = &manifest.files[0];
         let victim_path = backup
             .join(ROOTS_DIR)
@@ -936,9 +969,7 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("s3://bucket/prefix"))
         );
-        let manifest: Manifest =
-            serde_json::from_reader(File::open(backup.join(MANIFEST_FILE)).expect("open"))
-                .expect("parse");
+        let manifest = manifest_of(&backup);
         assert_eq!(
             manifest.uncovered,
             vec![UncoveredRoot {
@@ -953,11 +984,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let base = temp.path().join("live");
         let mut config = local_config(&base);
-        config.storage.sst_config = Some(proximadb::core::config::SstConfig {
-            data_directory: base.join("sst").display().to_string(),
-            cache_local_disk_path: Some(base.join("cache").display().to_string()),
-            ..Default::default()
-        });
+        config.storage.sst_config = Some(sst_with_cache(&base, &base.join("cache")));
         seed(&config);
         let warm = base
             .join("cache")
@@ -967,9 +994,7 @@ mod tests {
 
         let backup = temp.path().join("bk");
         run_backup(&config, &backup).expect("backup");
-        let manifest: Manifest =
-            serde_json::from_reader(File::open(backup.join(MANIFEST_FILE)).expect("open"))
-                .expect("parse");
+        let manifest = manifest_of(&backup);
         assert!(manifest.files.iter().all(|f| !f.path.ends_with("warm.bin")));
         assert!(
             manifest
@@ -1174,35 +1199,15 @@ mod tests {
         let base = temp.path().join("live");
         let mut config = local_config(&base);
         let cache = base.join("cache");
-        config.storage.sst_config = Some(proximadb::core::config::SstConfig {
-            data_directory: base.join("sst").display().to_string(),
-            cache_local_disk_path: Some(cache.display().to_string()),
-            ..Default::default()
-        });
+        config.storage.sst_config = Some(sst_with_cache(&base, &cache));
         seed(&config);
         let warehouse = cache.join("warehouse");
         std::fs::create_dir_all(&warehouse).expect("mkdir");
         std::fs::write(warehouse.join("part-0.parquet"), b"parquet").expect("part");
-        durable_locations::write_record(
-            &config.server.data_dir,
-            &durable_locations::effective_durable_locations(&config, |key| {
-                (key == "PROXIMADB_WAREHOUSE_ROOT_URL")
-                    .then(|| format!("file://{}", warehouse.display()))
-            }),
-        )
-        .expect("record");
+        record_warehouse(&config, &warehouse);
         let backup = temp.path().join("bk");
         let err = run_backup(&config, &backup).expect_err("cache-root warehouse must refuse");
-        let message = format!("{err:#}");
-        assert!(message.contains("ownership lease"), "{message}");
-        assert!(
-            message.contains("PROXIMADB_WAREHOUSE_ROOT_URL"),
-            "names the variable: {message}"
-        );
-        assert!(
-            !backup.join(MANIFEST_FILE).exists(),
-            "a refused backup must leave no manifest"
-        );
+        assert_warehouse_refused(&err, &backup);
     }
 
     /// Round 3 (L5): the containment check resolves the nearest existing
@@ -1258,36 +1263,16 @@ mod tests {
         let mut config = local_config(&base);
         // Only the cache's own directory is excluded, so that is where it bites.
         let cache = base.join("collections").join("cache");
-        config.storage.sst_config = Some(proximadb::core::config::SstConfig {
-            data_directory: base.join("sst").display().to_string(),
-            cache_local_disk_path: Some(cache.display().to_string()),
-            ..Default::default()
-        });
+        config.storage.sst_config = Some(sst_with_cache(&base, &cache));
         seed(&config);
         let warehouse = cache.join(LOCAL_DISK_CACHE_DIR).join("warehouse");
         std::fs::create_dir_all(&warehouse).expect("mkdir");
         std::fs::write(warehouse.join("part-0.parquet"), b"parquet").expect("part");
-        durable_locations::write_record(
-            &config.server.data_dir,
-            &durable_locations::effective_durable_locations(&config, |key| {
-                (key == "PROXIMADB_WAREHOUSE_ROOT_URL")
-                    .then(|| format!("file://{}", warehouse.display()))
-            }),
-        )
-        .expect("record");
+        record_warehouse(&config, &warehouse);
         let backup = temp.path().join("bk");
         let err =
             run_backup(&config, &backup).expect_err("nested-cache-root warehouse must refuse");
-        let message = format!("{err:#}");
-        assert!(message.contains("ownership lease"), "{message}");
-        assert!(
-            message.contains("PROXIMADB_WAREHOUSE_ROOT_URL"),
-            "names the variable: {message}"
-        );
-        assert!(
-            !backup.join(MANIFEST_FILE).exists(),
-            "a refused backup must leave no manifest"
-        );
+        assert_warehouse_refused(&err, &backup);
     }
 
     /// Round 5 (L1): the DESCENDANT case — an SST cache root nested beneath
@@ -1303,35 +1288,15 @@ mod tests {
         let mut config = local_config(&base);
         let warehouse = base.join("collections").join("wh");
         let cache = warehouse.join("data");
-        config.storage.sst_config = Some(proximadb::core::config::SstConfig {
-            data_directory: base.join("sst").display().to_string(),
-            cache_local_disk_path: Some(cache.display().to_string()),
-            ..Default::default()
-        });
+        config.storage.sst_config = Some(sst_with_cache(&base, &cache));
         seed(&config);
         std::fs::create_dir_all(&cache).expect("mkdir");
         std::fs::write(cache.join("probe-part2.parquet"), b"parquet").expect("part");
-        durable_locations::write_record(
-            &config.server.data_dir,
-            &durable_locations::effective_durable_locations(&config, |key| {
-                (key == "PROXIMADB_WAREHOUSE_ROOT_URL")
-                    .then(|| format!("file://{}", warehouse.display()))
-            }),
-        )
-        .expect("record");
+        record_warehouse(&config, &warehouse);
         let backup = temp.path().join("bk");
         let err = run_backup(&config, &backup)
             .expect_err("a warehouse containing the excluded cache root must refuse");
-        let message = format!("{err:#}");
-        assert!(message.contains("ownership lease"), "{message}");
-        assert!(
-            message.contains("PROXIMADB_WAREHOUSE_ROOT_URL"),
-            "names the variable: {message}"
-        );
-        assert!(
-            !backup.join(MANIFEST_FILE).exists(),
-            "a refused backup must leave no manifest"
-        );
+        assert_warehouse_refused(&err, &backup);
     }
 
     /// Round 6 (L1): a durable location that IS itself a Full root (here the
@@ -1347,11 +1312,7 @@ mod tests {
         std::fs::create_dir_all(&vol).expect("mkdir vol");
         config.storage.wal_config.wal_local_dir = Some(vol.display().to_string());
         let cache = vol.join("cache");
-        config.storage.sst_config = Some(proximadb::core::config::SstConfig {
-            data_directory: base.join("sst").display().to_string(),
-            cache_local_disk_path: Some(cache.display().to_string()),
-            ..Default::default()
-        });
+        config.storage.sst_config = Some(sst_with_cache(&base, &cache));
         seed(&config);
         std::fs::create_dir_all(&cache).expect("mkdir cache");
         durable_locations::write_record(
