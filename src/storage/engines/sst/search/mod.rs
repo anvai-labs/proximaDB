@@ -31,6 +31,7 @@
 #[cfg(test)] // TD-SCANDEG-1 #4: test-only; production uses search_vectors_unified
 pub mod coordinator;
 pub(crate) mod deferred;
+mod newer_copies;
 pub mod operations;
 pub mod optimizer;
 
@@ -453,13 +454,14 @@ use proximadb_index_traits::{
 /// `try_pax_cascade`, and `deferred::DeferredRehydrate::resolve_with_versions`).
 type VersionedCandidate = (OptimizedSearchRecord, Option<proximadb_records::VersionKey>);
 
-/// Per-segment scan result carrying both scored live candidates and the
+/// Per-segment scan result: scored live candidates and, from a scan that read every row, the
 /// segment's newest-copy MVCC index (including tombstones from vectorless
-/// `L0_recovery_*.pax` segments) for cross-segment resolution (TD-SST-1).
+/// `L0_recovery_*.pax` segments) for cross-segment resolution (TD-SST-1). `None`: the scan
+/// returned its best rows only, so the merge asks the segment for copies of its hits (TD-SST-2).
 #[derive(Default)]
 struct SegmentScanOutput {
     candidates: Vec<VersionedCandidate>,
-    versions: proximadb_records::NewestVersionIndex,
+    versions: Option<proximadb_records::NewestVersionIndex>,
     dead_oid_count: usize,
 }
 
@@ -467,7 +469,7 @@ impl SegmentScanOutput {
     fn from_plain(records: Vec<OptimizedSearchRecord>) -> Self {
         Self {
             candidates: records.into_iter().map(|r| (r, None)).collect(),
-            versions: proximadb_records::NewestVersionIndex::new(),
+            versions: None,
             dead_oid_count: 0,
         }
     }
@@ -475,7 +477,7 @@ impl SegmentScanOutput {
     fn from_versioned(candidates: Vec<VersionedCandidate>) -> Self {
         Self {
             candidates,
-            versions: proximadb_records::NewestVersionIndex::new(),
+            versions: None,
             dead_oid_count: 0,
         }
     }
@@ -484,6 +486,8 @@ impl SegmentScanOutput {
 struct DirectSearchOutcome {
     results: Vec<OptimizedSearchRecord>,
     suppressed_any: bool,
+    /// Every segment together had fewer rows to offer than were asked for.
+    exhausted: bool,
     dead_oid_count: usize,
 }
 
@@ -503,8 +507,8 @@ fn version_key_from_hit(hit: &OptimizedSearchRecord) -> proximadb_records::Versi
     }
 }
 
-/// Upper bound on a single bounded overfetch retry when cross-segment
-/// tombstone/MVCC suppression shrinks a search below `k`.
+/// How many candidates a search asks for at most when cross-segment
+/// tombstone/MVCC suppression leaves it fewer than `k` rows.
 const MAX_MVCC_OVERFETCH_K: usize = 4096;
 
 /// Select the top `capacity` candidates by descending score (matching
@@ -526,7 +530,7 @@ fn select_top_versioned(
 }
 
 /// Per-segment directory choices for one query, keyed by segment URL.
-type DirectoryChoices = std::collections::HashMap<
+pub(in crate::storage::engines::sst) type DirectoryChoices = std::collections::HashMap<
     String,
     std::sync::Arc<crate::storage::engines::sst::centroid_directory_reader::DirectoryChoice>,
 >;
@@ -2016,13 +2020,19 @@ impl SstEngine {
             }
             let outcome = attempt?;
             // TD-SST-1: if cross-segment tombstones / MVCC supersession
-            // dropped candidates and left fewer than `top_k` live results, do
-            // one bounded overfetch retry sized to backfill past the known dead
-            // OIDs (zero extra work on the normal path with no suppressions).
-            if outcome.suppressed_any && outcome.results.len() < top_k && !retried_overfetch {
+            // dropped candidates and left fewer than `top_k` live results, search
+            // again for more, four times as many each time and past the known
+            // dead OIDs, or as many as the bound allows, while the segments have
+            // more to offer: at most six more passes. The first widening runs even when
+            // the segments seemed exhausted, because a larger `k` also widens the
+            // approximate shortlist (zero extra work with no suppressions).
+            if outcome.suppressed_any
+                && outcome.results.len() < top_k
+                && !(retried_overfetch && outcome.exhausted)
+            {
                 let target = top_k
                     .saturating_add(outcome.dead_oid_count.max(top_k))
-                    .min(top_k.saturating_mul(16).max(top_k.saturating_add(256)))
+                    .max(fetch_k.saturating_mul(4))
                     .min(MAX_MVCC_OVERFETCH_K);
                 if target > fetch_k {
                     fetch_k = target;
@@ -2148,6 +2158,9 @@ impl SstEngine {
                 shortlist_policy_for(ctx),
             )
             .await;
+        // Every live segment, the skipped ones too: a skipped one may hold a newer copy.
+        let mut unreported: Vec<String> = sstable_files.iter().map(|f| f.url.clone()).collect();
+        let live_segments = unreported.len();
         let sstable_files: Vec<DiscoveredSstFile> = sstable_files
             .into_iter()
             .filter(|f| {
@@ -2309,7 +2322,10 @@ impl SstEngine {
                             "SST parallel per-file result"
                         );
                         all_candidates.extend(file_output.candidates);
-                        global_versions.merge(file_output.versions);
+                        if let Some(versions) = file_output.versions {
+                            global_versions.merge(versions);
+                            unreported.retain(|url| url != path);
+                        }
                         total_dead_oids =
                             total_dead_oids.saturating_add(file_output.dead_oid_count);
                     }
@@ -2482,7 +2498,10 @@ impl SstEngine {
                             "SST per-file result (post-dispatch)"
                         );
                         all_candidates.extend(file_output.candidates);
-                        global_versions.merge(file_output.versions);
+                        if let Some(versions) = file_output.versions {
+                            global_versions.merge(versions);
+                            unreported.retain(|url| url != sstable_path);
+                        }
                         total_dead_oids =
                             total_dead_oids.saturating_add(file_output.dead_oid_count);
                     }
@@ -2521,6 +2540,24 @@ impl SstEngine {
                 .map_err(anyhow::Error::new)?;
         }
 
+        // The segments that did not report every row are asked for newer copies of the hits.
+        // Only a PAX segment has an id index.
+        if live_segments > 1 {
+            unreported.retain(|url| url.ends_with(".pax"));
+            let failed = self
+                .observe_newer_copies(
+                    &unreported,
+                    &merged_candidates,
+                    deferred.as_deref(),
+                    &directory_cells,
+                    &mut global_versions,
+                )
+                .await;
+            for (path, error) in failed {
+                Self::handle_per_file_scan_failure(&path, &error, prune_config.force_exact)?;
+            }
+        }
+
         // Cross-segment MVCC resolution + canonical dead-record filter
         // (TD-SST-1 / mandate 16a): observe every resolved candidate into the
         // cross-segment version index, drop older copies shadowed by a newer
@@ -2532,6 +2569,7 @@ impl SstEngine {
             global_versions.observe(&hit.id, version_key);
         }
         let mut suppressed_any = false;
+        let exhausted = merged_candidates.len() < fetch_k;
         let mut positions: HashMap<String, usize> = HashMap::with_capacity(merged_candidates.len());
         let mut all_candidates: Vec<OptimizedSearchRecord> =
             Vec::with_capacity(merged_candidates.len());
@@ -2584,6 +2622,7 @@ impl SstEngine {
         Ok(DirectSearchOutcome {
             results: all_candidates,
             suppressed_any,
+            exhausted,
             dead_oid_count: total_dead_oids,
         })
     }
@@ -2916,7 +2955,7 @@ impl SstEngine {
     /// The collection segment directory's per-segment choices for one query,
     /// keyed by segment URL (empty map = unused): the ADR-042 filtered plan
     /// for a filtered query, the TD-PAXDIR-1 D2 A0 cell choice otherwise.
-    /// Segments whose choice does not keep them are skipped with zero reads.
+    /// Segments whose choice does not keep them are not scanned.
     pub(crate) async fn directory_choices(
         &self,
         storage_url: &str,
@@ -4277,7 +4316,7 @@ impl SstEngine {
         );
         Ok(SegmentScanOutput {
             candidates,
-            versions,
+            versions: Some(versions),
             dead_oid_count: dead_oids.len(),
         })
     }

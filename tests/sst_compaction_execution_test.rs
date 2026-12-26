@@ -161,3 +161,61 @@ async fn test_global_hard_disable_prevents_execution() -> Result<()> {
     }
     Ok(())
 }
+
+/// TD-MVCCRES-3: a compaction of the newest files must not drop a delete whose row is in a file it does
+/// not read, or the row is back. The same holds for a row that expired.
+#[tokio::test]
+async fn a_compaction_of_some_files_keeps_deletes() -> Result<()> {
+    use fixture::{BATCH, flush_batch, pax_segments, quiesce, search_ids, vector_for};
+
+    unsafe {
+        std::env::remove_var(GLOBAL_GATE_ENV);
+        std::env::remove_var("PROXIMADB_STORAGE_PROFILE");
+    }
+    let engine = SstEngine::new().await?;
+    let dir = tempfile::tempdir()?;
+    let coll = fixture::collection("deletes", dir.path().to_str().expect("utf8 tempdir"));
+
+    // Rows 0..128 end in one compacted file.
+    flush_batch(&engine, &coll, 0..BATCH).await?;
+    flush_batch(&engine, &coll, BATCH..2 * BATCH).await?;
+    quiesce(&engine).await;
+    let compacted = pax_segments(dir.path());
+    assert_eq!(compacted.len(), 1, "one compacted file: {compacted:?}");
+
+    // Row 0 is deleted and row 1 expired; both are in the next flush, beside other rows.
+    let dead = |row: usize, valid_to_ns| {
+        let mut dead = fixture::record(row);
+        dead.updated_at_ns += 1_000_000;
+        dead.valid_to_ns = Some(valid_to_ns);
+        dead
+    };
+    let mut deleted = dead(0, 0);
+    deleted.embeddings.clear();
+    let mut rows: Vec<_> = (2 * BATCH..3 * BATCH).map(fixture::record).collect();
+    rows.extend([deleted, dead(1, 5)]);
+    let params = FlushParameters {
+        collection_id: Some(coll.id.clone()),
+        vector_records: rows,
+        force: true,
+        synchronous: true,
+        collection_config: Some(coll.clone()),
+        ..Default::default()
+    };
+    engine.do_flush(&params).await?;
+    flush_batch(&engine, &coll, 3 * BATCH..4 * BATCH).await?;
+    quiesce(&engine).await;
+
+    for row in [0, 1] {
+        let id = format!("v{row:05}");
+        let found = search_ids(&engine, &coll, vector_for(row)).await;
+        assert!(!found.contains(&id), "{id} is back: {found:?}");
+    }
+    let found = search_ids(&engine, &coll, vector_for(2)).await;
+    assert!(found.contains(&"v00002".to_string()), "{found:?}");
+    // The last compaction read every file, so it removed both rows for good.
+    let files = pax_segments(dir.path());
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(fixture::live_row_total(&files), 4 * BATCH as u64 - 2);
+    Ok(())
+}

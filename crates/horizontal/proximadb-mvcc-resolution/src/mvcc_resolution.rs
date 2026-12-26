@@ -1,9 +1,35 @@
-//! Which copies of a record a merge keeps: the newest copy of each id, unless it is dead.
+//! Which copies of a record a merge keeps: the newest copy of each id. If that copy is dead, it is
+//! kept as a marker until a merge reads every segment (TD-MVCCRES-3).
 //!
 //! "Newest" is [`proximadb_records::VersionKey`], the order every read uses. A merge that
 //! chose by any other rule would change what a query returns (TD-MVCCRES-1).
 
-use proximadb_records::ProximaRecord;
+use proximadb_records::{ProximaRecord, is_record_dead};
+
+/// What a merge does with an id whose newest copy is dead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadWinners {
+    /// Keep it as a marker, without vector and properties: a segment outside the merge may hold an older live copy, which
+    /// would answer again.
+    Keep,
+    /// Remove it: the merge reads every segment, so it hides nothing.
+    Drop,
+}
+
+impl DeadWinners {
+    /// Whether the merge writes `winner`, the newest copy of its id. A dead one becomes a
+    /// marker, like the one that a delete writes: no read returns its content, and it would stay on
+    /// storage until a merge of every segment.
+    pub fn settle(self, winner: &mut ProximaRecord, now_ns: i64) -> bool {
+        if !is_record_dead(winner.valid_to_ns, now_ns) {
+            return true;
+        }
+        winner.embeddings.clear();
+        winner.props.clear();
+        // A row without an id hides no other row.
+        self == Self::Keep && !is_append_only_oid(&winner.oid)
+    }
+}
 
 /// Resolves the copies of records that a merge collected.
 pub struct MvccResolver {
@@ -35,12 +61,16 @@ impl MvccResolver {
         Self::with_timestamp_ns(seconds as i64 * 1_000_000_000)
     }
 
-    /// Keep the newest copy of each id if it is not dead, and every live append-only
-    /// record. The output is sorted by id.
+    /// Keep the newest copy of each id, and every live append-only record. `dead` says what
+    /// happens to a newest copy that is dead. The output is sorted by id.
     ///
     /// The batch is sorted and compacted in place: a large merge must not cost a map entry
     /// and a `Vec` per id, and no embedding or property tree is cloned.
-    pub fn resolve_sorted_batch(&self, mut records: Vec<ProximaRecord>) -> Vec<ProximaRecord> {
+    pub fn resolve_sorted_batch(
+        &self,
+        mut records: Vec<ProximaRecord>,
+        dead: DeadWinners,
+    ) -> Vec<ProximaRecord> {
         records.sort_unstable_by(|left, right| {
             left.oid
                 .cmp(&right.oid)
@@ -54,32 +84,23 @@ impl MvccResolver {
             let superseded = records
                 .get(index + 1)
                 .is_some_and(|next| next.oid == record.oid);
-            keep[index] =
-                (is_append_only_oid(&record.oid) || !superseded) && !self.is_expired(record);
+            keep[index] = is_append_only_oid(&record.oid) || !superseded;
         }
         let mut keep = keep.into_iter();
-        records.retain(|_| keep.next().unwrap_or(false));
+        records.retain_mut(|record| {
+            keep.next().unwrap_or(false) && dead.settle(record, self.current_timestamp_ns)
+        });
         records
     }
 
-    /// Return `true` if the record is a tombstone or its TTL has elapsed.
-    pub fn is_expired(&self, record: &ProximaRecord) -> bool {
-        record
-            .valid_to_ns
-            .is_some_and(|vt| vt < self.current_timestamp_ns)
-    }
-
     /// Return `true` if `r1` replaces `r2`, a copy of the same record. A dead copy that is
-    /// newer replaces a live one; the caller drops it afterwards.
+    /// newer replaces a live one.
     pub fn compare_records(&self, r1: &ProximaRecord, r2: &ProximaRecord) -> bool {
         r1.version_key().supersedes(&r2.version_key())
     }
 }
 
-#[inline]
-pub fn is_append_only_oid(oid: &str) -> bool {
-    oid.is_empty() || oid == "null" || oid == "none" || oid.trim().is_empty()
-}
+pub use proximadb_records::is_append_only_oid;
 
 impl Default for MvccResolver {
     fn default() -> Self {
@@ -122,7 +143,7 @@ mod tests {
         reversed.reverse();
         let summary = |records| -> Vec<(String, u64, i64)> {
             resolver
-                .resolve_sorted_batch(records)
+                .resolve_sorted_batch(records, DeadWinners::Drop)
                 .into_iter()
                 .map(|r| (r.oid, r.record_version, r.updated_at_ns / 1_000_000_000))
                 .collect()
@@ -211,13 +232,38 @@ mod tests {
             .as_fp32_slice()
             .map(<[f32]>::as_ptr);
 
-        let resolved = resolver.resolve_sorted_batch(vec![record]);
+        let resolved = resolver.resolve_sorted_batch(vec![record], DeadWinners::Drop);
         let resolved_ptr = resolved[0].embeddings[0]
             .values
             .as_fp32_slice()
             .map(<[f32]>::as_ptr);
 
         assert_eq!(resolved_ptr, original_ptr);
+    }
+
+    /// A marker hides older copies elsewhere; its vector would be clustered and counted as a row.
+    #[test]
+    fn a_kept_dead_winner_has_no_content() {
+        let resolver = MvccResolver::with_timestamp(1000);
+        let mut records = vec![
+            create_record(Some("live"), 1, 100, None),
+            create_record(Some("expired"), 1, 100, None),
+            create_record(Some("expired"), 1, 200, Some(500)),
+            create_record(Some("deleted"), 1, 200, Some(0)),
+            create_record(None, 1, 200, Some(500)),
+        ];
+        for record in &mut records {
+            let text = proximadb_records::ProximaTreeNode::Object(Default::default());
+            record.props.insert("text".into(), text);
+        }
+        let kept = resolver.resolve_sorted_batch(records.clone(), DeadWinners::Keep);
+        let kept: Vec<_> = kept
+            .iter()
+            .map(|r| (r.oid.as_str(), r.embeddings.len(), r.props.len()))
+            .collect();
+        assert_eq!(kept, [("deleted", 0, 0), ("expired", 0, 0), ("live", 1, 1)]);
+        let left = resolver.resolve_sorted_batch(records, DeadWinners::Drop);
+        assert_eq!(left.len(), 1);
     }
 
     #[test]
@@ -229,7 +275,7 @@ mod tests {
             create_record(Some("m"), 1, 100, None),
         ];
 
-        let resolved = resolver.resolve_sorted_batch(records);
+        let resolved = resolver.resolve_sorted_batch(records, DeadWinners::Drop);
         let ids: Vec<&str> = resolved.iter().map(|record| record.oid.as_str()).collect();
         assert_eq!(ids, vec!["a", "m", "z"]);
     }

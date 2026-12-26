@@ -984,7 +984,7 @@ pub trait UnifiedStorageFormat: Send + Sync {
     // =============================================================================
 
     /// High-level flush operation with common pre/post processing
-    async fn flush(&self, params: FlushParameters) -> Result<FlushResult> {
+    async fn flush(&self, mut params: FlushParameters) -> Result<FlushResult> {
         let start_time = std::time::Instant::now();
 
         // Common pre-flush validation
@@ -998,6 +998,8 @@ pub trait UnifiedStorageFormat: Send + Sync {
             params.force,
             params.synchronous
         );
+
+        params.vector_records = proximadb_records::newest_copies(params.vector_records);
 
         // Delegate to engine-specific implementation
         let mut result = self.do_flush(&params).await?;

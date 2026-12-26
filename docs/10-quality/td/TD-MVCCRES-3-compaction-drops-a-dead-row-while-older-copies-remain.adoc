@@ -5,25 +5,61 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open** (filed 2026-12-24)
-| Priority | **P1** — an expired row could become visible again. By reading, not reproduced.
-| Component | `crates/horizontal/proximadb-mvcc-resolution`, `src/storage/engines/sst/compaction.rs`
-| Relates to | TD-MVCCRES-1, TD-DELVEC-2
+| Status | **Open** (filed 2026-12-24). Reproduced and fixed for older copies in segments (2026-12-25); see "What remains".
+| Priority | **P1**: an expired row was visible again, on the Supported engine at its defaults.
+| Component | `crates/horizontal/proximadb-mvcc-resolution`, `src/storage/engines/sst/compaction.rs`, `compaction_spill.rs`
+| Relates to | TD-MVCCRES-1, TD-DELVEC-2, TD-COMPACT-17
 |===
 
 == Problem
 
-If the newest copy of a row in the merged segments is expired or deleted, compaction writes nothing
-for it. An older live copy can remain in a segment that was not part of the merge: one that the task
-did not select, or an `L0_recovery_*` segment, which compaction never selects. That copy is then the
-newest one left. The write buffer is another such place: a row without a vector stays there, so if a
-later copy with a vector expires and compaction drops it, the older row is back.
+If the newest copy of a row in the merged segments was expired or deleted, SST compaction wrote nothing
+for it. A compaction reads some of the segments. An older live copy in another one was then the newest
+copy left, and the row was back.
 
-HELIX and NOVA keep the dead copy in compaction. Their read by key returns nothing for it, though, so
-an older unflushed row without a vector is served there without a compaction.
+Reproduced on 6cef25c8b, through the server: a row and 2,000 others were flushed, the row was written
+again with an expiry in the past and flushed, and a third segment was flushed. A compaction of the two
+small segments brought the row back by key and in a scan. With the final test data and the new rule
+switched off, a search returned it too
+(`an_expired_row_does_not_come_back_after_a_compaction_of_some_segments`). In the engine alone, a delete
+marker was lost in the same way (`a_compaction_of_some_files_keeps_deletes`).
 
-== Fix
+A SQL DELETE does not reach this on that commit: a flush leaves the delete in the write-ahead log, and
+the segment that a restart writes for it is never compacted (TD-COMPACT-17).
 
-Keep the newest dead copy until no older one can remain in a segment, the write buffer or the
-write-ahead log, and let every engine return it to the read by key. First
-reproduce it: an expired update in one segment, the old copy in a segment outside the merge.
+By reading, not run: `qa` at 8f098cfe2 and v0.7.0 drop the row by the same rule.
+
+== What was done
+
+* SST compaction keeps the newest copy of a row when it is dead, unless the compaction reads every
+  published segment of the collection, recovery segments included. HELIX and NOVA always keep it. If the
+  segments cannot be listed, it is kept.
+* The kept copy has neither vector nor properties, like the marker of a DELETE. So it is not clustered,
+  counted or sampled by the calibration, and an expired vector and its properties are not written again.
+* A spill compaction that is left with markers only writes them without the vector regions, as a flush
+  does.
+* Both compaction paths, in memory and with local spill, use one rule (`DeadWinners::settle`). It replaces
+  three separate expiry checks with `is_record_dead`.
+* The clustering of the spill path asks for 64 rows with a vector, not 64 rows.
+
+The rule needs the flushes of a collection to publish in order. `flush_materializer.rs` holds a lock per
+collection from the claim to the end of the flush. Recovery does not take it, but it ends before the flush
+driver starts, and it triggers no compaction.
+
+The cost: a marker stays until a compaction reads every segment, and each compaction lists the
+collection's directory once.
+
+== What remains
+
+* A marker is dropped when the compaction reads every segment, before the inputs are deleted, one by one.
+  If the process stops between the deletion of the segment with the expired copy and that of the segment
+  with the old live copy, the row is back. Older than this change. By reading.
+* An older copy in the write-ahead log that a restart writes again as a segment. Whether the order of the
+  truncation prevents this is not checked.
+* An older copy in the write buffer. A row without a vector stays there after a flush. If a later copy
+  with a vector expires and a compaction of every segment drops it, the older row is back. By reading.
+  A flush that takes such rows, too, closes most of this.
+* HELIX and NOVA return nothing for a dead copy to the read by key, so an older unflushed row without a
+  vector is served there without a compaction. By reading.
+* If every row of an in-memory compaction is dropped, it writes nothing and leaves its inputs in place.
+  No wrong rows, but the space is not freed. The spill path removes them. By reading.

@@ -1,0 +1,31 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-COMPACT-17: compaction never selects the segments that a restart writes
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-25; named before as a follow-up in TD-COMPACT-13)
+| Priority | **P2**: no wrong answer; a cost that grows with every restart.
+| Component | `src/storage/common/compaction_orchestrator.rs` (`FilenameCodec::is_tiered_filename`), `src/storage/engines/sst/flush/mod.rs`
+| Relates to | TD-COMPACT-13, TD-MVCCRES-3
+|===
+
+== Problem
+
+Restart recovery writes the unflushed rows to a segment named `L0_recovery_<id>`. Compaction selects
+only names of the form `L<level>_<time>_<suffix>`, so it never merges such a segment, and a full
+compaction leaves it too. Every restart with unflushed rows can add one, and each search reads them all.
+
+Observed on 6cef25c8b: after a DELETE, a restart and one more flush, a collection with an L0 threshold of
+2 held an `L0_recovery_*` and an ordinary L0 segment, and no compaction ran in 30 seconds.
+
+Since TD-MVCCRES-3 it has a second cost: compaction removes a delete marker only when it reads every
+segment. A collection with a recovery segment never does, so its markers stay.
+
+== Fix
+
+Let the discovery accept the name, with a time taken from the listing, because the order of the inputs
+uses the time in the name. The name is also the commit record of the recovery: a restart that finds it
+does not write the rows again. So first show that the write-ahead log no longer holds those rows when the
+segment is retired.

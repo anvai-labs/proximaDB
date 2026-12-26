@@ -1,0 +1,100 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SST-2: the default search returns the old copy of an updated row
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved** (filed and fixed 2026-12-24)
+| Priority | **P1** (owner, 2026-12-24): a wrong answer, without an error, on the Supported engine at its defaults.
+| Component | `src/storage/engines/sst/search/` (`newer_copies.rs`, `direct_search_with`), `crates/storage/proximadb-storage-traits` (`flush`), `crates/storage/proximadb-storage-common` (`oid_resolver_cache.rs`)
+| Relates to | TD-SST-1, TD-SST-3, TD-ENGINE-MVCC-1, TD-MVCCRES-3, TD-DELVEC-2
+|===
+
+== Who it is for, and the rule it rests on
+
+Whoever updates a vector must not find the row at its old place. A read returns the newest copy of a
+row or none of it.
+
+== Problem
+
+An approximate scan returns the best rows of each segment and said nothing about the others. The merge
+compared the copies among those best rows only. If the newer copy was not one of them, nothing hid the
+older copy in another segment, until a compaction merged the two.
+
+Observed on 6574433ab, over REST at the defaults: a row near the query was flushed, its vector was
+moved away, 400 other rows were written, and the table was flushed again. The search returned the row at
+its old place. Before the second flush it did not. HELIX and NOVA answered correctly.
+
+The same holds for a newer copy that is deleted, has no vector or fails the filter, when it is in a
+segment with other rows. One flush also wrote every copy of a row that it held, so two writes between
+two flushes had the same effect inside one segment.
+
+== Fix
+
+* A scan that read every row reports the versions it saw. The merge looks up its hits by id in every
+  other live segment, those that the plan skipped included, and observes the copies it finds. The
+  id index is the OID region that every coalesced PAX segment has.
+* A segment is asked only for hits older than its last write, which its footer states. A table with one
+  segment is not asked.
+* The footer also states the first and last write time of each row block. A copy in a block whose first
+  write is later than the hit is newer, and one in a block whose last write is earlier is older: neither
+  is read.
+* What is known without a read is used first: the filter of the segment's ids, and the write times that
+  the collection's segment directory states. The segment that a hit came from is not asked about that
+  row, because a segment holds one copy of it.
+* A flush or a bulk load writes one copy of each row, the newest and of equals the last, on every engine.
+* When dropped copies leave too few results, the search widens until it has enough or has asked for 4096
+  candidates.
+
+== Cost
+
+One search for 10 rows, 4 segments of 20,000 rows with 4 dimensions, local disk, from the query's I/O trace
+(`newer_copies_test::reads_per_search`). "Updated": the 100 rows with the lowest ids are in every segment.
+"Overlap": the write times of all segments overlap, so the footers do not order the copies.
+
+[cols="3,2,2",options="header"]
+|===
+| Search | Without the lookup | With it
+| Cold, no updated rows | 17 requests, 6.2 MB | 20 requests, 8.6 MB
+| Cold, updated | 17 requests, 6.2 MB | 25 requests, 9.9 MB
+| Cold, updated, overlap | 17 requests, 6.3 MB | 31 requests, 18.5 MB
+| Warm, no updated rows | 1 request, 1.2 MB | 1 request, 1.2 MB
+| Warm, updated | 1 request, 1.2 MB | 2 requests, 2.5 MB
+| Warm, updated, overlap | 1 request, 1.4 MB | 8 requests, 11.1 MB
+|===
+
+The bound, for each segment written later than a hit: one read of its id index, about 40 bytes a row,
+and at most one row block for each copy of a hit, only when the block's write times do not order the two.
+Four segments are asked at a time. In memory, a filter of each segment's ids takes about 2.4 bytes a row
+and an index about 48. The cache holds as many as fit in its 64 MiB, and one index more; an index makes
+room for a filter, not the reverse, but for a short race when two are loaded at once. An index is read again only for an id that the filter lets pass,
+while the filters fit, which is about 27 million rows. What a restart costs is TD-SST-3.
+
+A search that has to widen repeats the scan and the lookup with four times as many candidates, or
+enough to pass the known dead rows if that is more, up to 4096, at most six times. Before, it widened
+once, to at most max(16k, k + 256).
+
+== Limits
+
+* A segment written without row groups (`PROXIMADB_PAX_WRITE_RG_LAYOUT=0` or the tag `pax_rg_layout:off`)
+  states no write times for its blocks. A search reads the row block of each copy of a hit that it holds.
+* A hit without a write time is returned without the check: one from an Arrow segment, or one whose row
+  could not be read.
+* Two copies in different segments with the same write time and version both count as the newest.
+* Compaction can drop a deleted row while an older copy remains in a segment that it did not read. The
+  older copy then answers. That is TD-MVCCRES-3, not this entry.
+* Segments in the Arrow and the old `.sst` format have no id index and are not asked.
+* A search for k rows can return fewer, or none, until a compaction: when fewer than k live rows are among
+  the best 4096 candidates (the best k, if k is larger) because older or deleted copies are nearer, or when
+  the cells that it reads hold too few live rows. The cost of widening past 266 candidates is not measured.
+* If a segment cannot be read, an approximate search logs it and goes on, as it does for the scan.
+* A segment that already holds two copies of a row, written before this change, can still answer with the
+  older one. Compaction repairs it.
+
+== With deletion vectors
+
+TD-DELVEC-2 marks the older copy when the newer one is written. By the owner's ruling of 2026-12-24,
+deletion vectors become the default after a recall and round-trip gate at roadmap gate G1, and the same
+change removes this lookup, so that one mechanism owns the rule at any time. The tests of this entry are
+part of that gate.

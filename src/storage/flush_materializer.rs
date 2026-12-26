@@ -956,6 +956,8 @@ mod tests {
         last_storage_assignment: Mutex<Option<StorageAssignment>>,
         last_precision: Mutex<Option<i32>>,
         last_config: Mutex<Option<CollectionConfig>>,
+        /// The id and the write time of each row of the last flush.
+        last_rows: Mutex<Vec<(String, i64)>>,
     }
 
     impl RecordingEngine {
@@ -975,6 +977,7 @@ mod tests {
                 last_storage_assignment: Mutex::new(None),
                 last_precision: Mutex::new(None),
                 last_config: Mutex::new(None),
+                last_rows: Mutex::default(),
             }
         }
 
@@ -1018,6 +1021,11 @@ mod tests {
 
         async fn do_flush(&self, params: &FlushParameters) -> Result<FlushResult> {
             self.flush_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_rows.lock().expect("test rows lock") = params
+                .vector_records
+                .iter()
+                .map(|row| (row.oid.clone(), row.updated_at_ns))
+                .collect();
             *self
                 .last_storage_assignment
                 .lock()
@@ -1341,6 +1349,50 @@ mod tests {
         let remaining = write_buffer.get_unflushed_batches("113").await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].vector_records[0].oid, "dead");
+    }
+
+    /// TD-SST-2: a segment with two copies of a row answers a search with the older one.
+    #[tokio::test]
+    async fn a_flush_writes_only_the_newest_copy_of_a_row() {
+        let coordinator = FlushExecutionCoordinator::new(1);
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        let written = |oid, updated_at_ns| proximadb_records::ProximaRecord {
+            updated_at_ns,
+            ..record(oid)
+        };
+        // Rows without an id are not copies of each other.
+        let first = vec![written("a", 1), written("b", 5), written("", 1)];
+        let second = vec![
+            written("a", 2),
+            written("b", 3),
+            written("", 2),
+            written("b", 5),
+        ];
+        add_records_batch(&write_buffer, 114, first).await;
+        add_records_batch(&write_buffer, 114, second).await;
+        let engine = Arc::new(RecordingEngine::new());
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+        materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(114),
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("flush")
+        .expect("a segment");
+
+        let mut rows = engine.last_rows.lock().expect("test rows lock").clone();
+        rows.sort();
+        let want = [("", 1), ("", 2), ("a", 2), ("b", 5)];
+        assert_eq!(rows, want.map(|(oid, time)| (oid.to_string(), time)));
+        let left = write_buffer.get_unflushed_batches("114").await;
+        assert!(left.expect("unflushed batches").is_empty());
     }
 
     #[tokio::test]
