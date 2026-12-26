@@ -808,6 +808,22 @@ mod tests {
         durable_locations::write_record(&config.server.data_dir, &locations).expect("record");
     }
 
+    fn seed_warehouse(config: &Config, warehouse: &Path) {
+        std::fs::create_dir_all(warehouse).expect("mkdir");
+        std::fs::write(warehouse.join("part-0.parquet"), b"parquet").expect("part");
+        record_warehouse(config, warehouse);
+    }
+
+    /// A seeded server's directory and configuration, and a backup of it.
+    fn backed_up(temp: &tempfile::TempDir) -> (PathBuf, Config, PathBuf) {
+        let base = temp.path().join("live");
+        let config = local_config(&base);
+        seed(&config);
+        let backup = temp.path().join("bk");
+        run_backup(&config, &backup).expect("backup");
+        (base, config, backup)
+    }
+
     fn manifest_of(backup: &Path) -> Manifest {
         let file = File::open(backup.join(MANIFEST_FILE)).expect("open");
         serde_json::from_reader(file).expect("parse")
@@ -874,11 +890,7 @@ mod tests {
     #[test]
     fn restore_refuses_tampered_backup_and_writes_nothing() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let base = temp.path().join("live");
-        let config = local_config(&base);
-        seed(&config);
-        let backup = temp.path().join("bk");
-        run_backup(&config, &backup).expect("backup");
+        let (base, config, backup) = backed_up(&temp);
 
         let manifest = manifest_of(&backup);
         let victim = &manifest.files[0];
@@ -904,11 +916,7 @@ mod tests {
     #[test]
     fn restore_refuses_non_empty_target_without_force() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let base = temp.path().join("live");
-        let config = local_config(&base);
-        seed(&config);
-        let backup = temp.path().join("bk");
-        run_backup(&config, &backup).expect("backup");
+        let (base, config, backup) = backed_up(&temp);
 
         let stray = base.join("collections/stray.bin");
         std::fs::write(&stray, b"stray").expect("write");
@@ -929,11 +937,7 @@ mod tests {
     #[test]
     fn root_set_mismatch_detected() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let base = temp.path().join("live");
-        let config = local_config(&base);
-        seed(&config);
-        let backup = temp.path().join("bk");
-        run_backup(&config, &backup).expect("backup");
+        let (base, config, backup) = backed_up(&temp);
 
         let mut other = config.clone();
         other
@@ -1165,11 +1169,7 @@ mod tests {
     #[test]
     fn restore_sentinel_lifecycle() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let base = temp.path().join("live");
-        let config = local_config(&base);
-        seed(&config);
-        let backup = temp.path().join("bk");
-        run_backup(&config, &backup).expect("backup");
+        let (_, config, backup) = backed_up(&temp);
         let sentinel = config.server.data_dir.join(RESTORE_IN_PROGRESS_FILE);
 
         // A refused restore (non-empty, no --force) must not mark the roots.
@@ -1202,9 +1202,7 @@ mod tests {
         config.storage.sst_config = Some(sst_with_cache(&base, &cache));
         seed(&config);
         let warehouse = cache.join("warehouse");
-        std::fs::create_dir_all(&warehouse).expect("mkdir");
-        std::fs::write(warehouse.join("part-0.parquet"), b"parquet").expect("part");
-        record_warehouse(&config, &warehouse);
+        seed_warehouse(&config, &warehouse);
         let backup = temp.path().join("bk");
         let err = run_backup(&config, &backup).expect_err("cache-root warehouse must refuse");
         assert_warehouse_refused(&err, &backup);
@@ -1266,9 +1264,7 @@ mod tests {
         config.storage.sst_config = Some(sst_with_cache(&base, &cache));
         seed(&config);
         let warehouse = cache.join(LOCAL_DISK_CACHE_DIR).join("warehouse");
-        std::fs::create_dir_all(&warehouse).expect("mkdir");
-        std::fs::write(warehouse.join("part-0.parquet"), b"parquet").expect("part");
-        record_warehouse(&config, &warehouse);
+        seed_warehouse(&config, &warehouse);
         let backup = temp.path().join("bk");
         let err =
             run_backup(&config, &backup).expect_err("nested-cache-root warehouse must refuse");

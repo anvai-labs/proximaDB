@@ -946,16 +946,15 @@ async fn invariant_l2_survives_dram_and_store_restart() {
 }
 
 /// Write a small segment with every region and return its bytes.
-fn write_two_level_pax(path: &std::path::Path) -> Vec<u8> {
+fn write_two_level_pax(path: &std::path::Path, dim: usize) -> Vec<u8> {
     use proximadb_records::EmbeddingCell;
     use proximadb_storage_common::coarse_directory::CoarseModel;
 
-    const DIM: usize = 8;
     let model = CoarseModel {
-        dim: DIM as u32,
+        dim: dim as u32,
         n_comp: 1,
-        pca_mean: vec![0.0; DIM],
-        pca_components: vec![0.1; DIM],
+        pca_mean: vec![0.0; dim],
+        pca_components: vec![0.1; dim],
         centroids: vec![-1.0, 1.0],
         radii: vec![1.0, 1.0],
         cell_rows: vec![2, 2],
@@ -977,9 +976,9 @@ fn write_two_level_pax(path: &std::path::Path) -> Vec<u8> {
     .with_coalesced_rabitq(true)
     .with_two_level(model);
     for row in 0..4usize {
-        let mut record = rec(&format!("row-{row}"), row as i64, vec![row as f32; DIM]);
+        let mut record = rec(&format!("row-{row}"), row as i64, vec![row as f32; dim]);
         record.embeddings[0] =
-            EmbeddingCell::new_fp32("", "dense", DIM as u32, vec![row as f32; DIM]);
+            EmbeddingCell::new_fp32("", "dense", dim as u32, vec![row as f32; dim]);
         writer.add_record(&record).expect("append record");
     }
     writer.finish().expect("finish PAX");
@@ -990,7 +989,7 @@ fn write_two_level_pax(path: &std::path::Path) -> Vec<u8> {
 async fn local_pax_seed_streams_regions_into_persistent_cache() {
     let dir = tempfile::tempdir().expect("test tempdir");
     let segment_path = dir.path().join("spill-output.pax");
-    let segment = write_two_level_pax(&segment_path);
+    let segment = write_two_level_pax(&segment_path, 8);
     let header = SegmentHeaderPrefix::parse(&segment).expect("parse PAX header");
 
     let cache_path = dir.path().join("cache");
@@ -1059,8 +1058,9 @@ async fn local_pax_seed_streams_regions_into_persistent_cache() {
     );
 }
 
-/// A restart loads the hot ranges again. The segment is not in storage here, so
-/// all that is loaded comes from the disk cache.
+/// A restart loads the hot ranges again. The segments are not in storage here, so
+/// all that is loaded comes from the disk cache; also when the control data of the
+/// one does not stay in memory beside the other's.
 #[tokio::test]
 async fn a_restart_loads_hot_ranges_from_the_disk_cache() {
     use crate::storage::engines::sst::warming::{ReplayTarget, replay_target_with};
@@ -1068,47 +1068,49 @@ async fn a_restart_loads_hot_ranges_from_the_disk_cache() {
 
     let dir = tempfile::tempdir().expect("test tempdir");
     let segment_path = dir.path().join("local.pax");
-    let segment = write_two_level_pax(&segment_path);
+    let segment = write_two_level_pax(&segment_path, 8);
     let header = SegmentHeaderPrefix::parse(&segment).expect("parse PAX header");
     let base = format!("file://{}", dir.path().display());
-    let location = format!("{base}/absent.pax");
-    let caches = || {
+    let [a, b] = ["a", "b"].map(|name| format!("{base}/absent-{name}.pax"));
+    let caches = |control_budget: usize| {
         let store = PersistentByteStore::open(dir.path().join("cache"), 1 << 20).expect("open");
         let store = Arc::new(store);
         let survivor = SurvivorRangeCache::with_resolver_and_l2(1 << 20, None, Some(store.clone()));
-        let invariants = SegmentInvariantsCache::with_l2(1 << 20, store);
+        let invariants = SegmentInvariantsCache::with_l2(control_budget, store);
         (Arc::new(invariants), Arc::new(survivor))
     };
-    let (invariants, survivor) = caches();
-    install_pax_cache_seed_from_local_file(
-        &location,
-        &segment_path,
-        true,
-        Some(&invariants),
-        Some(&survivor),
-    )
-    .await
-    .expect("fill the cache");
+    let (invariants, survivor) = caches(1 << 20);
+    for location in [&a, &b] {
+        install_pax_cache_seed_from_local_file(
+            location,
+            &segment_path,
+            true,
+            Some(&invariants),
+            Some(&survivor),
+        )
+        .await
+        .expect("fill the cache");
+    }
 
+    let hot = |location: &str, at: u64| serde_json::json!({"k": 0, "p": location, "o": header.sq8_off + at, "l": 4});
     let manifest = serde_json::json!({
         "version": 1,
         "created_unix": chrono::Utc::now().timestamp(),
-        "entries": [{"k": 0, "p": location, "o": header.sq8_off + 1, "l": 4}],
+        "entries": [hot(&a, 1), hot(&b, 1), hot(&a, 2)],
     });
     let manifests = dir.path().join("data/shared/_cache");
     std::fs::create_dir_all(&manifests).expect("mkdir");
     std::fs::write(manifests.join("warm_cache.json"), manifest.to_string()).expect("manifest");
 
-    let (invariants, survivor) = caches();
     let factory = Arc::new(FilesystemFactory::create_default().await.expect("factory"));
-    let target = ReplayTarget::shared();
-    let (loaded, fetched) =
-        replay_target_with(&factory, &base, &target, &invariants, &survivor).await;
-    assert!(
-        invariants.get(&location).is_some(),
-        "control data from the disk"
-    );
-    assert_eq!((loaded, fetched), (1, 0), "a hot range from the disk");
+    for control_budget in [1 << 20, 1] {
+        let (invariants, survivor) = caches(control_budget);
+        let target = ReplayTarget::shared();
+        let loaded = replay_target_with(&factory, &base, &target, &invariants, &survivor).await;
+        assert_eq!(loaded, (3, 0), "from the disk, with {control_budget} bytes");
+        let kept = [&a, &b].map(|location| invariants.get(location).is_some());
+        assert_eq!(kept == [true, true], control_budget > 1);
+    }
 }
 
 /// TD-COMPACT-9: a REAL (Some) coarse-probe config must WIN and must NOT be
@@ -4236,7 +4238,7 @@ async fn prefetch_invariants_reduces_first_search_control_gets() {
     let warmed = prefetch_segment_invariants(fs.as_ref(), path_str, &cache)
         .await
         .unwrap();
-    assert!(warmed, "coalesced segment should prefill");
+    assert!(warmed.0, "coalesced segment should prefill");
     let inv = cache.get(path_str).expect("invariants cached");
     assert!(!inv.header_bytes.is_empty());
     assert!(!inv.footer_bytes.is_empty());
@@ -4246,6 +4248,7 @@ async fn prefetch_invariants_reduces_first_search_control_gets() {
         !prefetch_segment_invariants(fs.as_ref(), path_str, &cache)
             .await
             .unwrap()
+            .0
     );
 
     // First search WITH the prefilled cache: fewer GETs than fully cold.

@@ -1006,21 +1006,36 @@ def test_the_disk_cache_is_off_explicit_or_the_servers_default(
     assert environment.get("PROXIMADB_CACHE_PREFILL") == prefill
 
 
-def test_start_up_requests_are_counted_when_they_have_stopped(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("line", "ranges", "segments"),
+    [
+        ("restart cache warming complete \x1b[3mtargets\x1b[0m=2 ranges=758 segments=1", 758, 1),
+        ("cache warming disabled (PROXIMADB_CACHE_PREFILL=0)", 0, 0),
+    ],
+)
+def test_the_start_is_measured_when_the_hot_ranges_are_loaded(
+    tmp_path: Path, line, ranges, segments
+) -> None:
+    log = tmp_path / "server.log"
+    log.write_text("starting\n")
     server = HARNESS.OwnedServer(
-        tmp_path / "proximadb-server",
-        tmp_path / "benchmark.toml",
-        "http://127.0.0.1:5790",
-        tmp_path / "server.log",
-        None,
+        tmp_path / "proximadb-server", tmp_path / "c.toml", "http://127.0.0.1:5790", log, None
     )
-    counts = [3, 3, 9, 9, 9, 40]
-    samples = [{"proximadb_object_store_requests_total": float(n)} for n in counts]
+    text = (
+        'proximadb_object_store_provider_requests_total{tenant_id="_operator"} 5\n'
+        'proximadb_object_store_provider_requests_total{tenant_id="default"} 2\n'
+        "proximadb_object_store_requests_total 1\n"
+    )
+    # The line appears while it waits.
     with (
-        patch.object(HARNESS.time, "sleep"),
-        patch.object(HARNESS, "scrape", side_effect=samples),
+        patch.object(HARNESS.time, "sleep", side_effect=lambda _: log.write_text(line)),
+        patch.object(HARNESS, "scrape_text", return_value=text),
     ):
-        assert server.startup_requests(quiet_seconds=2) == 9
+        assert server.startup() == {
+            "provider_requests": 7,
+            "ranges_loaded": ranges,
+            "segments_fetched": segments,
+        }
 
 
 def test_server_records_explicit_sub_floor_training_override(tmp_path: Path) -> None:

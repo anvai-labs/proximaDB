@@ -200,35 +200,41 @@ pub(crate) async fn replay_target_with(
         }
         let mut loaded = 0usize;
         let mut prefilled = 0usize;
-        let mut seen_segments = std::collections::HashSet::new();
+        // Kept here: a small invariants cache may drop a segment between two ranges.
+        let mut regions = std::collections::HashMap::new();
         for entry in &manifest.entries {
             let Ok(fs) = factory.get_filesystem(&entry.p) else {
                 continue;
             };
-            // Control-invariants prefill once per referenced segment.
-            // `Ok(false)` = already warm (recovery/compaction scans can win
-            // the race) or a legacy segment — both benign.
-            if seen_segments.insert(entry.p.clone()) {
-                match crate::storage::engines::sst::segment_format::prefetch_segment_invariants(
-                    fs.as_ref(),
-                    &entry.p,
-                    invariants,
-                )
-                .await
-                {
-                    Ok(true) => prefilled += 1,
-                    Ok(false) => {
-                        tracing::debug!(segment = %entry.p, "invariants prefill skipped (warm/legacy)")
-                    }
-                    Err(e) => {
-                        tracing::warn!(segment = %entry.p, "invariants prefill failed: {e}")
-                    }
-                }
-            }
+            // Control-invariants prefill once per referenced segment. Nothing
+            // fetched = already warm (recovery/compaction scans can win the
+            // race), on the local disk, or a legacy segment: all benign.
+            let region = if let Some(&known) = regions.get(&entry.p) {
+                known
+            } else {
+                let found =
+                    match crate::storage::engines::sst::segment_format::prefetch_segment_invariants(
+                        fs.as_ref(),
+                        &entry.p,
+                        invariants,
+                    )
+                    .await
+                    {
+                        Ok((fetched, region)) => {
+                            prefilled += usize::from(fetched);
+                            region
+                        }
+                        Err(e) => {
+                            tracing::warn!(segment = %entry.p, "invariants prefill failed: {e}");
+                            None
+                        }
+                    };
+                regions.insert(entry.p.clone(), found);
+                found
+            };
             let path = entry.p.clone();
             let (off, len) = (entry.o, entry.l);
             let fs_for_load = fs.clone();
-            let region = invariants.get(&path).and_then(|inv| inv.sq8_region());
             if survivor
                 .replay_entry(entry, region, || async move {
                     fs_for_load.read_range(&path, off, len).await
