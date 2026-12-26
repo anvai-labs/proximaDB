@@ -18,10 +18,13 @@ The default budget is half of the space free at start, at most 100 GiB, and does
 server runs. Two servers that start on one empty 100 GiB disk each take 50 GiB. Data that grows after the
 start finds the cache's share taken until a restart.
 
+An entry being written is not in the budget until it is complete, and several are written at once (each
+flush, merge or whole-region read has its own): together they can pass the budget by the sum of their sizes.
+
 == Fix
 
 A floor of free space at admission: below it the cache evicts before it writes, and takes in nothing if
-that is not enough. Ask the filesystem at most once per some megabytes admitted, not per entry.
+that is not enough. Count the entries being written. Ask the filesystem at most once per some megabytes admitted, not per entry.
 
 == Exit criteria
 
