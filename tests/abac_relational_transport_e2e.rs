@@ -2212,22 +2212,11 @@ async fn sql_status(client: &AuthenticatedSqlClient, sql: &str) -> (StatusCode, 
 /// The row is unchanged afterwards (read back once a permit exists).
 #[test]
 fn explain_analyze_upsert_enforces_the_on_conflict_read_policy() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .thread_stack_size(8 * 1024 * 1024)
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    runtime.block_on(explain_analyze_upsert_enforces_the_on_conflict_read_policy_inner());
+    run_with_large_stacks(explain_analyze_upsert_enforces_the_on_conflict_read_policy_inner());
 }
 
 async fn explain_analyze_upsert_enforces_the_on_conflict_read_policy_inner() {
-    let server = TestPgServer::start_with(|config| {
-        config.security = Some(transport_security_config());
-        config.api.enable_pgwire = true;
-    })
-    .await
-    .expect("start live server with authenticated pgwire");
+    let server = start_server_with_pgwire().await;
     let alice = connect(&server, "alice").await;
     let table = server.unique_name("abac_upsert");
     exec(
@@ -2246,13 +2235,7 @@ async fn explain_analyze_upsert_enforces_the_on_conflict_read_policy_inner() {
     let analyzed = format!("EXPLAIN (ANALYZE) {upsert}");
 
     // pgwire, SCRAM-authenticated as alice.
-    let (pg, connection) =
-        tokio_postgres::connect(&server.pg_conn_str("alice"), tokio_postgres::NoTls)
-            .await
-            .expect("SCRAM pgwire connect as alice");
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    let pg = connect_pgwire_as_alice(&server).await;
     let sqlstate = |error: tokio_postgres::Error| {
         error
             .as_db_error()
@@ -2372,24 +2355,44 @@ async fn explain_analyze_upsert_enforces_the_on_conflict_read_policy_inner() {
     );
 }
 
-/// INSERT … SELECT reads its source past the caller's row policy, so a governed
-/// caller is refused on every interface, `EXPLAIN (ANALYZE)` included, and
-/// nothing is copied (TD-INSSEL-1).
-#[test]
-fn insert_select_is_refused_for_a_governed_caller() {
+/// Run a test whose server needs more stack than a test thread has.
+fn run_with_large_stacks(test: impl std::future::Future<Output = ()>) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_stack_size(8 * 1024 * 1024)
         .enable_all()
         .build()
         .expect("tokio runtime");
-    runtime.block_on(async {
-        let server = TestPgServer::start_with(|config| {
-            config.security = Some(transport_security_config());
-            config.api.enable_pgwire = true;
-        })
-        .await
-        .expect("start live server with authenticated pgwire");
+    runtime.block_on(test);
+}
+
+async fn start_server_with_pgwire() -> TestPgServer {
+    TestPgServer::start_with(|config| {
+        config.security = Some(transport_security_config());
+        config.api.enable_pgwire = true;
+    })
+    .await
+    .expect("start live server with authenticated pgwire")
+}
+
+async fn connect_pgwire_as_alice(server: &TestPgServer) -> tokio_postgres::Client {
+    let (client, connection) =
+        tokio_postgres::connect(&server.pg_conn_str("alice"), tokio_postgres::NoTls)
+            .await
+            .expect("SCRAM pgwire connect as alice");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+}
+
+/// INSERT … SELECT reads its source past the caller's row policy, so a governed
+/// caller is refused on every interface, `EXPLAIN (ANALYZE)` included, and
+/// nothing is copied (TD-INSSEL-1).
+#[test]
+fn insert_select_is_refused_for_a_governed_caller() {
+    run_with_large_stacks(async {
+        let server = start_server_with_pgwire().await;
         let alice = connect(&server, "alice").await;
         let (source, copy) = (
             server.unique_name("abac_src"),
@@ -2403,13 +2406,7 @@ fn insert_select_is_refused_for_a_governed_caller() {
         let insert = format!("INSERT INTO {copy} (id, value) SELECT id, value FROM {source}");
         let analyzed = format!("EXPLAIN (ANALYZE) {insert}");
 
-        let (pg, connection) =
-            tokio_postgres::connect(&server.pg_conn_str("alice"), tokio_postgres::NoTls)
-                .await
-                .expect("SCRAM pgwire connect as alice");
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
+        let pg = connect_pgwire_as_alice(&server).await;
         let mut grpc = connect_grpc(&server).await;
         for sql in [&insert, &analyzed] {
             let error = pg.simple_query(sql).await.expect_err("pgwire must refuse");
