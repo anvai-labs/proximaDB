@@ -2075,7 +2075,15 @@ jobs:
           # Pinned version: the download script fetches from the upstream
           # `main` branch, so without $1 the lane's toolchain could change
           # mid-flight (review F3; house convention pins tooling).
-          bash <(curl https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash) 1.7.12
+          # The script is saved before it runs: `bash <(curl ...)` executed
+          # whatever came back, so an HTTP error page from the host failed the
+          # lane with a shell syntax error instead of a download error. `--fail`
+          # turns an HTTP error into a non-zero exit, and `--retry` covers a
+          # short outage.
+          curl --fail --silent --show-error --location --retry 3 --retry-delay 5 \
+            -o "${RUNNER_TEMP}/download-actionlint.bash" \
+            https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash
+          bash "${RUNNER_TEMP}/download-actionlint.bash" 1.7.12
           # EMBEDDED shellcheck is ON: every inline `run:` block in the three
           # release/CI workflows was quoted clean (the 60-finding debt the
           # lane surfaced on day one was paid off in the same window). Any

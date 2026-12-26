@@ -30,6 +30,31 @@ RUNNER_SHUTDOWN_ANNOTATIONS = ["Process completed with exit code 143."]
 
 # Job 115940312892 (run 38589401582, `Security Audit`, 2026-10-14): a genuine
 # failure -- cargo audit found 4 vulnerabilities.
+# Job 160815609243 ("Detect Changes", hung in checkout, runner shut down). The
+# job declares 15 outputs, and the runner lists them after the shutdown line.
+SHUTDOWN_BEFORE_JOB_OUTPUTS_LOG = """\
+2026-12-26T21:32:59.1382807Z ##[group]Fetching the repository
+2026-12-26T21:32:59.1390591Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules origin
+2026-12-26T21:44:27.9229115Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.
+2026-12-26T21:44:28.0179809Z ##[error]The operation was canceled.
+2026-12-26T21:44:28.0448392Z Evaluate and set job outputs
+2026-12-26T21:44:28.0542864Z Set output 'test_tier'
+2026-12-26T21:44:28.0548943Z Set output 'medium_tier'
+2026-12-26T21:44:28.0549543Z Set output 'extensive'
+2026-12-26T21:44:28.0550024Z Set output 'rust'
+2026-12-26T21:44:28.0550520Z Set output 'rust_build_changes'
+2026-12-26T21:44:28.0551040Z Set output 'compile'
+2026-12-26T21:44:28.0551545Z Set output 'query_changes'
+2026-12-26T21:44:28.0552059Z Set output 'object_store_restart_changes'
+2026-12-26T21:44:28.0552664Z Set output 'mlflow_changes'
+2026-12-26T21:44:28.0553173Z Set output 'frozen_surface_changes'
+2026-12-26T21:44:28.0553708Z Set output 'openapi_code_changes'
+2026-12-26T21:44:28.0554260Z Set output 'enterprise_catalogs_changes'
+2026-12-26T21:44:28.0554822Z Set output 'sweep'
+2026-12-26T21:44:28.0555267Z Set output 'warm'
+2026-12-26T21:44:28.0556212Z Cleaning up orphan processes
+"""
+
 GENUINE_FAILURE_LOG = """\
 2026-10-14T15:31:00.2022495Z \x1b[0m\x1b[0m\x1b[1m\x1b[31mID:       \x1b[0m RUSTSEC-2026-0346
 2026-10-14T15:31:00.2023685Z \x1b[0m\x1b[0m\x1b[1m\x1b[31mSolution: \x1b[0m Upgrade to >=0.23.46
@@ -57,6 +82,22 @@ class InfraKillMatcherTest(unittest.TestCase):
         self.assertFalse(
             any("shutdown signal" in a for a in RUNNER_SHUTDOWN_ANNOTATIONS)
         )
+
+    def test_shutdown_followed_by_the_job_output_lines_is_an_infra_kill(self) -> None:
+        self.assertTrue(flake_rerun.job_is_infra_kill(SHUTDOWN_BEFORE_JOB_OUTPUTS_LOG, []))
+
+    def test_job_output_lines_do_not_widen_the_tail_for_a_genuine_failure(self) -> None:
+        # A test prints the phrase early; twenty output lines follow the real
+        # end of the log. The phrase must stay outside the counted tail.
+        outputs = "".join(f"2026-12-26T21:44:28.05Z Set output 'o{i}'\n" for i in range(20))
+        log = (
+            "2026-12-26T21:00:00.0Z ##[error]The runner has received a shutdown signal.\n"
+            + "".join(f"2026-12-26T21:00:0{i}.0Z test step line {i}\n" for i in range(1, 8))
+            + "2026-12-26T21:00:09.0Z ##[error]Process completed with exit code 101.\n"
+            + outputs
+            + "2026-12-26T21:44:28.06Z Cleaning up orphan processes\n"
+        )
+        self.assertFalse(flake_rerun.job_is_infra_kill(log, []))
 
     def test_real_genuine_failure_is_not_an_infra_kill(self) -> None:
         self.assertFalse(

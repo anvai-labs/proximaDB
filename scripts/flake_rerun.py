@@ -44,6 +44,12 @@ INFRA_LOG_RE = re.compile(
 # ends: shutdown line, "Process completed with exit code 143.", "Cleaning up
 # orphan processes" -- the signature is third from last.
 INFRA_TAIL_LINES = 5
+# Lines the runner itself appends after a job ends, however it ended: a job that
+# declares outputs gets one "Set output '<name>'" line per output. They say
+# nothing about how the job died and they are not counted in the tail: the
+# "Detect Changes" job of run attempt 1 for job 160815609243 has 15 outputs, so
+# its shutdown line was 18th from the end and the rerun never started.
+RUNNER_EPILOGUE_RE = re.compile(r"(?:^|Z )(?:Evaluate and set job outputs|Set output '[^']*')\s*$")
 # Annotations can carry the lost-communication text directly.
 INFRA_ANNOTATION_RE = re.compile(
     r"The runner has received a shutdown signal|lost communication with the server"
@@ -60,7 +66,11 @@ AGGREGATOR_JOBS = frozenset({"CI Success"})
 def job_is_infra_kill(log_text: str | None, annotations: list[str]) -> bool:
     """True when this failed job was killed by runner infrastructure."""
     if log_text is not None:
-        tail = [line for line in log_text.splitlines() if line.strip()][-INFRA_TAIL_LINES:]
+        tail = [
+            line
+            for line in log_text.splitlines()
+            if line.strip() and not RUNNER_EPILOGUE_RE.search(line)
+        ][-INFRA_TAIL_LINES:]
         if any(INFRA_LOG_RE.search(line) for line in tail):
             return True
     if any(INFRA_ANNOTATION_RE.search(a or "") for a in annotations):
