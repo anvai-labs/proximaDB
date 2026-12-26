@@ -130,22 +130,22 @@ the engine, the root lease and cold backup agree. `cache_on_write` unset is then
 
 === Measured with nothing configured (2026-12-26)
 
-100,000 arXiv abstract embeddings (768-d), one 403.8 MB segment on a local MinIO, 100 queries per phase, commit `376a59f76`:
+100,000 arXiv abstract embeddings (768-d), one 403.8 MB segment on a local MinIO, 100 queries per phase, commit `9290e71bc`:
 
 [options="header"]
 |===
 | Phase | Recall@10 | GETs per query | MB per query
-| after the write | 0.986 | 3.52 | 2.42
+| after the write | 0.985 | 3.52 | 2.42
 | after a restart, cache on disk | 0.983 | 3.51 | 2.53
 | cache off | 0.988 | 11.38 | 28.39
 |===
 
-The restart itself sent one request, for the list of hot ranges; the ranges and the control data came from
-the disk. The phase with the cache off also has that replay off, so that its reads stay cold. An earlier run
-had the replay off in every phase, and hid that it fetched those ranges again.
+The restart loaded 758 hot ranges again and fetched no segment's control data. Up to the end of that load the
+server had sent 4 requests to the store, background work included; a start with the load switched off sent 2.
+The phase with the cache off has it switched off, so that its reads stay cold.
 
 The cache held 87.4 MB. The remaining GETs read the full-precision rows. Criteria 1 to 4 are met. Criterion 5 is
-open: p50 with the cache off was 170 ms with server and store on one shared machine, which says nothing
+open: p50 with the cache off was 181 ms with server and store on one shared machine, which says nothing
 about S3 or Azure; neither was measured.
 
 == Exit criteria
