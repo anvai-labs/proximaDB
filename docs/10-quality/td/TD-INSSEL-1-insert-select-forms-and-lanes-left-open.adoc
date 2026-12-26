@@ -29,6 +29,8 @@ writes rows of the target. The record store takes them in one write.
   implicit unit it commits what came before it first (TD-PGOLTP-9).
 . **Memory.** The whole source is held in memory, as before the change; the native lane holds the
   converted rows until the one write.
+. **NULL in a JSON or JSONB column** is copied as the JSON value `null`, as `INSERT … VALUES`
+  writes it (TD-JSONNULL-1, whose fix covers both).
 . **Vector and binary columns into text** are refused with `0A000`.
 . **Source read context.** With `abac-policy`, the source is read with a system context, so the
   caller's row policy on the source table would not apply to the copy. Such a caller is refused with

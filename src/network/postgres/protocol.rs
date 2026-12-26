@@ -3747,63 +3747,19 @@ impl PostgresProtocol {
             TxnLockScope::for_statement(&statement),
         )];
         let locked = self.lock_direct_write(dml_service, &writes).await?;
-        let dml_service = locked.service();
-        let gate_on = crate::services::oltp_gate::atomic_commit_enabled();
-        let run = if returning.is_empty() {
-            dml_service.execute_scoped(statement, tenant_ctx).boxed()
-        } else {
-            dml_service
-                .execute_scoped_returning(statement, tenant_ctx)
-                .boxed()
-        };
-        let outcome = match run.await {
-            Ok(result) => Ok(result),
-            // With the gate on, an indeterminate WAL write on the direct path is
-            // reported like the atomic path's: outcome unknown, FATAL 08007.
-            Err(error)
-                if gate_on
-                    && error.chain().any(|cause| {
-                        cause
-                            .downcast_ref::<crate::services::canonical_wal::WalAppendIndeterminate>(
-                            )
-                            .is_some()
-                    }) =>
-            {
-                Err(AtomicTxnError::OutcomeUnknown {
-                    reason: format!("{error:#}"),
-                    written_tables: vec![table.to_string()],
-                })
-            }
-            // Durable but not applied (the record store poisoned itself): the
-            // write reappears on restart replay, so it must not read as a plain
-            // statement failure a driver would retry.
-            Err(error)
-                if error.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<crate::services::txn_staging::CommitOutcomeUnknown>()
-                        .is_some()
-                }) =>
-            {
-                Err(AtomicTxnError::OutcomeUnknown {
-                    reason: format!("{error:#}"),
-                    written_tables: vec![table.to_string()],
-                })
-            }
-            // A poisoned appender refused before writing: nothing landed, but
-            // every write will fail until a restart — say so instead of letting
-            // the statement fallback (e.g. 42P01) suggest a client error.
-            Err(error)
-                if gate_on
-                    && error.chain().any(|cause| {
-                        cause
-                            .downcast_ref::<crate::services::canonical_wal::WalAppenderPoisoned>()
-                            .is_some()
-                    }) =>
-            {
-                Err(AtomicTxnError::Commit(error))
-            }
-            Err(error) => Err(AtomicTxnError::Statement { index: 0, error }),
-        };
+        let tables = [table.to_string()];
+        let outcome = locked
+            .run(&tables, async |dml_service| {
+                if returning.is_empty() {
+                    dml_service.execute_scoped(statement, tenant_ctx).boxed()
+                } else {
+                    dml_service
+                        .execute_scoped_returning(statement, tenant_ctx)
+                        .boxed()
+                }
+                .await
+            })
+            .await;
         if outcome.is_ok() || matches!(&outcome, Err(error) if error.maybe_durable()) {
             super::relational_pipeline::invalidate_olap_result_cache_for(write_tenant, table).await;
         }
@@ -5395,17 +5351,25 @@ impl PostgresProtocol {
                         .await;
                 }
             };
+            let tables = [table.clone()];
             let analyzed = locked
-                .service()
-                .explain_analyze_table_write(statement, tenant_ctx.as_ref())
+                .run(&tables, async |dml_service| {
+                    dml_service
+                        .explain_analyze_table_write(statement, tenant_ctx.as_ref())
+                        .await
+                })
                 .await;
-            if analyzed.is_ok() {
-                // Mandate #16b: the analyzed write committed — invalidate the
-                // tenant-scoped OLAP result cache for the table.
+            if analyzed.is_ok() || matches!(&analyzed, Err(error) if error.maybe_durable()) {
+                // Mandate #16b: the analyzed write committed, or may have —
+                // invalidate the tenant-scoped OLAP result cache for the table.
                 super::relational_pipeline::invalidate_olap_result_cache_for(&write_tenant, &table)
                     .await;
             }
-            analyzed
+            match analyzed {
+                Ok(explanation) => Ok(explanation),
+                Err(AtomicTxnError::Statement { error, .. }) => Err(error),
+                Err(error) => return self.send_dml_unit_error(DmlVerb::Insert, error).await,
+            }
         } else {
             dml_service
                 .explain_table_write_with_overrides(
@@ -7201,11 +7165,29 @@ impl PostgresProtocol {
             }
         };
         for table in tables {
-            let emptied = locked.service().truncate_table(table, Some(&tenant_ctx));
-            if let Err(error) = emptied.await {
-                return self
-                    .send_error("ERROR", "XX000", &format!("TRUNCATE failed: {error}"))
-                    .await;
+            let emptied = locked
+                .run(std::slice::from_ref(table), async |dml_service| {
+                    dml_service.truncate_table(table, Some(&tenant_ctx)).await
+                })
+                .await;
+            match emptied {
+                Ok(_) => {}
+                Err(error) if error.maybe_durable() => {
+                    return self.send_dml_unit_error(DmlVerb::Delete, error).await;
+                }
+                // Each table is its own write: name this one, since those before
+                // it are empty.
+                Err(error) => {
+                    let code = error.sqlstate("XX000");
+                    let cause = match error {
+                        AtomicTxnError::Statement { error, .. } | AtomicTxnError::Commit(error) => {
+                            format!("{error:#}")
+                        }
+                        other => other.message(),
+                    };
+                    let message = format!("TRUNCATE of table \"{table}\" failed: {cause}");
+                    return self.send_error("ERROR", code, &message).await;
+                }
             }
         }
         self.send_command_complete("TRUNCATE TABLE").await

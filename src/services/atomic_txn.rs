@@ -159,40 +159,43 @@ impl AtomicTxnError {
         }
     }
 
-    /// Client-facing message.
+    /// Client-facing message. It speaks of the statement or its transaction only: a
+    /// message of several statements may have committed an earlier one.
     pub fn message(&self) -> String {
         match self {
             Self::Unsupported(reason) | Self::LimitExceeded(reason) => {
-                format!("{reason}; nothing was committed")
+                format!("{reason}; the transaction was not committed")
             }
-            Self::Setup(error) => format!("{error:#}; nothing was committed"),
+            Self::Setup(error) => format!("{error:#}; the transaction was not committed"),
             Self::LockNotAvailable { tables } => format!(
                 "lock not available on {}: a transaction that has written it is still open \
-                 (canceling statement due to lock timeout); nothing was committed",
+                 (canceling statement due to lock timeout); the statement was not applied",
                 tables.join(", ")
             ),
             Self::ClientGone => {
                 "the client closed the connection while the statement waited for a lock; \
-                 nothing was committed"
+                 the statement was not applied"
                     .to_string()
             }
             Self::Cancelled => {
-                "canceling statement due to user request; nothing was committed".to_string()
+                "canceling statement due to user request; the statement was not applied".to_string()
             }
             Self::Statement { index, error } => {
                 format!(
-                    "statement {} failed: {error:#}; nothing was committed",
+                    "statement {} failed: {error:#}; the transaction was not committed",
                     index + 1
                 )
             }
             Self::Timeout { index } => format!(
-                "canceling statement {} due to statement timeout; nothing was committed",
+                "canceling statement {} due to statement timeout; the statement was not applied",
                 index + 1
             ),
-            Self::SerializationConflict(error) => format!("{error:#}; nothing was committed"),
+            Self::SerializationConflict(error) => {
+                format!("{error:#}; the transaction was not committed")
+            }
             Self::OutcomeUnknown { reason, .. } => reason.clone(),
             Self::Commit(error) => {
-                format!("transaction commit failed: {error:#}; nothing was committed")
+                format!("transaction commit failed: {error:#}; the transaction was not committed")
             }
         }
     }
@@ -346,9 +349,25 @@ impl LockedDirectWrite {
         })
     }
 
-    /// The service the write runs through while the locks are held.
-    pub fn service(&self) -> &Arc<DmlService> {
-        &self.service
+    /// Run the write on the service that holds the locks. This is the only way to
+    /// it, so that every direct write reports its outcome alike: one whose log
+    /// record may or may not be durable is `OutcomeUnknown` for `tables`, never the
+    /// statement's own error, which a client may retry.
+    pub async fn run<T, F>(
+        &self,
+        tables: &[String],
+        write: impl FnOnce(Arc<DmlService>) -> F,
+    ) -> Result<T, AtomicTxnError>
+    where
+        F: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        write(self.service.clone()).await.map_err(|error| {
+            if caused_by::<WalAppenderPoisoned>(&error) || is_commit_outcome_unknown(&error) {
+                classify_commit_error(error, tables)
+            } else {
+                AtomicTxnError::Statement { index: 0, error }
+            }
+        })
     }
 }
 
