@@ -4,6 +4,17 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Changed (default):** the SST engine's local disk cache is on when a storage location
+is on S3, Azure or Google storage. It lives in `pax-cache` under the data directory and
+uses half of the free disk, at most 100 GiB. With a disk cache, a flush or merge now
+also stores the segment's quantized vectors there (`cache_on_write`, unset), and queries
+no longer add overlapping copies of them; with `cache_on_write` set to `invariant` or
+`none` they reach the disk only when a query reads all of a segment's. `cache_local_disk_max_gb = 0` in
+`[storage.sst_config]` switches it off. A cache with a configured path and no budget gets the same budget (it
+was 100 GiB); other local-only servers are unchanged. The path in `PROXIMADB_CACHE_LOCAL_DISK_PATH` is
+now locked by the server like the configured one: if it cannot be created, or another
+server holds it, the server does not start (TD-CACHE-9).
+
 ## [0.8.0] - 2026-12-26
 
 **Upgrade:** start 0.8.0 with an empty data directory or object-store prefix and
@@ -92,17 +103,6 @@ configured is unchanged (TD-COMPACT-11).
 only (Unix); if their mode cannot be set, the cache stays off with a warning. Dropping
 a collection also removes the whole-segment and region copies kept for a pinned
 collection, including one whose write finishes after the drop (TD-CACHE-9).
-
-**Changed (default):** the SST engine's local disk cache is on when a storage location
-is on S3, Azure or Google storage. It lives in `pax-cache` under the data directory and
-uses half of the free disk, at most 100 GiB. With a disk cache, a flush or merge now
-also stores the segment's quantized vectors there (`cache_on_write`, unset), and queries
-no longer add overlapping copies of them; with `cache_on_write` set to `invariant` or
-`none` they reach the disk only when a query reads all of a segment's. `cache_local_disk_max_gb = 0` in
-`[storage.sst_config]` switches it off. A cache with a configured path and no budget gets the same budget (it
-was 100 GiB); other local-only servers are unchanged. The path in `PROXIMADB_CACHE_LOCAL_DISK_PATH` is
-now locked by the server like the configured one: if it cannot be created, or another
-server holds it, the server does not start (TD-CACHE-9).
 
 **Fixed (local disk cache):** a full cache takes in a new working set (it evicted every
 newcomer once all its entries had been read), makes room in batches, and under pressure
