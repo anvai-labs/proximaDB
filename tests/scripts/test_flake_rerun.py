@@ -28,8 +28,6 @@ RUNNER_SHUTDOWN_LOG = """\
 """
 RUNNER_SHUTDOWN_ANNOTATIONS = ["Process completed with exit code 143."]
 
-# Job 115940312892 (run 38589401582, `Security Audit`, 2026-10-14): a genuine
-# failure -- cargo audit found 4 vulnerabilities.
 # Job 160815609243 ("Detect Changes", hung in checkout, runner shut down). The
 # job declares 15 outputs, and the runner lists them after the shutdown line.
 SHUTDOWN_BEFORE_JOB_OUTPUTS_LOG = """\
@@ -55,6 +53,8 @@ SHUTDOWN_BEFORE_JOB_OUTPUTS_LOG = """\
 2026-12-26T21:44:28.0556212Z Cleaning up orphan processes
 """
 
+# Job 115940312892 (run 38589401582, `Security Audit`, 2026-10-14): a genuine
+# failure -- cargo audit found 4 vulnerabilities.
 GENUINE_FAILURE_LOG = """\
 2026-10-14T15:31:00.2022495Z \x1b[0m\x1b[0m\x1b[1m\x1b[31mID:       \x1b[0m RUSTSEC-2026-0346
 2026-10-14T15:31:00.2023685Z \x1b[0m\x1b[0m\x1b[1m\x1b[31mSolution: \x1b[0m Upgrade to >=0.23.46
@@ -86,18 +86,23 @@ class InfraKillMatcherTest(unittest.TestCase):
     def test_shutdown_followed_by_the_job_output_lines_is_an_infra_kill(self) -> None:
         self.assertTrue(flake_rerun.job_is_infra_kill(SHUTDOWN_BEFORE_JOB_OUTPUTS_LOG, []))
 
-    def test_job_output_lines_do_not_widen_the_tail_for_a_genuine_failure(self) -> None:
-        # A test prints the phrase early; twenty output lines follow the real
-        # end of the log. The phrase must stay outside the counted tail.
-        outputs = "".join(f"2026-12-26T21:44:28.05Z Set output 'o{i}'\n" for i in range(20))
+    def test_output_lines_printed_by_a_step_do_not_pull_an_early_line_into_the_tail(self) -> None:
+        # A step prints the phrase, then twenty lines that look like the
+        # runner's output block, then fails for a real reason. Only the block
+        # directly before the runner's last line is left out, so the phrase
+        # stays outside the tail.
         log = (
-            "2026-12-26T21:00:00.0Z ##[error]The runner has received a shutdown signal.\n"
-            + "".join(f"2026-12-26T21:00:0{i}.0Z test step line {i}\n" for i in range(1, 8))
-            + "2026-12-26T21:00:09.0Z ##[error]Process completed with exit code 101.\n"
-            + outputs
-            + "2026-12-26T21:44:28.06Z Cleaning up orphan processes\n"
+            "2026-12-26T21:00:00.0000000Z ##[error]The runner has received a shutdown signal.\n"
+            + "".join(f"2026-12-26T21:00:01.0000000Z Set output 'o{i}'\n" for i in range(20))
+            + "2026-12-26T21:00:09.0000000Z ##[error]Process completed with exit code 101.\n"
+            + "2026-12-26T21:00:10.0000000Z Cleaning up orphan processes\n"
         )
         self.assertFalse(flake_rerun.job_is_infra_kill(log, []))
+
+    def test_the_output_block_is_left_out_with_crlf_line_ends(self) -> None:
+        self.assertTrue(
+            flake_rerun.job_is_infra_kill(SHUTDOWN_BEFORE_JOB_OUTPUTS_LOG.replace("\n", "\r\n"), [])
+        )
 
     def test_real_genuine_failure_is_not_an_infra_kill(self) -> None:
         self.assertFalse(

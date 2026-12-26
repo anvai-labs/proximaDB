@@ -1045,7 +1045,7 @@ PYEOF
 
   echo ""
   echo "Done. Run 'bash scripts/version-sync.sh check' to verify."
-  echo "Two generated files carry the version too and are not checked here:"
+  echo "Two generated files carry the version too and are not written by 'set'; 'check' fails until you regenerate them:"
   echo "  UPDATE_OPENAPI_SPEC=1 cargo test -p proximadb --test openapi_spec_gen"
   echo "  make gen-rust-sdk"
 }
