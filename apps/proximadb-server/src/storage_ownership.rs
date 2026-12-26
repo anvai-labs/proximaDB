@@ -186,6 +186,27 @@ mod tests {
         assert!(StorageOwnershipLease::acquire(&second).is_err());
     }
 
+    /// Two servers that share only the disk cache: each would delete the other's
+    /// files. The cache's own directory is what is locked, not the path above it.
+    #[test]
+    fn a_shared_disk_cache_has_one_owner() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let with_cache = |name: &str, cache: &str| {
+            let mut config = local_config(&temp.path().join(name));
+            config.storage.sst_config = Some(proximadb::core::config::SstConfig {
+                data_directory: temp.path().join(name).join("sst").display().to_string(),
+                cache_local_disk_path: Some(temp.path().join(cache).display().to_string()),
+                ..Default::default()
+            });
+            config
+        };
+        let first = StorageOwnershipLease::acquire(&with_cache("first", "nvme")).expect("first");
+        assert!(StorageOwnershipLease::acquire(&with_cache("second", "nvme")).is_err());
+        StorageOwnershipLease::acquire(&with_cache("second", "nvme/second")).expect("its own");
+        drop(first);
+        StorageOwnershipLease::acquire(&with_cache("second", "nvme")).expect("released");
+    }
+
     #[test]
     fn remote_urls_are_not_treated_as_local_paths() {
         let temp = tempfile::tempdir().expect("tempdir");

@@ -945,14 +945,12 @@ async fn invariant_l2_survives_dram_and_store_restart() {
     );
 }
 
-#[tokio::test]
-async fn local_pax_seed_streams_regions_into_persistent_cache() {
+/// Write a small segment with every region and return its bytes.
+fn write_two_level_pax(path: &std::path::Path) -> Vec<u8> {
     use proximadb_records::EmbeddingCell;
     use proximadb_storage_common::coarse_directory::CoarseModel;
 
     const DIM: usize = 8;
-    let dir = tempfile::tempdir().expect("test tempdir");
-    let segment_path = dir.path().join("spill-output.pax");
     let model = CoarseModel {
         dim: DIM as u32,
         n_comp: 1,
@@ -966,7 +964,7 @@ async fn local_pax_seed_streams_regions_into_persistent_cache() {
         calibration: None,
     };
     let mut writer = PaxSegmentWriter::new(
-        &segment_path,
+        path,
         BlockMode::Pax,
         BlockCompression::None,
         "collection",
@@ -985,7 +983,14 @@ async fn local_pax_seed_streams_regions_into_persistent_cache() {
         writer.add_record(&record).expect("append record");
     }
     writer.finish().expect("finish PAX");
-    let segment = std::fs::read(&segment_path).expect("read PAX");
+    std::fs::read(path).expect("read PAX")
+}
+
+#[tokio::test]
+async fn local_pax_seed_streams_regions_into_persistent_cache() {
+    let dir = tempfile::tempdir().expect("test tempdir");
+    let segment_path = dir.path().join("spill-output.pax");
+    let segment = write_two_level_pax(&segment_path);
     let header = SegmentHeaderPrefix::parse(&segment).expect("parse PAX header");
 
     let cache_path = dir.path().join("cache");
@@ -1052,6 +1057,58 @@ async fn local_pax_seed_streams_regions_into_persistent_cache() {
         sq8_slice.as_ref(),
         &segment[(header.sq8_off + 1) as usize..(header.sq8_off + header.sq8_len) as usize]
     );
+}
+
+/// A restart loads the hot ranges again. The segment is not in storage here, so
+/// all that is loaded comes from the disk cache.
+#[tokio::test]
+async fn a_restart_loads_hot_ranges_from_the_disk_cache() {
+    use crate::storage::engines::sst::warming::{ReplayTarget, replay_target_with};
+    use crate::storage::persistence::filesystem::FilesystemFactory;
+
+    let dir = tempfile::tempdir().expect("test tempdir");
+    let segment_path = dir.path().join("local.pax");
+    let segment = write_two_level_pax(&segment_path);
+    let header = SegmentHeaderPrefix::parse(&segment).expect("parse PAX header");
+    let base = format!("file://{}", dir.path().display());
+    let location = format!("{base}/absent.pax");
+    let caches = || {
+        let store = PersistentByteStore::open(dir.path().join("cache"), 1 << 20).expect("open");
+        let store = Arc::new(store);
+        let survivor = SurvivorRangeCache::with_resolver_and_l2(1 << 20, None, Some(store.clone()));
+        let invariants = SegmentInvariantsCache::with_l2(1 << 20, store);
+        (Arc::new(invariants), Arc::new(survivor))
+    };
+    let (invariants, survivor) = caches();
+    install_pax_cache_seed_from_local_file(
+        &location,
+        &segment_path,
+        true,
+        Some(&invariants),
+        Some(&survivor),
+    )
+    .await
+    .expect("fill the cache");
+
+    let manifest = serde_json::json!({
+        "version": 1,
+        "created_unix": chrono::Utc::now().timestamp(),
+        "entries": [{"k": 0, "p": location, "o": header.sq8_off + 1, "l": 4}],
+    });
+    let manifests = dir.path().join("data/shared/_cache");
+    std::fs::create_dir_all(&manifests).expect("mkdir");
+    std::fs::write(manifests.join("warm_cache.json"), manifest.to_string()).expect("manifest");
+
+    let (invariants, survivor) = caches();
+    let factory = Arc::new(FilesystemFactory::create_default().await.expect("factory"));
+    let target = ReplayTarget::shared();
+    let (loaded, fetched) =
+        replay_target_with(&factory, &base, &target, &invariants, &survivor).await;
+    assert!(
+        invariants.get(&location).is_some(),
+        "control data from the disk"
+    );
+    assert_eq!((loaded, fetched), (1, 0), "a hot range from the disk");
 }
 
 /// TD-COMPACT-9: a REAL (Some) coarse-probe config must WIN and must NOT be

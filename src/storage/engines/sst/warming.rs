@@ -228,8 +228,9 @@ pub(crate) async fn replay_target_with(
             let path = entry.p.clone();
             let (off, len) = (entry.o, entry.l);
             let fs_for_load = fs.clone();
+            let region = invariants.get(&path).and_then(|inv| inv.sq8_region());
             if survivor
-                .replay_entry(entry, || async move {
+                .replay_entry(entry, region, || async move {
                     fs_for_load.read_range(&path, off, len).await
                 })
                 .await

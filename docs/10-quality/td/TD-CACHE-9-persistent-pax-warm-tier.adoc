@@ -118,6 +118,9 @@ the engine, the root lease and cold backup agree. `cache_on_write` unset is then
   in DRAM only (TD-CACHE-14);
 * a flush also keeps the region in the shared DRAM pool, as `all` always did; the effect on a small pool
   is not measured;
+* a flush or merge returns after the region is written and synced to the local disk, and so does the
+  first query that reads a whole region of an older segment. An explicit path always had this cost; the
+  time is not measured;
 * the budget is read once, at start (TD-CACHE-13): `cache_local_disk_max_gb` sets a fixed one;
 * on a server with local and object-store locations the cache also holds copies of local segments;
 * after the cache is switched off its files stay in `pax-cache` until the operator deletes them;

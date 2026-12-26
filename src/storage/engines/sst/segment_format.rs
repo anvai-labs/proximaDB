@@ -3118,6 +3118,15 @@ pub struct SegmentInvariants {
     pub rabitq_header_bytes: Option<Arc<[u8]>>,
 }
 
+impl SegmentInvariants {
+    /// Offset and length of the segment's quantized vectors (Region B).
+    pub fn sq8_region(&self) -> Option<(u64, u64)> {
+        use proximadb_storage_common::segment_layout::SegmentHeaderPrefix;
+        let header = SegmentHeaderPrefix::parse(&self.header_bytes).ok()?;
+        Some((header.sq8_off, header.sq8_len))
+    }
+}
+
 /// Per-segment invariants cache, **byte-budgeted** (ADR-065 cache-co-design #35).
 /// The old entry-count cap was wrong for Region A entries (~24 MB each → 64
 /// entries = 1.5 GB unbounded). The cache caps **total bytes** (dominated by
@@ -3869,8 +3878,8 @@ pub async fn prefetch_segment_invariants(
     cache: &SegmentInvariantsCache,
 ) -> anyhow::Result<bool> {
     use proximadb_storage_common::segment_layout::SegmentHeaderPrefix;
-    if cache.get(path).is_some() {
-        return Ok(false); // already warm
+    if cache.get_or_promote(path).await.value().is_some() {
+        return Ok(false); // already warm, or on the local disk
     }
     let size = fs
         .object_size_resident(path)
@@ -6392,9 +6401,9 @@ pub async fn rabitq_search_segment_coalesced_allowed(
                     region_buf[rel..rel + chunk_len].copy_from_slice(&pre);
                 }
             }
-            let region_buf: Arc<[u8]> = Arc::from(region_buf);
             if let Some(sc) = survivor_cache {
-                sc.store_region(path, header.sq8_off, region_buf.clone())
+                let region = || Arc::from(region_buf.as_slice());
+                sc.store_region(path, header.sq8_off, header.sq8_len, region)
                     .await;
             }
             let region = coalesced_sq8::Sq8Region::from_bytes(&region_buf)?;

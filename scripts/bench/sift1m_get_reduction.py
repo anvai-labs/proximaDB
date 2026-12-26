@@ -2437,7 +2437,6 @@ class OwnedServer:
         environment.update(
             {
                 "PROXIMADB_COUNT_FS_IO": "1",
-                "PROXIMADB_CACHE_PREFILL": "0",
                 "PROXIMADB_L0_COMPACTION_ENABLED": "1",
             }
         )
@@ -2447,6 +2446,7 @@ class OwnedServer:
             "PROXIMADB_CACHE_LOCAL_DISK_PATH",
             "PROXIMADB_CACHE_LOCAL_DISK_MAX_GB",
             "PROXIMADB_CACHE_ON_WRITE",
+            "PROXIMADB_CACHE_PREFILL",
             "PROXIMADB_CACHE_NVME_PATH",
             "PROXIMADB_CACHE_NVME_MAX_GB",
             "PROXIMADB_IVF_K",
@@ -2594,6 +2594,10 @@ class OwnedServer:
             )
         if self.cache_on_write != "server-default":
             environment["PROXIMADB_CACHE_ON_WRITE"] = self.cache_on_write
+        if self.local_disk_path != SERVER_DEFAULT_LOCAL_DISK:
+            # A restart loads the hot ranges again, which blurs a cold phase. It
+            # belongs to the server's default and stays on when that is measured.
+            environment["PROXIMADB_CACHE_PREFILL"] = "0"
         if self.local_disk_path is None:
             # Unset would mean the server's own default: on, over an object store.
             environment["PROXIMADB_CACHE_LOCAL_DISK_MAX_GB"] = "0"
@@ -2621,6 +2625,18 @@ class OwnedServer:
             except (OSError, urllib.error.URLError, json.JSONDecodeError):
                 time.sleep(1)
         raise RuntimeError(f"server did not become live; see {self.log_path}")
+
+    def startup_requests(self, quiet_seconds: int = 5, timeout: float = 300) -> float:
+        """Object-store requests since the process began, once they stop."""
+        deadline = time.monotonic() + timeout
+        last, quiet = -1.0, 0
+        while quiet < quiet_seconds:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"start-up requests did not stop; last count {last}")
+            time.sleep(1)
+            total = scrape(self.server).get("proximadb_object_store_requests_total", 0.0)
+            last, quiet = total, quiet + 1 if total == last else 0
+        return last
 
     def stop(self) -> None:
         if self.process is None:
@@ -4426,7 +4442,13 @@ def main() -> int:
                 "ready_status": status,
                 "waited_for": "storage_class_status.state == READY",
             }
+        startup_requests = (
+            active.startup_requests() if args.default_local_disk else None
+        )
         local_warm = phase_sweep("local_disk_warm", args.queries)
+        local_warm["startup_object_store_requests"] = startup_requests
+        if startup_requests is not None:
+            print(f"local_disk_warm: {startup_requests:.0f} requests at start-up")
         result["phases"]["local_disk_warm"] = local_warm
         failures.extend(
             gate_failures(

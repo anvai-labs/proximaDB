@@ -1026,16 +1026,12 @@ impl<V: Clone + Send + Sync + 'static> TenantCache<V> {
     /// [`Self::get_or_load`] that keeps a loaded value in DRAM and does not write
     /// the attached L2: for values that overlap each other, which would fill it
     /// with copies of the same bytes.
-    pub async fn get_or_load_memory_only<F, Fut, E>(
+    pub async fn get_or_load_memory_only<Fut: Future<Output = Result<V, E>>, E>(
         &self,
         key: CacheKey,
         weight: u32,
-        loader: F,
-    ) -> Result<(V, CacheReadOutcome), E>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<V, E>>,
-    {
+        loader: impl FnOnce() -> Fut,
+    ) -> Result<(V, CacheReadOutcome), E> {
         if let Some(found) = self.lookup(&key).await {
             return Ok(found);
         }

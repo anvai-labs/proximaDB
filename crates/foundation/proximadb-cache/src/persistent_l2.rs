@@ -80,6 +80,29 @@ struct EntryMeta {
     touch: AtomicU64,
 }
 
+impl EntryMeta {
+    fn new(
+        path: &Path,
+        (value_offset, value_len, file_len): (u64, u64, u64),
+        value_crc: u32,
+        chunk_crcs: Vec<u32>,
+        class: L2Class,
+    ) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            value_offset,
+            value_len,
+            file_len,
+            value_crc,
+            chunk_crcs: Arc::from(chunk_crcs),
+            class,
+            protected: AtomicBool::new(false),
+            pin_group: std::sync::Mutex::new(None),
+            touch: AtomicU64::new(1),
+        }
+    }
+}
+
 /// Test-only callback run on each selected eviction victim.
 #[cfg(test)]
 type EvictHook = Box<dyn Fn(&PersistentByteStore, &str) + Send + Sync>;
@@ -1534,18 +1557,13 @@ fn write_entry_file(
     let crc_table_len = u64::from(chunk_count) * 4;
     let value_offset = HEADER_LEN + key.len() as u64 + crc_table_len;
     let file_len = value_offset + value_len;
-    Ok(EntryMeta {
-        path: final_path.to_path_buf(),
-        value_offset,
-        value_len,
-        file_len,
+    Ok(EntryMeta::new(
+        final_path,
+        (value_offset, value_len, file_len),
         value_crc,
-        chunk_crcs: Arc::from(chunk_crcs),
+        chunk_crcs,
         class,
-        protected: AtomicBool::new(false),
-        pin_group: std::sync::Mutex::new(None),
-        touch: AtomicU64::new(1),
-    })
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1643,18 +1661,13 @@ fn write_entry_file_range(
         output.write_all(&crc.to_le_bytes())?;
     }
     output.sync_all()?;
-    Ok(EntryMeta {
-        path: final_path.to_path_buf(),
-        value_offset,
-        value_len,
-        file_len,
+    Ok(EntryMeta::new(
+        final_path,
+        (value_offset, value_len, file_len),
         value_crc,
-        chunk_crcs: Arc::from(chunk_crcs),
+        chunk_crcs,
         class,
-        protected: AtomicBool::new(false),
-        pin_group: std::sync::Mutex::new(None),
-        touch: AtomicU64::new(1),
-    })
+    ))
 }
 
 fn read_entry_metadata(path: &Path) -> std::io::Result<(String, EntryMeta)> {
@@ -1744,18 +1757,13 @@ fn read_entry_metadata(path: &Path) -> std::io::Result<(String, EntryMeta)> {
     let value_offset = HEADER_LEN + key_len as u64 + crc_table_len;
     Ok((
         key,
-        EntryMeta {
-            path: path.to_path_buf(),
-            value_offset,
-            value_len,
-            file_len: actual_len,
+        EntryMeta::new(
+            path,
+            (value_offset, value_len, actual_len),
             value_crc,
-            chunk_crcs: Arc::from(chunk_crcs),
+            chunk_crcs,
             class,
-            protected: AtomicBool::new(false),
-            pin_group: std::sync::Mutex::new(None),
-            touch: AtomicU64::new(1),
-        },
+        ),
     ))
 }
 
@@ -2486,27 +2494,40 @@ mod tests {
         );
     }
 
+    /// A write whose temporary file is complete and which then waits for the
+    /// sender: its task, the temporary file and the sender.
+    async fn held_write(
+        store: &PersistentByteStore,
+        key: &'static str,
+        value: &Arc<[u8]>,
+    ) -> (
+        tokio::task::JoinHandle<std::io::Result<()>>,
+        std::path::PathBuf,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (began, begins) = std::sync::mpsc::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let (writer, value) = (store.clone(), value.clone());
+        let task = tokio::spawn(async move {
+            let write = move |temp: &Path, path: &Path, key: &str| {
+                let meta = super::write_entry_file(temp, path, key, L2Class::Survivor, &value);
+                let _ = began.send(temp.to_path_buf());
+                let _ = wait.recv();
+                meta
+            };
+            writer.admit(key.to_string(), write).await
+        });
+        let temp = tokio::task::spawn_blocking(move || begins.recv().expect("write begins"));
+        (task, temp.await.expect("join"), go_on)
+    }
+
     /// Writing a large region takes seconds; other writes and their readers go on.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_slow_write_does_not_hold_up_the_others() {
         let dir = tempfile::tempdir().expect("test tempdir");
         let store = PersistentByteStore::open(dir.path(), 1 << 20).expect("open");
         let value: Arc<[u8]> = Arc::from(vec![1u8; 1024]);
-        let (began, begins) = std::sync::mpsc::channel();
-        let (go_on, wait) = std::sync::mpsc::channel::<()>();
-        let (writer, slow_value) = (store.clone(), value.clone());
-        let slow = tokio::spawn(async move {
-            let write = move |temp: &Path, path: &Path, key: &str| {
-                let meta = super::write_entry_file(temp, path, key, L2Class::Survivor, &slow_value);
-                let _ = began.send(temp.to_path_buf());
-                let _ = wait.recv();
-                meta
-            };
-            writer.admit("slow".to_string(), write).await
-        });
-        let temp = tokio::task::spawn_blocking(move || begins.recv().expect("write begins"))
-            .await
-            .expect("join");
+        let (slow, temp, go_on) = held_write(&store, "slow", &value).await;
         let others = async {
             store.put("other", L2Class::Survivor, value.clone()).await?;
             store.put("slow", L2Class::Survivor, value.clone()).await
@@ -2551,20 +2572,7 @@ mod tests {
             .await
             .expect_err("the write failed");
 
-        let (began, begins) = std::sync::mpsc::channel();
-        let (go_on, wait) = std::sync::mpsc::channel::<()>();
-        let (writer, slow_value) = (store.clone(), value.clone());
-        let slow = tokio::spawn(async move {
-            let write = move |temp: &Path, path: &Path, key: &str| {
-                let _ = began.send(());
-                let _ = wait.recv();
-                super::write_entry_file(temp, path, key, L2Class::Survivor, &slow_value)
-            };
-            writer.admit("k".to_string(), write).await
-        });
-        tokio::task::spawn_blocking(move || begins.recv().expect("write begins"))
-            .await
-            .expect("join");
+        let (slow, _, go_on) = held_write(&store, "k", &value).await;
         slow.abort();
         assert!(slow.await.expect_err("aborted").is_cancelled());
         go_on.send(()).expect("resume");
