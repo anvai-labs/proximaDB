@@ -409,7 +409,7 @@ pub struct EngineCacheBaseline {
 }
 
 impl Default for EngineCacheBaseline {
-    /// The shipped default config.
+    /// A disk cache with `cache_on_write = invariant`.
     fn default() -> Self {
         Self {
             seeds_invariants: true,

@@ -102,7 +102,7 @@ instead of starting a second harness.
 * What `cold` does and does not price. The engine arms its warm-tier caches by default
   (segment invariants 256 MB, survivors 1024 MB; TD-CACHE-4), and the writer seeds a flushed
   segment's control metadata and RaBitQ code region into the invariants cache
-  (`CacheOnWritePolicy::Invariant`, the default). The code scan is therefore resident before
+  (`CacheOnWritePolicy::Invariant`, the default without a disk cache). The code scan is therefore resident before
   the first query, so the `cold` cell prices the survivor fetch, the filter pass and
   rehydration, never the code scan. `tier_bytes_per_query` shows this directly: the code
   scan tier (`IdxA`) is absent from every cell. A multi-collection or cache-disabled run is

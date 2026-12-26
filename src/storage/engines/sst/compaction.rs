@@ -5179,7 +5179,10 @@ mod compaction_cache_retirement_tests {
         assert!(invariants.get(path).is_none(), "invariant DRAM entry");
         assert!(
             store
-                .get(&format!("invariants/control/{path}"))
+                .get(&format!(
+                    "invariants/control/{}",
+                    proximadb_cache::canonical_location(path)
+                ))
                 .await
                 .expect("read invariant L2")
                 .is_none(),
@@ -5188,7 +5191,8 @@ mod compaction_cache_retirement_tests {
         assert!(
             store
                 .get(&format!(
-                    "survivor-parent/{path}:{}:{}",
+                    "survivor-parent/{}:{}:{}",
+                    proximadb_cache::canonical_location(path),
                     1_000,
                     b"sq8-region".len()
                 ))
@@ -5239,14 +5243,20 @@ mod compaction_cache_retirement_tests {
         );
         assert!(
             store
-                .get(&format!("survivor-parent/{retired_path}:100:3"))
+                .get(&format!(
+                    "survivor-parent/{}:100:3",
+                    proximadb_cache::canonical_location(retired_path)
+                ))
                 .await
                 .expect("retired persistent lookup")
                 .is_none()
         );
         assert!(
             store
-                .get(&format!("survivor-parent/{sibling_path}:100:3"))
+                .get(&format!(
+                    "survivor-parent/{}:100:3",
+                    proximadb_cache::canonical_location(sibling_path)
+                ))
                 .await
                 .expect("sibling persistent lookup")
                 .is_some()

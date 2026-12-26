@@ -741,11 +741,10 @@ impl SstEngine {
 
         let final_file_path = format!("{}/{}", atomic_op.final_url, filename);
 
-        // TD-COMPACT-2b: capture the region extents before the seed's move.
-        let (index_bytes, sq8_bytes) = match &pax_cache_seed {
-            Some(seed) => (Some(seed.rabitq_bytes.clone()), seed.sq8_bytes.clone()),
-            None => (None, None),
-        };
+        // TD-COMPACT-2b: capture the region extent before the seed's move.
+        let index_bytes = pax_cache_seed
+            .as_ref()
+            .map(|seed| seed.rabitq_bytes.clone());
 
         if let Some(seed) = pax_cache_seed {
             crate::storage::engines::sst::segment_format::install_pax_cache_seed(
@@ -767,22 +766,14 @@ impl SstEngine {
                 final_fs.clone(),
                 final_file_path.clone(),
             );
-            // TD-COMPACT-2b: warm the pinned region groups from the
-            // captured extents (the seed was consumed by install above).
+            // TD-COMPACT-2b: warm the pinned region group from the captured
+            // extent (the seed was consumed by install above). Only Region A:
+            // no reader looks for a pinned copy of Region B.
             if let Some(bytes) = index_bytes {
                 let path = final_file_path.clone();
                 tokio::spawn(async move {
                     let _ = crate::storage::engines::sst::cache_policy::seed_region_group(
                         "index", &path, bytes,
-                    )
-                    .await;
-                });
-            }
-            if let Some(bytes) = sq8_bytes {
-                let path = final_file_path.clone();
-                tokio::spawn(async move {
-                    let _ = crate::storage::engines::sst::cache_policy::seed_region_group(
-                        "rerank", &path, bytes,
                     )
                     .await;
                 });
