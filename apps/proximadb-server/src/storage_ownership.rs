@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use proximadb::core::Config;
+use proximadb::core::config::LOCAL_DISK_CACHE_DIR;
 use proximadb_runtime_common::{AccessMode, FileLockSet};
 
 /// Holds all root locks for the server lifetime. Partial acquisition is safe:
@@ -106,16 +107,19 @@ pub(crate) fn root_plan(config: &Config) -> RootPlan {
     if let Some(sst) = config.storage.sst_config.as_ref() {
         push_root(&mut plan, RootRole::SstData, &sst.data_directory);
     }
-    // As the engine resolves it: by default, from the file or the environment.
-    if let Some(path) = config.storage.effective_sst_config().cache_local_disk_path {
-        push_root(&mut plan, RootRole::SstCache, &path);
-    }
-    // Also when the cache is off or elsewhere: what it left is still a cache, and
-    // backup would copy it as data.
-    if let Some(default) = &config.storage.default_cache_local_disk_path
-        && std::path::Path::new(default).is_dir()
+    // The cache as the engine resolves it (default, file or environment), and
+    // what an unused one left at the default place: backup would copy it as data.
+    let cache_dir = |path: &str| std::path::Path::new(path).join(LOCAL_DISK_CACHE_DIR);
+    let default = config.storage.default_cache_local_disk_path.as_deref();
+    let left_behind = default.map(cache_dir).filter(|dir| dir.is_dir());
+    let in_force = config.storage.effective_sst_config().cache_local_disk_path;
+    for dir in in_force
+        .as_deref()
+        .map(cache_dir)
+        .into_iter()
+        .chain(left_behind)
     {
-        push_root(&mut plan, RootRole::SstCache, default);
+        plan.local.push((RootRole::SstCache, dir));
     }
     plan
 }

@@ -1006,6 +1006,10 @@ use proximadb_storage_common::iops_budget::{
     IopsBudget, clear_location_budgets, register_location_budget,
 };
 
+/// The directory the disk cache makes under its path. It alone is the cache's:
+/// the path may be a shared directory.
+pub const LOCAL_DISK_CACHE_DIR: &str = "pax-warm-tier-v1";
+
 impl StorageConfig {
     /// Settle the disk cache's path and budget; no path means no cache. The
     /// environment wins over the file. With no path from either, the cache is on
