@@ -13,7 +13,7 @@
 
 == Problem
 
-A flush publishes rows with a vector and leaves the others in the write-ahead log. After INSERT with
+A flush published rows with a vector and left the others in the write-ahead log (until TD-FLUSH-9). After INSERT with
 a NULL vector, UPDATE that sets the vector, and a flush, the older copy is the one still in memory.
 Observed on `develop` 68d7d72bb: a read by key returned the row without its vector, and the next
 UPDATE was built on that copy, so the vector was gone from every read.

@@ -1,0 +1,27 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SST-5: an SST segment in the default encoding keeps one embedding per row
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-25)
+| Severity | Low while no insert path builds a second embedding; high once one does: the loss is silent.
+| Component | `src/storage/engines/sst/flush/mod.rs`, `src/storage/engines/sst/segment_format.rs`, `crates/storage/proximadb-block-format`
+| Relates to | TD-FLUSH-9
+|===
+
+== Problem
+
+Observed on 2026-12-25: two rows with two embeddings each were flushed and read back with
+`read_segment_records`. With `pax_vector_format:off` (raw vectors) each row had two. With
+`pax_vector_format:on` (RaBitQ, the default) each had one, and the flush reported success.
+Whether the writer or the reader drops it is not known.
+
+A review of the REST, gRPC and Flight insert paths found none that builds more than one embedding per row.
+By reading.
+
+== Exit criterion
+
+Either both encodings return every embedding, or a flush of a row with several fails with an error that
+says so. `a_delete_in_front_does_not_cost_the_rows_their_second_embedding` then covers both encodings.

@@ -3244,13 +3244,16 @@ jobs:
               test_name=$(basename "$test_file" .rs)
               echo "Running $test_name..."
               if [ "$test_name" = "v2_post_flush_search_e2e" ] \
+                || [ "$test_name" = "sst_partial_index_search_e2e" ] \
                 || [ "$test_name" = "recall_tune_auth_e2e" ]; then
                 # The canonical flush engine is process-global, while each
                 # tokio::test owns its runtime and compaction workers. Give
                 # each server test a fresh process so workers stay alive.
                 # (recall_tune_auth_e2e also boots a server — and the WAL
                 # manifest is a set-once singleton, so it needs the same
-                # process-per-test isolation.)
+                # process-per-test isolation. So does
+                # sst_partial_index_search_e2e: its restart test fails with
+                # "channel closed" after another server test in one process.)
                 cargo nextest run --test "$test_name" --profile integration --retries 0
               else
                 cargo test --test "$test_name" -- --test-threads=1
@@ -4086,6 +4089,7 @@ jobs:
               --test helix_prune_debug_test \
               --test ident_case_fold_e2e \
               --test multimodal_integration_test \
+              --test pgwire_flush_rows_without_a_vector_e2e \
               --test pgwire_newest_version_wins_e2e \
               --test pgwire_upsert_constraints_e2e \
               --test release_smoke_v2 \

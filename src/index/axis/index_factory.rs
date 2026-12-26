@@ -145,6 +145,14 @@ pub trait AxisVectorIndex: Send + Sync {
     /// Remove a vector from the index
     async fn remove(&self, id: &str) -> Result<()>;
 
+    /// Remove several vectors. An index that scans to remove one can do it in one scan for all.
+    async fn remove_many(&self, ids: &[String]) -> Result<()> {
+        for id in ids {
+            self.remove(id).await?;
+        }
+        Ok(())
+    }
+
     /// Get the algorithm type
     fn algorithm(&self) -> &IndexAlgorithm;
 

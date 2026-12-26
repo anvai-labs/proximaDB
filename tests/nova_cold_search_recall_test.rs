@@ -229,6 +229,26 @@ async fn nova_vector_bounds_prune_recall_and_guards() {
         );
     }
 
+    // ── Scenario 2b: a row without a vector is no hit (TD-NOVA-1) ───────────
+    {
+        let temp_dir = TempDir::new().unwrap();
+        let name = "td_nova_1_no_vector";
+        let collection = collection_config(name, &temp_dir, DistanceMetric::Euclidean);
+        let engine = NovaEngine::new().await.unwrap();
+        let mut vectors: Vec<_> = clustered_vectors().into_iter().take(5).collect();
+        let query = vectors[0].vector.clone();
+        vectors[2].vector.clear();
+        flush_collection(&engine, &collection, vectors).await;
+        for force_exact in [false, true] {
+            let metric = DistanceMetric::Euclidean;
+            let search = search_collect(&engine, &collection, query.clone(), metric, force_exact);
+            let mut ids: Vec<String> = search.await.0.into_iter().map(|hit| hit.0).collect();
+            ids.sort();
+            let want = ["vec_00000", "vec_00001", "vec_00003", "vec_00004"];
+            assert_eq!(ids, want, "force_exact: {force_exact}");
+        }
+    }
+
     // ── Scenario 3: kill-switch ⇒ full-read path even for exact-L2 ──────────
     {
         unsafe {
