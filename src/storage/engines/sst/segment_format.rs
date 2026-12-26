@@ -3656,8 +3656,8 @@ impl SegmentInvariantsCache {
 
     /// Remove both DRAM and persistent entries for a retired segment.
     ///
-    /// The persistent sweep shares the store's publication mutex, so an
-    /// invalidation racing a cache seed cannot leave a persistent-only entry.
+    /// A seed still being written is not seen here:
+    /// [`PersistentByteStore::retire`], which every retirement calls, drops it.
     pub async fn invalidate_all(&self, path: &str) {
         self.invalidate(path);
         if let Some(store) = &self.l2_store {
@@ -6305,7 +6305,15 @@ pub async fn rabitq_search_segment_coalesced_allowed(
         // cached one by one in DRAM; the assembled region goes to disk whole.
         let wave_split_active = matches!(wave_split_threshold_mb(), Some(threshold_mb) if
             header.sq8_len >= threshold_mb.saturating_mul(1024 * 1024));
-        if wave_split_active {
+        // A cached region needs no request, so there is nothing to split.
+        let region_resident = match survivor_cache {
+            Some(sc) if wave_split_active => {
+                sc.is_region_resident(path, header.sq8_off, header.sq8_len)
+                    .await
+            }
+            _ => false,
+        };
+        if wave_split_active && !region_resident {
             let chunk = iop_target;
             let split_ranges = plan_wave_split_ranges(header.sq8_off, header.sq8_len, chunk);
             let mut chunk_bytes: Vec<Option<Vec<u8>>> = vec![None; split_ranges.len()];
@@ -6384,8 +6392,10 @@ pub async fn rabitq_search_segment_coalesced_allowed(
                     region_buf[rel..rel + chunk_len].copy_from_slice(&pre);
                 }
             }
+            let region_buf: Arc<[u8]> = Arc::from(region_buf);
             if let Some(sc) = survivor_cache {
-                sc.store_region(path, header.sq8_off, &region_buf).await;
+                sc.store_region(path, header.sq8_off, region_buf.clone())
+                    .await;
             }
             let region = coalesced_sq8::Sq8Region::from_bytes(&region_buf)?;
             for &g in &survivors {

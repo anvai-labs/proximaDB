@@ -661,7 +661,7 @@ impl SurvivorRangeCache {
         if len == parent_len
             && let Ok((region, CacheReadOutcome::Loaded)) = &result
         {
-            self.store_region(path, parent_off, region).await;
+            self.store_region(path, parent_off, region.clone()).await;
         }
         match &result {
             // CHANGED (TD-CACHEC-1): the real outcome, for io_trace too. A
@@ -676,14 +676,25 @@ impl SurvivorRangeCache {
     }
 
     /// Put the whole region a query read on disk, unless it is there.
-    pub async fn store_region(&self, path: &str, off: u64, region: &[u8]) {
+    pub async fn store_region(&self, path: &str, off: u64, region: Arc<[u8]>) {
         let key = Self::parent_key(path, off, region.len() as u64);
         if let Some(store) = &self.l2_store
             && store.entry_len(&key).is_none()
         {
             // The disk is optional: the query has its bytes.
-            let _ = store.put(key, L2Class::Survivor, Arc::from(region)).await;
+            let _ = store.put(key, L2Class::Survivor, region).await;
         }
+    }
+
+    /// Whether the whole region is cached, without reading it.
+    pub async fn is_region_resident(&self, path: &str, off: u64, len: u64) -> bool {
+        let key = CacheKey::shared(CacheKind::QuantizedCodes, Self::range_key(path, off, len));
+        self.inner.peek_memory(&key).await.is_some()
+            || self.l2_store.as_ref().is_some_and(|store| {
+                store
+                    .touch_entry_len(&Self::parent_key(path, off, len))
+                    .is_some()
+            })
     }
 
     pub fn l2_stats(&self) -> L2CacheStats {
@@ -1231,9 +1242,12 @@ pub(crate) mod tests {
             fetch(cache.clone(), off, len).await;
         }
         assert_eq!(store.entry_count(), 0, "nor a region read in parts");
-        cache.store_region("seg.pax", 100, &[7; 64]).await;
+        assert!(!cache.is_region_resident("seg.pax", 100, 64).await);
+        cache
+            .store_region("seg.pax", 100, Arc::from(vec![7; 64]))
+            .await;
+        assert!(cache.is_region_resident("seg.pax", 100, 64).await);
         assert_eq!(store.entry_count(), 1, "until its reader has all of it");
-        store.retire("seg.pax");
         cache.purge_path("seg.pax").await;
         fetch(cache.clone(), 100, 64).await;
         assert_eq!(store.entry_count(), 1, "a whole region is stored once");

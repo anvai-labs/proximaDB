@@ -21,11 +21,12 @@
 //! The built-in defaults describe the caching the engine does today, derived
 //! from its own cache config ([`EngineCacheBaseline`]: `cache_on_write`, the
 //! persistent disk store, the cache budgets), so a server that changes those
-//! knobs reports its real behaviour. At the shipped default config:
+//! knobs reports its real behaviour. With a disk cache and `cache_on_write =
+//! invariant` ([`EngineCacheBaseline::default`]):
 //! - the invariants cache seeds control and Region A on publish (RAM, then
 //!   the persistent disk store), evicting Region A last;
 //! - the survivor range cache serves Region B ranges and Region D OID chunks
-//!   when read (RAM, then disk); Region D row blocks (rehydration, the
+//!   when read (RAM; on disk Region B only whole); Region D row blocks (rehydration, the
 //!   filtered Stage-F pass) are not cached;
 //! - Regions E and C are not cached;
 //! - ECONOMY behaves as BALANCED (economy residency is not implemented);

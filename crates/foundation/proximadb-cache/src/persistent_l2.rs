@@ -1005,6 +1005,9 @@ impl PersistentByteStore {
         class: L2Class,
         value: Arc<[u8]>,
     ) -> std::io::Result<()> {
+        if value.len() as u64 > self.inner.max_bytes {
+            return Ok(()); // it could not stay
+        }
         self.admit(key.into(), move |temp, path, key| {
             write_entry_file(temp, path, key, class, &value)
         })
@@ -1027,6 +1030,9 @@ impl PersistentByteStore {
         offset: u64,
         len: u64,
     ) -> std::io::Result<()> {
+        if len > self.inner.max_bytes {
+            return Ok(()); // it could not stay
+        }
         let source = source.as_ref().to_path_buf();
         self.admit(key.into(), move |temp, path, key| {
             write_entry_file_range(temp, path, key, class, &source, offset, len)
@@ -1183,9 +1189,8 @@ impl PersistentByteStore {
 
     /// Remove every indexed entry whose logical key matches `predicate`.
     ///
-    /// The mutation lock serializes the sweep with atomic publication so a
-    /// compaction cannot leave behind a persistent-only entry that was not
-    /// resident in the DRAM tier at invalidation time.
+    /// An entry still being written is not seen: for bytes that are gone for
+    /// good, call [`Self::retire`], which drops it when it arrives.
     pub async fn remove_where(&self, predicate: impl Fn(&str) -> bool) -> usize {
         let _guard = self.inner.mutation.lock().await;
         let victims: Vec<String> = self
@@ -2518,6 +2523,16 @@ mod tests {
         slow.await.expect("join").expect("slow put");
         assert_eq!(store.get("slow").await.expect("read"), Some(value));
         assert!(!temp.exists());
+    }
+
+    #[tokio::test]
+    async fn a_value_larger_than_the_whole_budget_is_not_written() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = PersistentByteStore::open(dir.path(), 1024).expect("open");
+        let absent = dir.path().join("absent");
+        let put = |len| store.put_file_range("k", L2Class::Survivor, &absent, 0, len);
+        put(1025).await.expect("the source is not even opened");
+        put(1024).await.expect_err("the source is opened");
     }
 
     /// A write that fails, or whose caller goes away, leaves no file behind and
