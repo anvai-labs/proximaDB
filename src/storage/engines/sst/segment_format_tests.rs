@@ -993,10 +993,11 @@ async fn local_pax_seed_streams_regions_into_persistent_cache() {
         Arc::new(PersistentByteStore::open(&cache_path, 1 << 20).expect("open persistent cache"));
     let invariants = SegmentInvariantsCache::with_l2(1 << 20, store.clone());
     let survivor = SurvivorRangeCache::with_resolver_and_l2(1 << 20, None, Some(store));
+    // Published under the configured spelling, read under the one LIST reports.
     let published = "az://container/data/1/L2_output.pax";
     assert!(
         install_pax_cache_seed_from_local_file(
-            published,
+            "adls://container/data/1/L2_output.pax",
             &segment_path,
             true,
             Some(&invariants),
