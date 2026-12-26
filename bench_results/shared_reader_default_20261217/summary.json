@@ -1,0 +1,636 @@
+{
+  "revision": "834ada91e3ec71194e5ed099488953421f890559",
+  "binary_sha256": "40b46ebf67e5191ac5d70d56bca9be199bba2eedb547320112ae61e4e6676367",
+  "reader": "345f0db7b942d9243a17c36d2a2292e6349df359",
+  "notice": "Derived engineering workloads. Results cannot be compared with published TPC results.",
+  "runs": [
+    {
+      "scale": 1,
+      "reference_binding": "live",
+      "live_checks_sha256": "ee24fbf28830544ce0376ce0434e2eb1a305a6411eb9ce92197f4e26162c7208",
+      "arrow_manifest_sha256": "73badca42707852a1970f3daa65c49ec9c07c5030f547a9d7387f9c0b999b5c8",
+      "binary_sha256": "40b46ebf67e5191ac5d70d56bca9be199bba2eedb547320112ae61e4e6676367",
+      "assignment_sha256": "092637fef7fb6ea38242060e2dd2d263acbed01c9ef416e1ad4029c78163b0cd",
+      "reader": "345f0db7b942d9243a17c36d2a2292e6349df359",
+      "attempts_sha256": "0aab19fcf6489188d12a9b25bf3524aa51f6dd6a982c1b9535e770c042fa6934",
+      "receipts_sha256": "bddf5d0ef81471213cdd8189e3dac13eb84d236649d48b2d69e577011ae26661",
+      "plan_sha256": "82100e21c9b2ac37af9d79121b64feaba268b687b0d1e49c3a4b1dd0426253bb",
+      "summary": [
+        {
+          "suite": "pg103",
+          "statements": 103,
+          "routes": {
+            "native": 103
+          },
+          "results": {
+            "match": 103
+          },
+          "metadata": {
+            "match": 103
+          },
+          "seconds": 137.97,
+          "rows": 11775,
+          "scans": 930,
+          "hints": 237,
+          "postgres_label_differences": 0,
+          "filter_bindings": {
+            "bound": 237,
+            "declined": 0,
+            "unreported": 0
+          }
+        },
+        {
+          "suite": "px99",
+          "statements": 99,
+          "routes": {
+            "native": 99
+          },
+          "results": {
+            "match": 99
+          },
+          "metadata": {
+            "match": 99
+          },
+          "seconds": 143.224,
+          "rows": 11850,
+          "scans": 880,
+          "hints": 222,
+          "postgres_label_differences": 0,
+          "filter_bindings": {
+            "bound": 222,
+            "declined": 0,
+            "unreported": 0
+          }
+        }
+      ],
+      "arrow_comparisons": {
+        "suite": "px99",
+        "classified_fields": 618,
+        "floating_fields": 104,
+        "numeric_with_float_reference": {
+          "px99.002": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "px99.007": [
+            2,
+            3,
+            4,
+            5
+          ],
+          "px99.009": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "px99.012": [
+            7
+          ],
+          "px99.013": [
+            1,
+            2,
+            3
+          ],
+          "px99.017": [
+            5,
+            6,
+            7,
+            9,
+            10,
+            11,
+            13,
+            14,
+            15
+          ],
+          "px99.018": [
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11
+          ],
+          "px99.020": [
+            7
+          ],
+          "px99.022": [
+            5
+          ],
+          "px99.026": [
+            2,
+            3,
+            4,
+            5
+          ],
+          "px99.027": [
+            4,
+            5,
+            6,
+            7
+          ],
+          "px99.028": [
+            1,
+            4,
+            7,
+            10,
+            13,
+            16
+          ],
+          "px99.031": [
+            3,
+            4,
+            5,
+            6
+          ],
+          "px99.035": [
+            8,
+            13,
+            18
+          ],
+          "px99.036": [
+            1
+          ],
+          "px99.039": [
+            4,
+            5,
+            9,
+            10
+          ],
+          "px99.047": [
+            7
+          ],
+          "px99.049": [
+            3
+          ],
+          "px99.053": [
+            3
+          ],
+          "px99.057": [
+            6
+          ],
+          "px99.058": [
+            3,
+            5,
+            7,
+            8
+          ],
+          "px99.059": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10
+          ],
+          "px99.061": [
+            3
+          ],
+          "px99.063": [
+            3
+          ],
+          "px99.066": [
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32
+          ],
+          "px99.078": [
+            4
+          ],
+          "px99.083": [
+            3,
+            5,
+            7,
+            8
+          ],
+          "px99.085": [
+            2,
+            3,
+            4
+          ],
+          "px99.089": [
+            8
+          ],
+          "px99.090": [
+            1
+          ],
+          "px99.098": [
+            7
+          ]
+        },
+        "numeric_without_postgres_match": 104,
+        "unclassified": []
+      },
+      "inventory": {
+        "tables": 24,
+        "files": 56,
+        "rows": 19557579,
+        "row_groups": 331,
+        "parquet_bytes": 359916550,
+        "content_sha256": "611ba3a41a7632d57189f46afb248152943f06f2c2d4608c7b69539e098bf9f4"
+      },
+      "strict": true
+    },
+    {
+      "scale": 1,
+      "reference_binding": "live",
+      "live_checks_sha256": "da74af35fb2147c5e65b1bb640b5d02b713c94bf3f046ed1704bbf9f61b18d5d",
+      "arrow_manifest_sha256": "509c8755e07bb74695ac3f6b64381aee078606987bb9d3c5c4de240d24ccf3f4",
+      "binary_sha256": "40b46ebf67e5191ac5d70d56bca9be199bba2eedb547320112ae61e4e6676367",
+      "assignment_sha256": "fd18a4d8b860862f37467c62273fe3144ff6444dcd58ad85398fa3d9e75026b9",
+      "reader": "345f0db7b942d9243a17c36d2a2292e6349df359",
+      "attempts_sha256": "e6a0b3b60e522359596d0e35b3042b511f3dd03143b700f670c6d3ff7dc3dad8",
+      "receipts_sha256": "6b009645175c07aec6bd7f38a551f7a1ef2a23c7b88bfab8defd3442fb7f4668",
+      "plan_sha256": "e7676e472470cc633ea2a1ef20df63826c159bc9012488ce9f1c6ddd72ee74d6",
+      "summary": [
+        {
+          "suite": "h22",
+          "statements": 22,
+          "routes": {
+            "native": 22
+          },
+          "results": {
+            "match": 22
+          },
+          "metadata": {
+            "match": 22
+          },
+          "seconds": 33.074,
+          "rows": 20086,
+          "scans": 87,
+          "hints": 3,
+          "postgres_label_differences": 0,
+          "filter_bindings": {
+            "bound": 3,
+            "declined": 0,
+            "unreported": 0
+          }
+        }
+      ],
+      "arrow_comparisons": {
+        "suite": "h22",
+        "classified_fields": 76,
+        "floating_fields": 6,
+        "numeric_with_float_reference": {
+          "h22.001": [
+            7,
+            8,
+            9
+          ],
+          "h22.008": [
+            2
+          ],
+          "h22.014": [
+            1
+          ],
+          "h22.017": [
+            1
+          ]
+        },
+        "numeric_without_postgres_match": 0,
+        "unclassified": []
+      },
+      "inventory": {
+        "tables": 8,
+        "files": 29,
+        "rows": 8661245,
+        "row_groups": 145,
+        "parquet_bytes": 288346483,
+        "content_sha256": "ee6815a3eedfca0ea77137dd283fa5bfc29525dec01f82e0d48e8de7cd943c21"
+      },
+      "strict": true
+    },
+    {
+      "scale": 10,
+      "reference_binding": "live",
+      "live_checks_sha256": "01749e6fbeb90d2ab8522ab14036aa36034b30719126f87fbbe19f8979f3013a",
+      "arrow_manifest_sha256": "82921a91795c1b7b04ef0062974fe76140f9b6936d70209a54e04fc20c3a1918",
+      "binary_sha256": "40b46ebf67e5191ac5d70d56bca9be199bba2eedb547320112ae61e4e6676367",
+      "assignment_sha256": "f7e03eefed3248003fc9be90a20ef9ab0befa9c0455300716c9029b0f0857ffb",
+      "reader": "345f0db7b942d9243a17c36d2a2292e6349df359",
+      "attempts_sha256": "573ef81084556ad1f53069783999a203f5461aace29f354223bccf47605a310b",
+      "receipts_sha256": "4b878c08e88cf0c7a8cb7f3760d3e3a1edc1174561e1f58757083d10e159200b",
+      "plan_sha256": "82100e21c9b2ac37af9d79121b64feaba268b687b0d1e49c3a4b1dd0426253bb",
+      "summary": [
+        {
+          "suite": "pg103",
+          "statements": 103,
+          "routes": {
+            "native": 103
+          },
+          "results": {
+            "independent_match": 2,
+            "match": 101
+          },
+          "metadata": {
+            "match": 103
+          },
+          "seconds": 1725.784,
+          "rows": 38221,
+          "scans": 930,
+          "hints": 237,
+          "postgres_label_differences": 0,
+          "filter_bindings": {
+            "bound": 237,
+            "declined": 0,
+            "unreported": 0
+          }
+        },
+        {
+          "suite": "px99",
+          "statements": 99,
+          "routes": {
+            "native": 99
+          },
+          "results": {
+            "match": 99
+          },
+          "metadata": {
+            "match": 99
+          },
+          "seconds": 1450.889,
+          "rows": 37390,
+          "scans": 880,
+          "hints": 222,
+          "postgres_label_differences": 0,
+          "filter_bindings": {
+            "bound": 222,
+            "declined": 0,
+            "unreported": 0
+          }
+        }
+      ],
+      "arrow_comparisons": {
+        "suite": "px99",
+        "classified_fields": 618,
+        "floating_fields": 104,
+        "numeric_with_float_reference": {
+          "px99.002": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "px99.007": [
+            2,
+            3,
+            4,
+            5
+          ],
+          "px99.009": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "px99.012": [
+            7
+          ],
+          "px99.013": [
+            1,
+            2,
+            3
+          ],
+          "px99.017": [
+            5,
+            6,
+            7,
+            9,
+            10,
+            11,
+            13,
+            14,
+            15
+          ],
+          "px99.018": [
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11
+          ],
+          "px99.020": [
+            7
+          ],
+          "px99.022": [
+            5
+          ],
+          "px99.026": [
+            2,
+            3,
+            4,
+            5
+          ],
+          "px99.027": [
+            4,
+            5,
+            6,
+            7
+          ],
+          "px99.028": [
+            1,
+            4,
+            7,
+            10,
+            13,
+            16
+          ],
+          "px99.031": [
+            3,
+            4,
+            5,
+            6
+          ],
+          "px99.035": [
+            8,
+            13,
+            18
+          ],
+          "px99.036": [
+            1
+          ],
+          "px99.039": [
+            4,
+            5,
+            9,
+            10
+          ],
+          "px99.047": [
+            7
+          ],
+          "px99.049": [
+            3
+          ],
+          "px99.053": [
+            3
+          ],
+          "px99.057": [
+            6
+          ],
+          "px99.058": [
+            3,
+            5,
+            7,
+            8
+          ],
+          "px99.059": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10
+          ],
+          "px99.061": [
+            3
+          ],
+          "px99.063": [
+            3
+          ],
+          "px99.066": [
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32
+          ],
+          "px99.078": [
+            4
+          ],
+          "px99.083": [
+            3,
+            5,
+            7,
+            8
+          ],
+          "px99.085": [
+            2,
+            3,
+            4
+          ],
+          "px99.089": [
+            8
+          ],
+          "px99.090": [
+            1
+          ],
+          "px99.098": [
+            7
+          ]
+        },
+        "numeric_without_postgres_match": 104,
+        "unclassified": []
+      },
+      "inventory": {
+        "tables": 24,
+        "files": 362,
+        "rows": 191500208,
+        "row_groups": 3092,
+        "parquet_bytes": 3884935768,
+        "content_sha256": "fcf888f44b09b77428ccc71daca0a6f0a2d55d864827fefe8e5d6bcd5c8a1637"
+      },
+      "strict": false
+    },
+    {
+      "scale": 10,
+      "reference_binding": "live",
+      "live_checks_sha256": "d08ebcfe8fcfa8ab30ed942133ed96881614d035d63b29137d7652c1384a0be4",
+      "arrow_manifest_sha256": "d71fe826e98dfec2dd5567c65f94a81445b671a2b33ae7adb6c04c18b59eb863",
+      "binary_sha256": "40b46ebf67e5191ac5d70d56bca9be199bba2eedb547320112ae61e4e6676367",
+      "assignment_sha256": "8414dadf351b3397b188475db1f673a32915075f3de9cf2e13f3ec33d30bbd6d",
+      "reader": "345f0db7b942d9243a17c36d2a2292e6349df359",
+      "attempts_sha256": "fd5ceece14d9bc7461af29ddf0873beac071e762ad41df9966addfae4551d62d",
+      "receipts_sha256": "0274714b3207b57e1f3bcdfa17806cfaa8bb6f4937918b4d42715f38559f400b",
+      "plan_sha256": "e7676e472470cc633ea2a1ef20df63826c159bc9012488ce9f1c6ddd72ee74d6",
+      "summary": [
+        {
+          "suite": "h22",
+          "statements": 22,
+          "routes": {
+            "native": 22
+          },
+          "results": {
+            "match": 22
+          },
+          "metadata": {
+            "match": 22
+          },
+          "seconds": 394.097,
+          "rows": 30228,
+          "scans": 87,
+          "hints": 3,
+          "postgres_label_differences": 0,
+          "filter_bindings": {
+            "bound": 3,
+            "declined": 0,
+            "unreported": 0
+          }
+        }
+      ],
+      "arrow_comparisons": {
+        "suite": "h22",
+        "classified_fields": 76,
+        "floating_fields": 6,
+        "numeric_with_float_reference": {
+          "h22.001": [
+            7,
+            8,
+            9
+          ],
+          "h22.008": [
+            2
+          ],
+          "h22.014": [
+            1
+          ],
+          "h22.017": [
+            1
+          ]
+        },
+        "numeric_without_postgres_match": 0,
+        "unclassified": []
+      },
+      "inventory": {
+        "tables": 8,
+        "files": 247,
+        "rows": 86586082,
+        "row_groups": 1406,
+        "parquet_bytes": 3085719470,
+        "content_sha256": "dc906add26dbf46e7b8a4d1e1c41c1ad2eb0fbc9a13007a2ca89a7e16de5259c"
+      },
+      "strict": true
+    }
+  ],
+  "statements_sha256": "97356d2bd592af5bfa88f6dfca2ca1bab96741c5200f1050a2d1fa53eb744789"
+}

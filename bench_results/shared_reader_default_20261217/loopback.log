@@ -1,0 +1,219 @@
+   Compiling memchr v2.8.4
+   Compiling itoa v1.0.19
+   Compiling syn v2.0.119
+   Compiling serde_core v1.0.230
+   Compiling hashbrown v0.17.2
+   Compiling num-traits v0.2.19
+   Compiling cc v1.14.0
+   Compiling indexmap v2.15.0
+   Compiling serde v1.0.230
+   Compiling serde_derive v1.0.230
+   Compiling pin-project-lite v0.2.19
+   Compiling foldhash v0.2.0
+   Compiling zerocopy v0.8.66
+   Compiling serde_json v1.0.157
+   Compiling getrandom v0.4.4
+   Compiling mio v1.2.6
+   Compiling socket2 v0.6.7
+   Compiling cmake v0.1.58
+   Compiling tokio v1.54.2
+   Compiling aws-lc-sys v0.48.0
+   Compiling num-integer v0.1.47
+   Compiling http v1.6.0
+   Compiling futures-util v0.3.34
+   Compiling zerocopy-derive v0.8.66
+   Compiling chrono v0.4.46
+   Compiling tracing-attributes v0.1.32
+   Compiling stable_deref_trait v1.2.1
+   Compiling tracing-core v0.1.37
+   Compiling zeroize v1.9.2
+   Compiling yoke v0.8.4
+   Compiling tokio-util v0.7.20
+   Compiling tracing v0.1.44
+   Compiling http-body v1.1.0
+   Compiling ring v0.17.14
+   Compiling aws-lc-rs v1.20.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling arrow-schema v60.1.0
+   Compiling sync_wrapper v1.0.3
+   Compiling zerovec v0.11.9
+   Compiling num-bigint v0.5.1
+   Compiling half v2.7.1
+   Compiling ahash v0.8.17
+   Compiling displaydoc v0.2.7
+   Compiling arrow-buffer v60.2.0
+   Compiling log v0.4.35
+   Compiling rustls v0.23.49
+   Compiling h2 v0.4.21
+   Compiling arrow-data v60.1.0
+   Compiling num-complex v0.4.6
+   Compiling prost-derive v0.14.6
+   Compiling arrow-array v60.1.0
+   Compiling hyper v1.13.1
+   Compiling tinystr v0.8.5
+   Compiling icu_locale_core v2.4.0
+   Compiling hyper-util v0.1.22
+   Compiling tower v0.5.3
+   Compiling zerotrie v0.2.5
+   Compiling potential_utf v0.1.6
+   Compiling http-body-util v0.1.5
+   Compiling crc32fast v1.5.6
+   Compiling icu_collections v2.4.0
+   Compiling icu_provider v2.4.0
+   Compiling rustls-native-certs v0.8.5
+   Compiling regex-syntax v0.8.12
+   Compiling pulldown-cmark v0.13.6
+   Compiling prost v0.14.6
+   Compiling icu_normalizer v2.4.0
+   Compiling regex-automata v0.4.19
+   Compiling icu_properties v2.4.0
+   Compiling arrow-cmp v60.1.0
+   Compiling ppv-lite86 v0.2.21
+   Compiling fixedbitset v0.5.9
+   Compiling petgraph v0.8.3
+   Compiling idna_adapter v1.2.2
+   Compiling regex v1.13.2
+   Compiling arrow-select v60.1.0
+   Compiling tempfile v3.27.0
+   Compiling rand_chacha v0.3.1
+   Compiling pulldown-cmark-to-cmark v22.0.3
+   Compiling prost-types v0.14.6
+   Compiling prettyplease v0.2.37
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling mime v0.3.18
+   Compiling prost-build v0.14.6
+   Compiling axum-core v0.5.6
+   Compiling tonic-build v0.14.10
+   Compiling rand v0.8.8
+   Compiling flate2 v1.1.11
+   Compiling idna v1.1.0
+   Compiling hybrid-array v0.4.16
+   Compiling pin-project-internal v1.2.0
+   Compiling cpufeatures v0.3.2
+   Compiling axum v0.8.9
+   Compiling pin-project v1.2.0
+   Compiling url v2.5.9
+   Compiling tonic-prost-build v0.14.10
+   Compiling crypto-common v0.1.7
+   Compiling hyper-timeout v0.5.2
+   Compiling webpki-roots v1.0.12
+   Compiling tokio-stream v0.1.19
+   Compiling aho-corasick v1.1.5
+   Compiling allocator-api2 v0.2.22
+   Compiling zstd-safe v8.4.0
+   Compiling hashbrown v0.16.1
+   Compiling digest v0.10.7
+   Compiling proximadb-proto v0.8.0 (/home/vsingh/code/proximaDB.worktrees/bench-reader-shared-default/crates/foundation/proximadb-proto)
+   Compiling tower-http v0.6.11
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.2
+   Compiling rmp v0.8.15
+   Compiling no_std_io2 v0.9.4
+   Compiling bigdecimal v0.4.11
+   Compiling libflate_lz77 v2.3.0
+   Compiling rmp-serde v1.3.1
+   Compiling digest v0.11.3
+   Compiling chacha20 v0.10.2
+   Compiling proximadb-kernel v0.8.0 (/home/vsingh/code/proximaDB.worktrees/bench-reader-shared-default/crates/foundation/proximadb-kernel)
+   Compiling serde_urlencoded v0.7.1
+   Compiling arrow-ord v60.1.0
+   Compiling rustix v1.1.6
+   Compiling num-bigint v0.4.8
+   Compiling thiserror-impl v1.0.69
+   Compiling typed-builder-macro v0.19.1
+   Compiling uuid v1.29.3
+   Compiling atoi v3.1.1
+   Compiling linux-raw-sys v0.12.1
+   Compiling either v1.19.0
+   Compiling dary_heap v0.3.9
+   Compiling proc-macro2 v1.0.107
+   Compiling libflate v2.3.2
+   Compiling crc-fast v1.10.0
+   Compiling itertools v0.15.0
+   Compiling typed-builder v0.19.1
+   Compiling arrow-cast v60.1.0
+   Compiling thiserror v1.0.69
+   Compiling zstd v0.14.5
+   Compiling strum_macros v0.26.4
+   Compiling arrow-ipc v60.1.0
+   Compiling rand v0.10.5
+   Compiling arrow-string v60.1.0
+   Compiling rustls-webpki v0.103.17
+   Compiling md-5 v0.11.0
+   Compiling arrow-row v60.1.0
+   Compiling tokio-rustls v0.26.6
+   Compiling hyper-rustls v0.27.10
+   Compiling tonic v0.14.10
+   Compiling rustls-platform-verifier v0.7.1
+   Compiling reqwest v0.13.5
+   Compiling arrow-arith v60.1.0
+   Compiling tonic-prost v0.14.10
+   Compiling futures-executor v0.3.34
+   Compiling quick-xml v0.41.0
+   Compiling serde_bytes v0.11.19
+   Compiling bytemuck v1.25.2
+   Compiling unicode-ident v1.0.27
+   Compiling byteorder v1.5.1
+   Compiling quote v1.0.47
+   Compiling twox-hash v2.1.5
+   Compiling regex-lite v0.1.9
+   Compiling object_store v0.14.2
+   Compiling apache-avro v0.17.0
+   Compiling parquet v60.1.0
+   Compiling roaring v0.12.0
+   Compiling futures v0.3.34
+   Compiling arrow v60.1.0
+   Compiling reqwest v0.12.28
+   Compiling anvai-io-contracts v0.1.0 (https://github.com/anvai-labs/pgdatalake.git?rev=345f0db7b942d9243a17c36d2a2292e6349df359#345f0db7)
+   Compiling proximadb-data-model v0.8.0 (/home/vsingh/code/proximaDB.worktrees/bench-reader-shared-default/crates/foundation/proximadb-data-model)
+   Compiling proximadb-relational-types v0.8.0 (/home/vsingh/code/proximaDB.worktrees/bench-reader-shared-default/crates/foundation/proximadb-relational-types)
+   Compiling proximadb-execution-contracts v0.8.0 (/home/vsingh/code/proximaDB.worktrees/bench-reader-shared-default/crates/query/proximadb-execution-contracts)
+   Compiling pgdatalake-core v0.1.0 (https://github.com/anvai-labs/pgdatalake.git?rev=345f0db7b942d9243a17c36d2a2292e6349df359#345f0db7)
+   Compiling proximadb-anvai-reader v0.1.0 (/home/vsingh/code/proximaDB.worktrees/bench-reader-shared-default/integrations/anvai-reader)
+    Finished `release` profile [optimized] target(s) in 1m 27s
+     Running tests/garage.rs (/home/vsingh/code/proximaDB.worktrees/bench-reader-shared-default/target/reader-default/release/build/proximadb-anvai-reader/ea485d1d5d775efe/out/garage-ea485d1d5d775efe)
+
+running 1 test
+test metered_published_s3_scan_in_native_pipeline ... score all rows 6 sum 92
+all S3 attempts [whole, range, head, list, other] [5, 9, 0, 0, 0]
+score residual rows 3 sum 70
+residual S3 attempts [whole, range, head, list, other] [5, 9, 0, 0, 0]
+score pushed rows 3 sum 70
+pushed S3 attempts [whole, range, head, list, other] [5, 9, 0, 0, 0]
+denied S3 attempts [whole, range, head, list, other] [0, 0, 0, 0, 0]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.04s
+
+    Finished `release` profile [optimized] target(s) in 0.16s
+     Running tests/garage.rs (/home/vsingh/code/proximaDB.worktrees/bench-reader-shared-default/target/reader-default/release/build/proximadb-anvai-reader/ea485d1d5d775efe/out/garage-ea485d1d5d775efe)
+
+running 1 test
+test metered_published_s3_scan_in_native_pipeline ... score all rows 6 sum 92
+all S3 attempts [whole, range, head, list, other] [5, 9, 0, 0, 0]
+score residual rows 3 sum 70
+residual S3 attempts [whole, range, head, list, other] [5, 4, 0, 0, 0]
+score pushed rows 3 sum 70
+pushed S3 attempts [whole, range, head, list, other] [5, 4, 0, 0, 0]
+denied S3 attempts [whole, range, head, list, other] [0, 0, 0, 0, 0]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.04s
+
+    Finished `release` profile [optimized] target(s) in 0.15s
+     Running tests/garage.rs (/home/vsingh/code/proximaDB.worktrees/bench-reader-shared-default/target/reader-default/release/build/proximadb-anvai-reader/ea485d1d5d775efe/out/garage-ea485d1d5d775efe)
+
+running 1 test
+test read_window_growth_reaches_the_embedded_reader ... None origin reads [head, whole, whole bytes, range, range bytes, stream, stream bytes] [0, 5, 4496, 38, 641187, 2, 2885]
+Some(Off) origin reads [head, whole, whole bytes, range, range bytes, stream, stream bytes] [0, 5, 4496, 55, 628546, 2, 2885]
+Some(On) origin reads [head, whole, whole bytes, range, range bytes, stream, stream bytes] [0, 5, 4496, 38, 641187, 2, 2885]
+Some(Auto) origin reads [head, whole, whole bytes, range, range bytes, stream, stream bytes] [0, 5, 4496, 38, 641187, 2, 2885]
+Some(Budgeted) origin reads [head, whole, whole bytes, range, range bytes, stream, stream bytes] [0, 5, 4496, 38, 641187, 2, 2885]
+Some(Bulk) origin reads [head, whole, whole bytes, range, range bytes, stream, stream bytes] [0, 5, 4496, 37, 641187, 2, 2885]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.27s
+
+{"mode": "off", "data_body_bytes": [947, 947, 947], "data_gets": [[["old.parquet", 8, false], ["old.parquet", 316, false], ["old.parquet", 85, false], ["old.parquet", 117, false], ["new.parquet", 8, false], ["new.parquet", 304, false], ["new.parquet", 109, false]], [["old.parquet", 8, false], ["old.parquet", 316, false], ["old.parquet", 85, false], ["old.parquet", 117, false], ["new.parquet", 8, false], ["new.parquet", 304, false], ["new.parquet", 109, false]], [["old.parquet", 8, false], ["old.parquet", 316, false], ["old.parquet", 85, false], ["old.parquet", 117, false], ["new.parquet", 8, false], ["new.parquet", 304, false], ["new.parquet", 109, false]]]}
+{"mode": "on", "data_body_bytes": [947, 2, 2], "data_gets": [[["old.parquet", 8, false], ["old.parquet", 316, true], ["old.parquet", 85, true], ["old.parquet", 117, true], ["new.parquet", 8, false], ["new.parquet", 304, true], ["new.parquet", 109, true]], [["old.parquet", 1, true], ["new.parquet", 1, true]], [["old.parquet", 1, true], ["new.parquet", 1, true]]]}
+{"window_growth": {"unset": [["new.parquet", 109], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 16384], ["new.parquet", 30796], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["old.parquet", 8], ["old.parquet", 85], ["old.parquet", 117], ["old.parquet", 316]], "off": [["new.parquet", 8], ["new.parquet", 109], ["new.parquet", 3735], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 6225], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 24571], ["new.parquet", 24595], ["new.parquet", 24595], ["new.parquet", 24595], ["new.parquet", 24595], ["new.parquet", 24595], ["new.parquet", 24595], ["new.parquet", 24595], ["new.parquet", 24595], ["new.parquet", 24595], ["new.parquet", 24595], ["new.parquet", 24595], ["new.parquet", 24595], ["new.parquet", 24595], ["new.parquet", 24595], ["new.parquet", 24595], ["old.parquet", 8], ["old.parquet", 85], ["old.parquet", 117], ["old.parquet", 316]], "on": [["new.parquet", 109], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 16384], ["new.parquet", 30796], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["old.parquet", 8], ["old.parquet", 85], ["old.parquet", 117], ["old.parquet", 316]], "auto": [["new.parquet", 109], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 16384], ["new.parquet", 30796], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["old.parquet", 8], ["old.parquet", 85], ["old.parquet", 117], ["old.parquet", 316]], "budgeted": [["new.parquet", 109], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 16384], ["new.parquet", 30796], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["old.parquet", 8], ["old.parquet", 85], ["old.parquet", 117], ["old.parquet", 316]], "bulk": [["new.parquet", 109], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 8192], ["new.parquet", 16384], ["new.parquet", 30796], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["new.parquet", 30820], ["old.parquet", 8], ["old.parquet", 202], ["old.parquet", 316]]}}
