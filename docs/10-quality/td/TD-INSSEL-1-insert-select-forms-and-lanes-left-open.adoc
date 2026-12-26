@@ -6,7 +6,7 @@
 |===
 | Field | Value
 | Status | **Open** (filed 2026-12-24 with the change that made copied rows rows of the target).
-| Priority | **MEDIUM** — refused forms answer `0A000` and write nothing; the lane gaps need a warehouse bridge no server wires today.
+| Priority | **MEDIUM**, but **HIGH** for a target with a `VECTOR` column, which loses rows — refused forms answer `0A000` and write nothing; the lane gaps need a warehouse bridge no server wires today.
 | Component | `src/services/dml/insert_select.rs`, `src/query/table_write_executor.rs`, `DmlService::plan_table_write`
 | Relates to | TD-PGOLTP-1 (statement and transaction atomicity), TD-PGOLTP-9, ADR-018 (pgwire SQL parity)
 |===
@@ -24,6 +24,12 @@ writes rows of the target. The record store takes them in one write.
 . **Sources.** A projection, `WHERE`, `ORDER BY`, `LIMIT`, a join or an expression is refused with
   `0A000`. PostgreSQL runs them. The relational pipeline can already run the query; its output
   rows would be assigned by the same `RowAssignment`.
+. **A target with a `VECTOR` column loses rows.** A copied row whose key exists replaces that row,
+  and the statement answers success; PostgreSQL answers 23505. `INSERT … VALUES` refuses the key.
+  0.8.0 does the same
+  (observed 2026-12-26), for collections too. 0.7.0 refused the copy into a collection; for a SQL
+  table it reported success and kept showing the old row. The check belongs in the vector store's insert, for every caller. **Priority of this
+  item: HIGH.**
 . **`ON CONFLICT` and `RETURNING`** with a `SELECT` source are refused (`42601` and `0A000`).
 . **An explicit transaction** refuses the statement (`0A000`): the writer does not stage. In an
   implicit unit it commits what came before it first (TD-PGOLTP-9).

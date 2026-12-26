@@ -395,8 +395,9 @@ async fn commit_rows(
         return Ok(0);
     }
     let schema = request.target_schema;
-    // The store checks a key against the rows it holds, not against the write's
-    // other rows.
+    // The relational store checks a key against the rows it holds, not against the
+    // write's other rows. The vector store does not check its keys
+    // (TD-INSSEL-1).
     if mutation_kind == TableRecordMutationKind::Insert {
         let mut keys = std::collections::HashSet::with_capacity(rows.len());
         if let Some(repeated) = rows.iter().find(|row| !keys.insert(row.oid.as_str())) {

@@ -38,7 +38,9 @@ FROM a` copied were found by key only: a scan or a count of `b` left them out.
 They are now rows of `b`. Values go to `b`'s columns by position (it was by name,
 and a value whose name `b` lacks was lost) or to the columns the statement lists,
 become those columns' types, and `DEFAULT`, `NOT NULL`, `CHECK`, `UNIQUE` and
-`FOREIGN KEY` apply. The statement writes all its rows or none, after a crash
+`FOREIGN KEY` apply. **A table with a `VECTOR` column and a collection are exceptions,
+as in 0.8.0:** a copied row replaces the row that has its key, without an error
+(TD-INSSEL-1). The statement writes all its rows or none, after a crash
 too; a large one could stop part way. It waits for a transaction that has written `b`. Rows an earlier
 version copied stay hidden and keep their keys taken: `DELETE` them by key and
 copy them again (TD-INSSEL-1).
@@ -53,6 +55,7 @@ returned no rows. An `INSERT` that leaves a `NOT NULL` column without a default 
 **Fixed (wrong row changed):** a `DELETE` or `UPDATE` of the row whose `TEXT` primary
 key is the empty string changed the row whose key is `unknown`, if there was one,
 and never its own.
+
 **Fixed (flush, restart):** rows without a vector, and deletes, are flushed with the
 rows beside them. One INSERT with and without a vector blocked every later flush of
 its table (TD-FLUSH-9), and one unflushed DELETE on a NOVA table stopped the server
