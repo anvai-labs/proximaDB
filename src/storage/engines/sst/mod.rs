@@ -356,7 +356,7 @@ pub use writer::SstableWriter;
 // Re-export SstRecord for test compatibility (deprecated - see blocks.rs)
 pub use blocks::SstRecord;
 pub use collections::CollectionSizeInfo;
-pub use core::{PAX_CACHE_DIR, SstEngine};
+pub use core::SstEngine;
 pub use flush::{FlushCoordinator, FlushOperations, FlushOptimizer, SortStats};
 #[cfg(test)]
 pub use search::SearchCoordinator;

@@ -97,7 +97,9 @@ collection, including one whose write finishes after the drop (TD-CACHE-9).
 is on S3, Azure or Google storage. It lives in `pax-cache` under the data directory and
 uses half of the free disk, at most 100 GiB. `cache_local_disk_max_gb = 0` in
 `[storage.sst_config]` switches it off. A cache with a configured path and no budget gets the same budget (it
-was 100 GiB); other local-only servers are unchanged (TD-CACHE-9).
+was 100 GiB); other local-only servers are unchanged. The path in `PROXIMADB_CACHE_LOCAL_DISK_PATH` is
+now locked by the server like the configured one: if it cannot be created, or another
+server holds it, the server does not start (TD-CACHE-9).
 
 **Fixed (local disk cache):** a full cache takes in a new working set (it evicted every
 newcomer once all its entries had been read), makes room in batches, and under pressure

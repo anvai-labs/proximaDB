@@ -430,9 +430,6 @@ pub struct SstEngine {
     pub(crate) flush_sort_invocations: std::sync::atomic::AtomicU64,
 }
 
-/// The directory the disk cache makes in its configured or default root.
-pub const PAX_CACHE_DIR: &str = "pax-warm-tier-v1";
-
 /// The disk cache's budget when none is configured; zero when its disk cannot
 /// be read.
 fn default_local_disk_budget(root: &std::path::Path) -> u64 {
@@ -659,13 +656,7 @@ impl SstEngine {
         let local_disk_store = SHARED_LOCAL_DISK_STORE
             .get_or_init(|| {
                 config.cache_local_disk_path.clone().and_then(|path| {
-                    if path.contains("://") {
-                        tracing::warn!(
-                            "persistent PAX cache disabled: local-disk path must be a filesystem path"
-                        );
-                        return None;
-                    }
-                    let root = std::path::PathBuf::from(path).join(PAX_CACHE_DIR);
+                    let root = std::path::PathBuf::from(path).join("pax-warm-tier-v1");
                     let max_bytes = match config.cache_local_disk_max_gb {
                         Some(max_gb) => max_gb.saturating_mul(1024 * 1024 * 1024),
                         None => default_local_disk_budget(&root),

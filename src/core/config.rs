@@ -1019,7 +1019,14 @@ impl StorageConfig {
         sst.cache_local_disk_path = env("PROXIMADB_CACHE_LOCAL_DISK_PATH")
             .filter(|path| !path.trim().is_empty())
             .or(sst.cache_local_disk_path.take())
-            .or(default.filter(|_| on_object_store));
+            .or(default.filter(|_| on_object_store))
+            .filter(|path| {
+                let local = !path.contains("://");
+                if !local {
+                    tracing::warn!(%path, "disk cache off: its path must be a local path, not a URL");
+                }
+                local
+            });
         sst.cache_local_disk_max_gb = env("PROXIMADB_CACHE_LOCAL_DISK_MAX_GB")
             .and_then(|value| value.trim().parse().ok())
             .or(sst.cache_local_disk_max_gb);
@@ -2495,6 +2502,7 @@ mod sst_config_validation_tests {
             resolve(s3, (Some("/fast"), Some(7)), (Some("/env"), Some(9))),
             on("/env", Some(9))
         );
+        assert_eq!(resolve(s3, unset, (Some("file:///env"), None)).0, None);
         // Zero is off from either source, and the environment can undo it.
         assert_eq!(resolve(s3, (Some("/fast"), Some(0)), unset).0, None);
         assert_eq!(resolve(s3, unset, (None, Some(0))).0, None);

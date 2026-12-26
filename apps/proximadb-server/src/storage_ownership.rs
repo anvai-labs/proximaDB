@@ -72,18 +72,15 @@ impl RootPlan {
     /// `write_buffer_directory`. Classified by the same rule that sorts the
     /// roots, so this cannot disagree with the plan (TD-METERDIR-1 step 13).
     pub(crate) fn has_object_store_data(&self) -> bool {
-        self.remote.iter().any(|(role, _)| {
-            !matches!(
-                role,
-                RootRole::WalWriteBuffer | RootRole::WalLocalDir | RootRole::SstCache
-            )
-        })
+        self.remote
+            .iter()
+            .any(|(role, _)| !matches!(role, RootRole::WalWriteBuffer | RootRole::WalLocalDir))
     }
 }
 
-/// Pure: enumerates roots without touching the filesystem. The ownership lease
-/// and cold backup both derive from this one list, so they can never disagree
-/// about what the server owns.
+/// Enumerates roots; reads the filesystem only to see whether an unused default
+/// cache exists. The ownership lease and cold backup both derive from this one
+/// list, so they can never disagree about what the server owns.
 pub(crate) fn root_plan(config: &Config) -> RootPlan {
     let mut plan = RootPlan {
         local: vec![(RootRole::DataDir, config.server.data_dir.clone())],
@@ -113,23 +110,14 @@ pub(crate) fn root_plan(config: &Config) -> RootPlan {
     if let Some(path) = config.storage.effective_sst_config().cache_local_disk_path {
         push_root(&mut plan, RootRole::SstCache, &path);
     }
-    plan
-}
-
-/// Remove what the cache left at its default place once it is off or elsewhere:
-/// it would keep its disk space, and cold backup would copy it as data.
-pub(crate) fn remove_unused_default_cache(config: &Config) -> std::io::Result<()> {
-    let Some(default) = &config.storage.default_cache_local_disk_path else {
-        return Ok(());
-    };
-    let in_force = config.storage.effective_sst_config().cache_local_disk_path;
-    let unused =
-        std::path::Path::new(default).join(proximadb::storage::engines::sst::PAX_CACHE_DIR);
-    if in_force.as_ref() == Some(default) || !unused.is_dir() {
-        return Ok(());
+    // Also when the cache is off or elsewhere: what it left is still a cache, and
+    // backup would copy it as data.
+    if let Some(default) = &config.storage.default_cache_local_disk_path
+        && std::path::Path::new(default).is_dir()
+    {
+        push_root(&mut plan, RootRole::SstCache, default);
     }
-    tracing::info!(path = %unused.display(), "removing the unused disk cache");
-    std::fs::remove_dir_all(&unused)
+    plan
 }
 
 fn local_writable_roots(config: &Config) -> anyhow::Result<Vec<PathBuf>> {
@@ -293,31 +281,6 @@ mod tests {
             !root_plan(&config).has_object_store_data(),
             "a remote explicit WAL root alone is not object-store data"
         );
-    }
-
-    #[test]
-    fn a_default_cache_left_behind_is_removed_only_when_unused() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut config = local_config(temp.path());
-        config.storage.storage_locations[0].url = "s3://bucket".to_string();
-        let default = temp.path().join("pax-cache");
-        config.storage.default_cache_local_disk_path = Some(default.display().to_string());
-        let entry = default.join("pax-warm-tier-v1/shard_00/a.pxl2");
-        std::fs::create_dir_all(entry.parent().expect("parent")).expect("mkdir");
-        std::fs::write(&entry, b"cached").expect("write");
-        std::fs::write(default.join("not-ours"), b"kept").expect("write");
-
-        remove_unused_default_cache(&config).expect("in use");
-        assert!(entry.exists(), "the cache in force stays");
-        config
-            .storage
-            .sst_config
-            .get_or_insert_default()
-            .cache_local_disk_max_gb = Some(0);
-        remove_unused_default_cache(&config).expect("switched off");
-        assert!(!entry.exists());
-        assert!(default.join("not-ours").exists());
-        remove_unused_default_cache(&config).expect("nothing left to remove");
     }
 
     #[test]

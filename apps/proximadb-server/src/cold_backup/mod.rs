@@ -531,23 +531,14 @@ pub(crate) fn run_restore(config: &Config, from: &Path, force: bool) -> anyhow::
         }
     }
 
-    // 3. The target configuration must have the source's exact root layout. Only
-    //    the cache at its default place may be missing on one side: it holds
-    //    nothing to restore, and an older server had none.
+    // 3. The target configuration must have the source's exact root layout,
+    //    except for caches: they hold nothing to restore, and where they are can
+    //    depend on the version and on the environment of the process.
     let target = grouped_roots(config, false)?;
-    let default_cache = config
-        .storage
-        .default_cache_local_disk_path
-        .as_deref()
-        .map(|path| absolute(Path::new(path)))
-        .transpose()?;
     let shape = |roots: &[ManifestRoot]| -> Vec<(PathBuf, Vec<RootRole>, RootContent)> {
         roots
             .iter()
-            .filter(|root| {
-                root.content != RootContent::ExcludedCache
-                    || Some(&root.path) != default_cache.as_ref()
-            })
+            .filter(|root| root.content != RootContent::ExcludedCache)
             .map(|root| (root.path.clone(), root.roles.clone(), root.content))
             .collect()
     };
@@ -564,6 +555,20 @@ pub(crate) fn run_restore(config: &Config, from: &Path, force: bool) -> anyhow::
             "the target configuration's storage roots do not match the backup (restore needs the \
              same absolute layout; relocation is not supported yet)\n{table}"
         );
+    }
+    for cache in &target {
+        if cache.content != RootContent::ExcludedCache {
+            continue;
+        }
+        for file in &manifest.files {
+            let path = manifest.root(file.root)?.path.join(&file.path);
+            anyhow::ensure!(
+                !path.starts_with(&cache.path),
+                "the target configuration's cache {} would hold the backup's file {}",
+                cache.path.display(),
+                path.display()
+            );
+        }
     }
     let target_remote: Vec<UncoveredRoot> = root_plan(config)
         .remote
@@ -967,55 +972,57 @@ mod tests {
         );
     }
 
-    /// The default disk cache may be new on one side (an upgrade, or the cache
-    /// switched off); a backup also needs no start of the new version first.
+    /// A cache may be on one side only: after an upgrade, when it was switched
+    /// off, or when only the service's environment names it.
     #[test]
-    fn backup_and_restore_do_not_need_the_default_cache_root() {
+    fn backup_and_restore_do_not_depend_on_the_cache() {
         let temp = tempfile::tempdir().expect("tempdir");
         let base = temp.path().join("live");
-        let mut without = local_config(&base);
-        without
-            .storage
+        let mut old = local_config(&base);
+        old.storage.sst_config = Some(proximadb::core::config::SstConfig {
+            data_directory: base.join("collections").display().to_string(),
+            ..Default::default()
+        });
+        old.storage
             .storage_locations
             .push(proximadb::core::config::StorageLocation {
                 url: "s3://bucket/prefix".into(),
                 ..Default::default()
             });
-        seed(&without);
-        let cache = base.join("server_data/pax-cache");
-        let mut with = without.clone();
-        with.storage.default_cache_local_disk_path = Some(cache.display().to_string());
-        let mut off = with.clone();
-        off.storage
-            .sst_config
-            .get_or_insert_default()
-            .cache_local_disk_max_gb = Some(0);
-        off.storage
-            .sst_config
-            .get_or_insert_default()
-            .data_directory = base.join("collections").display().to_string();
-        let mut on = off.clone();
-        on.storage
-            .sst_config
-            .get_or_insert_default()
-            .cache_local_disk_max_gb = None;
+        seed(&old);
+        let with_budget = |gb| {
+            let mut config = old.clone();
+            let default = base.join("server_data/pax-cache").display().to_string();
+            config.storage.default_cache_local_disk_path = Some(default);
+            let sst = config.storage.sst_config.get_or_insert_default();
+            sst.cache_local_disk_max_gb = gb;
+            config
+        };
+        let (on, off) = (with_budget(None), with_budget(Some(0)));
+        let backup = |config: &Config, name: &str| {
+            let to = temp.path().join(name);
+            run_backup(config, &to).expect(name);
+            to
+        };
 
-        let old = temp.path().join("old");
-        run_backup(&without, &old).expect("backup of the old version");
-        run_restore(&with, &old, true).expect("restore on a server with the cache");
-        std::fs::remove_dir_all(&cache).expect("drop the cache");
-        run_backup(&with, &temp.path().join("new")).expect("backup before the first start");
+        backup(&on, "before the first start of a version with the cache");
+        let from_old = backup(&old, "old");
+        run_restore(&on, &from_old, true).expect("restore where the cache is new");
 
-        let cached = temp.path().join("cached");
-        run_backup(&on, &cached).expect("backup with the cache");
-        run_restore(&off, &cached, true).expect("restore with the cache switched off");
+        std::fs::write(base.join("server_data/pax-cache/left-behind"), b"cached").expect("write");
+        let from_off = backup(&off, "off");
+        let manifest = std::fs::read_to_string(from_off.join(MANIFEST_FILE)).expect("manifest");
+        assert!(
+            !manifest.contains("left-behind"),
+            "a cache left behind is not data"
+        );
+        run_restore(&old, &from_off, true).expect("restore where there is no cache");
 
-        // A cache the operator placed is still part of the layout.
-        on.storage
-            .sst_config
-            .get_or_insert_default()
-            .cache_local_disk_path = Some(base.join("elsewhere").display().to_string());
-        run_restore(&on, &cached, true).expect_err("another configured layout");
+        let mut over_data = on.clone();
+        let sst = over_data.storage.sst_config.get_or_insert_default();
+        sst.cache_local_disk_path = Some(base.join("server_data/pgwire").display().to_string());
+        let refused = run_restore(&over_data, &from_old, true).expect_err("cache over data");
+        assert!(refused.to_string().contains("would hold"), "{refused:#}");
     }
 
     #[test]
