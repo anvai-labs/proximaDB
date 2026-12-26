@@ -2993,10 +2993,11 @@ mod tests {
             assert!(store.protect(&format!("pin-{i}")).await.expect("protect"));
         }
 
-        // An over-budget newcomer: only it is evictable, so it evicts itself
-        // and eviction terminates rather than touching any pin.
+        // A newcomer that fits the store but not beside the pins: only it is
+        // evictable, so it evicts itself and eviction terminates rather than
+        // touching any pin.
         store
-            .put("newcomer", L2Class::Survivor, payload(32 * 1024))
+            .put("newcomer", L2Class::Survivor, payload(12 * 1024))
             .await
             .expect("put completes (self-evicting)");
 

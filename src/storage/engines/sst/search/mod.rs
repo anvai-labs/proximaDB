@@ -5468,6 +5468,15 @@ mod tests {
             .collect()
     }
 
+    /// Drop what the flush cached of a segment that a test then rewrote, as a
+    /// restart would: segments never change, so the engine trusts its copy.
+    fn forget_flushed_copy(engine: &SstEngine, segment: &std::path::Path) {
+        let cache = engine.segment_invariants_cache.as_deref();
+        let path = segment.to_str().expect("a UTF-8 path");
+        assert!(cache.expect("cache").get(path).is_some(), "cached at flush");
+        cache.expect("cache").invalidate(path);
+    }
+
     /// Flush `records` into a fresh collection `cid` and return the engine, the
     /// collection, its one segment and the query.
     async fn flushed_rotation_collection(
@@ -5550,6 +5559,7 @@ mod tests {
             flushed_rotation_collection(cid, dim, records).await;
         let rewritten = reseed_as_legacy(&legacy_segment);
         assert!(rewritten >= 1, "the segment stores its seed");
+        forget_flushed_copy(&legacy, &legacy_segment);
         for (metric, exact, wanted) in [
             (DistanceMetric::Euclidean, true, "10 rows"),
             (DistanceMetric::Manhattan, false, "10 rows"),
@@ -5742,6 +5752,7 @@ mod tests {
 
             if reseeded {
                 assert!(reseed_as_legacy(&segments[1]) >= 1);
+                forget_flushed_copy(&engine, &segments[1]);
             }
             for degree in ["1", "4"] {
                 // SAFETY: nextest runs each test in its own process.
