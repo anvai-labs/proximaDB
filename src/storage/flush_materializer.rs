@@ -750,26 +750,32 @@ async fn materialize_collection_scoped(
     // Exact source ownership is acquired only after engine admission. The
     // claim's Drop releases every batch on error or future cancellation.
     let Some(mut claim) = write_buffer
-        .claim_segment_materializable_batches(&collection_id_text)
+        .claim_unflushed_batches(&collection_id_text)
         .await?
     else {
         tracing::debug!(
             collection_object_id = plan.collection_object_id,
-            "flush: no segment-materializable WAL batches; retaining deferred records in WAL"
+            "flush: no unclaimed WAL batches"
         );
         return Ok(None);
     };
     let mut claim_ticket = FlushClaimTicket::new(&collection_id_text, claim.batch_ids().len());
 
     // Vector-proportional work starts here, inside the admitted job. The claim
-    // contains only vector-only batches, so exact batch retirement cannot drop
-    // a tombstone that the current segment writer cannot represent.
+    // holds whole batches, tombstones and rows without a vector included. SST,
+    // NOVA and HELIX store them (TD-FLUSH-9); an engine that cannot must fail the flush,
+    // which keeps the batches in the log.
     let vector_records: Vec<proximadb_records::ProximaRecord> = claim
         .batches()
         .iter()
         .flat_map(|batch| batch.vector_records.iter().cloned())
         .collect();
     let vector_count = vector_records.len() as u64;
+    let serving_index = crate::storage::common::axis_flush_hook::flush_axis_manager();
+    let gone_from_search = match serving_index {
+        Some(_) => rows_without_a_live_vector(&vector_records),
+        None => Vec::new(),
+    };
     let flush_params = FlushParameters {
         collection_id: Some(plan.collection_object_id.to_string()),
         force: true,
@@ -846,6 +852,15 @@ async fn materialize_collection_scoped(
         i64::try_from(bytes).unwrap_or(i64::MAX),
     );
 
+    // Before the log lets go of the deletes: until then they hide the index's older copies.
+    // `axis_index_manager` is not the index that a search asks (TD-AXIS-5).
+    if let Some(index) = serving_index {
+        index
+            .forget_flushed_rows(&collection_id_text, &gone_from_search)
+            .await
+            .context("flush: the index still holds deleted rows; the log keeps the deletes")?;
+    }
+
     // WAL cleanup after successful publication retires only the exact claim.
     // Batches appended while the segment encoded remain unflushed.
     if free_wal {
@@ -915,6 +930,24 @@ async fn materialize_collection_scoped(
         entries_flushed,
         bytes,
     }))
+}
+
+/// The rows whose newest copy is dead or has no vector. A row that was deleted and written again
+/// stays: a search may have indexed its new copy from the published segment already.
+fn rows_without_a_live_vector(
+    records: &[proximadb_records::ProximaRecord],
+) -> Vec<proximadb_records::ProximaRecord> {
+    let now_ns = proximadb_kernel::time::now_unix_ns();
+    let mut newest = proximadb_records::NewestVersionIndex::new();
+    for record in records {
+        newest.observe(&record.oid, record.version_key());
+    }
+    records
+        .iter()
+        .filter(|record| record.is_dead(now_ns) || !record.has_vector())
+        .filter(|record| newest.is_newest(&record.oid, &record.version_key()))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -1278,77 +1311,58 @@ mod tests {
         assert_eq!(engine.flush_calls.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
-    async fn tombstone_only_flush_is_retained_without_calling_segment_writer() {
-        let coordinator = FlushExecutionCoordinator::new(1);
-        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
-        add_records_batch(&write_buffer, 112, vec![tombstone("dead")]).await;
-        let engine = Arc::new(RecordingEngine::new());
-
-        coordinator
-            .register_engine(ProtoStorageEngine::Sst, engine.clone())
-            .await;
-        coordinator
-            .register_engine(ProtoStorageEngine::Sst, engine.clone())
-            .await;
-        let outcome = materialize_collection_with_coordinator(
-            &coordinator,
-            &write_buffer,
-            &plan(112),
-            None,
-            None,
-            true,
-            None,
-        )
-        .await
-        .expect("tombstone-only source remains durable in WAL");
-
-        assert!(outcome.is_none());
-        assert_eq!(engine.preflight_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(engine.flush_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(write_buffer.claimed_flush_batch_count("112").unwrap(), 0);
-        assert_eq!(
-            write_buffer
-                .get_unflushed_batches("112")
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+    #[test]
+    fn a_row_that_was_written_again_after_its_delete_stays_in_the_index() {
+        let mut gone = tombstone("gone");
+        let mut back = record("back");
+        let mut deleted = tombstone("back");
+        for (row, at) in [(&mut gone, 1), (&mut deleted, 1), (&mut back, 2)] {
+            row.updated_at_ns = at;
+        }
+        let rows = [gone, deleted, back, record("live")];
+        let gone = rows_without_a_live_vector(&rows);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].oid, "gone");
     }
 
+    /// TD-FLUSH-9: the engine gets every row, and the log keeps none.
     #[tokio::test]
-    async fn vector_flush_retires_only_vector_batches_and_preserves_tombstones() {
-        let coordinator = FlushExecutionCoordinator::new(1);
-        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
-        add_records_batch(&write_buffer, 113, vec![record("live")]).await;
-        add_records_batch(&write_buffer, 113, vec![tombstone("dead")]).await;
-        let engine = Arc::new(RecordingEngine::new());
-
-        coordinator
-            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+    async fn a_flush_hands_rows_without_a_vector_to_the_engine() {
+        for (id, batches) in [
+            (112, vec![vec![tombstone("dead")]]),
+            (113, vec![vec![record("live")], vec![tombstone("dead")]]),
+            (115, vec![vec![record("live"), tombstone("dead")]]),
+        ] {
+            let coordinator = FlushExecutionCoordinator::new(1);
+            let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+            let mut want: Vec<String> = batches.iter().flatten().map(|r| r.oid.clone()).collect();
+            for batch in batches {
+                add_records_batch(&write_buffer, id, batch).await;
+            }
+            let engine = Arc::new(RecordingEngine::new());
+            coordinator
+                .register_engine(ProtoStorageEngine::Sst, engine.clone())
+                .await;
+            let flushed = materialize_collection_with_coordinator(
+                &coordinator,
+                &write_buffer,
+                &plan(id),
+                None,
+                None,
+                true,
+                None,
+            )
             .await;
-        coordinator
-            .register_engine(ProtoStorageEngine::Sst, engine.clone())
-            .await;
-        let outcome = materialize_collection_with_coordinator(
-            &coordinator,
-            &write_buffer,
-            &plan(113),
-            None,
-            None,
-            true,
-            None,
-        )
-        .await
-        .expect("vector-only source batch must publish")
-        .expect("one vector batch must produce a segment");
+            flushed.expect("flush").expect("a segment");
 
-        assert_eq!(outcome.vectors_submitted, 1);
-        assert_eq!(engine.flush_calls.load(Ordering::SeqCst), 1);
-        let remaining = write_buffer.get_unflushed_batches("113").await.unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].vector_records[0].oid, "dead");
+            let rows = engine.last_rows.lock().expect("test rows lock").clone();
+            let mut rows: Vec<String> = rows.into_iter().map(|(oid, _)| oid).collect();
+            rows.sort();
+            want.sort();
+            assert_eq!(rows, want, "{id}");
+            let left = write_buffer.get_unflushed_batches(&id.to_string()).await;
+            assert!(left.expect("unflushed batches").is_empty(), "{id}");
+        }
     }
 
     /// TD-SST-2: a segment with two copies of a row answers a search with the older one.
@@ -1393,45 +1407,6 @@ mod tests {
         assert_eq!(rows, want.map(|(oid, time)| (oid.to_string(), time)));
         let left = write_buffer.get_unflushed_batches("114").await;
         assert!(left.expect("unflushed batches").is_empty());
-    }
-
-    #[tokio::test]
-    async fn mixed_vector_tombstone_batch_fails_closed_before_segment_write() {
-        let coordinator = FlushExecutionCoordinator::new(1);
-        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
-        add_records_batch(&write_buffer, 114, vec![record("live"), tombstone("dead")]).await;
-        let engine = Arc::new(RecordingEngine::new());
-
-        coordinator
-            .register_engine(ProtoStorageEngine::Sst, engine.clone())
-            .await;
-        coordinator
-            .register_engine(ProtoStorageEngine::Sst, engine.clone())
-            .await;
-        let error = materialize_collection_with_coordinator(
-            &coordinator,
-            &write_buffer,
-            &plan(114),
-            None,
-            None,
-            true,
-            None,
-        )
-        .await
-        .expect_err("mixed batch must not be partially published");
-
-        assert!(error.to_string().contains("mixed vector/tombstone"));
-        assert_eq!(engine.preflight_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(engine.flush_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(write_buffer.claimed_flush_batch_count("114").unwrap(), 0);
-        assert_eq!(
-            write_buffer
-                .get_unflushed_batches("114")
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
     }
 
     #[tokio::test]

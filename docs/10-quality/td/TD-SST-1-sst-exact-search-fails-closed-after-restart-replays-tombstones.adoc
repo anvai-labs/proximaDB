@@ -8,7 +8,7 @@
 | Status | **Resolved (2026-12-23).** Both the HTTP 500 on exact search AND the "Observed once, not reproduced" sibling (deleted records resurrected by search while GET answers 404) were reproduced red-first on `origin/develop` `5ddceae8c` under a real cross-process server restart, diagnosed to a shared root cause, fixed, and verified green by cross-process E2E tests and unit tests.
 | Priority | **HIGH.** After a routine restart of a collection that has deleted rows and was flushed, every vector search on an exact-route collection answered HTTP 500, and every vector search on a default-precision (RaBitQ cascade) collection resurrected deleted rows (while GET returned 404 — violating mandate 16a) once the process restarted with a cold in-memory WAL memtable.
 | Component | `src/storage/engines/sst/segment_format.rs` (`pax_segment_has_vector_rows`, `pax_segment_has_exact_vector_authority`, `probe_pax_input_tiers`); `src/storage/engines/sst/search/mod.rs` (`search_pax_file_exact`, `try_pax_cascade`, `direct_search_with`, `fallback_to_direct_search`, `pax_footer_facts`); `src/storage/engines/sst/search/deferred.rs` (`resolve_with_versions`)
-| Relates to | link:TD-USUB-1-durable-relational-record-store-and-wal-rotation.adoc[TD-USUB-1] (flush keeps tombstone-only batches), link:TD-ENGINE-MVCC-1-flushed-search-no-newest-version-resolution.adoc[TD-ENGINE-MVCC-1], link:TD-SEARCH-DEAD-OVERFETCH-1-many-deletes-empty-result.adoc[TD-SEARCH-DEAD-OVERFETCH-1], link:TD-DELVEC-1-cold-tier-deletion-vectors.adoc[TD-DELVEC-1], link:archive/TD-PGWIRE-VECDEL-1-vector-table-delete-still-visible.adoc[TD-PGWIRE-VECDEL-1] (the same symptom shape on the pgwire scan path, resolved 2026-10-17), PR #1709 (`5d772a895`, which introduced both the authority check and the exact-scan bail), CLAUDE.md directive 16a
+| Relates to | link:TD-USUB-1-durable-relational-record-store-and-wal-rotation.adoc[TD-USUB-1] (flush kept tombstone-only batches in the log until TD-FLUSH-9), link:TD-ENGINE-MVCC-1-flushed-search-no-newest-version-resolution.adoc[TD-ENGINE-MVCC-1], link:TD-SEARCH-DEAD-OVERFETCH-1-many-deletes-empty-result.adoc[TD-SEARCH-DEAD-OVERFETCH-1], link:TD-DELVEC-1-cold-tier-deletion-vectors.adoc[TD-DELVEC-1], link:archive/TD-PGWIRE-VECDEL-1-vector-table-delete-still-visible.adoc[TD-PGWIRE-VECDEL-1] (the same symptom shape on the pgwire scan path, resolved 2026-10-17), PR #1709 (`5d772a895`, which introduced both the authority check and the exact-scan bail), CLAUDE.md directive 16a
 | Found | 2026-12-19, reported by a parallel session's probe. Reproduced red-first and resolved 2026-12-23.
 |===
 
@@ -117,7 +117,8 @@ Neither has been run.
 
 Mechanism, a code reading and not a measurement: a storage hit is suppressed
 only by a tombstone in the WAL delta (`is_wal_tombstone` in
-`src/core/search/merge.rs`; "flush keeps tombstone-only batches", TD-USUB-1),
+`src/core/search/merge.rs`; "flush keeps tombstone-only batches", TD-USUB-1; since TD-FLUSH-9 a flush
+writes them to a segment),
 never by a tombstone that lives in a segment. If the point lookup saw the
 tombstone and the vector search did not, that points at the vector search's
 WAL-delta lookup, not at durability.

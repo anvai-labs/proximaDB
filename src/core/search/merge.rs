@@ -20,9 +20,7 @@
 //!   `updated_at` first; on an equal timestamp a tombstone wins (mandate
 //!   16d — tombstones carry `record_version` 0, so versions are compared
 //!   only after), then the higher version, then the delta. The delta
-//!   usually holds the newer version, but NOT always: flush retains
-//!   tombstone-only batches (TD-USUB-1), so a stale delta tombstone can be
-//!   older than a flushed re-insert.
+//!   usually holds the newer version, but this rule does not rely on it.
 //! * **Dead winners suppress.** A winning tombstone or TTL-expired copy
 //!   removes the OID from the merged set and is never returned.
 //! * **Top-k truncation comes last.** After resolution and dead
@@ -76,9 +74,8 @@ pub fn merge_delta_with_directory_results(
 
     // Resolve every OID to its FRESHEST copy (the delta wins exact ties, and
     // a tombstone wins an exact tie within the delta — mandate 16d). The old
-    // rule "a delta tombstone suppresses every copy" let a STALE retained
-    // tombstone (flush keeps tombstone-only batches, TD-USUB-1) hide a newer
-    // flushed re-insert in the directory results.
+    // rule "a delta tombstone suppresses every copy" let an older
+    // tombstone hide a newer flushed re-insert in the directory results.
     let resolved = resolve_freshest(
         delta_results
             .into_iter()
@@ -150,8 +147,7 @@ fn supersedes(
 ///
 /// Replaces the historical source-priority merge (WAL > AXIS > storage, with
 /// "a dead WAL copy beats a live one"). That rule was wrong in two directions:
-/// a STALE retained WAL tombstone (flush keeps tombstone-only batches,
-/// TD-USUB-1) hid a NEWER flushed re-insert, and a delete-then-reinsert in one
+/// an older WAL tombstone hid a NEWER flushed re-insert, and a delete-then-reinsert in one
 /// unflushed delta stayed deleted. Dead filtering happens AFTER this, never
 /// before (the PR #2063 rule: pick the winner, then dead-filter).
 pub fn resolve_freshest(
@@ -176,8 +172,9 @@ pub enum WalOidState {
     /// A version with a vector: no flush has passed it, so it is the newest copy (the
     /// get-by-id rule). If it is not a live WAL hit, the OID is not a result.
     Newest,
-    /// A tombstone or a row without a vector. A flush leaves these in
-    /// the WAL, so a persisted copy can be newer; one of the same millisecond is not.
+    /// A tombstone or a row without a vector. A flush takes these with the rows beside them
+    /// (TD-FLUSH-9), but the times are compared all the same: a persisted copy that is newer
+    /// wins; one of the same millisecond is not newer.
     MayBeOlder { updated_at_ms: i64 },
 }
 
@@ -400,7 +397,7 @@ mod tests {
     }
 
     /// R7: a STALE delta tombstone (t=200) must not hide a NEWER flushed
-    /// re-insert (t=300) — flush retains tombstone-only batches.
+    /// re-insert (t=300).
     #[test]
     fn stale_delta_tombstone_does_not_hide_newer_flushed_reinsert() {
         let delta = vec![versioned("x", 0.0, 200, true)];

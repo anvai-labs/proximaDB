@@ -11,7 +11,7 @@ use std::time::Instant;
 use tracing::debug;
 
 use crate::core::types::StorageEngineType;
-use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
+use crate::storage::engines::helix::readers::decode_block;
 use crate::storage::persistence::filesystem::FileSystem;
 use crate::storage::persistence::filesystem::caching_filesystem::UnifiedCachingFilesystem;
 use crate::storage::trait_components::extractor::{
@@ -81,7 +81,7 @@ impl HelixExtractor {
             }
 
             // Deserialize block
-            match ProximaDataBlock::deserialize(&block_data, None) {
+            match decode_block(&block_data, None) {
                 Ok(block) => {
                     // Dead records (tombstoned or TTL-expired) are never
                     // extracted (16a), decided on the canonical `valid_to_ns`.
