@@ -205,7 +205,8 @@ These run, but the result can differ from what PostgreSQL would return:
   does not see the transaction's own uncommitted writes. DML is buffered until COMMIT and then
   applied in order, so later statements do act on earlier ones' rows. This holds in v0.4.x and on
   `develop`, with or without `[oltp] atomic_commit` (ADR-018 P2.D; TD-PGOLTP-4). _Superseded
-  2026-12-24 for `develop`:_ there a transaction reads its own writes (ADR-018 amendment 2026-12-21).
+  2026-12-24 (ADR-105 §3.2 R4) for `develop`:_ there a transaction reads its own writes (ADR-018
+  amendment 2026-12-21).
 * **`UPDATE`, `DELETE` and `INSERT … SELECT` report zero rows inside a transaction.** Buffered
   statements are acknowledged as `UPDATE 0` / `DELETE 0` / `INSERT 0 0` whatever they will affect
   (`INSERT … VALUES` reports its real count), so ORM
@@ -221,7 +222,8 @@ These run, but the result can differ from what PostgreSQL would return:
   all-or-nothing (TD-PGOLTP-1). _Superseded 2026-12-24 (ADR-105 §3.2 R4):_ on `develop` it is
   all-or-nothing with no setting.
 * **`INSERT … SELECT` is not one atomic unit** — it writes in 1,024-row batches (TD-PGOLTP-1).
-  _Superseded 2026-12-25:_ on `develop` all its rows are written or none, after a crash too.
+  _Superseded 2026-12-25 (ADR-105 §3.2 R4):_ on `develop` all its rows are written or none, after a
+  crash too.
 * **`RETURNING` is not implemented** — the clause is not applied to DML results; sequences are
   also missing (TD-PGOLTP-5). _Superseded 2026-12-25 for `RETURNING`:_ on `develop` it returns
   columns of the written rows; expressions are refused with `0A000`.

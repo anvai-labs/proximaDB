@@ -530,10 +530,10 @@ refused for its own size.
   write, `INSERT … SELECT` — are refused inside an explicit transaction
   (0A000). In an implicit unit they run, after what the unit staged is
   committed: they see it, and cannot wait for this connection's own locks.
-  TRUNCATE, `EXPLAIN ANALYZE` of a write, `INSERT … SELECT` and a write to a
-  vector-profile table take their table locks before they read, under the same
-  bounded wait as a staged statement (`LockedDirectWrite`), and so do DROP and
-  ALTER. COPY takes no table lock. The
+  TRUNCATE, `EXPLAIN ANALYZE` of a write, `INSERT … SELECT`, COPY into a SQL
+  table and a write to a vector-profile table take their table locks before they
+  read, under the same bounded wait as a staged statement (`LockedDirectWrite`),
+  and so do DROP and ALTER. COPY into a collection takes none. The
   unit is therefore not atomic across such a statement, where PostgreSQL's is
   (TD-PGOLTP-9).
 * *Durability is one unit; visibility is not yet.* A reader on another
@@ -542,7 +542,9 @@ refused for its own size.
 `replay_transaction_buffer`, `DmlService::replay_legacy_statement`, the
 `legacy_replay` module). `[oltp] atomic_commit` (`PROXIMADB_OLTP_ATOMIC_COMMIT`)
 no longer selects a pgwire COMMIT path or the path of a cascading DELETE (always
-one unit now); it keeps governing the direct-path multi-row append frame.
+one unit now), nor how one write of several rows is framed (always one group);
+it governs only a writer that appends to the
+shared WAL itself (a graph branch merge, a table drop).
 * *Breaking change (accepted pre-GA):* a transaction with more than one
   operation always writes one group frame, whatever `[oltp] atomic_commit`
   says; a binary from before group frames cannot read it. Mixed-version

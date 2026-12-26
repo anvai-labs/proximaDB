@@ -170,7 +170,9 @@ copy them again (TD-INSSEL-1).
 **Changed (pgwire):** `INSERT … SELECT` from anything but `SELECT * FROM one_table`,
 with `RETURNING`, or by a caller under a row or column access policy, is refused
 with `0A000`; the first said `XX000`, the second
-returned no rows. A `NOT NULL` violation in any `INSERT` is `23502`, not `XX000`.
+returned no rows. An `INSERT` that leaves a `NOT NULL` column without a default empty is
+`23502`, not `XX000`. A NULL in a JSON or JSONB column is copied as the JSON value
+`null`, as `INSERT … VALUES` writes it (TD-JSONNULL-1).
 
 **Fixed (wrong row changed):** a `DELETE` or `UPDATE` of the row whose `TEXT` primary
 key is the empty string changed the row whose key is `unknown`, if there was one,
