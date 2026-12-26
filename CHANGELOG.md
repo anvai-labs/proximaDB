@@ -20,6 +20,10 @@ only (Unix); if their mode cannot be set, the cache stays off with a warning. Dr
 a collection also removes the whole-segment and region copies kept for a pinned
 collection, including one whose write finishes after the drop (TD-CACHE-9).
 
+**Fixed (local disk cache):** a full cache takes in a new working set (it evicted every
+newcomer once all its entries had been read), makes room in batches, and under pressure
+no tenant loses entries while it holds less than its fair share (TD-CACHE-12).
+
 **Added (experimental, off by default):** a compacted SST segment can record how
 many of its cells a search has to read for a recall target
 (`[storage.sst_config.coarse_probe] algorithm = "calibrated"`, `target_recall`),

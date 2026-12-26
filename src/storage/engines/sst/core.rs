@@ -623,7 +623,11 @@ impl SstEngine {
                     }
                     let root = std::path::PathBuf::from(path).join("pax-warm-tier-v1");
                     let max_bytes = max_gb.saturating_mul(1024 * 1024 * 1024);
-                    match proximadb_cache::PersistentByteStore::open(root, max_bytes) {
+                    match proximadb_cache::PersistentByteStore::open_shared(
+                        root,
+                        max_bytes,
+                        crate::storage::trait_components::path_resolver::storage_owner,
+                    ) {
                         Ok(store) => {
                             // TD-TIER-1 SC4-1: register this singleton as the
                             // process residency store — the reservation
