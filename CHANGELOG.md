@@ -22,6 +22,18 @@ REST v2 graph impact analysis is scoped to the tenant; a collection name that
 is taken answers 409; nineteen Cargo features are removed, `sql_frontend`
 among them; building from source needs Rust 1.99. `docs/release-notes/v0.8.0.md` describes them.
 
+**Fixed (SST search during a compaction, TD-COMPACT-13):** an approximate search
+that ran while a compaction removed its input files could return fewer rows, or
+none, without an error, and the query cache then repeated that answer. A listing
+of a local directory failed as if the directory did not exist when a file went
+away under it, and a search left out a segment that was gone. Now the listing
+starts over, and a search that could not read a segment because it is gone runs
+again on a new listing; after three attempts it fails with an error. When a
+compaction could not delete its inputs, a search no longer drops them from an
+older listing that lacks their replacement. A lookup by id, which answered an
+error in that moment, lists again too. A segment that is still there but cannot
+be read, or that the store gives no answer about, is left out as before.
+
 **Fixed (SDK search filters):** the Go, Node and Rust SDKs sent a search filter
 under a key the REST search route does not read, so a filtered search returned
 unfiltered rows with no error. They now send the route's typed `filters` list,

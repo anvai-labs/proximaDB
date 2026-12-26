@@ -522,9 +522,10 @@ impl UnifiedStorageFormat for SstEngine {
 
         let data_path =
             collection_data_path_typed(base_path, collection_id, typed_path_identity(identity));
-        let all_records = self
-            .read_all_records(collection_id, Some(&data_path))
-            .await?;
+        let all_records = crate::storage::common::segment_read::retry_missing_segment(|| {
+            self.read_all_records(collection_id, Some(&data_path))
+        })
+        .await?;
 
         let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
         Ok(all_records
