@@ -3,6 +3,7 @@ use super::{
 };
 // Tests below pin process-global gates/env; serialized on the shared lock
 // because the plain `cargo test --lib` runner shares one process.
+use crate::core::search::mvcc_resolution::DeadWinners;
 use crate::storage::engines::sst::blocks::SstRecord;
 use crate::storage::engines::sst::{
     Compaction, CompactionPriority, CompactionStats, CompactionTask, SstConfig,
@@ -1164,8 +1165,12 @@ fn canonical_compaction_prepare_preserves_record_and_embedding_ownership() {
         .as_fp32_slice()
         .map(<[f32]>::as_ptr);
 
-    let prepared =
-        Compaction::prepare_canonical_records(vec![record], now_ns, MergedVectorTracking::Disabled);
+    let prepared = Compaction::prepare_canonical_records(
+        vec![record],
+        now_ns,
+        DeadWinners::Drop,
+        MergedVectorTracking::Disabled,
+    );
 
     assert_eq!(prepared.records.len(), 1);
     let retained = &prepared.records[0];
@@ -1206,6 +1211,7 @@ fn background_compaction_skips_dead_merged_vector_stats_copy() {
     let background = Compaction::prepare_canonical_records(
         vec![make_record()],
         now_ns,
+        DeadWinners::Drop,
         MergedVectorTracking::Disabled,
     );
     assert_eq!(background.records.len(), 1);
@@ -1214,6 +1220,7 @@ fn background_compaction_skips_dead_merged_vector_stats_copy() {
     let enhanced = Compaction::prepare_canonical_records(
         vec![make_record()],
         now_ns,
+        DeadWinners::Drop,
         MergedVectorTracking::Enabled,
     );
     assert_eq!(enhanced.records.len(), 1);
@@ -1253,9 +1260,22 @@ fn canonical_compaction_prepare_accounts_expiry_and_old_tombstones() {
         ..ProximaRecord::default()
     };
 
+    // Kept markers are not counted as removed.
+    let kept = Compaction::prepare_canonical_records(
+        vec![active.clone(), expired.clone(), old_tombstone.clone()],
+        now_ns,
+        DeadWinners::Keep,
+        MergedVectorTracking::Disabled,
+    );
+    assert_eq!(kept.records.len(), 3);
+    assert_eq!(kept.expired_records_count, 0);
+    assert_eq!(kept.tombstones_removed_count, 0);
+    assert_eq!(kept.deleted_vector_ids, vec!["deleted", "expired"]);
+
     let prepared = Compaction::prepare_canonical_records(
         vec![active, expired, old_tombstone],
         now_ns,
+        DeadWinners::Drop,
         MergedVectorTracking::Disabled,
     );
 
@@ -1264,6 +1284,134 @@ fn canonical_compaction_prepare_accounts_expiry_and_old_tombstones() {
     assert_eq!(prepared.expired_records_count, 1);
     assert_eq!(prepared.tombstones_removed_count, 1);
     assert_eq!(prepared.deleted_vector_ids, vec!["deleted", "expired"]);
+}
+
+/// Both compaction paths keep dead winners as markers without a vector while another segment exists,
+/// and remove them when none does (TD-MVCCRES-3). More markers than live rows must not stop the
+/// clustering, which needs 64 vectors.
+#[tokio::test]
+async fn a_dead_winner_is_kept_until_every_segment_is_read() -> anyhow::Result<()> {
+    use crate::core::config::CompactionConfig;
+    use crate::storage::engines::sst::segment_format::{read_segment_records, write_pax_segment};
+    use proximadb_block_format::VectorQuant;
+    use proximadb_records::{EmbeddingCell, ProximaRecord};
+
+    let row = |i: usize, oid: String, valid_to_ns| ProximaRecord {
+        oid,
+        created_at_ns: 1,
+        updated_at_ns: 1,
+        valid_to_ns,
+        embeddings: vec![EmbeddingCell::new_fp32(
+            "",
+            "dense",
+            2,
+            vec![i as f32, (i % 7) as f32],
+        )],
+        ..ProximaRecord::default()
+    };
+    for spill in [false, true] {
+        // The other segment has a name that compaction never selects, and counts all the same.
+        for (other, live_rows) in [
+            (Some("L0_recovery_x.pax"), 63),
+            (Some("L0_recovery_x.pax"), 64),
+            // Markers only.
+            (Some("L0_recovery_x.pax"), 0),
+            (None, 63),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let scratch = tempfile::tempdir()?;
+            let write = |name: &str, rows: &[ProximaRecord]| {
+                let path = dir.path().join(name);
+                write_pax_segment(&path, rows, "c", 1, VectorQuant::RaBitQ, None, None)
+                    .map(|_| path)
+            };
+            let live: Vec<_> = (0..live_rows)
+                .map(|i| row(i, format!("live{i}"), None))
+                .collect();
+            let mut dead: Vec<_> = (0..80)
+                .map(|i| row(i, format!("dead{i}"), Some(5)))
+                .collect();
+            dead.push(row(0, "deleted".into(), Some(0)));
+            let mut inputs = vec![write("L0_20260101T000000_0000000b.pax", &dead)?];
+            if live_rows > 0 {
+                inputs.push(write("L0_20260101T000000_0000000a.pax", &live)?);
+            }
+            if let Some(name) = other {
+                write(name, &[row(0, "dead0".into(), None)])?;
+            }
+            let mut output = dir.path().join("L1_20260101T000000_00000001.pax");
+            let config = SstConfig {
+                compaction_config: Some(CompactionConfig {
+                    spill_enabled: spill,
+                    spill_directory: Some(scratch.path().display().to_string()),
+                    ..CompactionConfig::default()
+                }),
+                ..SstConfig::default()
+            };
+            let compaction = Compaction::new(config.clone()).await?;
+            let mut task = CompactionTask {
+                collection_object_id: 7,
+                collection_identity: crate::core::stable_id::CollectionIdentity::default(),
+                level: 0,
+                input_files: inputs,
+                input_bytes: 0,
+                output_file: output.clone(),
+                priority: CompactionPriority::High,
+                block_size_kb: None,
+                compression_config: None,
+                precision_hint: None,
+                rg_layout: None,
+                vector_quant: Some(VectorQuant::RaBitQ),
+                access_tier: None,
+                min_live_segments: None,
+                distance_metric: None,
+            };
+            // Without a listing that shows its inputs, a compaction cannot know that it reads all.
+            let mut elsewhere = task.clone();
+            elsewhere.output_file = scratch.path().join("L1_out.pax");
+            assert_eq!(compaction.dead_winners(&elsewhere).await, DeadWinners::Keep);
+            elsewhere.output_file = dir.path().join("missing/L1_out.pax");
+            assert_eq!(compaction.dead_winners(&elsewhere).await, DeadWinners::Keep);
+
+            // The second round reads the markers that the first one wrote.
+            for round in 1..=2 {
+                if spill {
+                    let done = compaction
+                        .test_perform_local_spill_compaction(&task)
+                        .await?;
+                    assert!(done.is_ok(), "the spill path ran");
+                } else {
+                    compaction
+                        .perform_compaction_enhanced(&task, &config, None, None)
+                        .await?;
+                }
+                let rows = read_segment_records(&std::fs::read(&output)?, &[], &[], None)?;
+                let markers: Vec<_> = rows.iter().filter(|r| r.valid_to_ns.is_some()).collect();
+                let kept = if other.is_some() { 81 } else { 0 };
+                assert_eq!(
+                    markers.len(),
+                    kept,
+                    "spill {spill}, {other:?}, {live_rows} live, round {round}"
+                );
+                assert!(markers.iter().all(|r| r.embeddings.is_empty()));
+                assert_eq!(
+                    rows.len() - markers.len(),
+                    live_rows,
+                    "spill {spill}, {other:?}, {live_rows} live, round {round}"
+                );
+                if live_rows == 0 {
+                    // There is no vector that this encoding could lose.
+                    task.vector_quant = Some(VectorQuant::RawF32);
+                }
+                task.input_files = vec![output];
+                output = dir
+                    .path()
+                    .join(format!("L2_20260101T000000_0000000{round}.pax"));
+                task.output_file = output.clone();
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

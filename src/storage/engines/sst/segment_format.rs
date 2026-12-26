@@ -783,6 +783,9 @@ fn write_pax_segment_compacted_internal(
 /// resolved MVCC and produced final IVF cell order. This is the same writer
 /// policy as [`write_pax_segment_compacted_internal`] without re-materializing
 /// records or fitting a second model.
+///
+/// Without a vector (`has_vectors == false`: delete markers) there is no region to spill, and the
+/// writer keeps its compressed blocks in memory, in the layout that a flush gives such rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pax_spill_compaction_writer(
     path: &Path,
@@ -795,6 +798,7 @@ pub(crate) fn pax_spill_compaction_writer(
     rg_layout: bool,
     target_block: Option<usize>,
     expected_rows: usize,
+    has_vectors: bool,
     shred_spec: Vec<proximadb_block_format::ShredColumn>,
     two_level: Option<proximadb_storage_common::coarse_directory::CoarseModel>,
 ) -> Result<PaxSegmentWriter> {
@@ -838,6 +842,9 @@ pub(crate) fn pax_spill_compaction_writer(
     writer = writer.with_oid_resolver(true);
     if let Some(model) = two_level {
         writer = writer.with_two_level(model);
+    }
+    if !has_vectors {
+        return Ok(writer);
     }
     writer.with_local_spill(scratch_root)
 }
@@ -1052,12 +1059,17 @@ pub async fn pax_compaction_input_tiers(
 ) -> anyhow::Result<PaxCompactionInputTiers> {
     let mut saw_pax = false;
     let mut all_exact = true;
+    let mut carries_vectors = false;
     let mut rerank_quant: Option<VectorQuant> = None;
     for f in input_files {
         match f.extension().and_then(|e| e.to_str()) {
             Some("pax") => {}
-            Some("sst") | None => continue,
+            Some("sst") | None => {
+                carries_vectors = true;
+                continue;
+            }
             Some(_) => {
+                carries_vectors = true;
                 all_exact = false;
                 continue;
             }
@@ -1071,6 +1083,7 @@ pub async fn pax_compaction_input_tiers(
             continue;
         }
         saw_pax = true;
+        carries_vectors = true;
         all_exact &= probe.exact;
         if rerank_quant.is_none() {
             rerank_quant = probe.rerank_quant;
@@ -1079,7 +1092,7 @@ pub async fn pax_compaction_input_tiers(
     Ok(PaxCompactionInputTiers {
         f32_tier: saw_pax && all_exact,
         rerank_quant: rerank_quant.unwrap_or(VectorQuant::Sq8),
-        carries_vectors: true,
+        carries_vectors,
     })
 }
 

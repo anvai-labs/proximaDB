@@ -1,0 +1,31 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SST-4: an Arrow segment does not store that a row is deleted or expired
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-25)
+| Priority | **P2**: wrong rows, but only with `block_format = "ArrowBlock"`, which is not the default.
+| Component | `src/storage/schema/proxima_record_bridge.rs`, `src/storage/engines/core/formats/arrow_block/`
+| Relates to | TD-MVCCRES-3
+|===
+
+== Problem
+
+With `[storage.sst_config] block_format = "ArrowBlock"`, a segment stores the id, the vector, the
+properties, the creation time and the version of a row. It stores neither `valid_to_ns` nor the time of
+the last write. The reader sets the first to "never" and the second to the creation time. So an expired
+row is alive after a flush, and which copy of an updated row is the newest is not known.
+
+Observed in the conversion alone (`proxima_records_to_batch`, then `batch_to_proxima_records`): a row
+with `valid_to_ns = 0` came back with none. Not run through the server.
+
+A row without a vector is refused ("Vector dimension mismatch"), so a delete marker fails the flush. In a
+batch that also holds fp16 vectors it is written with a vector of zeros instead, and would come back as a
+live row. By reading (`build_vector_array_fp16`).
+
+== Fix
+
+Store both times, and allow a null vector. Or refuse the setting, as no measurement in the repository
+argues for it.
