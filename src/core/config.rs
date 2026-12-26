@@ -890,6 +890,7 @@ impl Default for StorageConfig {
             prune_mode: None,
             mmap_enabled: true,
             sst_config: Some(SstConfig::default()),
+            default_cache_local_disk_path: None,
             cache_size_mb: 512,
             bloom_filter_config: Some(BloomFilterConfig::default()),
             compaction_config: CompactionConfig::default(),
@@ -942,6 +943,10 @@ pub struct CoreStorageConfig {
     pub mmap_enabled: bool,
     /// SST (Sorted String Table) engine configuration
     pub sst_config: Option<SstConfig>,
+    /// The disk cache root in force when none is configured; set by
+    /// [`StorageConfig::default_local_disk_cache`], never read from a file.
+    #[serde(skip)]
+    pub default_cache_local_disk_path: Option<String>,
     /// Per-collection cache-policy server defaults (TD-COMPACT-2b).
     /// Overrides the built-in defaults; per-collection properties override
     /// these. Resolution: collection property > server default > advisor >
@@ -1002,6 +1007,22 @@ use proximadb_storage_common::iops_budget::{
 };
 
 impl StorageConfig {
+    /// Give the SST engine a disk cache under `data_dir` when a storage location
+    /// is on an object store, where every read that misses costs a request.
+    /// A configured path, or a budget of zero, stands.
+    pub fn default_local_disk_cache(&mut self, data_dir: &std::path::Path) {
+        let on_object_store = self
+            .storage_locations
+            .iter()
+            .any(|location| location.url.contains("://") && !location.url.starts_with("file://"));
+        let off = self
+            .sst_config
+            .as_ref()
+            .is_some_and(|sst| sst.cache_local_disk_max_gb == Some(0));
+        self.default_cache_local_disk_path =
+            (on_object_store && !off).then(|| data_dir.join("pax-cache").display().to_string());
+    }
+
     /// Resolve the SST configuration that every runtime SST instance must use.
     ///
     /// `storage.compaction_config` is the common operator-facing policy.
@@ -1010,6 +1031,11 @@ impl StorageConfig {
     /// from silently falling back to code defaults while another honors TOML.
     pub fn effective_sst_config(&self) -> SstConfig {
         let mut config = self.sst_config.clone().unwrap_or_default();
+        if config.cache_local_disk_path.is_none() {
+            config
+                .cache_local_disk_path
+                .clone_from(&self.default_cache_local_disk_path);
+        }
         // Field-level merge for EVERY field via
         // `CompactionConfig::merge_section_over` — the section states its
         // knobs, the top level supplies whatever the section leaves
@@ -1616,16 +1642,18 @@ pub struct SstConfig {
     /// cache. 0 disables (resolver lazy-loaded on each delete — no in-memory
     /// cache). Env override: `PROXIMADB_OID_RESOLVER_CACHE_MB`.
     pub oid_resolver_cache_mb: u64,
-    /// Optional shared persistent cache root on a local filesystem.
-    /// `None` keeps the historical DRAM-only path. Fast SSD/NVMe media is
+    /// Shared persistent cache root on a local filesystem. When unset, the
+    /// server uses `{data_dir}/pax-cache` if a storage location is on an object
+    /// store, and no disk cache otherwise. Fast SSD/NVMe media is
     /// recommended for latency, but the cache is correct on any local disk.
     /// Env override: `PROXIMADB_CACHE_LOCAL_DISK_PATH`.
     #[serde(default)]
     pub cache_local_disk_path: Option<String>,
-    /// Shared persistent cache budget in GiB. Env override:
-    /// `PROXIMADB_CACHE_LOCAL_DISK_MAX_GB`.
-    #[serde(default = "default_cache_local_disk_max_gb")]
-    pub cache_local_disk_max_gb: u64,
+    /// Shared persistent cache budget in GiB; `0` switches the cache off. When
+    /// unset: half of the disk space that is free or held by the cache, at most
+    /// 100 GiB. Env override: `PROXIMADB_CACHE_LOCAL_DISK_MAX_GB`.
+    #[serde(default)]
+    pub cache_local_disk_max_gb: Option<u64>,
     /// Post-publication write-time cache population policy. Env override:
     /// `PROXIMADB_CACHE_ON_WRITE`.
     #[serde(default)]
@@ -2073,10 +2101,6 @@ fn default_l0_stop_trigger() -> u32 {
     10
 }
 
-fn default_cache_local_disk_max_gb() -> u64 {
-    100
-}
-
 fn default_background_thread_count() -> u32 {
     std::thread::available_parallelism()
         .map(|n| n.get() as u32 / 2)
@@ -2104,7 +2128,7 @@ impl Default for SstConfig {
             survivor_cache_mb: 1024,
             oid_resolver_cache_mb: 64,
             cache_local_disk_path: None,
-            cache_local_disk_max_gb: default_cache_local_disk_max_gb(),
+            cache_local_disk_max_gb: None,
             cache_on_write: CacheOnWritePolicy::default(),
             max_files_per_level: 10,
             level_size_multiplier: 10.0,
@@ -2422,6 +2446,40 @@ mod sst_config_validation_tests {
             ..SstConfig::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn the_disk_cache_defaults_to_on_only_over_an_object_store() {
+        let cache = |url: &str, sst: Option<SstConfig>| {
+            let mut storage = StorageConfig {
+                storage_locations: vec![super::StorageLocation {
+                    url: url.to_string(),
+                    ..Default::default()
+                }],
+                sst_config: sst,
+                ..Default::default()
+            };
+            storage.default_local_disk_cache(std::path::Path::new("/data"));
+            storage.effective_sst_config().cache_local_disk_path
+        };
+        let on = Some("/data/pax-cache".to_string());
+        for url in ["s3://b/p", "az://c/p", "gs://b"] {
+            assert_eq!(cache(url, None), on, "{url}");
+        }
+        assert_eq!(cache("s3://b", Some(SstConfig::default())), on);
+        for url in ["file:///data/x", "./data"] {
+            assert_eq!(cache(url, None), None, "{url}");
+        }
+        let off = SstConfig {
+            cache_local_disk_max_gb: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(cache("s3://b", Some(off)), None);
+        let configured = SstConfig {
+            cache_local_disk_path: Some("/fast".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(cache("s3://b", Some(configured)), Some("/fast".to_string()));
     }
 
     #[test]

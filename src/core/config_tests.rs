@@ -75,6 +75,7 @@ mod tests {
             assignment_config: AssignmentConfig::default(),
             mmap_enabled: true,
             sst_config: Default::default(),
+            default_cache_local_disk_path: None,
             wal_config: Default::default(),
             cache_size_mb: 2048,
             bloom_filter_config: Some(BloomFilterConfig {

@@ -531,11 +531,14 @@ pub(crate) fn run_restore(config: &Config, from: &Path, force: bool) -> anyhow::
         }
     }
 
-    // 3. The target configuration must have the source's exact root layout.
+    // 3. The target configuration must have the source's exact root layout. A
+    //    cache root is not part of it: its contents are neither backed up nor
+    //    needed, and a newer server may place one by default.
     let target = grouped_roots(config, false)?;
     let shape = |roots: &[ManifestRoot]| -> Vec<(PathBuf, Vec<RootRole>, RootContent)> {
         roots
             .iter()
+            .filter(|root| root.content != RootContent::ExcludedCache)
             .map(|root| (root.path.clone(), root.roles.clone(), root.content))
             .collect()
     };
@@ -953,6 +956,29 @@ mod tests {
                 .iter()
                 .any(|r| r.content == RootContent::ExcludedCache)
         );
+    }
+
+    /// A backup from a server without the default disk cache restores on one
+    /// that has it.
+    #[test]
+    fn restore_ignores_a_cache_root_the_source_did_not_have() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = temp.path().join("live");
+        let mut config = local_config(&base);
+        config
+            .storage
+            .storage_locations
+            .push(proximadb::core::config::StorageLocation {
+                url: "s3://bucket/prefix".into(),
+                ..Default::default()
+            });
+        seed(&config);
+        let backup = temp.path().join("bk");
+        run_backup(&config, &backup).expect("backup");
+        config.storage.default_local_disk_cache(&base);
+        let cache = (RootRole::SstCache, base.join("pax-cache"));
+        assert!(root_plan(&config).local.contains(&cache), "owned");
+        run_restore(&config, &backup, true).expect("restore");
     }
 
     #[test]

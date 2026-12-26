@@ -97,6 +97,10 @@ pub fn apply_data_dir_override(
         rebase_default_relative_paths(config, &dir);
         config.server.data_dir = dir;
     }
+    // Here, because the data directory is final only now, and because the root
+    // lease and cold backup read the cache's path from the configuration.
+    let data_dir = config.server.data_dir.clone();
+    config.storage.default_local_disk_cache(&data_dir);
 }
 
 #[cfg(test)]
@@ -115,6 +119,20 @@ mod path_rebase_tests {
             },
             ..Default::default()
         }
+    }
+
+    /// The default disk cache lies under the data directory in force, which `-d`
+    /// may have replaced.
+    #[test]
+    fn the_default_disk_cache_follows_the_data_dir() {
+        let mut config = crate::core::config::Config::default();
+        config.storage.storage_locations = vec![crate::core::config::StorageLocation {
+            url: "s3://bucket/prefix".into(),
+            ..Default::default()
+        }];
+        apply_data_dir_override(&mut config, Some(std::path::Path::new("/vol")));
+        let sst = config.storage.effective_sst_config();
+        assert_eq!(sst.cache_local_disk_path.as_deref(), Some("/vol/pax-cache"));
     }
 
     /// TD-PATH-1: `-d` rebases built-in relative defaults; explicit URLs stay.
