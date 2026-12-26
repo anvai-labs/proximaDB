@@ -7,7 +7,7 @@ All notable changes to ProximaDB will be documented in this file.
 **Breaking (WAL on disk, pgwire transactions):** a pgwire transaction, explicit or implicit,
 that holds more than one operation writes one WAL group frame, even with
 `[oltp] atomic_commit = false`. So does any one write of several rows to a SQL table, over
-REST and gRPC too. A binary from before group frames cannot read that WAL.
+REST and gRPC too. A binary from before group frames (v0.4.1 and older) cannot read that WAL.
 Rolling back across this change is unsupported: before upgrading, keep a copy of the data
 directory if you may need the older binary. There is no switch that turns it off.
 
