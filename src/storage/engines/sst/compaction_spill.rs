@@ -2049,6 +2049,21 @@ mod tests {
     }
 
     #[test]
+    fn a_document_in_a_row_survives_the_spill_files() {
+        let document = proximadb_data_model::ProximaValue::Jsonb(serde_json::json!({"a": [1]}));
+        let mut row = record("a", 1, 1);
+        row.props.insert(
+            "document".to_string(),
+            proximadb_records::ProximaTreeNode::Value(document),
+        );
+        let scratch = tempfile::tempdir().expect("scratch tempdir");
+        let output = live_winners(scratch.path(), vec![row.clone()], 1_024, 2);
+        let read = output.read_records().expect("read run");
+        let read: Vec<_> = read.into_iter().map(SpillRecord::into_record).collect();
+        assert_eq!(read, [row]);
+    }
+
+    #[test]
     fn checksum_corruption_fails_closed() {
         let scratch = tempfile::tempdir().expect("scratch tempdir");
         let output = live_winners(scratch.path(), vec![record("a", 1, 1)], 1_024, 2);

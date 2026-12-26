@@ -1294,6 +1294,75 @@ mod tests {
         assert!(decoded.verify_checksum());
     }
 
+    /// A frame that cannot be read is skipped, so a document in a record must not make one.
+    #[test]
+    fn a_frame_whose_record_holds_a_document_is_read_back() {
+        use proximadb_data_model::ProximaValue;
+        let document = serde_json::json!({"a": [1, null, 0.1]});
+        let mut record = test_record("a", vec![1.0, 2.0]);
+        for (name, value) in [
+            ("json", ProximaValue::Json(document.clone())),
+            ("jsonb", ProximaValue::Jsonb(document)),
+        ] {
+            let node = proximadb_records::ProximaTreeNode::Value(value);
+            record.props.insert(name.to_string(), node);
+        }
+        let collection_id = "c".to_string();
+        let operations = [
+            UnifiedWALOperation::TimeSeriesOp(TimeSeriesOperation::InsertRecord {
+                collection_id: collection_id.clone(),
+                timestamp_ms: 1,
+                record: record.clone(),
+            }),
+            UnifiedWALOperation::DocumentOp(DocumentOperation::UpsertCanonicalDocumentRecord {
+                collection_id: collection_id.clone(),
+                record: record.clone(),
+            }),
+            UnifiedWALOperation::VectorOp(VectorOperation::AddVector {
+                collection_id: collection_id.clone(),
+                record: record.clone(),
+            }),
+            UnifiedWALOperation::VectorOp(VectorOperation::UpdateVector {
+                collection_id: collection_id.clone(),
+                record: record.clone(),
+            }),
+            UnifiedWALOperation::VectorOp(VectorOperation::BatchVectors {
+                collection_id,
+                records: vec![record],
+            }),
+        ];
+        for operation in operations {
+            let entry = UnifiedWALEntry::new(7, operation);
+            let frame = bincode::serialize(&entry).expect("write");
+            let read: UnifiedWALEntry = bincode::deserialize(&frame).expect("read");
+            assert!(read.verify_checksum());
+            let (Some(read), Some(written)) = (records_of(&read), records_of(&entry)) else {
+                panic!("an operation without records: {entry:?}");
+            };
+            assert_eq!(read, written);
+        }
+    }
+
+    fn records_of(entry: &UnifiedWALEntry) -> Option<Vec<ProximaRecord>> {
+        match &entry.operation {
+            UnifiedWALOperation::TimeSeriesOp(TimeSeriesOperation::InsertRecord {
+                record, ..
+            })
+            | UnifiedWALOperation::DocumentOp(DocumentOperation::UpsertCanonicalDocumentRecord {
+                record,
+                ..
+            })
+            | UnifiedWALOperation::VectorOp(
+                VectorOperation::AddVector { record, .. }
+                | VectorOperation::UpdateVector { record, .. },
+            ) => Some(vec![record.clone()]),
+            UnifiedWALOperation::VectorOp(VectorOperation::BatchVectors { records, .. }) => {
+                Some(records.clone())
+            }
+            _ => None,
+        }
+    }
+
     // ----- TD-066 (d): WAL truncation + non-contiguous-segment recovery -----
 
     fn node_op(graph: &str, id: &str) -> UnifiedWALOperation {

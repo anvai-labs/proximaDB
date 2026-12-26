@@ -24,6 +24,7 @@ use arrow_schema::{
 };
 use std::sync::Arc;
 
+mod document_serde;
 /// Concurrent string interner deduplicating repeated metadata strings into
 /// canonical `Arc<str>` handles.
 pub mod interner;
@@ -686,9 +687,9 @@ pub enum ProximaValue {
     Uuid([u8; 16]),
     ULID([u8; 16]),
     // Structured
-    Json(serde_json::Value),
+    Json(#[serde(with = "document_serde")] serde_json::Value),
     /// Binary JSON data (stored as MessagePack).
-    Jsonb(serde_json::Value),
+    Jsonb(#[serde(with = "document_serde")] serde_json::Value),
     Array(Vec<ProximaValue>),
     Map(std::collections::HashMap<String, ProximaValue>),
     Struct(std::collections::HashMap<String, ProximaValue>),

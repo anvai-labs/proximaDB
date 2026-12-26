@@ -248,7 +248,12 @@ mod tests {
     #[tokio::test]
     async fn upsert_then_get_round_trips_by_oid() {
         let store = mem_store();
-        let rec = record("graph/g1/node/n1", "tenantA");
+        let document = proximadb_data_model::ProximaValue::Jsonb(serde_json::json!({"a": [1]}));
+        let mut rec = record("graph/g1/node/n1", "tenantA");
+        rec.props.insert(
+            "document".to_string(),
+            proximadb_records::ProximaTreeNode::Value(document),
+        );
         store.upsert_record(rec.clone()).await.expect("upsert");
 
         let got = store
@@ -256,8 +261,7 @@ mod tests {
             .await
             .expect("get")
             .expect("present");
-        assert_eq!(got.oid, rec.oid);
-        assert_eq!(got.tenant_id, rec.tenant_id);
+        assert_eq!(got, rec);
     }
 
     #[tokio::test]
