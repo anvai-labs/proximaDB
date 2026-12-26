@@ -316,12 +316,11 @@ How a normal flush publishes a segment:
    for each selected file.
 . That method is always a copy followed by a delete of the source
    (`src/storage/persistence/filesystem/mod.rs`). There is no branch that does a server-side
-   rename or a provider-side copy.
-. The copy is `copy_atomic_with_options`, a factory method. It calls `copy_with_options`, which
-  no cloud backend overrides, so the trait default in `proximadb-storage-filesystem-types` runs:
-  read the whole
-  object, then write the whole object. With no access tier set, the default
-  `copy_with_options` delegates to `copy`. The plain local backend uses a filesystem
+   rename.
+. The copy is `copy_atomic_with_options`, a factory method. It calls `copy_with_options`.
+  S3 copies the object itself when no access tier is set; otherwise S3 and Azure read and
+  write it in 8 MiB parts (TD-COMPACT-11). GCS uses the trait default in
+  `proximadb-storage-filesystem-types`: read the whole object, then write the whole object. The plain local backend uses a filesystem
   copy. If configured, `EncryptedFilesystem` overrides `copy` and reads and rewrites
   the bytes.
 . The commit then deletes the staging prefix, best-effort, on every finalize, and issues a

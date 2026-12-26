@@ -37,8 +37,8 @@ use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjPath;
 use object_store::{
-    Attribute, Attributes, PutMode, PutMultipartOptions, PutOptions, PutPayload, UpdateVersion,
-    WriteMultipart,
+    Attribute, Attributes, GetOptions, ObjectMeta, PutMode, PutMultipartOptions, PutOptions,
+    PutPayload, UpdateVersion, WriteMultipart,
 };
 use proximadb_storage_filesystem_types::ObjectAccessTier;
 use std::sync::Arc;
@@ -53,6 +53,12 @@ use super::{
 const PART_BYTES: usize = 8 * 1024 * 1024;
 /// Parts uploading at once.
 const PARTS_IN_FLIGHT: usize = 4;
+
+/// Whether `copy` can be what a copy of `source` left: the same size, and not
+/// older, which an object that was already there would be.
+fn is_copy_of(source: &ObjectMeta, copy: &ObjectMeta) -> bool {
+    copy.size == source.size && copy.last_modified >= source.last_modified
+}
 
 /// What one cloud back-end contributes to the shared implementation.
 pub(crate) struct ObjectStoreBackendSpec {
@@ -72,10 +78,9 @@ pub(crate) struct ObjectStoreBackendSpec {
     /// (`x-amz-storage-class`, `x-ms-access-tier`). Unset stays unset, so the
     /// bucket / account default applies (ADR-036: the tier is the cost lever).
     pub storage_class: fn(ObjectAccessTier) -> &'static str,
-    /// Whether the store copies an object itself, and has the whole copy in
-    /// place when it answers. S3 does. Azure may answer "accepted" and still be
-    /// copying, and the client does not report which, so a reader could find
-    /// the destination incomplete.
+    /// Whether the store copies an object itself before it answers. S3 does.
+    /// Azure may answer "accepted" and still be copying, and the client does not
+    /// report which, so a reader could find the destination incomplete.
     pub copies_objects: bool,
     /// Builds the metered store for one bucket / container — ADR-100 D1: the
     /// one metered factory. This type does the caching.
@@ -192,79 +197,110 @@ impl<B: ObjectStoreBackend> ObjectStoreFileSystem<B> {
         Ok(WriteMultipart::new_with_chunk_size(upload, PART_BYTES))
     }
 
+    /// Have the store copy `source` itself, and check that it did. S3 may answer
+    /// 200 before the copy is made and put the error in the body, and the client
+    /// recognizes only some of those; the caller then deletes the source.
+    async fn copy_in_store(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        source: &ObjectMeta,
+        to: &ObjPath,
+    ) -> FsResult<()> {
+        let ctx = format!("{} copy", self.provider);
+        store
+            .copy(&source.location, to)
+            .await
+            .map_err(|e| super::object_store_errors::denied(&ctx, e))?;
+        let copy = self.head_for_copy(store, to).await?;
+        if is_copy_of(source, &copy) {
+            return Ok(());
+        }
+        Err(Self::net(ctx, "the store answered 200 without copying"))
+    }
+
+    async fn head_for_copy(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        key: &ObjPath,
+    ) -> FsResult<ObjectMeta> {
+        let ctx = format!("{} copy head", self.provider);
+        super::traced_request(super::TracedOp::Head, async move {
+            store
+                .head(key)
+                .await
+                .map_err(|e| super::object_store_errors::object_error(&ctx, key.as_ref(), e))
+        })
+        .await
+    }
+
     /// Copy through this process, one part in memory per request, so that no
     /// request carries more than a part however large the object is. Every read
-    /// names the version the first request saw: a source replaced meanwhile is
-    /// an error, not a mix of the two.
+    /// names the version in `from`: a source replaced meanwhile is an error,
+    /// not a mix of the two.
     async fn copy_by_parts(
         &self,
-        from: &str,
-        to: &str,
-        options: Option<&FileOptions>,
+        source: &Arc<dyn ObjectStore>,
+        from: &ObjectMeta,
+        target: &Arc<dyn ObjectStore>,
+        to: &ObjPath,
+        attributes: Attributes,
     ) -> FsResult<()> {
         use super::object_store_errors::{denied, object_error};
         let p = self.provider;
-        let (from_bucket, from_key) = self.split(from)?;
-        let (to_bucket, to_key) = self.split(to)?;
-        let source = self.store_for(&from_bucket)?;
-        let target = self.store_for(&to_bucket)?;
-        let (from_key, to_key) = (ObjPath::from(from_key), ObjPath::from(to_key));
-        let attributes = self.tier_attributes(options);
-
-        let started = std::time::Instant::now();
-        let first = source
-            .get(&from_key)
-            .await
-            .map_err(|e| object_error(&format!("{p} copy source"), from, e))?;
-        let (size, version) = (first.meta.size, first.meta.e_tag.clone());
-        if size <= PART_BYTES as u64 {
-            let bytes = first
+        let read = async |range: Option<std::ops::Range<u64>>| -> FsResult<bytes::Bytes> {
+            let started = std::time::Instant::now();
+            let whole = range.is_none();
+            let get = GetOptions {
+                range: range.map(Into::into),
+                if_match: from.e_tag.clone(),
+                ..Default::default()
+            };
+            let bytes = source
+                .get_opts(&from.location, get)
+                .await
+                .map_err(|e| object_error(&format!("{p} copy source"), from.location.as_ref(), e))?
                 .bytes()
                 .await
                 .map_err(|e| Self::net(format!("{p} copy source body"), e))?;
-            super::record_physical_full_read(bytes.len() as u64, started);
+            if whole {
+                super::record_physical_full_read(bytes.len() as u64, started);
+            } else {
+                super::record_physical_range_read(bytes.len() as u64, started);
+            }
+            Ok(bytes)
+        };
+        if from.size <= PART_BYTES as u64 {
             let put = PutOptions {
                 attributes,
                 ..Default::default()
             };
             target
-                .put_opts(&to_key, bytes.into(), put)
+                .put_opts(to, read(None).await?.into(), put)
                 .await
                 .map_err(|e| denied(&format!("{p} copy put"), e))?;
             return Ok(());
         }
-        // Only its headers were needed; the parts are read one request each.
-        drop(first);
+        if from.e_tag.is_none() {
+            return Err(Self::net(
+                format!("{p} copy source"),
+                "no ETag, so its parts cannot be tied to one version",
+            ));
+        }
 
-        let mut upload = self.begin_upload(&target, &to_key, attributes).await?;
+        let mut upload = self.begin_upload(target, to, attributes).await?;
         let mut offset = 0;
-        while offset < size {
-            let end = size.min(offset + PART_BYTES as u64);
-            let started = std::time::Instant::now();
+        while offset < from.size {
+            let end = from.size.min(offset + PART_BYTES as u64);
             let part = async {
                 upload
                     .wait_for_capacity(PARTS_IN_FLIGHT)
                     .await
                     .map_err(|e| denied(&format!("{p} copy part"), e))?;
-                let get = object_store::GetOptions {
-                    range: Some((offset..end).into()),
-                    if_match: version.clone(),
-                    ..Default::default()
-                };
-                source
-                    .get_opts(&from_key, get)
-                    .await
-                    .map_err(|e| object_error(&format!("{p} copy source part"), from, e))?
-                    .bytes()
-                    .await
-                    .map_err(|e| Self::net(format!("{p} copy source part body"), e))
+                read(Some(offset..end)).await
             }
             .await;
             match part {
-                Ok(bytes) => {
-                    super::record_physical_range_read(bytes.len() as u64, started);
-                    upload.put(bytes);
-                }
+                Ok(bytes) => upload.put(bytes),
                 Err(error) => {
                     let _ = upload.abort().await;
                     return Err(error);
@@ -380,10 +416,6 @@ where
         Ok(())
     }
 
-    fn supports_bounded_local_file_write(&self) -> bool {
-        true
-    }
-
     async fn write_local_file(
         &self,
         path: &str,
@@ -459,6 +491,10 @@ where
         Ok(bytes)
     }
 
+    fn supports_bounded_local_file_write(&self) -> bool {
+        true
+    }
+
     async fn copy(&self, from: &str, to: &str) -> FsResult<()> {
         self.copy_with_options(from, to, None).await
     }
@@ -466,32 +502,24 @@ where
     /// The store copies the object itself where it can: one request, and no
     /// bytes through this process. It cannot when the destination needs an
     /// access tier (the client's copy request carries none) or is in another
-    /// bucket, and S3 refuses above 5 GiB; those copies go by parts.
+    /// bucket, and it may refuse (S3 does above 5 GiB); those copies go by parts.
     async fn copy_with_options(
         &self,
         from: &str,
         to: &str,
         options: Option<FileOptions>,
     ) -> FsResult<()> {
-        use object_store::Error;
         let (from_bucket, from_key) = self.split(from)?;
         let (to_bucket, to_key) = self.split(to)?;
-        let tier = options.as_ref().and_then(FileOptions::access_tier);
-        if self.copies_objects && tier.is_none() && from_bucket == to_bucket {
-            let copied = self
-                .store_for(&from_bucket)?
-                .copy(&ObjPath::from(from_key), &ObjPath::from(to_key))
-                .await;
-            match copied {
+        let source = self.store_for(&from_bucket)?;
+        let to_key = ObjPath::from(to_key);
+        let meta = self
+            .head_for_copy(&source, &ObjPath::from(from_key))
+            .await?;
+        let attributes = self.tier_attributes(options.as_ref());
+        if self.copies_objects && attributes.is_empty() && from_bucket == to_bucket {
+            match self.copy_in_store(&source, &meta, &to_key).await {
                 Ok(()) => return Ok(()),
-                Err(
-                    error @ (Error::NotFound { .. }
-                    | Error::PermissionDenied { .. }
-                    | Error::Unauthenticated { .. }),
-                ) => {
-                    let ctx = format!("{} copy", self.provider);
-                    return Err(super::object_store_errors::object_error(&ctx, from, error));
-                }
                 Err(error) => tracing::warn!(
                     from,
                     to,
@@ -500,7 +528,9 @@ where
                 ),
             }
         }
-        self.copy_by_parts(from, to, options.as_ref()).await
+        let target = self.store_for(&to_bucket)?;
+        self.copy_by_parts(&source, &meta, &target, &to_key, attributes)
+            .await
     }
 
     async fn write_if_absent(
@@ -853,10 +883,11 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Without a tier, S3 copies the object itself: one request and no bytes
-    /// through this process, whatever its size.
+    /// Without a tier, S3 copies the object itself and no bytes come through
+    /// this process, whatever its size. The HEADs name the source and check the
+    /// copy.
     #[tokio::test]
-    async fn an_s3_copy_is_one_request_that_carries_no_bytes() {
+    async fn an_s3_copy_carries_no_bytes_and_is_checked() {
         use proximadb_object_store::fake_provider::FakeProvider;
         let fake = FakeProvider::new();
         let content = vec![7u8; 3 * PART_BYTES];
@@ -867,7 +898,7 @@ pub(crate) mod test_support {
             .unwrap();
         let received = fake.received();
         let sent: Vec<_> = received.iter().map(|r| r.method.as_str()).collect();
-        assert_eq!(sent, ["PUT"]);
+        assert_eq!(sent, ["HEAD", "PUT", "HEAD"]);
         assert_eq!(
             fake.object("/uploads/live").as_deref(),
             Some(content.as_slice())
@@ -876,7 +907,8 @@ pub(crate) mod test_support {
 
     /// A copy the store does not do itself goes by parts and gives the same
     /// bytes: with a tier (which the destination then carries), to another
-    /// bucket, on Azure, and after S3 refused one (it does above 5 GiB).
+    /// bucket, on Azure, and when S3 refused its own copy, whether in the status
+    /// or in the body of a 200.
     #[tokio::test]
     async fn a_copy_by_parts_gives_the_same_bytes_and_tier() {
         use proximadb_object_store::fake_provider::FakeProvider;
@@ -885,7 +917,7 @@ pub(crate) mod test_support {
             let content: Vec<u8> = (0..bytes).map(|i| (i % 251) as u8).collect();
             let memory = Arc::new(object_store::memory::InMemory::new());
             let at = |key: &str| ObjPath::from(key);
-            // The store's own copy would carry the source's tier along.
+            // In this store, its own copy would carry the source's tier along.
             let tiered = PutOptions {
                 attributes: azure_over_store(memory.clone()).tier_attributes(cool.as_ref()),
                 ..Default::default()
@@ -903,23 +935,94 @@ pub(crate) mod test_support {
             azure.copy("az://b/staged", "az://b/azure").await.unwrap();
             for key in ["tiered", "bucket", "azure"] {
                 let stored = memory.get(&at(key)).await.unwrap();
-                let tier = if key == "tiered" { 1 } else { 0 };
-                assert_eq!(stored.attributes.len(), tier, "{key} {bytes}");
+                let tier = stored.attributes.get(&Attribute::StorageClass);
+                let cool = ObjectAccessTier::as_s3_storage_class(ObjectAccessTier::Cool);
+                let expected = (key == "tiered").then_some(cool);
+                assert_eq!(tier.map(|t| t.as_ref()), expected, "{key} {bytes}");
                 assert!(
                     stored.bytes().await.unwrap() == content,
                     "{key} {bytes} bytes"
                 );
             }
 
+            for refusal in [Some(400), Some(403), None] {
+                let fake = FakeProvider::new();
+                fake.seed("/b/staged", content.clone());
+                fake.seed("/b/live", vec![1u8; 3]);
+                let refusing = over_store(crate::testing::fake_provider_store("b", &fake, None));
+                match refusal {
+                    Some(status) => fake.fail_after(1, 1, status),
+                    None => fake.break_copies(),
+                }
+                refusing.copy("s3://b/staged", "s3://b/live").await.unwrap();
+                assert!(
+                    fake.object("/b/live").as_deref() == Some(content.as_slice()),
+                    "{refusal:?}, {bytes} bytes"
+                );
+            }
+        }
+    }
+
+    /// An object that was already there is not taken for the copy.
+    #[test]
+    fn a_copy_is_told_from_an_object_left_there() {
+        let at = |seconds, size| ObjectMeta {
+            location: ObjPath::from("k"),
+            last_modified: chrono::DateTime::from_timestamp(seconds, 0).unwrap(),
+            size,
+            e_tag: None,
+            version: None,
+        };
+        let source = at(10, 4);
+        assert!(is_copy_of(&source, &at(10, 4)));
+        assert!(is_copy_of(&source, &at(11, 4)));
+        assert!(!is_copy_of(&source, &at(9, 4)), "older");
+        assert!(!is_copy_of(&source, &at(11, 3)), "another size");
+    }
+
+    /// Each byte is read, and so billed, once; and the wrappers that count reads,
+    /// inject faults or cache pass a copy with a tier on to the store.
+    #[tokio::test]
+    async fn a_copy_by_parts_reads_each_byte_once_also_through_wrappers() {
+        use proximadb_object_store::fake_provider::FakeProvider;
+        use proximadb_storage_filesystem_types::{counting, faults};
+        let cache_dir = tempfile::tempdir().unwrap();
+        for wrapper in ["none", "counting", "faults", "cache"] {
             let fake = FakeProvider::new();
-            fake.seed("/b/staged", content.clone());
-            let refusing = over_store(crate::testing::fake_provider_store("b", &fake, None));
-            fake.fail_next(1, 400);
-            refusing.copy("s3://b/staged", "s3://b/live").await.unwrap();
-            assert!(
-                fake.object("/b/live").as_deref() == Some(content.as_slice()),
-                "refused, {bytes} bytes"
-            );
+            fake.seed("/b/staged", vec![7u8; 2 * PART_BYTES + 5]);
+            let store = crate::testing::fake_provider_store("b", &fake, None);
+            let inner: Arc<dyn FileSystem> = Arc::new(over_store(store));
+            let fs: Arc<dyn FileSystem> = match wrapper {
+                "counting" => Arc::new(counting::CountingFileSystem::new(
+                    inner,
+                    counting::global_counters(),
+                )),
+                "faults" => Arc::new(faults::FaultInjectingFileSystem::new(inner)),
+                "cache" => {
+                    let mut config = super::super::cache_config::UnifiedCacheConfig::default();
+                    config.disk.path = cache_dir.path().join("cache");
+                    Arc::new(
+                        super::super::caching_filesystem::UnifiedCachingFilesystem::with_config(
+                            inner,
+                            config,
+                            "copy".to_string(),
+                            "sst".to_string(),
+                        ),
+                    )
+                }
+                _ => inner,
+            };
+            let cool = FileOptions::for_access_tier(Some(ObjectAccessTier::Cool));
+            fs.copy_with_options("s3://b/staged", "s3://b/live", cool)
+                .await
+                .unwrap();
+            let mut sent: std::collections::BTreeMap<String, usize> = Default::default();
+            for request in fake.received() {
+                *sent.entry(request.method).or_default() += 1;
+            }
+            let expected = [("GET", 3), ("HEAD", 1), ("POST", 2), ("PUT", 3)];
+            let expected = expected.map(|(method, n)| (method.to_string(), n));
+            assert_eq!(sent, expected.into(), "{wrapper}");
         }
     }
 
@@ -929,7 +1032,7 @@ pub(crate) mod test_support {
     async fn a_copy_that_fails_midway_publishes_nothing_and_aborts() {
         use proximadb_object_store::fake_provider::FakeProvider;
         let cool = FileOptions::for_access_tier(Some(ObjectAccessTier::Cool));
-        // GET, create, then a GET and a PUT for each of three parts, complete.
+        // HEAD, create, then a GET and a PUT for each of three parts, complete.
         for served in 0..9 {
             let fake = FakeProvider::new();
             fake.seed("/b/staged", vec![7u8; 2 * PART_BYTES + 5]);
@@ -965,7 +1068,7 @@ pub(crate) mod test_support {
     async fn a_source_replaced_midway_fails_the_copy() {
         use proximadb_object_store::fake_provider::FakeProvider;
         let cool = FileOptions::for_access_tier(Some(ObjectAccessTier::Cool));
-        // After the first GET, the create, and the first part's GET.
+        // After the HEAD, the create, and the first part's GET.
         let fake = FakeProvider::new();
         fake.seed("/b/staged", vec![7u8; 2 * PART_BYTES + 5]);
         fake.replace_after(3, "/b/staged", vec![8u8; 2 * PART_BYTES + 9]);
@@ -974,6 +1077,22 @@ pub(crate) mod test_support {
             .await
             .unwrap_err();
         assert!(fake.object("/b/live").is_none());
+    }
+
+    /// Parts that cannot be tied to one version are not joined.
+    #[tokio::test]
+    async fn a_copy_by_parts_without_an_etag_is_refused() {
+        let memory: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (from, to) = (ObjPath::from("staged"), ObjPath::from("live"));
+        let content = vec![7u8; PART_BYTES + 1];
+        memory.put(&from, content.into()).await.unwrap();
+        let mut meta = memory.head(&from).await.unwrap();
+        meta.e_tag = None;
+        over_store(memory.clone())
+            .copy_by_parts(&memory, &meta, &memory, &to, Attributes::new())
+            .await
+            .unwrap_err();
+        assert!(memory.head(&to).await.is_err());
     }
 
     /// A missing source or a refused credential is reported as such at once.

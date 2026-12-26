@@ -47,6 +47,8 @@ struct FakeState {
     inject: Option<(u32, u32, u16)>,
     /// After this many more data requests, store these bytes at this path.
     replace: Option<(u32, String, Bytes)>,
+    /// Answer a copy with 200 and an error in the body, and store nothing.
+    broken_copies: bool,
     /// Omit `Content-Length` on LIST responses (exercises the streamed count).
     chunked_lists: bool,
     token_expires_in_secs: u64,
@@ -104,6 +106,12 @@ impl FakeProvider {
     /// writer would.
     pub fn replace_after(&self, served: u32, path: &str, bytes: impl Into<Bytes>) {
         self.lock().replace = Some((served, path.to_string(), bytes.into()));
+    }
+
+    /// Answer every copy with 200 and an error in the body, storing nothing, as
+    /// S3 may.
+    pub fn break_copies(&self) {
+        self.lock().broken_copies = true;
     }
 
     /// Seed an object at `path` (e.g. `/bucket/key`).
@@ -360,6 +368,10 @@ impl FakeState {
                     return respond(412, &[], Bytes::new(), true);
                 }
                 let source = header("x-amz-copy-source").or_else(|| header("x-ms-copy-source"));
+                if source.is_some() && self.broken_copies {
+                    let xml = "<Error><Code>AccessDenied</Code></Error>";
+                    return respond(200, &[], Bytes::from(xml), true);
+                }
                 let bytes = match source {
                     Some(src) => {
                         // S3 sends `bucket/key`; Azure sends a full URL.

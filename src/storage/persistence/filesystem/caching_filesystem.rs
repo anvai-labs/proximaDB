@@ -542,8 +542,19 @@ impl FileSystem for UnifiedCachingFilesystem {
     }
 
     async fn copy(&self, from: &str, to: &str) -> FsResult<()> {
+        self.copy_with_options(from, to, None).await
+    }
+
+    async fn copy_with_options(
+        &self,
+        from: &str,
+        to: &str,
+        options: Option<FileOptions>,
+    ) -> FsResult<()> {
         // Copy in underlying filesystem
-        self.underlying_fs.copy(from, to).await?;
+        self.underlying_fs
+            .copy_with_options(from, to, options)
+            .await?;
 
         // If source is cached, we can cache the destination too
         if let Some(data) = self.disk_cache.get_data(from).await {

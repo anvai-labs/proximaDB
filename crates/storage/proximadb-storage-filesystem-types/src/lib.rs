@@ -1089,7 +1089,7 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
 
     /// Copy, applying `options` to the DESTINATION object — today its access
     /// tier (TD-TIER-1 SC5): a staged segment's final key must carry the
-    /// collection's tier, and a native copy keeps the SOURCE's. Default:
+    /// collection's tier, which a native copy need not give it. Default:
     /// without a tier, exactly [`Self::copy`]; with one, read whole and write
     /// whole with the options (what [`Self::copy`] does on object stores
     /// anyway, so the request cost is unchanged).

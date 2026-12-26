@@ -11,7 +11,8 @@ collection on S3 sends five requests at the PUT price instead of ten (TD-METERDI
 
 **Fixed (S3 and Azure):** a merged segment no longer has to be downloaded and uploaded
 again in one request to go live, which failed when that took longer than the request
-timeout. S3 copies the object itself; other copies go in 8 MiB parts (TD-COMPACT-11).
+timeout. S3 copies the object itself, and the server checks the copy before it deletes the
+source; other copies go in 8 MiB parts (TD-COMPACT-11).
 
 **Fixed (local disk cache):** the cache's directories are open to the server's own user
 only (Unix); if their mode cannot be set, the cache stays off with a warning. Dropping
