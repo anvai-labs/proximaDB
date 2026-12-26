@@ -1,7 +1,9 @@
 """Verify only the two unchanged SF10 queries missing a PostgreSQL answer.
 
-DuckDB supplies an additional result oracle. Never send these statements
-to ProximaDB again or change the strict PostgreSQL verdict.
+DuckDB supplies an additional result oracle. This offline verifier never
+resubmits the statements to ProximaDB and never changes the strict PostgreSQL
+verdict. A targeted rerun can create separate live evidence with
+`alternate_returns.py`.
 """
 
 import argparse

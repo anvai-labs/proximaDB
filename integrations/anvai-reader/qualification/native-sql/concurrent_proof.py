@@ -223,7 +223,7 @@ def run(root, folder, binary, stock, scale, out, *, paired=False, budgeted=False
            sql, scale, fixture["rows"], layout["manifests"] + 2)
     write_json(out / "verified.json", dict(program=program, fixture_sha256=digest,
                scale=scale, rows=fixture["rows"], client_seconds=durations,
-               **({"window_growth": "budgeted"} if budgeted else {}),
+               window_growth="budgeted" if budgeted else "inherited",
                gets=sum(m["whole"] + m["ranges"] for m in meters)))
 
 

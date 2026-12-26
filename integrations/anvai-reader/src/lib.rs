@@ -790,3 +790,27 @@ impl ExecutionOperator for AnvaiReaderScan {
         Ok(output.fuse().boxed())
     }
 }
+
+#[cfg(test)]
+mod default_policy_tests {
+    use super::*;
+
+    /// This guards the stored field only. The physical proof that `None`
+    /// resolves to the reader's default is the ignored loopback test in
+    /// `tests/garage.rs`, which `tests/cache_loopback.py` runs locally.
+    #[test]
+    fn constructor_leaves_the_policy_unset_and_keeps_an_explicit_override() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "score",
+            DataType::Int64,
+            true,
+        )]));
+        let scan = AnvaiReaderScan::new(schema, 1, 1024, |_| unreachable!()).unwrap();
+        assert_eq!(scan.window_growth, None);
+        let scan = scan.with_read_window_growth(reader::published_reader::ReadWindowGrowth::Off);
+        assert_eq!(
+            scan.window_growth,
+            Some(reader::published_reader::ReadWindowGrowth::Off)
+        );
+    }
+}
