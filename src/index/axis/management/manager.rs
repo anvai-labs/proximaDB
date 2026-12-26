@@ -412,7 +412,7 @@ pub struct AxisManager {
     /// This is the source of truth for metadata-aware fallback execution and MVCC timestamps.
     collection_vectors: Arc<RwLock<HashMap<String, HashMap<String, ProximaRecord>>>>,
 
-    /// The segments `collection_vectors` was filled from (TD-SEARCH-5).
+    /// The segments that `collection_vectors` and the vector indexes were filled from (TD-SEARCH-5).
     pub(crate) indexed_segments: super::segment_coverage::IndexedSegments,
 
     /// HMGI - Hierarchical Multi-modality Graph Indexing components
@@ -506,6 +506,11 @@ pub struct AxisMetrics {
 
     /// Full index rebuilds (usually after corruption)
     pub total_rebuilds: u64,
+}
+
+/// Whether the index already has a newer copy of the row.
+fn is_superseded(indexed: Option<&ProximaRecord>, record: &ProximaRecord) -> bool {
+    indexed.is_some_and(|indexed| indexed.version_key() > record.version_key())
 }
 
 impl AxisManager {
@@ -1335,12 +1340,11 @@ impl AxisManager {
         // Ensure we have a search_strategy for this collection
         self.ensure_collection_strategy(collection_id).await?;
 
-        // Check if vector is expired (MVCC support)
-        if let Some(valid_to_ns) = vector.valid_to_ns {
-            let now_ns = Utc::now().timestamp_nanos_opt().unwrap_or(0);
-            if valid_to_ns <= now_ns {
-                return Ok(());
-            }
+        // A deleted or expired copy, and one without a vector, replace the indexed copy: no
+        // vector search returns the row any more.
+        let now_ns = proximadb_kernel::time::now_unix_ns();
+        if proximadb_records::is_record_dead(vector.valid_to_ns, now_ns) || !vector.has_vector() {
+            return self.delete(collection_id, vector.oid).await;
         }
 
         // Quantization is handled internally by the indexes; pass through as-is
@@ -1425,6 +1429,33 @@ impl AxisManager {
         self.insert(collection_id, record).await
     }
 
+    /// Takes flushed rows out of the vector indexes and the records that filtered searches read.
+    /// The caller names rows whose newest copy is dead or has no vector: an older copy here would
+    /// be returned, once the delete is no longer in the write-ahead log (TD-FLUSH-9). A collection
+    /// without an index is left alone.
+    pub async fn forget_flushed_rows(
+        &self,
+        collection_id: &str,
+        gone: &[ProximaRecord],
+    ) -> Result<()> {
+        let mut ids: Vec<VectorId> = Vec::new();
+        {
+            let mut vectors = self.collection_vectors.write().await;
+            let mut rows = vectors.get_mut(collection_id);
+            for record in gone {
+                if let Some(rows) = rows.as_mut() {
+                    // A write can reach the log, and so a flush, after a newer one of its row.
+                    if is_superseded(rows.get(&record.oid), record) {
+                        continue;
+                    }
+                    rows.remove(&record.oid);
+                }
+                ids.push(record.oid.clone());
+            }
+        }
+        self.remove_dense_vectors(collection_id, &ids).await
+    }
+
     /// Delete a vector (soft delete with expires_at)
     pub async fn delete(&self, collection_id: &str, vector_id: VectorId) -> Result<()> {
         // For MVCC, we don't actually delete - we set expires_at to now
@@ -1463,8 +1494,8 @@ impl AxisManager {
                     self.metadata_index.remove(&vector_id).await?;
                 }
                 Data::DenseVector { .. } => {
-                    self.remove_dense_vector_index(collection_id, &vector_id)
-                        .await?;
+                    let ids = std::slice::from_ref(&vector_id);
+                    self.remove_dense_vectors(collection_id, ids).await?;
                 }
                 Data::SparseVector { .. } => {
                     self.sparse_vector_index.remove(&vector_id).await?;
@@ -1740,34 +1771,36 @@ impl AxisManager {
     }
 
     /// Remove dense vectors through the same layout used for dense inserts.
-    async fn remove_dense_vector_index(
-        &self,
-        collection_id: &str,
-        vector_id: &VectorId,
-    ) -> Result<()> {
+    async fn remove_dense_vectors(&self, collection_id: &str, ids: &[VectorId]) -> Result<()> {
         if self.is_hmgi_enabled(collection_id).await {
-            self.remove_hmgi_vector(collection_id, vector_id).await?;
-            return Ok(());
+            self.remove_hmgi_vectors(collection_id, ids).await?;
         }
+        // Go on: a large flush gives an HMGI collection an IVF index, too.
 
         use crate::index::axis::index_factory::AxisVectorIndex;
 
-        if let Some(index) = self.hnsw_indexes.read().await.get(collection_id).cloned() {
-            index.remove(vector_id).await?;
+        let index = self.hnsw_indexes.read().await.get(collection_id).cloned();
+        if let Some(index) = index {
+            index.remove_many(ids).await?;
         }
 
-        if let Some(index) = self.ivf_indexes.read().await.get(collection_id).cloned() {
-            index.read().await.remove(vector_id).await?;
+        let index = self.ivf_indexes.read().await.get(collection_id).cloned();
+        if let Some(index) = index {
+            index.read().await.remove_many(ids).await?;
         }
 
         {
             let mut pending = self.ivf_pending_vectors.write().await;
             if let Some(vectors) = pending.get_mut(collection_id) {
-                vectors.retain(|(id, _)| id != vector_id);
+                let gone: HashSet<&VectorId> = ids.iter().collect();
+                vectors.retain(|(id, _)| !gone.contains(id));
             }
         }
 
-        self.dense_vector_index.remove(vector_id).await
+        for id in ids {
+            self.dense_vector_index.remove(id).await?;
+        }
+        Ok(())
     }
 
     /// Insert a vector into the real HNSW index for a collection
@@ -3145,7 +3178,24 @@ impl AxisManager {
             collection_id
         );
 
+        // A flush hands over its batches in log order. That can differ from the order of the row
+        // versions, and an older delete must not take out a newer copy.
+        let flushed_vectors = proximadb_records::keep_newest_by(
+            flushed_vectors,
+            |record| record.oid.as_str(),
+            ProximaRecord::version_key,
+        );
+        let now_ns = proximadb_kernel::time::now_unix_ns();
+        let (gone, mut flushed_vectors): (Vec<_>, Vec<_>) = flushed_vectors
+            .into_iter()
+            .partition(|record| record.is_dead(now_ns) || !record.has_vector());
+        // Before the look at the indexed rows: when they are dropped after it, this fill must not
+        // count, as it left rows out that are gone now.
         let filling = self.indexed_segments.begin(collection_id);
+        if let Some(rows) = self.collection_vectors.read().await.get(collection_id) {
+            flushed_vectors.retain(|record| !is_superseded(rows.get(&record.oid), record));
+        }
+        self.forget_flushed_rows(collection_id, &gone).await?;
         let segments = files_created.clone();
 
         // Handle indexing based on update mode
@@ -5087,20 +5137,40 @@ impl AxisManager {
         Ok(partition_key)
     }
 
-    /// Remove a vector from every HMGI partition registered for the collection.
-    async fn remove_hmgi_vector(&self, collection_id: &str, vector_id: &VectorId) -> Result<()> {
+    /// Remove vectors from every HMGI partition of the collection, or drop all its partitions when
+    /// that would leave fewer rows than were removed.
+    async fn remove_hmgi_vectors(&self, collection_id: &str, ids: &[VectorId]) -> Result<()> {
         let registry = self
             .hmgi_registry
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("HMGI registry not initialized"))?;
 
-        let partitions = registry.get_partitions_for_collection(collection_id).await;
+        let mut indexes = Vec::new();
+        for partition in registry.get_partitions_for_collection(collection_id).await {
+            indexes.extend(registry.get_partition(&partition).await);
+        }
+        // A graph with more rows removed than left can lose its way between clusters. Coverage is
+        // recorded for the collection, so all its partitions go together, or none does.
+        let mut wear = (0, 0);
+        for index in &indexes {
+            let (gone, left) = index
+                .wear_without(ids)
+                .unwrap_or((0, index.id_mapping_len()));
+            wear = (wear.0 + gone, wear.1 + left);
+        }
+        if wear.0 > wear.1 {
+            // Searches read segments that are not covered, and SST fills a new index from them.
+            // Forget them before the drop, so that no search trusts what is left. The records go
+            // with the graphs, or the new index would take rows for ones that it already has. That
+            // forgets the segments again: a fill that began in between has lost some of its rows.
+            self.indexed_segments.forget(collection_id);
+            registry.drop_collection_partitions(collection_id).await?;
+            return self.clear_collection_vectors(collection_id).await;
+        }
 
         use crate::index::axis::index_factory::AxisVectorIndex;
-        for partition in partitions {
-            if let Some(index) = registry.get_partition(&partition).await {
-                index.remove(vector_id).await?;
-            }
+        for index in indexes {
+            index.remove_many(ids).await?;
         }
 
         Ok(())
@@ -6951,6 +7021,138 @@ mod clear_collection_vectors_tests {
             1,
             "clear_collection_vectors must not touch other collections"
         );
+    }
+
+    #[tokio::test]
+    async fn rows_without_a_vector_do_not_train_the_ivf_index() {
+        let manager = make_manager().await;
+        let mut rows: Vec<ProximaRecord> =
+            (0..1500).map(|n| make_record(&format!("r{n}"))).collect();
+        for row in rows.iter_mut().step_by(3) {
+            row.embeddings.clear();
+        }
+        manager
+            .handle_flushed_vectors("c1", rows, vec!["s1".to_string()])
+            .await
+            .unwrap();
+        let index = manager.ivf_indexes.read().await.get("c1").cloned();
+        let index = index.expect("the first row has no vector, and the others still train");
+        assert_eq!(index.read().await.len(), 1000);
+
+        let mut deleted = make_record("r1");
+        deleted.valid_to_ns = Some(0);
+        manager.forget_flushed_rows("c1", &[deleted]).await.unwrap();
+        assert_eq!(index.read().await.len(), 999);
+    }
+
+    /// A flush hands over deletes and rows without a vector, too (TD-FLUSH-9).
+    #[tokio::test]
+    async fn a_dead_copy_or_one_without_a_vector_takes_the_row_out_of_the_index() {
+        for (what, valid_to_ns) in [
+            ("deleted", Some(0)),
+            ("expired", Some(5)),
+            ("no vector", None),
+        ] {
+            let manager = make_manager().await;
+            for id in ["v1", "v2"] {
+                manager.insert_record("c1", &make_record(id)).await.unwrap();
+            }
+            let mut newer = make_record("v1");
+            newer.valid_to_ns = valid_to_ns;
+            // An expired row keeps its vector until a compaction.
+            if what != "expired" {
+                newer.embeddings.clear();
+            }
+            manager.insert_record("c1", &newer).await.unwrap();
+            // Unknown to the index: nothing to take out, and no error.
+            newer.oid = "v3".to_string();
+            manager.insert_record("c1", &newer).await.unwrap();
+            assert_eq!(manager.registered_vector_count("c1").await, 1, "{what}");
+        }
+    }
+
+    /// Batches come in log order, which can differ from the order of the row versions.
+    #[tokio::test]
+    async fn an_older_delete_that_comes_last_does_not_take_out_the_row() {
+        let manager = make_manager().await;
+        let mut row = make_record("v1");
+        row.updated_at_ns = 2;
+        let mut deleted = make_record("v1");
+        deleted.updated_at_ns = 1;
+        deleted.valid_to_ns = Some(0);
+        deleted.embeddings.clear();
+        let mut older = row.clone();
+        older.updated_at_ns = 1;
+        let other = make_record("v2");
+        // In the same flush, and in the next one.
+        let first = vec![row, other, deleted.clone(), older.clone()];
+        for rows in [first, vec![deleted], vec![older]] {
+            manager
+                .handle_flushed_vectors("c1", rows, vec!["s1".to_string()])
+                .await
+                .unwrap();
+            assert_eq!(manager.registered_vector_count("c1").await, 2);
+            let vectors = manager.collection_vectors.read().await;
+            assert_eq!(vectors["c1"]["v1"].updated_at_ns, 2);
+        }
+    }
+
+    /// The segments are no longer covered, so an SST search fills a new index from them.
+    #[tokio::test]
+    async fn an_index_that_lost_most_of_its_rows_is_dropped() {
+        let manager = make_manager().await;
+        let mut rows: Vec<ProximaRecord> = (0..10).map(|n| make_record(&format!("r{n}"))).collect();
+        for row in &mut rows {
+            row.record_version = 1;
+        }
+        let deletes = |range: std::ops::Range<usize>| -> Vec<ProximaRecord> {
+            let mut deleted = rows[range].to_vec();
+            for row in &mut deleted {
+                row.updated_at_ns += 1;
+                row.valid_to_ns = Some(0);
+            }
+            deleted
+        };
+        let covered = || manager.indexed_segments.covers("c1", &["s1"]).is_some();
+        let registry = manager.hmgi_registry.clone().unwrap();
+        let partitions = async || registry.get_partitions_for_collection("c1").await.len();
+        manager
+            .handle_flushed_vectors("c1", rows.clone(), vec!["s1".to_string()])
+            .await
+            .unwrap();
+        let gone = deletes(0..5);
+        manager.forget_flushed_rows("c1", &gone).await.unwrap();
+        assert!(covered() && partitions().await == 1);
+        let gone = deletes(5..6);
+        manager.forget_flushed_rows("c1", &gone).await.unwrap();
+        assert!(!covered() && partitions().await == 0);
+
+        // A segment does not store `record_version`, so its copy of a row can look older than the
+        // copy that the index had.
+        let mut rows = rows.clone();
+        for row in &mut rows {
+            row.record_version = 0;
+        }
+
+        // The only row of a small partition goes. The large one stays.
+        let image = proximadb_records::ProximaTreeNode::Value(
+            proximadb_records::ProximaValue::String("image".into()),
+        );
+        rows[0].props.insert("_modality".to_string(), image);
+        manager
+            .handle_flushed_vectors("c1", rows.clone(), vec!["s1".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(partitions().await, 2);
+        let mut indexed = 0;
+        for key in registry.get_partitions_for_collection("c1").await {
+            let index = registry.get_partition(&key).await.unwrap();
+            indexed += index.id_mapping_len();
+        }
+        assert_eq!(indexed, 10);
+        let gone = deletes(0..1);
+        manager.forget_flushed_rows("c1", &gone).await.unwrap();
+        assert!(covered() && partitions().await == 2);
     }
 
     #[tokio::test]

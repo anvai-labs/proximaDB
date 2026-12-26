@@ -24,10 +24,13 @@ switched off, a search returned it too
 (`an_expired_row_does_not_come_back_after_a_compaction_of_some_segments`). In the engine alone, a delete
 marker was lost in the same way (`a_compaction_of_some_files_keeps_deletes`).
 
-A SQL DELETE does not reach this on that commit: a flush leaves the delete in the write-ahead log, and
-the segment that a restart writes for it is never compacted (TD-COMPACT-17).
+A SQL DELETE did not reach this on that commit: a flush left the delete in the write-ahead log, and the
+segment that a restart writes for it is never compacted (TD-COMPACT-17). Since TD-FLUSH-9 a flush writes
+the delete to a segment, so the rule covers it
+(`a_deleted_row_does_not_come_back_after_a_compaction_of_some_segments`).
 
-By reading, not run: `qa` at 8f098cfe2 and v0.7.0 drop the row by the same rule.
+By reading, not run: `qa` at 8f098cfe2 and v0.7.0 also write nothing for such a row, and drop an id if any
+of the merged copies is expired.
 
 == What was done
 
@@ -49,6 +52,9 @@ driver starts, and it triggers no compaction.
 The cost: a marker stays until a compaction reads every segment, and each compaction lists the
 collection's directory once.
 
+An older copy in the write buffer can no longer outlast a newer one in a segment: a flush takes rows
+without a vector, too (TD-FLUSH-9).
+
 == What remains
 
 * A marker is dropped when the compaction reads every segment, before the inputs are deleted, one by one.
@@ -56,10 +62,5 @@ collection's directory once.
   with the old live copy, the row is back. Older than this change. By reading.
 * An older copy in the write-ahead log that a restart writes again as a segment. Whether the order of the
   truncation prevents this is not checked.
-* An older copy in the write buffer. A row without a vector stays there after a flush. If a later copy
-  with a vector expires and a compaction of every segment drops it, the older row is back. By reading.
-  A flush that takes such rows, too, closes most of this.
-* HELIX and NOVA return nothing for a dead copy to the read by key, so an older unflushed row without a
-  vector is served there without a compaction. By reading.
 * If every row of an in-memory compaction is dropped, it writes nothing and leaves its inputs in place.
   No wrong rows, but the space is not freed. The spill path removes them. By reading.

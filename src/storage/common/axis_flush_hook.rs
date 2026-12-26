@@ -149,6 +149,14 @@ mod tests {
             ));
             Ok(())
         }
+
+        async fn forget_flushed_rows(
+            &self,
+            _: &str,
+            _: &[proximadb_records::ProximaRecord],
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
     }
 
     #[async_trait]

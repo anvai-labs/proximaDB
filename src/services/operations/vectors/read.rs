@@ -84,10 +84,9 @@ impl VectorReadCoordinator {
             .resolve_collection_object_id(collection_id)
             .await?
             .to_string();
-        // The unflushed winner, tombstones included. A flush publishes rows with a vector
-        // and leaves tombstones and rows without one in the WAL (TD-USUB-1), so only a
-        // winner with a vector is known to be the newest copy. Any other may be older than
-        // a flushed one: a re-insert after a delete, or a row whose vector came later.
+        // The unflushed winner, tombstones included. A winner with a vector is
+        // served as the newest copy. A tombstone or a row without a vector is compared with
+        // the flushed copies first.
         let unflushed = self
             .wal_manager
             .search_latest_version_by_id(&collection_id, &vector_id.to_string())

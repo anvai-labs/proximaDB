@@ -122,6 +122,15 @@ impl ArrowBlockWriter {
             return Ok(());
         }
 
+        // The vector column has no null, and the reader would return a delete as a live row.
+        if let Some(record) = records.iter().find(|record| !record.has_vector()) {
+            return Err(ArrowBlockError::ConversionError(format!(
+                "row '{}' has no vector: block_format = \"ArrowBlock\" stores neither deletes nor \
+                 rows without a vector (TD-SST-4); use the default block format",
+                record.oid
+            )));
+        }
+
         // Update global ranges
         for record in records {
             self.update_global_ranges(record);
@@ -375,6 +384,23 @@ mod tests {
             )],
             ..ProximaRecord::default()
         }
+    }
+
+    /// TD-SST-4: written, a delete would come back as a live row.
+    #[test]
+    fn a_row_without_a_vector_is_refused_by_name() {
+        let dir = tempdir().expect("Failed to create tempdir");
+        let path = dir.path().join("refused.arrow");
+        let mut writer = ArrowBlockWriter::new(&path, ArrowBlockConfig::new(8)).expect("writer");
+        let mut records = vec![create_test_record("a", 8), create_test_record("gone", 8)];
+        records[1].embeddings.clear();
+        records[1].valid_to_ns = Some(0);
+        let error = writer.write_block(&records).expect_err("refused");
+        let error = error.to_string();
+        assert!(
+            error.contains("'gone'") && error.contains("TD-SST-4"),
+            "{error}"
+        );
     }
 
     #[test]

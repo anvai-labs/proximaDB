@@ -312,6 +312,11 @@ impl StreamingParquetWriter {
         // Flatten all vectors into a single array
         let mut values = Vec::with_capacity(records.len() * self.dimension);
         for record in records {
+            // A row without a vector is a null entry (TD-NOVA-1); the array still needs its slots.
+            if !record.has_vector() {
+                values.resize(values.len() + self.dimension, 0.0);
+                continue;
+            }
             // Ensure vector has correct dimension
             if record
                 .embeddings
@@ -342,7 +347,7 @@ impl StreamingParquetWriter {
             Arc::new(Field::new("item", DataType::Float32, false)),
             self.dimension as i32,
             Arc::new(values_array),
-            None,
+            Some(records.iter().map(ProximaRecord::has_vector).collect()),
         )
         .map_err(|e| anyhow::anyhow!("Failed to create fixed-size list array: {}", e))?;
 
@@ -650,6 +655,10 @@ impl StreamingParquetWriter {
         if self.config.quantization.enable_binary.unwrap_or(false) {
             let mut builder = BinaryBuilder::new();
             for record in records {
+                if !record.has_vector() {
+                    builder.append_null();
+                    continue;
+                }
                 let binary_vec = engine.quantize_to_binary(
                     record
                         .embeddings
@@ -670,6 +679,13 @@ impl StreamingParquetWriter {
             let mut max_values = Vec::with_capacity(records.len());
 
             for record in records {
+                if !record.has_vector() {
+                    int8_builder.append_null();
+                    scale_values.push(None);
+                    min_values.push(None);
+                    max_values.push(None);
+                    continue;
+                }
                 let (int8_vec, min, max) = engine.quantize_to_u8(
                     record
                         .embeddings
@@ -683,9 +699,9 @@ impl StreamingParquetWriter {
                 let range = max - min;
                 let scale = if range > 0.0 { range / 255.0 } else { 1.0 };
 
-                scale_values.push(scale);
-                min_values.push(min);
-                max_values.push(max);
+                scale_values.push(Some(scale));
+                min_values.push(Some(min));
+                max_values.push(Some(max));
             }
 
             arrays.push(Arc::new(int8_builder.finish()));

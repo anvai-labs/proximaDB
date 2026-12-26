@@ -1,0 +1,81 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-FLUSH-9: rows without a vector are not flushed, and block the rows beside them
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved** (filed 2026-12-24, fixed 2026-12-25)
+| Priority | **HIGH**: an ordinary INSERT stops the flush of its table.
+| Component | `src/storage/flush_materializer.rs`, `src/storage/memtable/specialized/wal_behavior.rs`, `src/storage/engines/helix/`
+| Relates to | TD-NOVA-1, TD-WAL-2
+|===
+
+== Problem
+
+`INSERT INTO t VALUES ('a', '[1,0]'), ('b', NULL)` wrote one batch with a row that has a vector and
+one that has none. The flush refused the whole table: "contains mixed vector/tombstone WAL batches".
+It refused again at every later flush, also after a restart.
+
+A batch of only such rows, or only deletes, was skipped: it stayed in memory and its log file stayed
+on disk, so a table whose vector column is mostly NULL grew in both with every write. By reading; the
+growth is not measured.
+
+== Fix
+
+A flush takes every batch whole, as recovery already did, and each engine stores the rows:
+
+* SST: its segment format already marks a missing vector. The format and the writer are unchanged. A
+  delete now reaches a segment by a normal flush, so a compaction has to keep it (TD-MVCCRES-3).
+* NOVA: a null in the vector column (TD-NOVA-1).
+* HELIX: a block needs one dimension for all of its rows, so the row, also a deleted one, gets a stand-in
+  vector, and the reserved property `__proximadb_no_vector` says so. The block format is unchanged. The one block
+  decoder removes both. A property of that name set by a user hides the row's vector; the write is
+  not refused.
+
+Vector search skips these rows. Reads by key, scans and SQL return them, before a flush, after it, and
+after a restart in a new process: `tests/pgwire_flush_rows_without_a_vector_e2e.rs`, on each engine. That test has
+text properties only; NOVA and HELIX do not keep every other value (TD-PROPS-1). It runs on local disk: on object
+storage, NOVA does not find a flushed row by its key (see the limits).
+
+The in-memory index (AXIS, opt-in) drops such a row before the log lets go of the delete. Without that, the
+first search after a flushed delete returned the row (`a_flushed_delete_takes_the_row_out_of_the_index`).
+Two faults of its indexes became reachable by that and are fixed here. IVF removed nothing on `remove`,
+because it looked up another key than the insert used. HNSW lost its entry point when that row was removed,
+and the next row to arrive cut the older ones off. It now takes all removed rows of a flush out in one pass,
+links their neighbours to each other, and picks a new entry point.
+The test of that found a third one, which did not need a delete: a search during an insert could end at the new
+row and return nothing else, because the row was linked on the upper layers of the graph first.
+The Arrow block writer refuses a row without a vector (TD-SST-4).
+
+== Known limits
+
+* NOVA with its data on object storage: after a flush, a read, UPDATE or DELETE by id does not find the row, without
+  an error (release notes of 0.8.0; seen on MinIO). Rows with a vector had that before; rows without one now have it
+  too. The fix gets its own TD and PR.
+* NOVA and HELIX: a flush loses objects and lists in the properties of a row, and NOVA returns numbers and booleans
+  as text and null as an empty string (TD-PROPS-1). Rows with a vector had that before; rows without one now have it too.
+* NOVA and HELIX: a search after many deletes near the query can return fewer rows than asked for, or none
+  (TD-SEARCH-DEAD-OVERFETCH-1). That was so while the deletes were in the log; it is now also so after the
+  flush, until a compaction merges the segments. By reading.
+* HELIX: a default search of a large table skips files and blocks, so it can read a row's old copy and not
+  the delete (TD-DELVEC-2). A block of deletes only is read first. In a block with other rows the stand-in is
+  zeros, or, in a compaction that reads it, the older copy's vector. A normal flush now writes such deletes;
+  before, only a restart did. By reading.
+* AXIS: an index rebuild that started before the flush can put a deleted row back until the next rebuild,
+  which the next search on an SST table starts. If a compaction of all segments removes the delete before that
+  search, the row stays until the index is dropped or the server restarts. An IVF index persisted to disk
+  keeps the row. By reading.
+* AXIS: a search of an HNSW index waits while a flush takes rows out of it. The pass reads the whole graph
+  once for each flush with deletes; its time on a large index is not measured.
+* AXIS: the HNSW graphs of a collection (one for each modality) are dropped together when more of its rows
+  were removed than are left, so a small graph can stay in use after losing most of its rows. SST fills a
+  new one on the next search, unless its segments hold no full-precision vectors. NOVA and HELIX do not fill
+  one; their searches read the segments anyway (by reading). Below that share, a search over rows in
+  separate clusters can find a little less than before: recall@10 fell from 0.92 to 0.88 with half of the
+  rows removed, in a simulation outside this repository.
+* AXIS: a delete that a flush handed over before an older insert of the same row does not hold that insert
+  back. It needs two writers of one row at the same moment, on two sides of a flush. By reading.
+* Arrow Flight's file export (`arrow_file` ticket) returns a segment file as it is. A NOVA file can now
+  hold deleted rows, with a null vector and `expires_at` 0, beside the expired and replaced copies it
+  could hold before. By reading.
