@@ -31,7 +31,7 @@ use datafusion::logical_expr::{
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
 
-use proximadb_data_model::{ProximaType, ProximaValue};
+use proximadb_data_model::{ProximaType, ProximaValue, TimeUnit};
 use proximadb_relational_algebra::{
     AggregateExpr, JoinKind, LogicalNode, NamedAggregate, SetOpKind,
 };
@@ -454,6 +454,25 @@ fn lower_expr(e: &RExpr) -> DFResult<Expr> {
                 inner.is_null()
             }
         }
+        // DataFusion has no UUID: one is its text here, as the published files
+        // hold it.
+        RExpr::Cast {
+            expr,
+            ty: ProximaType::Uuid,
+        } => match expr.as_ref() {
+            RExpr::Literal {
+                value: ProximaValue::String(text),
+                ..
+            } => match proximadb_data_model::parse_uuid_text(text) {
+                Some(uuid) => lit(proximadb_data_model::uuid_text(&uuid)),
+                None => return Err(unsupported("a text that is no uuid")),
+            },
+            RExpr::Literal {
+                value: ProximaValue::Null,
+                ..
+            } => lit(ScalarValue::Utf8(None)),
+            _ => return Err(unsupported("cast to uuid")),
+        },
         RExpr::Cast { expr, ty } => Expr::Cast(Cast::new(
             Box::new(lower_expr(expr)?),
             proxima_to_arrow(ty)?,
@@ -602,6 +621,9 @@ fn proxima_to_arrow(ty: &ProximaType) -> DFResult<arrow_schema::DataType> {
         P::String => D::Utf8,
         P::Binary => D::Binary,
         P::Date => D::Date32,
+        P::Timestamp(TimeUnit::Microsecond) => {
+            D::Timestamp(arrow_schema::TimeUnit::Microsecond, None)
+        }
         other => return Err(unsupported(format!("cast to {other:?}"))),
     })
 }
@@ -641,6 +663,7 @@ pub(crate) fn proxima_value_to_scalar(v: &ProximaValue) -> DFResult<ScalarValue>
         ProximaValue::Float32(x) => ScalarValue::Float32(Some(*x)),
         ProximaValue::Float64(x) => ScalarValue::Float64(Some(*x)),
         ProximaValue::String(s) | ProximaValue::Symbol(s) => ScalarValue::Utf8(Some(s.clone())),
+        ProximaValue::Uuid(uuid) => ScalarValue::Utf8(Some(proximadb_data_model::uuid_text(uuid))),
         other => return Err(unsupported(format!("literal {other:?}"))),
     })
 }

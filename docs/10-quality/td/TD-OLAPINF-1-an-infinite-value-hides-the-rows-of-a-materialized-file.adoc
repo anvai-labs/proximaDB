@@ -1,0 +1,41 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-OLAPINF-1: an infinite value hides the rows of a materialized table
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (filed 2026-12-24).** Reproduced; the cause is a lead, not confirmed.
+| Priority | **HIGH.** Rows are missing from an answer with a success code.
+| Component | lead: `ScalarBounds` and `prunes_comparison` in `src/datafusion/engine_adapters/manifest_plan_cache.rs`
+| Relates to | link:TD-SPINE-4-manifest-stats-pruning-and-cache.adoc[TD-SPINE-4] (file pruning from manifest statistics), link:TD-ROWORDER-1-row-engine-comparators-are-not-a-total-order.adoc[TD-ROWORDER-1]
+|===
+
+== Finding
+
+Found by a review of PR #2761 and run again on `develop` `f4f913660` on 2026-12-24. A table
+`t (id INT PRIMARY KEY, f DOUBLE PRECISION)` holds 1.5, `Infinity` and 2, and is published with
+`ALTER TABLE t MATERIALIZE`:
+
+[cols="3,1,1", options="header"]
+|===
+| Statement | PostgreSQL 19 | ProximaDB
+| `SELECT count(*) FROM t WHERE f = 1.5` | 1 | 0
+| `SELECT count(*) FROM t WHERE f > 1` | 3 | 0
+| `SELECT count(*) FROM t WHERE f < 2` | 1 | 1
+|===
+
+Before `MATERIALIZE` the answers are right. A `NaN` alone does not cause it: 1.5, 2.5 and `NaN`
+answer 1, 3 and 1. The review also saw an equality join on such a column return no row.
+
+== Lead
+
+The pruning compares the bounds of a file as JSON values, and JSON has no infinity:
+`serde_json` writes one as `null`. A bound that is `null` would then exclude every value. Not
+checked in a debugger.
+
+== Acceptance
+
+* The statements above answer as PostgreSQL's, with `Infinity`, `-Infinity` and `NaN` in the
+  column, for `REAL` and `DOUBLE PRECISION`, and for an equality join.
+* A file whose bound is not a finite number is never pruned by that bound.

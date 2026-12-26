@@ -16,6 +16,7 @@ import time, preserving the SDK's lazy gRPC boundary.
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any
 
 from .._record_ids import new_record_id
@@ -101,7 +102,7 @@ def v2_typed_value_to_python(value: Any) -> Any:
     if which == "duration_value":
         return value.duration_value
     if which == "uuid_value":
-        return bytes(value.uuid_value).hex()
+        return str(uuid.UUID(bytes=bytes(value.uuid_value)))
     if which == "binary_value":
         return bytes(value.binary_value)
     if which == "json_value":

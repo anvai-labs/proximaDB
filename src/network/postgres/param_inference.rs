@@ -130,34 +130,46 @@ pub(crate) fn plan(query: &str) -> Option<ParameterPlan> {
     })
 }
 
+/// One use of a parameter as a statement's row count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowCountUse {
+    /// The parameter's number, from 1.
+    pub(crate) parameter: usize,
+    /// Where its placeholder token starts in the statement's text.
+    pub(crate) location: sqlparser::tokenizer::Location,
+    /// `OFFSET` (PostgreSQL's message names it) rather than `LIMIT` / `FETCH`.
+    pub(crate) offset: bool,
+}
+
 /// Collects the parameters a statement's `LIMIT`, `OFFSET` and `FETCH FIRST`
 /// clauses use as their row count.
 #[derive(Default)]
 struct RowCounts {
     parameters: Vec<usize>,
     locations: Vec<sqlparser::tokenizer::Location>,
+    offsets: Vec<bool>,
 }
 impl Visitor for RowCounts {
     type Break = ();
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
-        let mut counts: Vec<&Expr> = Vec::new();
+        let mut counts: Vec<(&Expr, bool)> = Vec::new();
         if let Some(fetch) = &query.fetch
             && let Some(quantity) = &fetch.quantity
         {
-            counts.push(quantity);
+            counts.push((quantity, false));
         }
         match &query.limit_clause {
             Some(LimitClause::LimitOffset { limit, offset, .. }) => {
-                counts.extend(limit.as_ref());
-                counts.extend(offset.as_ref().map(|offset| &offset.value));
+                counts.extend(limit.as_ref().map(|limit| (limit, false)));
+                counts.extend(offset.as_ref().map(|offset| (&offset.value, true)));
             }
             Some(LimitClause::OffsetCommaLimit { offset, limit }) => {
-                counts.push(offset);
-                counts.push(limit);
+                counts.push((offset, true));
+                counts.push((limit, false));
             }
             None => {}
         }
-        for mut count in counts {
+        for (mut count, offset) in counts {
             while let Expr::Nested(inner)
             | Expr::UnaryOp {
                 op: UnaryOperator::Plus,
@@ -171,6 +183,7 @@ impl Visitor for RowCounts {
             {
                 self.parameters.push(parameter);
                 self.locations.push(value.span.start);
+                self.offsets.push(offset);
             }
         }
         ControlFlow::Continue(())
@@ -213,18 +226,30 @@ pub(crate) fn row_count_parameters(query: &str) -> Vec<usize> {
     only
 }
 
-/// Every parameter a statement uses as a row count — `LIMIT $n`,
-/// `OFFSET $n`, `FETCH FIRST $n ROWS` — wherever else it may appear, once per
-/// use: the parameters Bind must keep a bare number for the reader, whatever
-/// their declared type.
-pub(crate) fn row_count_parameter_uses(query: &str) -> Vec<usize> {
+/// Every use of a parameter as a statement's row count — `LIMIT $n`,
+/// `OFFSET $n`, `FETCH FIRST $n ROWS` — wherever else the parameter may
+/// appear, once per use with where its token is: Bind writes each of these
+/// occurrences as the bare number the reader takes, whatever the parameter's
+/// declared type.
+pub(crate) fn row_count_uses(query: &str) -> Vec<RowCountUse> {
     let Some(statements) = parse_statements(query) else {
         return vec![];
     };
-    match statements.as_slice() {
-        [statement] => RowCounts::collect(statement).parameters,
-        _ => vec![],
-    }
+    let [statement] = statements.as_slice() else {
+        return vec![];
+    };
+    let counts = RowCounts::collect(statement);
+    counts
+        .parameters
+        .into_iter()
+        .zip(counts.locations)
+        .zip(counts.offsets)
+        .map(|((parameter, location), offset)| RowCountUse {
+            parameter,
+            location,
+            offset,
+        })
+        .collect()
 }
 
 impl RowCounts {
@@ -264,6 +289,220 @@ pub(crate) fn width_sensitive_locations(query: &str) -> Vec<sqlparser::tokenizer
         .retain(|loc| counts.locations.binary_search(loc).is_err());
     sensitive.parameters.sort_unstable();
     sensitive.parameters
+}
+
+fn conflict_update(insert: &sqlparser::ast::Insert) -> Option<&sqlparser::ast::DoUpdate> {
+    use sqlparser::ast::{OnConflictAction, OnInsert};
+    match insert.on.as_ref()? {
+        OnInsert::OnConflict(conflict) => match &conflict.action {
+            OnConflictAction::DoUpdate(update) => Some(update),
+            OnConflictAction::DoNothing => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a statement is an `INSERT … ON CONFLICT DO UPDATE`, whose
+/// expressions the relational engine lowers.
+pub(crate) fn updates_on_conflict(query: &str) -> bool {
+    query.to_ascii_lowercase().contains("conflict")
+        && parse_statements(query).is_some_and(|statements| {
+            matches!(statements.as_slice(),
+                [sqlparser::ast::Statement::Insert(insert)] if conflict_update(insert).is_some())
+        })
+}
+
+/// The $n tokens that are themselves a value an `INSERT … ON CONFLICT DO
+/// UPDATE` assigns — the whole of it, an argument of its `COALESCE` or a result
+/// of its `CASE` — and those an `IS [NOT] NULL` tests, whose text is not read.
+/// The operand of a comparison is neither.
+pub(crate) fn conflict_assignment_locations(query: &str) -> Vec<sqlparser::tokenizer::Location> {
+    let mut locations = Vec::new();
+    if let Some(statements) = parse_statements(query)
+        && let [sqlparser::ast::Statement::Insert(insert)] = statements.as_slice()
+        && let Some(update) = conflict_update(insert)
+    {
+        for set in &update.assignments {
+            assigned_parameters(&set.value, &mut locations);
+        }
+        let _ = sqlparser::ast::visit_expressions(update, |expr: &Expr| {
+            if let Expr::IsNull(tested) | Expr::IsNotNull(tested) = expr {
+                parameter_location(tested, &mut locations);
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    locations
+}
+
+/// Adds the location of a bare $n, in parentheses or not.
+fn parameter_location(expr: &Expr, locations: &mut Vec<sqlparser::tokenizer::Location>) {
+    match expr {
+        Expr::Nested(inner) => parameter_location(inner, locations),
+        Expr::Value(value) if parameter_number(&value.value.to_string()).is_some() => {
+            locations.push(value.span.start);
+        }
+        _ => {}
+    }
+}
+
+fn assigned_parameters(value: &Expr, locations: &mut Vec<sqlparser::tokenizer::Location>) {
+    match value {
+        Expr::Value(_) => parameter_location(value, locations),
+        Expr::Nested(inner) => assigned_parameters(inner, locations),
+        Expr::Function(function) if function.name.to_string().eq_ignore_ascii_case("coalesce") => {
+            if let FunctionArguments::List(list) = &function.args {
+                for argument in &list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) = argument {
+                        assigned_parameters(argument, locations);
+                    }
+                }
+            }
+        }
+        Expr::Case {
+            conditions,
+            else_result,
+            ..
+        } => {
+            for when in conditions {
+                assigned_parameters(&when.result, locations);
+            }
+            if let Some(value) = else_result {
+                assigned_parameters(value, locations);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The $n tokens a statement's WHERE clauses use as predicate operands —
+/// compared, listed in an `IN`, bounded in a `BETWEEN`, matched by a `LIKE`
+/// pattern, combined in arithmetic or, with `in_casts`, read by a cast the
+/// client wrote. Bind writes a parameter there as a value of its declared type
+/// (`CAST('x' AS TEXT)`), where an untyped literal would be read as the
+/// column's type or as the cast's. The array of an `= ANY($1)` is no operand.
+/// A SELECT's (every set operand and `WITH` body), an UPDATE's and a DELETE's
+/// WHERE, and the WHERE and SET values of an `ON CONFLICT DO UPDATE`.
+pub(crate) fn predicate_operand_locations(
+    query: &str,
+    in_casts: bool,
+) -> Vec<sqlparser::tokenizer::Location> {
+    use sqlparser::ast::Statement;
+    let Some(statements) = parse_statements(query) else {
+        return Vec::new();
+    };
+    let [statement] = statements.as_slice() else {
+        return Vec::new();
+    };
+    let mut operands = PredicateOperands {
+        in_casts,
+        ..Default::default()
+    };
+    let mut selections: Vec<&Expr> = Vec::new();
+    fn body_selections<'a>(body: &'a SetExpr, selections: &mut Vec<&'a Expr>) {
+        match body {
+            SetExpr::Select(select) => selections.extend(select.selection.as_ref()),
+            SetExpr::Query(query) => query_selections(query, selections),
+            SetExpr::SetOperation { left, right, .. } => {
+                body_selections(left, selections);
+                body_selections(right, selections);
+            }
+            _ => {}
+        }
+    }
+    fn query_selections<'a>(query: &'a Query, selections: &mut Vec<&'a Expr>) {
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                query_selections(&cte.query, selections);
+            }
+        }
+        body_selections(&query.body, selections);
+    }
+    match statement {
+        Statement::Query(query) => query_selections(query, &mut selections),
+        Statement::Update(update) => selections.extend(update.selection.as_ref()),
+        Statement::Delete(delete) => selections.extend(delete.selection.as_ref()),
+        Statement::Insert(insert) => {
+            if let Some(update) = conflict_update(insert) {
+                selections.extend(update.assignments.iter().map(|set| &set.value));
+                selections.extend(update.selection.as_ref());
+            }
+        }
+        _ => {}
+    }
+    for selection in selections {
+        let _ = selection.visit(&mut operands);
+    }
+    operands.sorted()
+}
+
+/// The $n tokens of a query, wherever an expression stands: not under a cast
+/// the client wrote, nor the array of an `= ANY($1)`. A parameter declared a
+/// UUID is one in each of them; as a quoted text, `COALESCE($1, $2) = b.u` in
+/// a JOIN's ON or a HAVING compares a text with a UUID.
+pub(crate) fn query_parameter_locations(query: &str) -> Vec<sqlparser::tokenizer::Location> {
+    let Some(statements) = parse_statements(query) else {
+        return Vec::new();
+    };
+    let [statement @ sqlparser::ast::Statement::Query(_)] = statements.as_slice() else {
+        return Vec::new();
+    };
+    let mut operands = PredicateOperands::default();
+    let _ = statement.visit(&mut operands);
+    operands.sorted()
+}
+
+/// Collects the placeholders under a WHERE.
+#[derive(Default)]
+struct PredicateOperands {
+    /// Whether one under a cast the client wrote counts.
+    in_casts: bool,
+    casts: usize,
+    /// Those that are the array of an ANY or ALL.
+    arrays: Vec<sqlparser::tokenizer::Location>,
+    locations: Vec<sqlparser::tokenizer::Location>,
+}
+
+impl PredicateOperands {
+    fn sorted(mut self) -> Vec<sqlparser::tokenizer::Location> {
+        self.locations
+            .retain(|location| !self.arrays.contains(location));
+        self.locations.sort_unstable();
+        self.locations.dedup();
+        self.locations
+    }
+}
+
+impl Visitor for PredicateOperands {
+    type Break = ();
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        match expr {
+            Expr::Cast { .. } | Expr::TypedString { .. } => self.casts += 1,
+            Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => {
+                let mut array = right.as_ref();
+                while let Expr::Nested(inner) | Expr::Cast { expr: inner, .. } = array {
+                    array = inner;
+                }
+                if let Expr::Value(value) = array {
+                    self.arrays.push(value.span.start);
+                }
+            }
+            Expr::Value(value)
+                if (self.in_casts || self.casts == 0)
+                    && parameter_number(&value.value.to_string()).is_some() =>
+            {
+                self.locations.push(value.span.start);
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+    fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if matches!(expr, Expr::Cast { .. } | Expr::TypedString { .. }) {
+            self.casts -= 1;
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Collects the parameters under a width-deciding node.
@@ -4164,6 +4403,137 @@ mod tests {
         assert!(row_count_parameters("SELECT 1 LIMIT").is_empty());
     }
 
+    /// Every use of a parameter as a row count is one entry: its number, the
+    /// token of that use (two uses of one parameter are two entries) and the
+    /// clause it is in (`OFFSET`, or a `LIMIT` / `FETCH FIRST`).
+    #[test]
+    fn row_count_uses_name_each_use_and_its_clause() {
+        fn uses(query: &str) -> Vec<(usize, String, bool)> {
+            let tokens: Vec<_> = sqlparser::tokenizer::Tokenizer::new(&GenericDialect {}, query)
+                .tokenize_with_location()
+                .unwrap()
+                .into_iter()
+                .collect();
+            super::row_count_uses(query)
+                .into_iter()
+                .map(|used| {
+                    let at = tokens
+                        .iter()
+                        .position(|tok| tok.span.start == used.location)
+                        .unwrap_or_else(|| panic!("{query}: {used:?}"));
+                    let before = tokens[..at]
+                        .iter()
+                        .rev()
+                        .find(|tok| {
+                            !matches!(tok.token, sqlparser::tokenizer::Token::Whitespace(_))
+                        })
+                        .map(|tok| tok.token.to_string())
+                        .unwrap_or_default();
+                    (used.parameter, before, used.offset)
+                })
+                .collect()
+        }
+        assert_eq!(uses("SELECT 1 LIMIT $1"), [(1, "LIMIT".into(), false)]);
+        assert_eq!(uses("SELECT 1 LIMIT +$1"), [(1, "+".into(), false)]);
+        assert_eq!(uses("SELECT 1 LIMIT ($1)"), [(1, "(".into(), false)]);
+        assert_eq!(uses("SELECT 1 OFFSET $1"), [(1, "OFFSET".into(), true)]);
+        assert_eq!(
+            uses("SELECT 1 LIMIT $1 OFFSET ($2)"),
+            [(1, "LIMIT".into(), false), (2, "(".into(), true)]
+        );
+        assert_eq!(
+            uses("SELECT 1 FETCH FIRST $1 ROWS ONLY"),
+            [(1, "FIRST".into(), false)]
+        );
+        // The same parameter as both counts: two uses, and the one in the
+        // WHERE is none.
+        assert_eq!(
+            uses("SELECT 1 WHERE $1 > 0 LIMIT $1 OFFSET $1"),
+            [(1, "LIMIT".into(), false), (1, "OFFSET".into(), true)]
+        );
+        assert!(uses("SELECT $1").is_empty());
+        assert!(uses("SELECT 1 LIMIT $1 + 1").is_empty());
+    }
+
+    /// The parameters whose placeholder tokens start at one of `sites`, in
+    /// text order.
+    fn parameters_at(query: &str, sites: &[sqlparser::tokenizer::Location]) -> Vec<usize> {
+        let mut params = Vec::new();
+        for tok in sqlparser::tokenizer::Tokenizer::new(&GenericDialect {}, query)
+            .tokenize_with_location()
+            .unwrap()
+        {
+            if sites.contains(&tok.span.start) {
+                params.push(super::parameter_number(&tok.token.to_string()).unwrap());
+            }
+        }
+        params
+    }
+
+    /// A text-typed parameter's predicate-operand sites: every placeholder
+    /// under a SELECT's, an UPDATE's or a DELETE's WHERE — compared, listed,
+    /// bounded, a LIKE pattern, under arithmetic, and on request under a cast
+    /// the client wrote — and under the SET and WHERE of an `ON CONFLICT DO
+    /// UPDATE`; but no array of an ANY, and none in a projection, an UPDATE's
+    /// assignment or an INSERT's values.
+    #[test]
+    fn predicate_operands_are_the_where_placeholders_outside_a_written_cast() {
+        let operands =
+            |query: &str| parameters_at(query, &super::predicate_operand_locations(query, false));
+        let in_casts =
+            |query: &str| parameters_at(query, &super::predicate_operand_locations(query, true));
+        assert_eq!(
+            in_casts("SELECT 1 WHERE t = $1::text AND i = -$2::int"),
+            [1, 2]
+        );
+        assert_eq!(
+            in_casts("SELECT $1::int FROM t WHERE i = ANY($2) OR i = ANY($3::int[])"),
+            Vec::<usize>::new()
+        );
+        assert_eq!(operands("SELECT 1 WHERE i = $1"), [1]);
+        assert_eq!(operands("SELECT 1 WHERE i = $1 AND t LIKE $2"), [1, 2]);
+        assert_eq!(
+            operands("SELECT 1 WHERE i IN ($1, $2) OR t BETWEEN $3 AND $4"),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(operands("SELECT 1 WHERE i = $1 + 1"), [1]);
+        assert_eq!(operands("SELECT 1 WHERE t = $1::text"), Vec::<usize>::new());
+        assert_eq!(
+            operands("SELECT 1 WHERE t = CAST($1 AS text)"),
+            Vec::<usize>::new()
+        );
+        assert_eq!(operands("SELECT $1 FROM t WHERE i = $2"), [2]);
+        assert_eq!(operands("SELECT $1 FROM t"), Vec::<usize>::new());
+        assert_eq!(operands("UPDATE t SET t = $1 WHERE id = $2"), [2]);
+        assert_eq!(operands("UPDATE t SET t = $1"), Vec::<usize>::new());
+        assert_eq!(operands("DELETE FROM t WHERE id = $1"), [1]);
+        assert_eq!(operands("DELETE FROM t"), Vec::<usize>::new());
+        assert_eq!(
+            operands(
+                "INSERT INTO t (id, t) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET t = $3 WHERE t = $4"
+            ),
+            [3, 4]
+        );
+        assert!(super::updates_on_conflict(
+            "INSERT INTO t (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET t = $2"
+        ));
+        for query in [
+            "INSERT INTO t (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO conflicts (id) VALUES ($1)",
+            "SELECT 1 FROM conflicts WHERE id = $1",
+        ] {
+            assert!(!super::updates_on_conflict(query), "{query}");
+        }
+        assert_eq!(
+            operands("SELECT 1 FROM a UNION ALL SELECT 2 FROM b WHERE b.i = $1"),
+            [1]
+        );
+        assert_eq!(
+            operands("WITH c AS (SELECT 1 FROM b WHERE b.i = $1) SELECT 2 FROM c WHERE c.i = $2"),
+            [1, 2]
+        );
+    }
+
     /// A parameter under a unary sign, an arithmetic operator or a cast —
     /// through parentheses, in a SELECT, an UPDATE, a DELETE or an INSERT — is
     /// one whose declared width decides the answer; a comparison operand, a
@@ -4172,16 +4542,7 @@ mod tests {
     #[test]
     fn width_sensitive_parameters_are_under_an_operator_or_a_cast() {
         fn width_sensitive_parameters(query: &str) -> Vec<usize> {
-            let sites = super::width_sensitive_locations(query);
-            let mut params = Vec::new();
-            for tok in sqlparser::tokenizer::Tokenizer::new(&GenericDialect {}, query)
-                .tokenize_with_location()
-                .unwrap()
-            {
-                if sites.contains(&tok.span.start) {
-                    params.push(super::parameter_number(&tok.token.to_string()).unwrap());
-                }
-            }
+            let mut params = parameters_at(query, &super::width_sensitive_locations(query));
             params.sort_unstable();
             params.dedup();
             params

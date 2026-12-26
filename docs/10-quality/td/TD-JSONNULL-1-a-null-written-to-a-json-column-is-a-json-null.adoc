@@ -1,0 +1,39 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-JSONNULL-1: a NULL written to a JSON column is a JSON null
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (filed 2026-12-24).** Reproduced; the cause is not looked at.
+| Priority | **HIGH.** A `DELETE` removes rows it must keep.
+| Component | the SQL write path of a JSON or JSONB column (`src/services/dml/mod.rs`)
+| Relates to | link:TD-PGWIRE-PARITY-2-constant-select-differences-from-postgresql.adoc[TD-PGWIRE-PARITY-2]
+|===
+
+== Finding
+
+Found by a review of PR #2761 and run again on `develop` `f4f913660` on 2026-12-24:
+
+[source,sql]
+----
+CREATE TABLE jn (id INT PRIMARY KEY, j JSONB);
+INSERT INTO jn VALUES (1, NULL);
+INSERT INTO jn (id) VALUES (2);
+----
+
+[cols="3,1,1", options="header"]
+|===
+| Statement | PostgreSQL 19 | ProximaDB
+| `SELECT id FROM jn WHERE j IS NULL` | 1, 2 | 2
+| `DELETE FROM jn WHERE j IS NOT NULL` | deletes no row | deletes row 1
+|===
+
+A column the `INSERT` leaves out is a real NULL. The review saw the same after
+`UPDATE … SET j = NULL` and an upsert's `SET j = NULL`, and `count(j)` counts the row.
+
+== Acceptance
+
+* The statements above answer as PostgreSQL's, for JSON and JSONB, whichever statement wrote the
+  NULL, and `'null'::jsonb` stays a value that is not NULL.
+* Rows written before the fix: a reader cannot tell the two apart. Say so in the changelog.

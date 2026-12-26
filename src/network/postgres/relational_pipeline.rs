@@ -24,7 +24,6 @@
 //!   table is seeded with 3 rows so operators can demonstrate
 //!   the new path end-to-end via psql.
 
-use crate::core::numeric_order::{DecimalRef, cmp_decimal_ref, float_order};
 use crate::query::execution::{
     ExecutionControls, ExecutionPipelineResult, NativeVolcanoEngine, normalize_table_key,
 };
@@ -40,13 +39,15 @@ use proximadb_relational_engine::{
     EngineReaderFactory, InMemoryRelationalEngine, RelationalWriter,
 };
 use proximadb_relational_executor::{ExecError, NodeMetric, ReaderFactory};
-use proximadb_relational_frontend::{CatalogLookup, LoweringDecline, lower_sql};
+use proximadb_relational_frontend::{CatalogLookup, FrontendError, LoweringDecline, lower_sql};
 use proximadb_relational_planner::{
     CapabilityResolver, PhysicalPlan, Planner, StaticCapabilities, explain_physical,
     measure_geometry, stack_probe,
 };
 use proximadb_relational_reader::{ReaderCapabilities, ReaderError, RelationalReader, ScanContext};
-use proximadb_relational_types::{ColumnInfo, Expr, ExprError, RelationalRow, RelationalSchema};
+use proximadb_relational_types::{
+    ColumnInfo, Expr, ExprError, RelationalRow, RelationalSchema, read_uuid_cells,
+};
 use sqlparser::ast::{
     BinaryOperator, DataType, Expr as SqlExpr, GroupByExpr, LimitClause, OrderByKind,
     Query as SqlQuery, Select, SelectItem, SetExpr, SetOperator, Statement, TableFactor,
@@ -84,7 +85,27 @@ use super::types::PgType;
 #[derive(Debug, Clone, PartialEq)]
 struct PgVectorSelectPlan {
     search: VectorSearchExpr,
+    /// The WHERE and the relation it names, as written. A table's rows are
+    /// filtered by it as [`vector_row_filter`] reads it, a collection's as
+    /// [`Self::collection_search`] does.
+    selection: Option<(SqlExpr, TableFactor)>,
     output: Vec<PgVectorOutputColumn>,
+}
+
+impl PgVectorSelectPlan {
+    /// The search of a native collection, whose filter knows comparisons of
+    /// fields and constants only.
+    fn collection_search(&self) -> Result<VectorSearchExpr, String> {
+        let filter = self
+            .selection
+            .as_ref()
+            .map(|(selection, _)| lower_vector_filter(selection))
+            .transpose()?;
+        Ok(VectorSearchExpr {
+            filter,
+            ..self.search.clone()
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -157,6 +178,7 @@ fn lower_pgvector_select(sql: &str) -> Result<Option<PgVectorSelectPlan>, String
 fn lower_pgvector_query(search: &PgVectorSearch<'_>) -> Result<PgVectorSelectPlan, String> {
     let PgVectorSearch {
         ordering,
+        relation,
         table,
         projection,
         selection,
@@ -177,7 +199,6 @@ fn lower_pgvector_query(search: &PgVectorSearch<'_>) -> Result<PgVectorSelectPla
     proximadb_search_types::top_k_limit::check_top_k(u64::from(top_k))
         .map_err(|e| format!("pgvector LIMIT: {e}"))?;
 
-    let filter = selection.map(lower_vector_filter).transpose()?;
     let output = lower_pgvector_projection(projection, ordering, Operands::Bound)?;
 
     Ok(PgVectorSelectPlan {
@@ -188,9 +209,10 @@ fn lower_pgvector_query(search: &PgVectorSearch<'_>) -> Result<PgVectorSelectPla
             top_k,
             threshold: None,
             metric: ordering.metric,
-            filter,
+            filter: None,
             params: VectorSearchParams::default(),
         },
+        selection: selection.map(|selection| (selection.clone(), (*relation).clone())),
         output,
     })
 }
@@ -206,6 +228,7 @@ struct PgVectorOrdering<'a> {
 /// The parts of a pgvector search. Every other clause has been refused.
 struct PgVectorSearch<'a> {
     ordering: PgVectorOrdering<'a>,
+    relation: &'a TableFactor,
     table: &'a sqlparser::ast::ObjectName,
     projection: &'a [SelectItem],
     selection: Option<&'a SqlExpr>,
@@ -376,6 +399,7 @@ fn pgvector_search(query: &SqlQuery) -> Result<Option<PgVectorSearch<'_>>, Strin
     };
     Ok(Some(PgVectorSearch {
         ordering,
+        relation: &from.relation,
         table,
         projection,
         selection: selection.as_ref(),
@@ -737,6 +761,44 @@ fn lower_vector_filter(
     }
 }
 
+/// The WHERE of a vector search over a table. A comparison of a path into a
+/// JSON column is no predicate of the table's other SELECTs, so it is read as
+/// [`lower_vector_filter`] reads it; every other condition as they read it.
+fn vector_row_filter(
+    expr: &SqlExpr,
+    relation: &TableFactor,
+) -> anyhow::Result<crate::services::dml::VectorRowFilter> {
+    use crate::services::dml::VectorRowFilter;
+    match expr {
+        SqlExpr::Nested(inner) => vector_row_filter(inner, relation),
+        SqlExpr::BinaryOp {
+            left,
+            op: op @ (BinaryOperator::And | BinaryOperator::Or),
+            right,
+        } => {
+            let parts = vec![
+                vector_row_filter(left, relation)?,
+                vector_row_filter(right, relation)?,
+            ];
+            Ok(if matches!(op, BinaryOperator::And) {
+                VectorRowFilter::All(parts)
+            } else {
+                VectorRowFilter::Any(parts)
+            })
+        }
+        SqlExpr::BinaryOp { left, .. }
+            if sql_column_name(left).is_none() && vector_filter_field(left).is_some() =>
+        {
+            lower_vector_filter(expr)
+                .map(VectorRowFilter::Path)
+                .map_err(anyhow::Error::msg)
+        }
+        _ => crate::query::sql_frontend::SqlFrontendParser::new()
+            .select_where_clause(expr.clone(), Some(relation))
+            .map(VectorRowFilter::Columns),
+    }
+}
+
 fn vector_filter_field(expr: &SqlExpr) -> Option<String> {
     if let Some(field) = sql_column_name(expr) {
         return Some(field);
@@ -833,13 +895,17 @@ async fn execute_pgvector_plan(
             matches!(column, PgVectorOutputColumn::Metadata { source, .. } if source.eq_ignore_ascii_case("metadata"))
         }))
         .then_some(requested_metadata.as_slice());
+        let filter = plan
+            .selection
+            .as_ref()
+            .map(|(selection, relation)| vector_row_filter(selection, relation));
         let exact = match dml
             .search_table_vectors_exact(
                 &plan.search.collection,
                 vector_column,
                 &plan.search.query_vector,
                 plan.search.top_k as usize,
-                plan.search.filter.as_ref(),
+                filter,
                 plan.search.metric,
                 metadata_columns,
                 tenant_context,
@@ -852,20 +918,26 @@ async fn execute_pgvector_plan(
             // it: fall through to the collection path, which answers exactly
             // as for a name that does not exist.
             Err(error) if proximadb_catalog::TableNotVisible::is(&error) => None,
-            other => {
-                other.map_err(|error| format!("catalog-table vector search failed: {error}"))?
-            }
+            other => other.map_err(|error| {
+                match proximadb_catalog::relational::find_relational_constraint_violation(&error) {
+                    Some(violation) => coded_error(violation.sqlstate(), &error),
+                    None => match super::protocol::not_found_sqlstate(&error.to_string()) {
+                        Some(sqlstate) => coded_error(sqlstate, &error),
+                        None => format!("catalog-table vector search failed: {error}"),
+                    },
+                }
+            })?,
         };
         match exact {
             Some(results) => results,
             None => vector_ops
-                .unified_search_native(&plan.search, identity)
+                .unified_search_native(&plan.collection_search()?, identity)
                 .await
                 .map_err(|error| format!("native collection vector search failed: {error}"))?,
         }
     } else {
         vector_ops
-            .unified_search_native(&plan.search, identity)
+            .unified_search_native(&plan.collection_search()?, identity)
             .await
             .map_err(|error| format!("native collection vector search failed: {error}"))?
     };
@@ -2793,12 +2865,23 @@ async fn execute_physical<F: ReaderFactory>(
     let started = std::time::Instant::now();
     let result = NativeVolcanoEngine::execute_physical(physical, factory, controls)
         .await
-        .map_err(|e| e.to_string());
+        .map_err(execution_error_text);
     crate::observability::io_trace::record_compute_ms(
         "native",
         started.elapsed().as_millis() as u64,
     );
     result
+}
+
+/// A native execution failure as the pipeline's text error channel carries
+/// it: a typed operator failure with a PostgreSQL class keeps its code in
+/// front of its message ([`coded_error`]); anything else is the engine's
+/// message.
+fn execution_error_text(error: crate::query::execution::engine::ExecutionError) -> String {
+    match error.postgresql() {
+        Some((code, message)) => coded_error(code, message),
+        None => error.to_string(),
+    }
 }
 
 /// Like [`execute_physical`] but meters every operator (EXPLAIN ANALYZE): returns the
@@ -2817,7 +2900,7 @@ async fn execute_physical_metered<F: ReaderFactory>(
     }
     NativeVolcanoEngine::execute_physical_metered(physical, factory, ExecutionControls::default())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(execution_error_text)
 }
 
 /// Availability boundary for TD-REL-LOWER-2: after planner normalization,
@@ -2858,6 +2941,12 @@ fn plan_over_snapshot(
 ) -> Option<Result<PhysicalPlan, String>> {
     let logical = match lower_sql(sql, snapshot) {
         Ok(p) => p,
+        // A refusal of the statement, not a decline: no other reader has the
+        // operator, or reads the text.
+        Err(e @ FrontendError::UndefinedOperator(_)) => {
+            return Some(Err(coded_error("42883", e)));
+        }
+        Err(e @ FrontendError::InvalidUuid(_)) => return Some(Err(coded_error("22P02", e))),
         Err(e) => {
             tracing::debug!(
                 target: "proximadb::pgwire::new_pipeline",
@@ -3778,6 +3867,14 @@ impl DmlTableReader {
         }
         Ok(Arc::new(RelationalSchema::new(cols)))
     }
+
+    /// Whole rows of the store as the engine's expressions read them.
+    fn engine_rows(&self, mut rows: Vec<RelationalRow>) -> Vec<RelationalRow> {
+        for row in &mut rows {
+            read_uuid_cells(&self.full_schema, row);
+        }
+        rows
+    }
 }
 
 #[async_trait]
@@ -3822,15 +3919,20 @@ impl RelationalReader for DmlTableReader {
         // engine could not evaluate dropped every row and presented as a clean empty
         // result. `scan_table_relational` now surfaces the captured error; a query
         // native cannot serve fails loudly and the OLAP route answers it (ADR-039).
+        let full_schema = Arc::clone(&self.full_schema);
         let row_pred = move |full_row: &[ProximaValue]| -> Result<bool, ExprError> {
             match &predicate {
-                Some(expr) => match expr.eval(&full_row.to_vec(), builtins())? {
-                    ProximaValue::Boolean(b) => Ok(b),
-                    // SQL three-valued logic: NULL (and any non-boolean predicate
-                    // result) is not TRUE, so the row is excluded — this is a
-                    // *value*, not an error, and is the correct filter semantics.
-                    _ => Ok(false),
-                },
+                Some(expr) => {
+                    let mut row = full_row.to_vec();
+                    read_uuid_cells(&full_schema, &mut row);
+                    match expr.eval(&row, builtins())? {
+                        ProximaValue::Boolean(b) => Ok(b),
+                        // SQL three-valued logic: NULL (and any non-boolean predicate
+                        // result) is not TRUE, so the row is excluded — this is a
+                        // *value*, not an error, and is the correct filter semantics.
+                        _ => Ok(false),
+                    }
+                }
                 None => Ok(true),
             }
         };
@@ -3842,7 +3944,7 @@ impl RelationalReader for DmlTableReader {
             None
         };
         let limit = ctx.limit.map(|l| l as usize);
-        let (_schema, rows) = self
+        let (_schema, mut rows) = self
             .dml
             .scan_table_relational(
                 &self.table_name,
@@ -3853,7 +3955,10 @@ impl RelationalReader for DmlTableReader {
                 self.identity.as_borrowed(),
             )
             .await
-            .map_err(|e| ReaderError::Storage(e.to_string()))?;
+            .map_err(reader_error)?;
+        for row in &mut rows {
+            read_uuid_cells(&output_schema, row);
+        }
         self.open_state = Some(ReaderOpenState {
             output_schema,
             rows,
@@ -3898,6 +4003,7 @@ impl RelationalReader for DmlTableReader {
         self.dml
             .point_lookup_relational(&self.table_name, &key_str, self.tenant.as_ref())
             .await
+            .map(|row| self.engine_rows(row.into_iter().collect()).pop())
             .map_err(|e| ReaderError::Storage(e.to_string()))
     }
 
@@ -3932,6 +4038,7 @@ impl RelationalReader for DmlTableReader {
         self.dml
             .point_lookup_batch_relational(&self.table_name, &key_strs, self.tenant.as_ref())
             .await
+            .map(|rows| self.engine_rows(rows))
             .map_err(|e| ReaderError::Storage(e.to_string()))
     }
 
@@ -3972,12 +4079,24 @@ impl RelationalReader for DmlTableReader {
                 self.tenant.as_ref(),
             )
             .await
+            .map(|rows| rows.map(|rows| self.engine_rows(rows)))
             .map_err(|e| ReaderError::Storage(e.to_string()))
     }
 
     async fn close(&mut self) -> Result<(), ReaderError> {
         self.open_state = None;
         Ok(())
+    }
+}
+
+/// A DML scan failure as the reader reports it. A predicate's typed
+/// evaluation error stays typed ([`ReaderError::PredicateEval`]), so its
+/// PostgreSQL class — 22003 an overflow, 22012 a zero divisor — reaches the
+/// wire; anything else is the service's own message.
+fn reader_error(error: anyhow::Error) -> ReaderError {
+    match error.downcast_ref::<ExprError>() {
+        Some(expression) => ReaderError::PredicateEval(expression.clone()),
+        None => ReaderError::Storage(error.to_string()),
     }
 }
 
@@ -4011,17 +4130,6 @@ pub fn pg_type_for(t: &ProximaType) -> PgType {
     }
 }
 
-/// Nanoseconds in one `unit`.
-fn unit_nanos(unit: proximadb_data_model::TimeUnit) -> i64 {
-    use proximadb_data_model::TimeUnit as U;
-    match unit {
-        U::Second => 1_000_000_000,
-        U::Millisecond => 1_000_000,
-        U::Microsecond => 1_000,
-        U::Nanosecond => 1,
-    }
-}
-
 /// `HH:MM:SS[.ffffff]`, Postgres style: up to microseconds, trailing zeros trimmed.
 fn pg_time_of_day(t: chrono::NaiveTime) -> String {
     use chrono::Timelike;
@@ -4047,7 +4155,7 @@ pub fn wire_text(v: &ProximaValue) -> Option<String> {
     use ProximaValue as V;
     let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?.and_hms_opt(0, 0, 0)?;
     let datetime = |ticks: i64, unit| {
-        let nanos = (ticks as i128) * (unit_nanos(unit) as i128);
+        let nanos = proximadb_data_model::value_order::nanoseconds_of(ticks, unit);
         let secs = nanos.div_euclid(1_000_000_000) as i64;
         let sub = nanos.rem_euclid(1_000_000_000) as u32;
         chrono::DateTime::from_timestamp(secs, sub).map(|d| d.naive_utc())
@@ -4075,24 +4183,10 @@ pub fn wire_text(v: &ProximaValue) -> Option<String> {
                 .map(|d| pg_time_of_day(d.time()))
                 .unwrap_or_else(|| t.to_string()),
         ),
-        // PostgreSQL spells infinity in full. Preserve the existing
-        // canonical encoding for secondary index and lookup keys.
-        V::Float16(x) | V::Float32(x) if x.is_infinite() => Some(
-            if x.is_sign_negative() {
-                "-Infinity"
-            } else {
-                "Infinity"
-            }
-            .into(),
-        ),
-        V::Float64(x) if x.is_infinite() => Some(
-            if x.is_sign_negative() {
-                "-Infinity"
-            } else {
-                "Infinity"
-            }
-            .into(),
-        ),
+        // As the float output functions print them (`1e+15`, `Infinity`); a
+        // secondary index and a lookup key keep `text_encode`'s form.
+        V::Float16(x) | V::Float32(x) => Some(crate::core::float_text::float4_text(*x)),
+        V::Float64(x) => Some(crate::core::float_text::float8_text(*x)),
         other => text_encode(other),
     }
 }
@@ -4127,25 +4221,7 @@ pub fn text_encode(v: &ProximaValue) -> Option<String> {
         }
         V::Date(d) => d.to_string(),
         V::Time(t, _) | V::Timestamp(t, _) | V::TimestampTz(t, _) => t.to_string(),
-        V::Uuid(u) | V::ULID(u) => format!(
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            u[0],
-            u[1],
-            u[2],
-            u[3],
-            u[4],
-            u[5],
-            u[6],
-            u[7],
-            u[8],
-            u[9],
-            u[10],
-            u[11],
-            u[12],
-            u[13],
-            u[14],
-            u[15]
-        ),
+        V::Uuid(u) | V::ULID(u) => proximadb_data_model::uuid_text(u),
         V::Json(j) | V::Jsonb(j) => j.to_string(),
         V::Array(values) => {
             // Element NULL renders as the empty field in a Postgres array
@@ -4170,574 +4246,6 @@ pub fn text_encode(v: &ProximaValue) -> Option<String> {
         })
         .to_string(),
     })
-}
-
-/// A total order over [`ProximaValue`] for `ORDER BY`.
-///
-/// The single-table reader used to compare the cells' text, which is right
-/// for strings and wrong for numbers: `ORDER BY id` answered 1, 2, 20, 3, 30.
-///
-/// The relation is an order in the mathematical sense (reflexive, antisymmetric
-/// and transitive), across kinds too, which `slice::sort_by` relies on: since
-/// Rust 1.81 it may panic under a comparison that is not.
-///
-/// * `Null` is the least value. A sort that places NULLs first or last decides
-///   that before it calls `order_of`.
-/// * Numbers (every integer width, floats and the decimals that parse) compare
-///   by their exact value, as PostgreSQL orders them: minus infinity below
-///   every finite value, plus infinity above it, a NaN above everything and
-///   equal to another NaN, and the two zeros equal. A decimal against another
-///   decimal is compared through its text, with nothing copied.
-/// * Booleans, text, binary, UUIDs, ULIDs, dates, times and timestamps compare
-///   by their value, times and timestamps by their nanoseconds whatever unit
-///   each is written in. A decimal that does not parse orders by its text.
-/// * An array compares element by element, a shorter prefix first; inside an
-///   array a NULL comes after every other element, as in PostgreSQL.
-/// * JSON orders as PostgreSQL's `jsonb`: a null, then a string, a number, a
-///   boolean, an array and an object. A number compares by its value; an array
-///   by its length and then element by element; an object by its number of
-///   pairs and then pair by pair, its keys taken shorter first and keys of one
-///   length by their bytes, as PostgreSQL stores them. A JSON value that
-///   is itself an empty array is below every other value, as in PostgreSQL.
-/// * Vectors, maps and structs compare deterministically within their kind.
-/// * Values of two kinds keep a fixed order of kinds.
-pub fn order_of(a: &ProximaValue, b: &ProximaValue) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-
-    let ka = OrderKey::from_value(a);
-    let kb = OrderKey::from_value(b);
-    let rank_cmp = ka.rank().cmp(&kb.rank());
-    if rank_cmp != Ordering::Equal {
-        return rank_cmp;
-    }
-    match (ka, kb) {
-        (OrderKey::Null, OrderKey::Null) => Ordering::Equal,
-        (OrderKey::Boolean(x), OrderKey::Boolean(y)) => x.cmp(&y),
-        (OrderKey::Number(x), OrderKey::Number(y)) => cmp_numeric(&x, &y),
-        (OrderKey::Text(x), OrderKey::Text(y)) => x.cmp(y),
-        (OrderKey::Binary(x), OrderKey::Binary(y)) => x.cmp(y),
-        (OrderKey::Uuid(x), OrderKey::Uuid(y)) => x.cmp(y),
-        (OrderKey::Ulid(x), OrderKey::Ulid(y)) => x.cmp(y),
-        (OrderKey::Date(x), OrderKey::Date(y)) => x.cmp(&y),
-        (OrderKey::Time(x), OrderKey::Time(y)) => x.cmp(&y),
-        (OrderKey::Timestamp(x), OrderKey::Timestamp(y)) => x.cmp(&y),
-        (OrderKey::TimestampTz(x), OrderKey::TimestampTz(y)) => x.cmp(&y),
-        (OrderKey::UnparsedDecimal(x), OrderKey::UnparsedDecimal(y)) => x.cmp(y),
-        (OrderKey::BinaryVector(x), OrderKey::BinaryVector(y)) => x.cmp(y),
-        (OrderKey::DenseVector(x), OrderKey::DenseVector(y)) => cmp_f32_slice(x, y),
-        (OrderKey::SparseVector(ix, vx), OrderKey::SparseVector(iy, vy)) => {
-            ix.cmp(iy).then_with(|| cmp_f32_slice(vx, vy))
-        }
-        (OrderKey::Array(x), OrderKey::Array(y)) => cmp_value_slice(x, y),
-        (OrderKey::Json(x), OrderKey::Json(y)) => cmp_json_root(x, y),
-        (OrderKey::Map(x), OrderKey::Map(y)) | (OrderKey::Struct(x), OrderKey::Struct(y)) => {
-            cmp_map(x, y)
-        }
-        // Unreachable: distinct ranks returned above.
-        _ => Ordering::Equal,
-    }
-}
-
-enum OrderKey<'a> {
-    Null,
-    Boolean(bool),
-    Number(Numeric<'a>),
-    Text(&'a str),
-    Binary(&'a [u8]),
-    Uuid(&'a [u8; 16]),
-    Ulid(&'a [u8; 16]),
-    Date(i32),
-    Time(i128),
-    Timestamp(i128),
-    TimestampTz(i128),
-    UnparsedDecimal(&'a str),
-    BinaryVector(&'a [u8]),
-    DenseVector(&'a [f32]),
-    SparseVector(&'a [u32], &'a [f32]),
-    Array(&'a [ProximaValue]),
-    Json(&'a serde_json::Value),
-    Map(&'a std::collections::HashMap<String, ProximaValue>),
-    Struct(&'a std::collections::HashMap<String, ProximaValue>),
-}
-
-impl<'a> OrderKey<'a> {
-    fn from_value(value: &'a ProximaValue) -> Self {
-        use ProximaValue as V;
-        match value {
-            V::Null => Self::Null,
-            V::Boolean(b) => Self::Boolean(*b),
-            V::Int8(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::Int16(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::Int32(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::Int64(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::UInt8(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::UInt16(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::UInt32(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::UInt64(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::Float16(x) | V::Float32(x) => Self::Number(Numeric::Float(f64::from(*x))),
-            V::Float64(x) => Self::Number(Numeric::Float(*x)),
-            V::Decimal(s) => match DecimalRef::parse(s) {
-                Some(dec) => Self::Number(Numeric::Decimal(dec)),
-                None => Self::UnparsedDecimal(s),
-            },
-            V::String(s) | V::Symbol(s) => Self::Text(s),
-            V::Binary(b) => Self::Binary(b),
-            V::Uuid(u) => Self::Uuid(u),
-            V::ULID(u) => Self::Ulid(u),
-            V::Date(d) => Self::Date(*d),
-            V::Time(count, unit) => Self::Time(nanoseconds_of(*count, *unit)),
-            V::Timestamp(count, unit) => Self::Timestamp(nanoseconds_of(*count, *unit)),
-            V::TimestampTz(count, unit) => Self::TimestampTz(nanoseconds_of(*count, *unit)),
-            V::BinaryVector(b) => Self::BinaryVector(b),
-            V::DenseVector(v) => Self::DenseVector(v),
-            V::SparseVector { indices, values } => Self::SparseVector(indices, values),
-            V::Array(items) => Self::Array(items),
-            V::Json(j) | V::Jsonb(j) => Self::Json(j),
-            V::Map(m) => Self::Map(m),
-            V::Struct(m) => Self::Struct(m),
-        }
-    }
-
-    fn rank(&self) -> u8 {
-        match self {
-            Self::Null => 0,
-            Self::Boolean(_) => 1,
-            Self::Number(_) => 2,
-            Self::Text(_) => 3,
-            Self::Binary(_) => 4,
-            Self::Uuid(_) => 5,
-            Self::Ulid(_) => 6,
-            Self::Date(_) => 7,
-            Self::Time(_) => 8,
-            Self::Timestamp(_) => 9,
-            Self::TimestampTz(_) => 10,
-            Self::UnparsedDecimal(_) => 11,
-            Self::BinaryVector(_) => 12,
-            Self::DenseVector(_) => 13,
-            Self::SparseVector(_, _) => 14,
-            Self::Array(_) => 15,
-            Self::Json(_) => 16,
-            Self::Map(_) => 17,
-            Self::Struct(_) => 18,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Numeric<'a> {
-    Int(i128),
-    Float(f64),
-    Decimal(DecimalRef<'a>),
-}
-
-enum ParsedDecimal {
-    NegInf,
-    Finite {
-        negative: bool,
-        /// Significant base-10 digits (`0..=9`), no leading or trailing zeros,
-        /// always non-empty. Value is `(-1)^negative * 0.d_0 d_1 ... * 10^exp10`.
-        digits: Vec<u8>,
-        exp10: i64,
-    },
-    Zero,
-    PosInf,
-    Nan,
-}
-
-fn cmp_numeric(a: &Numeric, b: &Numeric) -> std::cmp::Ordering {
-    use Numeric as N;
-    match (a, b) {
-        (N::Int(x), N::Int(y)) => x.cmp(y),
-        (N::Float(x), N::Float(y)) => float_order(*x, *y),
-        (N::Int(x), N::Float(y)) => cmp_i128_f64(*x, *y),
-        (N::Float(x), N::Int(y)) => cmp_i128_f64(*y, *x).reverse(),
-        (N::Decimal(x), N::Decimal(y)) => cmp_decimal_ref(*x, *y),
-        (N::Int(x), N::Decimal(y)) => cmp_decimal(&decimal_from_i128(*x), &y.into_owned()),
-        (N::Decimal(x), N::Int(y)) => cmp_decimal(&x.into_owned(), &decimal_from_i128(*y)),
-        (N::Float(x), N::Decimal(y)) => cmp_decimal(&decimal_from_f64(*x), &y.into_owned()),
-        (N::Decimal(x), N::Float(y)) => cmp_decimal(&x.into_owned(), &decimal_from_f64(*y)),
-    }
-}
-
-/// Exact mathematical comparison of an `i128` against an IEEE 754 `f64`
-/// (`-inf < finite < +inf < NaN`, `+0.0 == -0.0`).
-fn cmp_i128_f64(i: i128, f: f64) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    if f.is_nan() || f == f64::INFINITY {
-        return Ordering::Less;
-    }
-    if f == f64::NEG_INFINITY {
-        return Ordering::Greater;
-    }
-    // `i128::MIN = -2^127` and `-i128::MIN = +2^127` are exact in IEEE 754 f64.
-    const MIN_I128_F64: f64 = i128::MIN as f64;
-    const TWO_POW_127: f64 = -(i128::MIN as f64);
-    if f < MIN_I128_F64 {
-        return Ordering::Greater;
-    }
-    if f >= TWO_POW_127 {
-        return Ordering::Less;
-    }
-    // `f` lies in `[-2^127, 2^127)`: `f.trunc()` is an exact integer in `i128`.
-    let trunc = f.trunc();
-    let ti = trunc as i128;
-    let frac = f - trunc;
-    i.cmp(&ti)
-        .then_with(|| 0.0_f64.partial_cmp(&frac).unwrap_or(Ordering::Equal))
-}
-
-impl DecimalRef<'_> {
-    /// The same decimal with its digits copied out, for the comparison that
-    /// needs them: the rare one against an integer or a float.
-    fn into_owned(self) -> ParsedDecimal {
-        match self {
-            Self::NegInf => ParsedDecimal::NegInf,
-            Self::Zero => ParsedDecimal::Zero,
-            Self::PosInf => ParsedDecimal::PosInf,
-            Self::Nan => ParsedDecimal::Nan,
-            Self::Finite {
-                negative,
-                exp10,
-                len,
-                ..
-            } => ParsedDecimal::Finite {
-                negative,
-                digits: (0..len).map(|k| self.digit(k)).collect(),
-                exp10,
-            },
-        }
-    }
-}
-
-fn decimal_from_i128(n: i128) -> ParsedDecimal {
-    if n == 0 {
-        return ParsedDecimal::Zero;
-    }
-    let negative = n < 0;
-    let mut mag = n.unsigned_abs();
-    let mut digits = Vec::with_capacity(40);
-    while mag > 0 {
-        digits.push((mag % 10) as u8);
-        mag /= 10;
-    }
-    let exp10 = digits.len() as i64;
-    digits.reverse();
-    while digits.last() == Some(&0) {
-        digits.pop();
-    }
-    ParsedDecimal::Finite {
-        negative,
-        digits,
-        exp10,
-    }
-}
-
-/// Exact decimal expansion of an IEEE 754 `f64`, used only when comparing a
-/// float cell against a decimal cell so cross-type numeric ordering is exact
-/// and strictly transitive.
-fn decimal_from_f64(f: f64) -> ParsedDecimal {
-    if f.is_nan() {
-        return ParsedDecimal::Nan;
-    }
-    if f == f64::INFINITY {
-        return ParsedDecimal::PosInf;
-    }
-    if f == f64::NEG_INFINITY {
-        return ParsedDecimal::NegInf;
-    }
-    if f == 0.0 {
-        return ParsedDecimal::Zero;
-    }
-
-    let bits = f.to_bits();
-    let negative = (bits >> 63) != 0;
-    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
-    let frac_bits = bits & ((1u64 << 52) - 1);
-    let (mut mantissa, mut exp2) = if exp_bits == 0 {
-        (frac_bits, -1074_i32)
-    } else {
-        ((1u64 << 52) | frac_bits, exp_bits - 1023 - 52)
-    };
-    let tz = mantissa.trailing_zeros() as i32;
-    mantissa >>= tz;
-    exp2 += tz;
-
-    const BASE: u64 = 1_000_000_000;
-    let mut limbs: Vec<u32> = Vec::with_capacity(90);
-    let mut v = mantissa;
-    while v > 0 {
-        limbs.push((v % BASE) as u32);
-        v /= BASE;
-    }
-    let mul_small = |limbs: &mut Vec<u32>, factor: u64| {
-        let mut carry = 0u64;
-        for limb in limbs.iter_mut() {
-            let prod = u64::from(*limb) * factor + carry;
-            *limb = (prod % BASE) as u32;
-            carry = prod / BASE;
-        }
-        while carry > 0 {
-            limbs.push((carry % BASE) as u32);
-            carry /= BASE;
-        }
-    };
-    if exp2 > 0 {
-        let mut rem = exp2 as u32;
-        while rem >= 29 {
-            mul_small(&mut limbs, 1u64 << 29);
-            rem -= 29;
-        }
-        if rem > 0 {
-            mul_small(&mut limbs, 1u64 << rem);
-        }
-    } else if exp2 < 0 {
-        let mut rem = (-exp2) as u32;
-        const POW5_12: u64 = 244_140_625;
-        while rem >= 12 {
-            mul_small(&mut limbs, POW5_12);
-            rem -= 12;
-        }
-        if rem > 0 {
-            mul_small(&mut limbs, 5u64.pow(rem));
-        }
-    }
-
-    let mut digits = Vec::with_capacity(limbs.len() * 9);
-    for (idx, &limb) in limbs.iter().rev().enumerate() {
-        let mut buf = [0u8; 9];
-        let mut x = limb;
-        for slot in buf.iter_mut().rev() {
-            *slot = (x % 10) as u8;
-            x /= 10;
-        }
-        if idx == 0 {
-            let first = buf.iter().position(|&d| d != 0).unwrap_or(buf.len());
-            digits.extend_from_slice(&buf[first..]);
-        } else {
-            digits.extend_from_slice(&buf);
-        }
-    }
-    let total_digits = digits.len() as i64;
-    while digits.last() == Some(&0) {
-        digits.pop();
-    }
-    let exp10 = if exp2 < 0 {
-        total_digits + i64::from(exp2)
-    } else {
-        total_digits
-    };
-    ParsedDecimal::Finite {
-        negative,
-        digits,
-        exp10,
-    }
-}
-
-fn cmp_decimal(a: &ParsedDecimal, b: &ParsedDecimal) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let tier = |d: &ParsedDecimal| -> u8 {
-        match d {
-            ParsedDecimal::NegInf => 0,
-            ParsedDecimal::Finite { negative: true, .. } => 1,
-            ParsedDecimal::Zero => 2,
-            ParsedDecimal::Finite {
-                negative: false, ..
-            } => 3,
-            ParsedDecimal::PosInf => 4,
-            ParsedDecimal::Nan => 5,
-        }
-    };
-    let t = tier(a).cmp(&tier(b));
-    if t != Ordering::Equal {
-        return t;
-    }
-    match (a, b) {
-        (
-            ParsedDecimal::Finite {
-                negative: true,
-                digits: da,
-                exp10: ea,
-            },
-            ParsedDecimal::Finite {
-                negative: true,
-                digits: db,
-                exp10: eb,
-            },
-        ) => eb.cmp(ea).then_with(|| db.cmp(da)),
-        (
-            ParsedDecimal::Finite {
-                negative: false,
-                digits: da,
-                exp10: ea,
-            },
-            ParsedDecimal::Finite {
-                negative: false,
-                digits: db,
-                exp10: eb,
-            },
-        ) => ea.cmp(eb).then_with(|| da.cmp(db)),
-        _ => Ordering::Equal,
-    }
-}
-
-/// A time or a timestamp in nanoseconds, in a width no unit overflows.
-fn nanoseconds_of(count: i64, unit: proximadb_data_model::TimeUnit) -> i128 {
-    use proximadb_data_model::TimeUnit;
-    match unit {
-        TimeUnit::Second => i128::from(count) * 1_000_000_000,
-        TimeUnit::Millisecond => i128::from(count) * 1_000_000,
-        TimeUnit::Microsecond => i128::from(count) * 1_000,
-        TimeUnit::Nanosecond => i128::from(count),
-    }
-}
-
-fn cmp_f32_slice(a: &[f32], b: &[f32]) -> std::cmp::Ordering {
-    for (x, y) in a.iter().zip(b.iter()) {
-        let c = float_order(f64::from(*x), f64::from(*y));
-        if c != std::cmp::Ordering::Equal {
-            return c;
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
-fn cmp_value_slice(a: &[ProximaValue], b: &[ProximaValue]) -> std::cmp::Ordering {
-    use ProximaValue as V;
-    use std::cmp::Ordering;
-    for (x, y) in a.iter().zip(b.iter()) {
-        let by_element = match (x, y) {
-            (V::Null, V::Null) => Ordering::Equal,
-            (V::Null, _) => Ordering::Greater,
-            (_, V::Null) => Ordering::Less,
-            _ => order_of(x, y),
-        };
-        if by_element != Ordering::Equal {
-            return by_element;
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
-/// Two JSON values as PostgreSQL orders `jsonb` inside a value: a null first,
-/// then a string, a number, a boolean, an array and an object; two of one kind
-/// by their value. An array of a different length comes before a longer one,
-/// whatever either holds.
-fn cmp_json(a: &serde_json::Value, b: &serde_json::Value) -> std::cmp::Ordering {
-    use serde_json::Value as J;
-    use std::cmp::Ordering;
-    let kind = |v: &J| -> u8 {
-        match v {
-            J::Null => 0,
-            J::String(_) => 1,
-            J::Number(_) => 2,
-            J::Bool(_) => 3,
-            J::Array(_) => 4,
-            J::Object(_) => 5,
-        }
-    };
-    let by_kind = kind(a).cmp(&kind(b));
-    if by_kind != Ordering::Equal {
-        return by_kind;
-    }
-    match (a, b) {
-        (J::String(x), J::String(y)) => x.cmp(y),
-        (J::Number(x), J::Number(y)) => cmp_numeric(&json_number(x), &json_number(y)),
-        (J::Bool(x), J::Bool(y)) => x.cmp(y),
-        (J::Array(x), J::Array(y)) => {
-            // PostgreSQL orders two arrays of different lengths by the length.
-            let by_len = x.len().cmp(&y.len());
-            if by_len != Ordering::Equal {
-                return by_len;
-            }
-            for (x, y) in x.iter().zip(y.iter()) {
-                let by_element = cmp_json(x, y);
-                if by_element != Ordering::Equal {
-                    return by_element;
-                }
-            }
-            Ordering::Equal
-        }
-        (J::Object(x), J::Object(y)) => cmp_json_object(x, y),
-        _ => Ordering::Equal,
-    }
-}
-
-/// Two JSON values as PostgreSQL orders `jsonb` when each is a value of its
-/// own: at the root an empty array is below every other value. Inside a value
-/// PostgreSQL has no such rule, so an empty array there takes its place among
-/// the arrays.
-fn cmp_json_root(a: &serde_json::Value, b: &serde_json::Value) -> std::cmp::Ordering {
-    use serde_json::Value as J;
-    use std::cmp::Ordering;
-    let empty_array = |v: &J| matches!(v, J::Array(items) if items.is_empty());
-    match (empty_array(a), empty_array(b)) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        (false, false) => cmp_json(a, b),
-    }
-}
-
-/// Two JSON objects as PostgreSQL orders them: the one with fewer pairs
-/// first, then pair by pair in the order PostgreSQL stores the keys (the
-/// shorter key first), each key by its bytes and then the value under it.
-fn cmp_json_object(
-    a: &serde_json::Map<String, serde_json::Value>,
-    b: &serde_json::Map<String, serde_json::Value>,
-) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let by_len = a.len().cmp(&b.len());
-    if by_len != Ordering::Equal {
-        return by_len;
-    }
-    let a = sorted_pairs(a);
-    let b = sorted_pairs(b);
-    for ((key_a, value_a), (key_b, value_b)) in a.iter().zip(b.iter()) {
-        let by_pair = key_a.cmp(key_b).then_with(|| cmp_json(value_a, value_b));
-        if by_pair != Ordering::Equal {
-            return by_pair;
-        }
-    }
-    Ordering::Equal
-}
-
-/// A JSON object's pairs in the order PostgreSQL's `jsonb` stores them and
-/// walks them when it compares two objects: the shorter key first, keys of
-/// one length by their bytes.
-fn sorted_pairs(m: &serde_json::Map<String, serde_json::Value>) -> Vec<(&str, &serde_json::Value)> {
-    let mut pairs: Vec<(&str, &serde_json::Value)> =
-        m.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    pairs.sort_unstable_by_key(|(k, _)| (k.len(), *k));
-    pairs
-}
-
-/// A JSON number for the numeric comparison: an integer of either width, or
-/// a float.
-fn json_number(n: &serde_json::Number) -> Numeric<'static> {
-    if let Some(i) = n.as_i64() {
-        Numeric::Int(i128::from(i))
-    } else if let Some(u) = n.as_u64() {
-        Numeric::Int(i128::from(u))
-    } else {
-        Numeric::Float(n.as_f64().unwrap_or(f64::NAN))
-    }
-}
-
-fn cmp_map(
-    a: &std::collections::HashMap<String, ProximaValue>,
-    b: &std::collections::HashMap<String, ProximaValue>,
-) -> std::cmp::Ordering {
-    let mut ka: Vec<(&str, &ProximaValue)> = a.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    let mut kb: Vec<(&str, &ProximaValue)> = b.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    ka.sort_unstable_by_key(|(k, _)| *k);
-    kb.sort_unstable_by_key(|(k, _)| *k);
-    for ((k1, v1), (k2, v2)) in ka.iter().zip(kb.iter()) {
-        let c = k1.cmp(k2).then_with(|| order_of(v1, v2));
-        if c != std::cmp::Ordering::Equal {
-            return c;
-        }
-    }
-    ka.len().cmp(&kb.len())
 }
 
 // =========================================================================
@@ -5542,632 +5050,6 @@ fn annotate_plan_lines(lines: Vec<String>, metrics: &[NodeMetric]) -> Vec<String
         })
         .collect()
 }
-
-#[cfg(test)]
-mod order_tests {
-    use super::*;
-    use proximadb_data_model::TimeUnit;
-
-    /// `ORDER BY` compares values, not their text.
-    ///
-    /// Fails at the first assertion if numbers are compared as text.
-    #[test]
-    fn order_is_by_value_not_by_text() {
-        use ProximaValue as V;
-        use std::cmp::Ordering::{Equal, Greater, Less};
-
-        // Integers of any width: 2 is less than 10, and exactly so beyond
-        // the range a float keeps whole.
-        assert_eq!(order_of(&V::Int32(2), &V::Int32(10)), Less);
-        assert_eq!(order_of(&V::Int64(10), &V::Int32(2)), Greater);
-        assert_eq!(order_of(&V::UInt8(255), &V::Int16(-1)), Greater);
-        assert_eq!(
-            order_of(
-                &V::Int64(9_007_199_254_740_993),
-                &V::Int64(9_007_199_254_740_992)
-            ),
-            Greater
-        );
-        // An integer and a float, two floats, a decimal.
-        assert_eq!(order_of(&V::Float64(1.5), &V::Int64(2)), Less);
-        assert_eq!(order_of(&V::Int64(2), &V::Float32(2.0)), Equal);
-        assert_eq!(order_of(&V::Decimal("2.5".into()), &V::Int32(3)), Less);
-        assert_eq!(
-            order_of(&V::Decimal("10".into()), &V::Decimal("9.5".into())),
-            Greater
-        );
-        // Two decimals that share an exponent: their digits decide, and a
-        // trailing zero or a plus sign makes no difference.
-        assert_eq!(
-            order_of(&V::Decimal("1.5".into()), &V::Decimal("1.25".into())),
-            Greater
-        );
-        assert_eq!(
-            order_of(&V::Decimal("-1.5".into()), &V::Decimal("-1.25".into())),
-            Less
-        );
-        assert_eq!(
-            order_of(&V::Decimal("0.5".into()), &V::Decimal("0.50".into())),
-            Equal
-        );
-        assert_eq!(
-            order_of(&V::Decimal("+7.0".into()), &V::Decimal("7".into())),
-            Equal
-        );
-        // As PostgreSQL: NaN is greatest, and the two zeros are equal.
-        assert_eq!(
-            order_of(&V::Float64(f64::NAN), &V::Float64(f64::INFINITY)),
-            Greater
-        );
-        assert_eq!(
-            order_of(&V::Float64(f64::NAN), &V::Float64(f64::NAN)),
-            Equal
-        );
-        assert_eq!(order_of(&V::Float64(f64::NEG_INFINITY), &V::Int32(0)), Less);
-        assert_eq!(order_of(&V::Float64(0.0), &V::Float64(-0.0)), Equal);
-        // A decimal that does not parse orders after numeric values and by text among unparsed decimals.
-        assert_eq!(
-            order_of(&V::Decimal("x".into()), &V::Decimal("10".into())),
-            Greater
-        );
-        assert_eq!(
-            order_of(&V::Decimal("a".into()), &V::Decimal("b".into())),
-            Less
-        );
-        // By value: booleans, dates, bytes.
-        assert_eq!(order_of(&V::Boolean(false), &V::Boolean(true)), Less);
-        assert_eq!(order_of(&V::Date(2), &V::Date(10)), Less);
-        assert_eq!(
-            order_of(&V::Binary(vec![1, 255]), &V::Binary(vec![2, 0])),
-            Less
-        );
-        // A time and a timestamp by their nanoseconds, whatever the unit.
-        assert_eq!(
-            order_of(
-                &V::Time(1, TimeUnit::Second),
-                &V::Time(999, TimeUnit::Millisecond)
-            ),
-            Greater
-        );
-        assert_eq!(
-            order_of(
-                &V::Time(1, TimeUnit::Second),
-                &V::Time(1_000, TimeUnit::Millisecond)
-            ),
-            Equal
-        );
-        assert_eq!(
-            order_of(
-                &V::TimestampTz(-1, TimeUnit::Second),
-                &V::TimestampTz(1, TimeUnit::Nanosecond)
-            ),
-            Less
-        );
-        // Strings keep the text's order, and NULL sorts before every value.
-        assert_eq!(
-            order_of(&V::String("10".into()), &V::String("2".into())),
-            Less
-        );
-        assert_eq!(order_of(&V::Null, &V::Int32(-5)), Less);
-        assert_eq!(order_of(&V::Int32(5), &V::Null), Greater);
-        // Two values of different kinds keep the order of kinds; JSON numbers,
-        // like every other number, compare by their value.
-        assert_eq!(order_of(&V::Boolean(true), &V::String("zzz".into())), Less);
-        assert_eq!(
-            order_of(
-                &V::Json(serde_json::json!(10)),
-                &V::Json(serde_json::json!(9))
-            ),
-            Greater
-        );
-        // Exact precision across integers, floats, and arbitrary-precision decimals.
-        assert_eq!(
-            order_of(
-                &V::Int64(9_007_199_254_740_993),
-                &V::Float64(9_007_199_254_740_992.0)
-            ),
-            Greater
-        );
-        assert_eq!(
-            order_of(
-                &V::Decimal("9007199254740993".into()),
-                &V::Decimal("9007199254740992".into())
-            ),
-            Greater
-        );
-        assert_eq!(
-            order_of(
-                &V::Decimal("1000000000000000000.02".into()),
-                &V::Decimal("1000000000000000000.01".into())
-            ),
-            Greater
-        );
-        assert_eq!(order_of(&V::Decimal("-0.00".into()), &V::Int32(0)), Equal);
-        assert_eq!(
-            order_of(&V::Decimal("1.50".into()), &V::Float64(1.5)),
-            Equal
-        );
-        assert_eq!(
-            order_of(&V::Decimal("NaN".into()), &V::Float64(f64::INFINITY)),
-            Greater
-        );
-        assert_eq!(
-            order_of(&V::Decimal("NaN".into()), &V::Float64(f64::NAN)),
-            Equal
-        );
-        assert_eq!(
-            order_of(&V::Decimal("-Infinity".into()), &V::Int64(i64::MIN)),
-            Less
-        );
-        assert_eq!(order_of(&V::UInt64(u64::MAX), &V::Float64(1e300)), Less);
-        assert_eq!(
-            order_of(&V::Array(vec![V::Int32(2)]), &V::Array(vec![V::Int32(10)])),
-            Less
-        );
-        // An array compares element by element, and inside it a NULL comes last.
-        assert_eq!(
-            order_of(&V::Array(vec![V::Null]), &V::Array(vec![V::Int32(1)])),
-            Greater
-        );
-        assert_eq!(
-            order_of(&V::Array(vec![V::Null]), &V::Array(vec![V::Null])),
-            Equal
-        );
-        assert_eq!(
-            order_of(
-                &V::Array(vec![V::Int32(1)]),
-                &V::Array(vec![V::Int32(1), V::Null])
-            ),
-            Less
-        );
-
-        // JSON as PostgreSQL orders jsonb: a null, a string, a number, a
-        // boolean, an array, an object; a number by its value.
-        let json = |v: serde_json::Value| V::Json(v);
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!(null)),
-                &json(serde_json::json!("a"))
-            ),
-            Less
-        );
-        assert_eq!(
-            order_of(&json(serde_json::json!("10")), &json(serde_json::json!(9))),
-            Less
-        );
-        assert_eq!(
-            order_of(&json(serde_json::json!(9)), &json(serde_json::json!(false))),
-            Less
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!(false)),
-                &json(serde_json::json!(true))
-            ),
-            Less
-        );
-        // A boolean comes before an array that holds anything.
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!(true)),
-                &json(serde_json::json!([null]))
-            ),
-            Less
-        );
-        assert_eq!(
-            order_of(&json(serde_json::json!([])), &json(serde_json::json!({}))),
-            Less
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!([1, 10])),
-                &json(serde_json::json!([1, 9]))
-            ),
-            Greater
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!([1])),
-                &json(serde_json::json!([1, null]))
-            ),
-            Less
-        );
-        // An object: fewer pairs first, then its keys in order and their values.
-        // The order its keys were written in does not matter.
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!({"a": 1})),
-                &json(serde_json::json!({"a": 1, "b": 2}))
-            ),
-            Less
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!({"a": 2, "b": 1})),
-                &json(serde_json::json!({"a": 1, "b": 9}))
-            ),
-            Greater
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!({"a": 1, "b": 2})),
-                &json(serde_json::json!({"b": 2, "a": 1}))
-            ),
-            Equal
-        );
-        // Two arrays of different lengths: the shorter first, whatever either
-        // holds; two of one length: element by element.
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!([true])),
-                &json(serde_json::json!([null, 1]))
-            ),
-            Less
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!([2])),
-                &json(serde_json::json!([1, 1]))
-            ),
-            Less
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!([null])),
-                &json(serde_json::json!([0]))
-            ),
-            Less
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!([1, null])),
-                &json(serde_json::json!([1, []]))
-            ),
-            Less
-        );
-        // A JSON value that is itself an empty array is below every other value.
-        assert_eq!(
-            order_of(&json(serde_json::json!([])), &json(serde_json::json!(null))),
-            Less
-        );
-        assert_eq!(
-            order_of(&json(serde_json::json!([])), &json(serde_json::json!({}))),
-            Less
-        );
-        assert_eq!(
-            order_of(&json(serde_json::json!([])), &json(serde_json::json!([]))),
-            Equal
-        );
-    }
-
-    /// PostgreSQL 14.25's order of these JSON values, read on 2026-12-09 with
-    /// `ORDER BY v::jsonb`. Strings a collation could order differently are
-    /// left out: JSON strings compare by their bytes here.
-    ///
-    /// The answers are recorded here, so the test needs no PostgreSQL. To read
-    /// them again, on the PostgreSQL you target:
-    ///
-    /// ```sql
-    /// SELECT string_agg(v, chr(10) ORDER BY v::jsonb)
-    /// FROM unnest(ARRAY[<the values below, as quoted text>]::text[]) AS v;
-    /// ```
-    ///
-    /// One value per line comes back, least first. A different answer is a
-    /// finding about this order, not a fixture to refresh quietly.
-    const POSTGRESQL_JSONB_ORDER: &[&str] = &[
-        "[]",
-        "null",
-        "\"\"",
-        "\"a\"",
-        "\"ab\"",
-        "\"abc\"",
-        "\"b\"",
-        "-1e300",
-        "-1",
-        "0",
-        "0.5",
-        "2",
-        "3.14159",
-        "10",
-        "1000",
-        "100000000000000000000",
-        "false",
-        "true",
-        "[null]",
-        "[0]",
-        "[2]",
-        "[true]",
-        "[[1]]",
-        "[[[]]]",
-        "[{}]",
-        "[{\"a\":1}]",
-        "[{\"ab\":1,\"b\":1}]",
-        "[{\"aa\":1,\"c\":1}]",
-        "[null,1]",
-        "[0,9]",
-        "[1,1]",
-        "[1,2]",
-        "[1,[]]",
-        "[[],1]",
-        "[[1],[5]]",
-        "{}",
-        "{\"a\":null}",
-        "{\"a\":1}",
-        "{\"a\":2}",
-        "{\"a\":[]}",
-        "{\"a\":[1]}",
-        "{\"a\":{}}",
-        "{\"aa\":1}",
-        "{\"abc\":1}",
-        "{\"b\":1}",
-        "{\"x\":{\"ab\":1,\"b\":1}}",
-        "{\"x\":{\"aa\":1,\"c\":1}}",
-        "{\"a\":1,\"b\":2}",
-        "{\"a\":2,\"b\":1}",
-        "{\"zz\":1,\"a\":9}",
-        "{\"b\":0,\"c\":0}",
-        "{\"b\":1,\"aa\":2}",
-        "{\"ab\":1,\"b\":1}",
-        "{\"aa\":1,\"c\":1}",
-        "{\"x\":1,\"y\":2,\"z\":3}",
-    ];
-
-    /// JSON orders as PostgreSQL orders `jsonb`: these values, sorted from
-    /// the reverse of PostgreSQL's order, come back in PostgreSQL's order.
-    #[test]
-    fn json_orders_as_postgresql_orders_jsonb() {
-        let parse =
-            |s: &str| serde_json::from_str::<serde_json::Value>(s).expect("the golden JSON parses");
-        let want: Vec<String> = POSTGRESQL_JSONB_ORDER
-            .iter()
-            .map(|s| parse(s).to_string())
-            .collect();
-        let mut values: Vec<ProximaValue> = POSTGRESQL_JSONB_ORDER
-            .iter()
-            .rev()
-            .map(|s| ProximaValue::Json(parse(s)))
-            .collect();
-        values.sort_by(order_of);
-        let got: Vec<String> = values
-            .iter()
-            .map(|v| match v {
-                ProximaValue::Json(v) => v.to_string(),
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(got, want);
-    }
-
-    /// `order_of` satisfies reflexivity, antisymmetry, and transitivity on
-    /// every triple across all `ProximaValue` variants, so `slice::sort_by`
-    /// can never panic on an ordering violation.
-    #[test]
-    fn order_of_is_a_strict_weak_ordering_across_all_variants() {
-        use ProximaValue as V;
-        use std::cmp::Ordering;
-        use std::collections::HashMap;
-
-        let mut map_a = HashMap::new();
-        map_a.insert("a".to_string(), V::Int32(2));
-        map_a.insert("b".to_string(), V::Int32(10));
-        let mut map_b = HashMap::new();
-        map_b.insert("b".to_string(), V::Int32(10));
-        map_b.insert("a".to_string(), V::Int32(2));
-        let mut map_c = HashMap::new();
-        map_c.insert("a".to_string(), V::Int32(10));
-
-        let corpus = vec![
-            V::Null,
-            V::Boolean(false),
-            V::Boolean(true),
-            V::Float64(f64::NEG_INFINITY),
-            V::Decimal("-Infinity".into()),
-            V::Float64(-1e300),
-            V::Int64(i64::MIN),
-            V::Int8(-10),
-            V::Int16(-2),
-            V::Decimal("-0.5".into()),
-            V::Float64(-0.0),
-            V::Int32(0),
-            V::Decimal("0.00".into()),
-            V::Float64(0.0),
-            V::Float64(f64::MIN_POSITIVE),
-            V::Float64(f64::from_bits(1)), // smallest subnormal
-            V::Decimal("0.1".into()),
-            V::Float64(0.1),
-            V::Float16(1.5),
-            V::Float32(0.5),
-            V::Decimal("1.50".into()),
-            V::UInt8(2),
-            V::UInt16(10),
-            V::UInt32(20),
-            V::Int64(9_007_199_254_740_992),
-            V::Float64(9_007_199_254_740_992.0),
-            V::Int64(9_007_199_254_740_993),
-            V::Decimal("9007199254740993".into()),
-            V::UInt64(u64::MAX),
-            V::Float64(f64::MAX),
-            V::Decimal("1e400".into()),
-            V::Float64(f64::INFINITY),
-            V::Decimal("Infinity".into()),
-            V::Float64(f64::NAN),
-            V::Decimal("NaN".into()),
-            V::String("10".into()),
-            V::Symbol("2".into()),
-            V::Binary(vec![1, 255]),
-            V::Uuid([0; 16]),
-            V::ULID([1; 16]),
-            V::Date(-1),
-            V::Date(10),
-            V::Time(999, TimeUnit::Millisecond),
-            V::Time(1, TimeUnit::Second),
-            V::Timestamp(1, TimeUnit::Second),
-            V::TimestampTz(1, TimeUnit::Nanosecond),
-            V::Decimal("not-a-number".into()),
-            V::Decimal("zzz".into()),
-            V::BinaryVector(vec![0xff]),
-            V::DenseVector(vec![1.0, f32::NAN]),
-            V::SparseVector {
-                indices: vec![0, 2],
-                values: vec![1.0, 2.0],
-            },
-            V::Array(vec![V::Int32(2)]),
-            V::Array(vec![V::Int32(10)]),
-            V::Array(vec![V::Null]),
-            V::Json(serde_json::json!({"k": 1})),
-            V::Jsonb(serde_json::json!({"k": 2})),
-            V::Json(serde_json::json!({"a": 1, "b": 2})),
-            V::Json(serde_json::json!({"b": 2, "a": 1})),
-            V::Json(serde_json::json!([])),
-            V::Json(serde_json::json!([true])),
-            V::Json(serde_json::json!([null, 1])),
-            V::Json(serde_json::json!([1, []])),
-            V::Map(map_a),
-            V::Map(map_b),
-            V::Struct(map_c),
-        ];
-
-        for (i, a) in corpus.iter().enumerate() {
-            assert_eq!(order_of(a, a), Ordering::Equal, "reflexivity failed at {i}");
-            for (j, b) in corpus.iter().enumerate() {
-                let ab = order_of(a, b);
-                let ba = order_of(b, a);
-                assert_eq!(ab, ba.reverse(), "antisymmetry failed for ({i}, {j})");
-                for (k, c) in corpus.iter().enumerate() {
-                    let bc = order_of(b, c);
-                    let ac = order_of(a, c);
-                    if ab != Ordering::Greater && bc != Ordering::Greater {
-                        assert_ne!(
-                            ac,
-                            Ordering::Greater,
-                            "transitivity of <= failed for ({i}, {j}, {k}): {a:?} <= {b:?} <= {c:?} but {a:?} > {c:?}"
-                        );
-                    }
-                    if ab == Ordering::Equal && bc == Ordering::Equal {
-                        assert_eq!(
-                            ac,
-                            Ordering::Equal,
-                            "transitivity of == failed for ({i}, {j}, {k}): {a:?} == {b:?} == {c:?} but {ac:?}"
-                        );
-                    }
-                    if (ab == Ordering::Less && bc != Ordering::Greater)
-                        || (ab != Ordering::Greater && bc == Ordering::Less)
-                    {
-                        assert_eq!(
-                            ac,
-                            Ordering::Less,
-                            "strict transitivity failed for ({i}, {j}, {k}): {a:?}, {b:?}, {c:?}"
-                        );
-                    }
-                }
-            }
-        }
-
-        // Sort reversed and interleaved copies with driftsort (panics in Rust 2024 on bad Ord).
-        let mut rev: Vec<ProximaValue> = corpus.iter().rev().cloned().collect();
-        rev.sort_by(order_of);
-        for pair in rev.windows(2) {
-            assert_ne!(order_of(&pair[0], &pair[1]), Ordering::Greater);
-        }
-    }
-
-    #[test]
-    fn order_matches_exact_golden_vectors() {
-        use ProximaValue as V;
-        use std::cmp::Ordering::{Equal, Greater, Less};
-
-        let to_ord = |code: i8| match code {
-            -1 => Less,
-            0 => Equal,
-            1 => Greater,
-            other => panic!("unexpected golden ordering code {other}"),
-        };
-
-        for &(bits, exact, lower, upper) in super::order_golden::EXPANSIONS {
-            let f = f64::from_bits(bits);
-            assert_eq!(
-                order_of(&V::Float64(f), &V::Decimal(exact.into())),
-                Equal,
-                "float {f} ({bits:#018x}) must equal its exact expansion {exact}"
-            );
-            assert_eq!(
-                order_of(&V::Float64(f), &V::Decimal(lower.into())),
-                Greater,
-                "float {f} ({bits:#018x}) must be greater than lower bracket {lower}"
-            );
-            assert_eq!(
-                order_of(&V::Float64(f), &V::Decimal(upper.into())),
-                Less,
-                "float {f} ({bits:#018x}) must be less than upper bracket {upper}"
-            );
-        }
-
-        for &(i, bits, want) in super::order_golden::INT_VS_FLOAT {
-            let f = f64::from_bits(bits);
-            let expected = to_ord(want);
-            assert_eq!(
-                cmp_i128_f64(i, f),
-                expected,
-                "cmp_i128_f64({i}, {f} [{bits:#018x}])"
-            );
-            if let Ok(i64_v) = i64::try_from(i) {
-                assert_eq!(
-                    order_of(&V::Int64(i64_v), &V::Float64(f)),
-                    expected,
-                    "order_of(Int64({i64_v}), Float64({f}))"
-                );
-                assert_eq!(
-                    order_of(&V::Float64(f), &V::Int64(i64_v)),
-                    expected.reverse(),
-                    "order_of(Float64({f}), Int64({i64_v}))"
-                );
-            } else if let Ok(u64_v) = u64::try_from(i) {
-                assert_eq!(
-                    order_of(&V::UInt64(u64_v), &V::Float64(f)),
-                    expected,
-                    "order_of(UInt64({u64_v}), Float64({f}))"
-                );
-            }
-        }
-
-        for &(dec_str, i, want) in super::order_golden::DECIMAL_VS_INT {
-            let expected = to_ord(want);
-            let parsed = DecimalRef::parse(dec_str)
-                .map(DecimalRef::into_owned)
-                .unwrap_or_else(|| panic!("golden decimal must parse: {dec_str}"));
-            assert_eq!(
-                cmp_decimal(&parsed, &decimal_from_i128(i)),
-                expected,
-                "cmp_decimal({dec_str}, {i})"
-            );
-            if let Ok(i64_v) = i64::try_from(i) {
-                assert_eq!(
-                    order_of(&V::Decimal(dec_str.into()), &V::Int64(i64_v)),
-                    expected,
-                    "order_of(Decimal({dec_str}), Int64({i64_v}))"
-                );
-            }
-        }
-
-        for &(a, b, want) in super::order_golden::DECIMAL_PAIRS {
-            let expected = to_ord(want);
-            assert_eq!(
-                order_of(&V::Decimal(a.into()), &V::Decimal(b.into())),
-                expected,
-                "order_of(Decimal({a}), Decimal({b}))"
-            );
-            assert_eq!(
-                order_of(&V::Decimal(b.into()), &V::Decimal(a.into())),
-                expected.reverse(),
-                "antisymmetry on ({b}, {a})"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-#[path = "relational_pipeline_order_golden.rs"]
-mod order_golden;
 
 #[cfg(test)]
 mod route_explain_tests {
@@ -7478,7 +6360,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            plan.search.filter,
+            plan.collection_search()
+                .expect("a collection's filter")
+                .filter,
             Some(proximadb_filter_expression::FilterExpression::And(vec![
                 proximadb_filter_expression::FilterExpression::Comparison {
                     field: "payload.type".to_string(),
@@ -7524,7 +6408,9 @@ mod tests {
         .expect("vector operator must engage");
 
         assert_eq!(
-            plan.search.filter,
+            plan.collection_search()
+                .expect("a collection's filter")
+                .filter,
             Some(proximadb_filter_expression::FilterExpression::Comparison {
                 field: "payload.type".to_string(),
                 operator: proximadb_filter_expression::ComparisonOperator::Equals,
@@ -7830,6 +6716,9 @@ mod tests {
             "SELECT id FROM docs WHERE lower(category) = 'fact' \
              ORDER BY embedding <-> '[1,2]'::vector LIMIT 2",
         )
+        .expect("vector SQL must parse")
+        .expect("vector operator must engage")
+        .collection_search()
         .expect_err("unsupported filter must not widen to an unfiltered search");
 
         assert!(

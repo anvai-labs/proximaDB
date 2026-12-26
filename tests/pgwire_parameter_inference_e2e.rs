@@ -1099,10 +1099,7 @@ async fn assert_intact(wire: &mut Wire, sql: &str, label: &str, intact: &[Vec<Op
 /// `--` comment that drops the rest of the statement. PostgreSQL 19.0 answers
 /// `DELETE 0` and `UPDATE 0` here and keeps both rows; written as
 /// `0--5 AND id = 999`, the statement would read `WHERE big > 0` and touch
-/// every row. The SELECT answers as PostgreSQL. The write path evaluates a
-/// predicate operand that is a literal only, so `big > 0- -5` (an arithmetic
-/// operand, as `big > 1+1` written by hand) is refused there with 42601 —
-/// a refusal, never a widened statement; both rows must stay either way.
+/// every row. Every statement answers as PostgreSQL does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_negative_number_parameter_never_comments_out_the_statement() {
     let server = PgServer::start().await.expect("server start");
@@ -1148,22 +1145,11 @@ async fn a_negative_number_parameter_never_comments_out_the_statement() {
                 data_rows(&messages).is_empty(),
                 "`{sql}` ({label}): {messages:?}"
             );
-            match messages.iter().find(|m| m.0 == b'E') {
-                None => assert!(
-                    messages.iter().any(|m| m.0 == b'C' && m.text() == expected),
-                    "`{sql}` ({label}): {messages:?}"
-                ),
-                // Only the write path's literal-only predicate operand, and
-                // never the SELECT.
-                Some(error) => {
-                    assert_eq!(error.sqlstate(), "42601", "`{sql}` ({label}): {messages:?}");
-                    assert!(
-                        error.message().contains("Unsupported expression in VALUES"),
-                        "`{sql}` ({label}): {messages:?}"
-                    );
-                    assert_ne!(expected, "SELECT 0", "`{sql}` ({label}): {messages:?}");
-                }
-            }
+            assert!(
+                messages.iter().all(|m| m.0 != b'E')
+                    && messages.iter().any(|m| m.0 == b'C' && m.text() == expected),
+                "`{sql}` ({label}): {messages:?}"
+            );
             assert_intact(&mut wire, sql, label, &intact).await;
         }
     }

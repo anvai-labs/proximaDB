@@ -1,0 +1,37 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-PGWIRE-LITPRED-2: a WHERE condition that names no column is refused
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (filed 2026-12-24).** What link:TD-PGWIRE-LITPRED-1-numeric-literal-predicate-read-as-column.adoc[TD-PGWIRE-LITPRED-1] left when PR #2761 resolved it.
+| Priority | **MEDIUM**: valid SQL is refused, never answered wrongly. Query builders and BI tools write `WHERE 1 = 1`.
+| Component | `src/query/sql_frontend/parser.rs`, the `WHERE` reader of single-table `SELECT`, `UPDATE` and `DELETE`
+| Relates to | link:TD-PGWIRE-LITPRED-1-numeric-literal-predicate-read-as-column.adoc[TD-PGWIRE-LITPRED-1], link:TD-PGWIRE-PARITY-2-constant-select-differences-from-postgresql.adoc[TD-PGWIRE-PARITY-2]
+|===
+
+== Observed (2026-12-22)
+
+PostgreSQL 19.0 and the branch of PR #2761, over a plain and a vector-profile
+table:
+
+[cols="2,2,2", options="header"]
+|===
+| `WHERE` | PostgreSQL 19 | here
+| `1 = 1`, `'a' = 'a'`, `TRUE`, `NOT 1 = 2` | every row | 0A000
+| `1 = 2`, `1 <> 1`, `FALSE`, `NULL` | no row | 0A000
+| `1 = 1 AND n = 2`, `1 = 2 OR id = '1'` | the rows of the other operand | 0A000
+|===
+
+== Fix
+
+Evaluate a condition that names no column once, where the `WHERE` is read, and
+keep, drop or replace the predicate by its value, with NULL as neither true nor
+false.
+
+== Acceptance
+
+Each row above answers as PostgreSQL does for a `SELECT`, an `UPDATE` and a
+`DELETE`, on both kinds of table, and is a case of
+`scripts/pgwire_drivers/predicate_corpus.py`.
