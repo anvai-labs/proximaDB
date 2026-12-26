@@ -1406,7 +1406,12 @@ async fn insert_records_inner(
 ///     "include_text": true
 /// }
 /// ```
+///
+/// A key this type does not declare is refused with 400. It used to be
+/// ignored, so a client that sent `filter` in place of `filters` got
+/// unfiltered rows and no error.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TypedSearchRequest {
     /// Query vector
     #[schema(value_type = Vec<f32>, min_items = 1)]
@@ -1606,7 +1611,26 @@ pub async fn search_with_typed_filters(
     Path(collection): Path<String>,
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
-    Json(request): Json<TypedSearchRequest>,
+    payload: Result<Json<TypedSearchRequest>, JsonRejection>,
+) -> Response {
+    // The request type denies unknown fields, so a rejected body must be the
+    // documented 400 ApiError envelope naming the field, not axum's plain-text
+    // 422 (the reason `json_body` exists, TD-RESTGET-1).
+    let request = match super::json_body(payload) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match search_with_typed_filters_inner(collection, state, tenant, request).await {
+        Ok(response) => response.into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn search_with_typed_filters_inner(
+    collection: String,
+    state: AppState,
+    tenant: TenantContext,
+    request: TypedSearchRequest,
 ) -> ApiResult<Json<TypedSearchResponse>> {
     let start_time = std::time::Instant::now();
     let request_id = uuid::Uuid::new_v4().to_string();
