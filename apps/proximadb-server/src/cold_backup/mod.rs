@@ -352,13 +352,6 @@ pub(crate) fn run_backup(config: &Config, to: &Path) -> anyhow::Result<Summary> 
         if root.content == RootContent::ExcludedCache {
             continue;
         }
-        if root.roles.contains(&RootRole::SstCache) {
-            warnings.push(format!(
-                "the SST cache shares {} with {:?}; its contents are backed up as part of that root",
-                root.path.display(),
-                root.roles
-            ));
-        }
         let listing = walk::list_root(&root.path, &other_roots(&roots, root.index))?;
         let dest_root = to.join(ROOTS_DIR).join(root.index.to_string());
         for dir in listing.dirs {
@@ -539,7 +532,12 @@ pub(crate) fn run_restore(config: &Config, from: &Path, force: bool) -> anyhow::
         roots
             .iter()
             .filter(|root| root.content != RootContent::ExcludedCache)
-            .map(|root| (root.path.clone(), root.roles.clone(), root.content))
+            .map(|root| {
+                // Older versions named a data root that also held the cache so.
+                let mut roles = root.roles.clone();
+                roles.retain(|role| *role != RootRole::SstCache);
+                (root.path.clone(), roles, root.content)
+            })
             .collect()
     };
     if shape(&manifest.roots) != shape(&target) {
@@ -623,7 +621,7 @@ pub(crate) fn run_restore(config: &Config, from: &Path, force: bool) -> anyhow::
     }
 
     // 7. Copy, re-verifying every byte as it is written.
-    let mut bytes = 0u64;
+    let (mut files, mut bytes) = (0usize, 0u64);
     for dir in &manifest.dirs {
         let root = manifest.root(dir.root)?;
         let path = root.path.join(&dir.path);
@@ -656,6 +654,7 @@ pub(crate) fn run_restore(config: &Config, from: &Path, force: bool) -> anyhow::
              restored (the server will refuse to start on them); re-run restore with --force",
             src.display()
         );
+        files += 1;
         bytes += size;
     }
 
@@ -705,7 +704,7 @@ pub(crate) fn run_restore(config: &Config, from: &Path, force: bool) -> anyhow::
     }
     Ok(Summary {
         roots: roots.len(),
-        files: manifest.files.len(),
+        files,
         bytes,
         warnings,
     })
@@ -1024,8 +1023,20 @@ mod tests {
         assert!(!manifest.contains("left-behind"), "not data");
 
         let from_old = backup(&old, "a version that takes the cache for data");
-        run_restore(&on, &from_old, true).expect("restore where the cache is known");
+        let all = run_restore(&old, &from_old, true).expect("restore on the version that made it");
+        // That version also gave the cache's role to a data root with its path.
+        let path = from_old.join(MANIFEST_FILE);
+        let mut manifest: Manifest =
+            serde_json::from_reader(File::open(&path).expect("open")).expect("parse");
+        manifest.roots[0].roles.push(RootRole::SstCache);
+        std::fs::write(&path, serde_json::to_vec(&manifest).expect("json")).expect("write");
+        let known = run_restore(&on, &from_old, true).expect("restore where the cache is known");
         assert!(!entry.exists(), "a restore starts with an empty cache");
+        assert_eq!(
+            known.files + 1,
+            all.files,
+            "the cached file was not restored"
+        );
         run_restore(&old, &from_off, true).expect("restore where there is no cache");
     }
 

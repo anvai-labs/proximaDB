@@ -657,7 +657,7 @@ impl SstEngine {
             .get_or_init(|| {
                 config.cache_local_disk_path.clone().and_then(|path| {
                     let root = std::path::PathBuf::from(path)
-.join(crate::core::config::LOCAL_DISK_CACHE_DIR);
+                        .join(crate::core::config::LOCAL_DISK_CACHE_DIR);
                     let max_bytes = match config.cache_local_disk_max_gb {
                         Some(max_gb) => max_gb.saturating_mul(1024 * 1024 * 1024),
                         None => default_local_disk_budget(&root),
