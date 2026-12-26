@@ -783,59 +783,59 @@ impl LeveledCompactor {
     }
 }
 
-/// Convert resolved compaction survivors for the HELIX writer.
+/// Convert rows for the HELIX writer, and tell which of them have a stand-in vector or are dead.
 ///
-/// Compaction keeps dead winners (TD-ENGINE-MVCC-1), and a tombstone carries no
-/// vector. The HELIX block encoder requires one dimension per block, so an
-/// empty vector next to live rows fails the WHOLE compaction. A dead winner
-/// without a vector therefore gets an all-zero vector of the input's
-/// dimension. It is never scored: every HELIX read path skips dead records
-/// before scoring, and get-by-id returns `None` for them. It only shadows
-/// older copies, which is what it is kept for.
-fn materialize_for_write(
+/// The HELIX block encoder requires one dimension per block, so a row without a
+/// vector next to rows with one fails the WHOLE write. Such a row gets a
+/// stand-in and the mark `NO_VECTOR`, and the decoder takes both away again
+/// (TD-FLUSH-9). If no row has a vector, the stand-ins have one value: a search
+/// that skips blocks reads a block of another dimension first.
+pub(super) fn materialize_for_write(
     scoped: Vec<(String, ProximaRecord)>,
     shadowed: &HashMap<String, Vec<f32>>,
 ) -> (Vec<VectorRecord>, Vec<bool>) {
-    let scoped_ids: Vec<String> = scoped.iter().map(|(id, _)| id.clone()).collect();
-    let records: Vec<ProximaRecord> = scoped.into_iter().map(|(_, r)| r).collect();
+    use crate::proto::proximadb_v1::{SqlValue, sql_value::Value};
+
     // Deadness on the canonical `valid_to_ns` (16a), before conversion.
     let now_ns = proximadb_kernel::time::now_unix_ns();
+    let dimension = scoped
+        .iter()
+        .filter_map(|(_, r)| r.embeddings.first())
+        .map(|cell| cell.values.len())
+        .find(|&d| d > 0)
+        .unwrap_or(1);
     // Positional (one flag per output row), never keyed on the bare id: one
     // compaction input can hold several collections' records with the same id
     // (review round 5, LOW-3).
-    let dead: Vec<bool> = records
-        .iter()
-        .map(|r| proximadb_records::is_record_dead(r.valid_to_ns, now_ns))
-        .collect();
-    let mut out: Vec<VectorRecord> = records.iter().map(VectorRecord::from).collect();
-    let dimension = out
-        .iter()
-        .map(|r| r.vector.len())
-        .find(|&d| d > 0)
-        .unwrap_or(0);
-    for (r, scoped_id) in out
-        .iter_mut()
-        .zip(scoped_ids.iter())
-        .filter(|(r, _)| r.vector.is_empty())
-    {
-        // Prefer the vector of the copy this dead winner shadows (review round
-        // 2, M-d): Hilbert keys, block centroids and SSTable ranges are computed
-        // from it, so the tombstone lands where the shadowed copy lives and
-        // pruning cannot read one without the other. Zero only when no copy of
-        // the id is in this input.
-        if let Some(v) = shadowed.get(scoped_id) {
-            r.vector = v.clone();
-        } else if dimension > 0 {
-            r.vector = vec![0.0; dimension];
+    let mut unusable = Vec::with_capacity(scoped.len());
+    let mut out = Vec::with_capacity(scoped.len());
+    for (scoped_id, record) in &scoped {
+        let dead = proximadb_records::is_record_dead(record.valid_to_ns, now_ns);
+        let mut row = VectorRecord::from(record);
+        if row.vector.is_empty() {
+            // Prefer the vector of the copy this row shadows (review round
+            // 2, M-d): Hilbert keys, block centroids and SSTable ranges are computed
+            // from it, so the row lands where the shadowed copy lives and
+            // pruning cannot read one without the other. Zero only when no copy of
+            // the id is in this input.
+            let borrowed = shadowed.get(scoped_id).cloned();
+            row.vector = borrowed.unwrap_or_else(|| vec![0.0; dimension]);
+            let mark = SqlValue {
+                value: Some(Value::BoolValue(true)),
+            };
+            row.metadata
+                .insert(super::readers::NO_VECTOR.to_string(), mark);
         }
+        unusable.push(dead || !record.has_vector());
+        out.push(row);
     }
-    (out, dead)
+    (out, unusable)
 }
 
-/// For each (collection, id) whose NEWEST copy in a compaction input is dead
-/// and carries no vector, the newest LIVE vector of that id: what the dead
-/// winner borrows so it stays co-located with the copy it shadows. Copies only
-/// the vectors actually needed (review round 5, LOW-4).
+/// For each (collection, id) whose NEWEST copy in a compaction input carries
+/// no vector, the newest LIVE vector of that id: what that copy borrows so it
+/// stays co-located with the copy it shadows. Copies only the vectors actually
+/// needed.
 fn shadowed_vectors<'a, I>(records: I) -> HashMap<String, Vec<f32>>
 where
     I: IntoIterator<Item = (&'a str, &'a ProximaRecord)>,
@@ -849,11 +849,7 @@ where
     }
     let needed: std::collections::HashSet<&str> = records
         .clone()
-        .filter(|(id, r)| {
-            r.embeddings.is_empty()
-                && proximadb_records::is_record_dead(r.valid_to_ns, now_ns)
-                && newest.is_newest(id, &r.version_key())
-        })
+        .filter(|(id, r)| r.embeddings.is_empty() && newest.is_newest(id, &r.version_key()))
         .map(|(id, _)| id)
         .collect();
     let mut best: HashMap<String, (proximadb_records::VersionKey, Vec<f32>)> = HashMap::new();
@@ -1119,10 +1115,10 @@ fn scoped_id(scope: &str, oid: &str) -> String {
     format!("{scope}\u{0}{oid}")
 }
 
-/// The records PCA may train on: live ones. Dead winners kept by compaction
+/// The records PCA may train on: live ones with a vector of their own. Dead winners kept by compaction
 /// (TD-ENGINE-MVCC-1) carry an all-zero vector or a vector nobody will
 /// read again; they must not shape the model. Borrows when nothing is dead.
-fn pca_training_records<'a>(
+pub(super) fn pca_training_records<'a>(
     records: &'a [VectorRecord],
     dead: &[bool],
 ) -> std::borrow::Cow<'a, [VectorRecord]> {
@@ -1576,6 +1572,84 @@ mod tests {
             2,
             "B's live copy untouched"
         );
+    }
+
+    /// TD-FLUSH-9: an update that takes the vector away is a live row with a borrowed vector.
+    #[test]
+    fn a_live_row_without_a_vector_borrows_it_and_does_not_train() {
+        let scoped = |mut r: VectorRecord| {
+            r.vector.iter_mut().for_each(|v| *v *= 0.5);
+            let r = proximadb_records::ProximaRecord::from(r);
+            (r.oid.clone(), r)
+        };
+        let input = vec![
+            scoped(vrec("row", 1_000, 1, None, true)),
+            scoped(vrec("row", 2_000, 2, None, false)),
+            scoped(vrec("other", 1_000, 1, None, true)),
+        ];
+        let borrowed = input[0].1.embeddings[0].values.to_fp32_owned();
+        let shadowed = super::shadowed_vectors(input.iter().map(|p| (p.0.as_str(), &p.1)));
+        let resolved =
+            proximadb_records::keep_newest_by(input, |p| p.0.as_str(), |p| p.1.version_key());
+        let (out, unusable) = materialize_for_write(resolved, &shadowed);
+        let at = out.iter().position(|r| r.id == "row");
+        let at = at.unwrap_or_else(|| panic!("the row is kept"));
+        assert_eq!(out[at].vector, borrowed);
+        assert!(
+            out[at]
+                .metadata
+                .contains_key(super::super::readers::NO_VECTOR)
+        );
+        assert!(
+            unusable[at],
+            "a borrowed vector does not train the PCA model"
+        );
+        assert_eq!(unusable.iter().filter(|&&u| u).count(), 1);
+    }
+
+    /// Deletes that were flushed alone have stand-ins of one value. They merge with rows of any
+    /// dimension, and take the place of the copy that they hide.
+    #[tokio::test]
+    async fn deletes_that_were_flushed_alone_are_compacted_with_live_rows() -> Result<()> {
+        for sorted in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let (compactor, fs) = compactor_in(dir.path()).await;
+            let live = pads("row", 4);
+            let mut deleted = proximadb_records::ProximaRecord::from(live[0].clone());
+            deleted.embeddings.clear();
+            deleted.valid_to_ns = Some(0);
+            deleted.updated_at_ns += 1_000_000;
+            let deleted = vec![(deleted.oid.clone(), deleted)];
+            let (deleted, _) = materialize_for_write(deleted, &HashMap::new());
+            let mut l0 = Vec::new();
+            for (name, rows) in [
+                ("a.helix", &deleted),
+                ("b.helix", &live),
+                ("c.helix", &pads("c", 4)),
+                ("d.helix", &pads("d", 4)),
+            ] {
+                l0.push(l0_file(&fs, dir.path(), name, rows, sorted).await);
+            }
+            let levels = Arc::new(RwLock::new(HashMap::from([(0_usize, l0)])));
+            compactor.compact_l0_to_l1(levels.clone()).await?;
+
+            let merged = levels.read().await.get(&1).cloned().unwrap_or_default();
+            let (mut rows, mut gone) = (0, None);
+            for file in &merged {
+                let bytes = tokio::fs::read(&file.path).await?;
+                for row in super::super::readers::decode_helix_sstable_records(&bytes)? {
+                    rows += 1;
+                    if row.oid == live[0].id {
+                        gone = Some(row);
+                    }
+                }
+            }
+            assert_eq!(rows, 12, "[sorted={sorted}]");
+            let gone = gone.unwrap_or_else(|| panic!("[sorted={sorted}] the delete is kept"));
+            assert_eq!(gone.valid_to_ns, Some(0), "[sorted={sorted}]");
+            assert!(!gone.has_vector(), "[sorted={sorted}] a stand-in got out");
+        }
+        Ok(())
     }
 
     #[test]

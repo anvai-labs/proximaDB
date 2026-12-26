@@ -24,6 +24,8 @@ scan skips:
   deleted. The old copy can still resurface.
   (2026-12-23: observed on the default mode above its exact-scan limits; an
   explicit approximate HELIX search skips nothing over several files.)
+  Since TD-FLUSH-9 (2026-12-25) every flush writes deletes to HELIX segments, not
+  only a restart, so this can happen more often.
 * **SST** looks up the hits of an approximate search by id in the other segments (TD-SST-2). That is
   exact and costs reads. When deletion vectors are on by default, remove that lookup in the same change.
 * **NOVA** TD-040 vector-bounds pruning is **unreachable on the service path**:

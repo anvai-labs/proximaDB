@@ -5035,8 +5035,7 @@ impl VectorOperationsService {
         // matching, FRESHEST version of each unflushed OID. A persisted or
         // indexed copy of an OID with an unflushed vector is superseded
         // (even when the query skipped that version as non-matching); against a
-        // tombstone or a row without a vector, which a flush leaves behind, it
-        // survives if strictly newer.
+        // tombstone or a row without a vector it survives if strictly newer.
         use crate::core::search::merge::{CandidateSource, reconcile_against_wal_state};
         let wal_state = |oid: &str| {
             crate::storage::persistence::write_ahead_log::WriteAheadLogManager::unflushed_oid_state(

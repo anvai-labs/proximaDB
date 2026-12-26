@@ -1001,6 +1001,165 @@ async fn test_row_group_offset_optimization() {
 
 // Helper functions
 
+/// TD-NOVA-1: a row without a vector is a null entry. A file from before that, whose vector column
+/// allows no null, still opens.
+#[tokio::test]
+async fn a_row_without_a_vector_is_read_back_and_an_old_file_still_opens() {
+    let _ = proximadb_hardware::hardware_capabilities();
+    let dir = tempdir().unwrap();
+    let factory = FilesystemFactory::create(FilesystemConfig::default()).await;
+    let factory = Arc::new(factory.unwrap());
+    let quantization = QuantizationConfig {
+        enable_binary: Some(true),
+        enable_int8: Some(true),
+        ..Default::default()
+    };
+
+    let all = create_test_records(6);
+    let mut some = all.clone();
+    some[0].embeddings.clear();
+    some[4].embeddings.clear();
+    for (name, records, old) in [
+        ("all", &all, false),
+        ("some", &some, false),
+        ("old", &all, true),
+    ] {
+        let path = dir.path().join(format!("{name}.parquet"));
+        let config = ParquetWriterConfig {
+            quantization: quantization.clone(),
+            ..Default::default()
+        };
+        let writer = super::writer_port_helpers::make_streaming_writer(&path, 128, config).await;
+        let mut writer = writer.unwrap();
+        writer.write_batch(records).await.unwrap();
+        let (_, mut bytes, _) = writer.finalize().await.unwrap();
+        let nulls = |column: &str| -> usize {
+            let bytes = bytes::Bytes::from(bytes.clone());
+            let batches =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes);
+            let batches = batches.unwrap().build().unwrap().map(|b| b.unwrap());
+            batches
+                .map(|b| b.column_by_name(column).unwrap().null_count())
+                .sum()
+        };
+        let missing = records.iter().filter(|r| !r.has_vector()).count();
+        for column in [
+            "q_binary",
+            "q_int8",
+            "qp_int8_scale",
+            "qp_int8_min",
+            "qp_int8_max",
+        ] {
+            assert_eq!(nulls(column), missing, "{name}, {column}");
+        }
+        if old {
+            bytes = with_required_vectors(bytes);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let schema = read_parquet_schema(&path).unwrap();
+        let vector = schema.field_with_name(FIELD_VECTOR_FP32).unwrap();
+        assert_eq!(vector.is_nullable(), !old, "{name}");
+
+        let path = path.to_string_lossy().to_string();
+        let cached = crate::storage::persistence::filesystem::UnifiedCachingFilesystem::new(
+            factory.get_filesystem("file://").unwrap(),
+            "c".to_string(),
+            "test".to_string(),
+        );
+        let reader = UnifiedParquetReader::new(
+            vec![path.clone()],
+            128,
+            factory.clone(),
+            Arc::new(cached),
+            "c".to_string(),
+            "test".to_string(),
+        );
+        let reader = reader.unwrap();
+        // Searched as a vector of zeros, a row without one would be the best hit.
+        for query_vector in [Some(vec![0.0; 128]), None] {
+            let scored = query_vector.is_some();
+            let plan = search_plan(&path, query_vector);
+            let context = reader.get_collection_context().await;
+            let found = reader.search_vectors(&plan, &context).await.unwrap();
+            let mut found: Vec<(String, usize)> = found
+                .results
+                .iter()
+                .map(|hit| (hit.id.clone(), hit.vector.as_ref().map_or(0, |v| v.len())))
+                .collect();
+            found.sort();
+            let dimension = |r: &ProximaRecord| if r.has_vector() { 128 } else { 0 };
+            let want: Vec<(String, usize)> = records
+                .iter()
+                .filter(|r| !scored || r.has_vector())
+                .map(|r| (r.oid.clone(), dimension(r)))
+                .collect();
+            assert_eq!(found, want, "{name}, scored: {scored}");
+        }
+        let read = reader.read_all_records(0, None).await.unwrap();
+        let rows = |records: &[ProximaRecord]| -> Vec<(String, Option<Vec<f32>>)> {
+            let vector = |r: &ProximaRecord| r.embeddings.first().map(|e| e.values.to_fp32_owned());
+            records.iter().map(|r| (r.oid.clone(), vector(r))).collect()
+        };
+        assert_eq!(rows(&read), rows(records), "{name}");
+    }
+}
+
+fn search_plan(path: &str, query_vector: Option<Vec<f32>>) -> crate::core::search::SearchPlan {
+    use crate::core::search::search_interface::{SearchCollectionConfig, StorageInfo};
+
+    crate::core::search::SearchPlan {
+        collection_id: "c".to_string(),
+        collection_config: Some(SearchCollectionConfig {
+            default_distance_metric: proximadb_distance_kernel::engine::DistanceMetric::Euclidean,
+            vector_dimension: 128,
+            enable_quantization: false,
+            enable_metadata_filtering: false,
+            estimated_document_count: 6,
+        }),
+        filterable_columns: Vec::new(),
+        available_quantization: Vec::new(),
+        storage_info: StorageInfo {
+            is_cloud_storage: false,
+            storage_type: "Local".to_string(),
+            estimated_size_mb: 0.0,
+            file_count: 1,
+            supports_range_requests: true,
+            file_paths: Some(vec![path.to_string()]),
+        },
+        filter_expression: None,
+        query_vector,
+        top_k: 10,
+        min_score: None,
+        enable_early_termination: false,
+    }
+}
+
+/// The same file with the vector column as it was written before rows without a vector.
+fn with_required_vectors(bytes: Vec<u8>) -> Vec<u8> {
+    use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
+
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+    let fields: Vec<arrow_schema::Field> = reader
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| {
+            let nullable = f.is_nullable() && f.name() != FIELD_VECTOR_FP32;
+            f.as_ref().clone().with_nullable(nullable)
+        })
+        .collect();
+    let schema = Arc::new(arrow_schema::Schema::new(fields));
+    let mut out = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut out, schema.clone(), None).unwrap();
+    for batch in reader.build().unwrap() {
+        let columns = batch.unwrap().columns().to_vec();
+        let batch = arrow_array::RecordBatch::try_new(schema.clone(), columns).unwrap();
+        writer.write(&batch).unwrap();
+    }
+    writer.close().unwrap();
+    out
+}
+
 fn create_test_records(count: usize) -> Vec<ProximaRecord> {
     (0..count)
         .map(|i| {

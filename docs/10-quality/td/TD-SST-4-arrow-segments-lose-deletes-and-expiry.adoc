@@ -21,9 +21,10 @@ row is alive after a flush, and which copy of an updated row is the newest is no
 Observed in the conversion alone (`proxima_records_to_batch`, then `batch_to_proxima_records`): a row
 with `valid_to_ns = 0` came back with none. Not run through the server.
 
-A row without a vector is refused ("Vector dimension mismatch"), so a delete marker fails the flush. In a
-batch that also holds fp16 vectors it is written with a vector of zeros instead, and would come back as a
-live row. By reading (`build_vector_array_fp16`).
+The vector column has no null. The writer refuses a row without a vector with an error that names this
+entry, since the reader would return a delete marker as a live row. So with this setting a table stops
+flushing after its first DELETE, NULL vector, or compaction that has to keep a marker: no wrong rows, but
+memory and log files grow.
 
 == Fix
 

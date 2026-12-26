@@ -164,6 +164,14 @@ impl IndexIngest for AxisManager {
         AxisManager::handle_flushed_vectors(self, collection_id, flushed_vectors, files_created)
             .await
     }
+
+    async fn forget_flushed_rows(
+        &self,
+        collection_id: &str,
+        rows: &[ProximaRecord],
+    ) -> anyhow::Result<()> {
+        AxisManager::forget_flushed_rows(self, collection_id, rows).await
+    }
 }
 
 #[async_trait]

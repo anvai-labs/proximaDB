@@ -2116,17 +2116,21 @@ fn extract_matching_records_from_batch(
                 }
             });
 
-        let vector_values = batch
+        let vector_column = batch
             .column_by_name(FIELD_VECTOR_FP32)
-            .and_then(|col| list_row_values(col, row_idx))
-            .ok_or_else(|| anyhow!("Missing or invalid 'vector_fp32' column"))?;
-        let vector_float_array = vector_values
-            .as_any()
-            .downcast_ref::<Float32Array>()
-            .ok_or_else(|| anyhow!("Invalid vector values type"))?;
-        let vector: Vec<f32> = (0..vector_float_array.len())
-            .map(|i| vector_float_array.value(i))
-            .collect();
+            .ok_or_else(|| anyhow!("Missing 'vector_fp32' column"))?;
+        // A null entry is a row without a vector (TD-NOVA-1).
+        let vector: Vec<f32> = if vector_column.is_null(row_idx) {
+            Vec::new()
+        } else {
+            list_row_values(vector_column, row_idx)
+                .ok_or_else(|| anyhow!("Invalid 'vector_fp32' column"))?
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(|| anyhow!("Invalid vector values type"))?
+                .values()
+                .to_vec()
+        };
 
         let updated_at = batch
             .column_by_name(FIELD_UPDATED_AT)

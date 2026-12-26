@@ -224,6 +224,14 @@ pub trait IndexIngest: Send + Sync {
         flushed_vectors: Vec<ProximaRecord>,
         files_created: Vec<String>,
     ) -> anyhow::Result<()>;
+
+    /// Takes rows out of the vector indexes: a flush names those whose newest
+    /// copy is dead or has no vector. An unknown row or collection is no error.
+    async fn forget_flushed_rows(
+        &self,
+        collection_id: &str,
+        rows: &[ProximaRecord],
+    ) -> anyhow::Result<()>;
 }
 
 /// Metrics the storage warm-load path inspects.

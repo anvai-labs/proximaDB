@@ -1221,7 +1221,9 @@ impl UnifiedParquetReader {
         needs_metadata: bool,
         priority_queue: &mut BoundedPriorityQueue,
     ) -> Result<()> {
-        use arrow_array::{FixedSizeListArray, Float32Array, Int64Array, ListArray, StringArray};
+        use arrow_array::{
+            Array, FixedSizeListArray, Float32Array, Int64Array, ListArray, StringArray,
+        };
 
         let num_rows = batch.num_rows();
         if num_rows == 0 {
@@ -1299,6 +1301,10 @@ impl UnifiedParquetReader {
 
         // Process scored results — only materialize records that pass threshold/top-k
         for (row_idx, sim_result) in batch_results.iter().enumerate() {
+            // A row without a vector is no search result (TD-NOVA-1).
+            if vector_col.is_some_and(|col| col.is_null(row_idx)) {
+                continue;
+            }
             let score = sim_result.similarity_score;
 
             // Check minimum score threshold
@@ -2112,6 +2118,11 @@ impl UnifiedParquetReader {
         let dim = array.value_length() as usize;
 
         for i in 0..num_rows {
+            // A null entry is a row without a vector (TD-NOVA-1).
+            if arrow_array::Array::is_null(array, i) {
+                vectors.push(Vec::new());
+                continue;
+            }
             let start = i * dim;
             let end = start + dim;
             let vector: Vec<f32> = (start..end).map(|idx| values.value(idx)).collect();

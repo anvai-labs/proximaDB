@@ -169,6 +169,13 @@ pub struct AxisHnswIndex {
     /// TD-064: Shared filterable-metadata cache (AXIS-provided).
     /// Holds compact <50-byte-per-record metadata for predicate-aware traversal.
     filterable_metadata: FilterableMetadataCache,
+
+    /// Held for writing while rows are taken out, for reading by searches and inserts: neither
+    /// may stand on a node that disappears.
+    removal: RwLock<()>,
+
+    /// How many rows were taken out since the graph was made.
+    removed: AtomicUsize,
 }
 
 impl AxisHnswIndex {
@@ -237,6 +244,8 @@ impl AxisHnswIndex {
 
             // TD-064: shared filterable metadata cache; populated via add_with_metadata
             filterable_metadata: FilterableMetadataCache::new(),
+            removal: RwLock::new(()),
+            removed: AtomicUsize::new(0),
         })
     }
 
@@ -557,6 +566,7 @@ impl AxisHnswIndex {
     where
         P: Fn(&str) -> bool + Send + Sync,
     {
+        let _no_removal = self.no_removal();
         // Read entry point (RwLock<Option<usize>>)
         let entry_point = match self
             .entry_point
@@ -670,9 +680,17 @@ impl AxisHnswIndex {
             Some(self.config.distance_metric),
         );
 
-        // Build neighbor_distances from batch results
-        let mut neighbor_distances: Vec<(usize, f32)> =
-            neighbor_ids.into_iter().zip(distances).collect();
+        // Build neighbor_distances from batch results. A similarity grows as rows get closer.
+        use crate::compute::distance_computation::engine::DistanceMetricExt;
+        let sign = if self.config.distance_metric.is_similarity() {
+            -1.0
+        } else {
+            1.0
+        };
+        let mut neighbor_distances: Vec<(usize, f32)> = neighbor_ids
+            .into_iter()
+            .zip(distances.into_iter().map(|distance| sign * distance))
+            .collect();
 
         // Sort by distance and keep only the closest max_m
         neighbor_distances.sort_by(|a, b| {
@@ -700,14 +718,25 @@ impl AxisHnswIndex {
     }
 }
 
-#[async_trait]
-impl AxisVectorIndex for AxisHnswIndex {
-    async fn add(&self, id: String, vector_data: Vec<f32>) -> Result<()> {
+impl AxisHnswIndex {
+    fn add_row(
+        &self,
+        id: String,
+        vector_data: Vec<f32>,
+        metadata: Option<&FilterableHnswMetadata>,
+    ) -> Result<()> {
         let start = std::time::Instant::now();
 
         // USING UTILS: Validate vector ID
         validation::validate_vector_id(&id)?;
 
+        let _no_removal = self.no_removal();
+        if let Some(metadata) = metadata {
+            // TD-064: cache metadata first so a concurrent predicate-aware search
+            // observing this id can already evaluate the filter; then add to graph.
+            self.filterable_metadata
+                .insert(id.clone(), metadata.clone());
+        }
         // Check if this ID already exists
         if let Some(_existing_node_id) = self.id_mapping.internal(&id) {
             // Update existing vector
@@ -780,7 +809,8 @@ impl AxisVectorIndex for AxisHnswIndex {
                 .collect();
         }
 
-        // Search and connect from level down to 0
+        // Search from level down to 0
+        let mut neighbors = Vec::with_capacity(level + 1);
         for layer in (0..=level).rev() {
             let candidates = self.search_layer(
                 &vector_data,
@@ -803,6 +833,19 @@ impl AxisVectorIndex for AxisHnswIndex {
                 self.select_neighbors(candidates.clone(), m)
             };
 
+            neighbors.push((layer, m, selected));
+
+            // Update curr_nearest for next layer (best candidate from this layer)
+            curr_nearest = candidates
+                .into_iter()
+                .take(1)
+                .map(|(node, _)| node)
+                .collect();
+        }
+
+        // Connect from 0 up to level: a search that comes to this node on an upper layer must find
+        // its links on the layers below.
+        for (layer, m, selected) in neighbors.into_iter().rev() {
             // Add bidirectional connections using DashMap
             // CRITICAL FIX: After adding connections, shrink if exceeds max degree
             // Without this, nodes accumulate too many connections at scale,
@@ -823,13 +866,6 @@ impl AxisVectorIndex for AxisHnswIndex {
                     .or_default()
                     .push(*neighbor);
             }
-
-            // Update curr_nearest for next layer (best candidate from this layer)
-            curr_nearest = candidates
-                .into_iter()
-                .take(1)
-                .map(|(node, _)| node)
-                .collect();
         }
 
         // Update entry point if this node reaches the highest level
@@ -844,6 +880,129 @@ impl AxisVectorIndex for AxisHnswIndex {
         self.stats
             .record_success(start.elapsed().as_micros() as u64);
         Ok(())
+    }
+
+    fn no_removal(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.removal
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// How many rows would have been removed since the graph was made, and how many would be left,
+    /// once `ids` are. `None` if it has none of them.
+    pub fn wear_without(&self, ids: &[String]) -> Option<(usize, usize)> {
+        let ids: HashSet<&String> = ids.iter().collect();
+        let known = ids
+            .iter()
+            .filter(|id| self.id_mapping.internal(id).is_some());
+        let gone = known.count();
+        let left = self.id_mapping.len().saturating_sub(gone);
+        (gone > 0).then(|| (self.removed.load(AtomicOrdering::Relaxed) + gone, left))
+    }
+
+    /// Takes rows out of the graph, with one pass over it for all of them. A node that was linked
+    /// to a removed one gets links to the nodes behind it, so that searches still get past the gap.
+    fn remove_rows(&self, ids: &[&str]) {
+        let start = std::time::Instant::now();
+        let _removal = self
+            .removal
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gone: HashSet<usize> = ids
+            .iter()
+            .filter_map(|id| self.id_mapping.internal(id))
+            .collect();
+        if !gone.is_empty() {
+            let broken: Vec<(usize, usize)> = self
+                .layers
+                .iter()
+                .filter(|entry| !gone.contains(&entry.key().1))
+                .filter(|entry| entry.value().iter().any(|node| gone.contains(node)))
+                .map(|entry| *entry.key())
+                .collect();
+            for key in broken {
+                self.link_past(key, &gone);
+            }
+            self.layers.retain(|(_, node), _| !gone.contains(node));
+            self.removed.fetch_add(gone.len(), AtomicOrdering::Relaxed);
+            {
+                let mut vectors = self
+                    .vectors
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for id in ids {
+                    vectors.remove(id);
+                    self.id_mapping.remove_by_external(id);
+                    // TD-064: drop cached filterable metadata for this id
+                    self.filterable_metadata.remove(id);
+                }
+            }
+            let mut entry_point = self
+                .entry_point
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if entry_point.is_some_and(|node| gone.contains(&node)) {
+                let top = self.layers.iter().map(|entry| *entry.key()).max();
+                *entry_point = top.map(|(_, node)| node);
+                self.max_layer
+                    .store(top.map_or(0, |(layer, _)| layer), AtomicOrdering::Relaxed);
+            }
+        }
+        self.stats
+            .record_success(start.elapsed().as_micros() as u64);
+    }
+
+    /// Replaces a node's links to `gone` nodes by links to the nearest of the nodes behind them.
+    fn link_past(&self, (layer, node): (usize, usize), gone: &HashSet<usize>) {
+        let linked = |from: usize| -> Vec<usize> {
+            self.layers
+                .get(&(layer, from))
+                .map(|links| links.value().clone())
+                .unwrap_or_default()
+        };
+        let m = if layer == 0 {
+            self.config.m * 2
+        } else {
+            self.config.m
+        };
+        let mut seen = HashSet::from([node]);
+        let mut links = Vec::new();
+        let mut behind = std::collections::VecDeque::from([node]);
+        while let Some(from) = behind.pop_front() {
+            for next in linked(from) {
+                if !seen.insert(next) {
+                    continue;
+                }
+                if gone.contains(&next) {
+                    behind.push_back(next);
+                } else {
+                    links.push(next);
+                }
+            }
+            // The node's own links and those behind its nearest removed neighbours are enough.
+            // A large removed region is not walked to its end, once there is any way on.
+            if links.len() >= 2 * m || (seen.len() >= 32 * m && !links.is_empty()) {
+                break;
+            }
+        }
+        self.layers.insert((layer, node), links);
+        self.shrink_connections(node, layer, m);
+    }
+}
+
+#[async_trait]
+impl AxisVectorIndex for AxisHnswIndex {
+    async fn add(&self, id: String, vector_data: Vec<f32>) -> Result<()> {
+        self.add_row(id, vector_data, None)
+    }
+
+    async fn add_with_metadata(
+        &self,
+        id: String,
+        vector_data: Vec<f32>,
+        metadata: &FilterableHnswMetadata,
+    ) -> Result<()> {
+        self.add_row(id, vector_data, Some(metadata))
     }
 
     async fn search(
@@ -868,84 +1027,14 @@ impl AxisVectorIndex for AxisHnswIndex {
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
-        let start = std::time::Instant::now();
-
-        // USING UTILS: Get internal node ID from mapping
-        let internal_node_id = match self.id_mapping.internal(id) {
-            Some(node_id) => node_id,
-            None => {
-                self.stats
-                    .record_success(start.elapsed().as_micros() as u64);
-                return Ok(()); // ID not found, nothing to remove
-            }
-        };
-
-        // Remove from all layers and clean up connections using DashMap
-        let max_layer = self.max_layer.load(AtomicOrdering::Relaxed);
-        for layer in 0..=max_layer {
-            // Remove this node's connections
-            self.layers.remove(&(layer, internal_node_id));
-
-            // Remove connections to this node from all other nodes
-            let keys_to_update: Vec<_> = self
-                .layers
-                .iter()
-                .filter(|entry| entry.key().0 == layer)
-                .map(|entry| *entry.key())
-                .collect();
-
-            for key in keys_to_update {
-                if let Some(mut connections) = self.layers.get_mut(&key) {
-                    connections.retain(|&x| x != internal_node_id);
-                }
-            }
-        }
-
-        // USING UTILS: Remove from mappings and vectors
-        // Remove from vectors collection
-        {
-            let mut vectors = self
-                .vectors
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            vectors.remove(id);
-        }
-        self.id_mapping.remove_by_external(id);
-
-        // TD-064: drop cached filterable metadata for this id
-        self.filterable_metadata.remove(id);
-
-        // Update entry point if necessary
-        {
-            let mut entry_point_lock = self
-                .entry_point
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if *entry_point_lock == Some(internal_node_id) {
-                // Find a new entry point from remaining vectors
-                // Deferred: ZeroOverheadCollection doesn't have keys() method
-                // For now, just set entry point to None when removed
-                *entry_point_lock = None;
-            }
-        }
-
-        // USING UTILS: Record successful operation
-        self.stats
-            .record_success(start.elapsed().as_micros() as u64);
+        self.remove_rows(&[id]);
         Ok(())
     }
 
-    async fn add_with_metadata(
-        &self,
-        id: String,
-        vector_data: Vec<f32>,
-        metadata: &FilterableHnswMetadata,
-    ) -> Result<()> {
-        // TD-064: cache metadata first so a concurrent predicate-aware search
-        // observing this id can already evaluate the filter; then add to graph.
-        self.filterable_metadata
-            .insert(id.clone(), metadata.clone());
-        self.add(id, vector_data).await
+    async fn remove_many(&self, ids: &[String]) -> Result<()> {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        self.remove_rows(&ids);
+        Ok(())
     }
 
     async fn search_with_predicate(
@@ -1036,6 +1125,7 @@ impl AxisHnswIndex {
         >,
     ) -> Result<Vec<(String, f32)>> {
         let start = std::time::Instant::now();
+        let _no_removal = self.no_removal();
 
         // Get entry point
         let entry_point = match self
@@ -2046,6 +2136,153 @@ mod tests {
             .await
             .expect("Failed to search");
         assert_eq!(results.len(), 0);
+    }
+
+    fn on_a_circle(n: usize) -> Vec<f32> {
+        let angle = n as f32 / 200.0;
+        vec![angle.cos(), angle.sin()]
+    }
+
+    fn ids(hits: Vec<(String, f32)>) -> std::collections::BTreeSet<String> {
+        hits.into_iter().map(|hit| hit.0).collect()
+    }
+
+    /// TD-FLUSH-9: flushed deletes reach this index. The rows that are left stay reachable, also
+    /// after a removal of the entry point, and so do rows that are added afterwards.
+    #[tokio::test]
+    async fn removed_rows_are_not_found_and_the_others_still_are() {
+        let index = AxisHnswIndex::new(AxisHnswConfig::default(), 2).unwrap();
+        for n in 0..200 {
+            index.add(format!("r{n}"), on_a_circle(n)).await.unwrap();
+        }
+        let entry = index.get_entry_point().unwrap();
+        let entry = index.id_mapping.external(entry).unwrap();
+        let mut removed: Vec<String> = (0..150).map(|n| format!("r{n}")).collect();
+        removed.push(entry.clone());
+        index.remove_many(&removed).await.unwrap();
+        index
+            .add("r200".to_string(), on_a_circle(200))
+            .await
+            .unwrap();
+        let mut want: std::collections::BTreeSet<_> =
+            (150..=200).map(|n| format!("r{n}")).collect();
+        want.remove(&entry);
+        assert_eq!(index.stats().vector_count, want.len());
+
+        let top = index.layers.iter().map(|entry| entry.key().0).max();
+        assert_eq!(Some(index.get_max_layer()), top);
+
+        // The query lies among the removed rows.
+        let query = on_a_circle(0);
+        let hits = index.search(&query, 60, None).await.unwrap();
+        assert_eq!(ids(hits), want);
+        let hits = index.search_with_predicate_fn(&query, 60, |_| true, None);
+        assert_eq!(ids(hits.await.unwrap()), want, "with a predicate");
+        assert!(index.layers.iter().all(|entry| {
+            let known = |node: &usize| index.id_mapping.external(*node).is_some();
+            known(&entry.key().1) && entry.value().iter().all(known)
+        }));
+
+        // A row that comes back with another vector is found where it is now.
+        index.add("r3".to_string(), on_a_circle(202)).await.unwrap();
+        let moved = on_a_circle(202);
+        let hits = index.search_with_filter_ef(&moved, 1, Some(1), None);
+        assert_eq!(hits.await.unwrap()[0].0, "r3", "added again");
+
+        let left: Vec<String> = want.into_iter().chain(["r3".to_string()]).collect();
+        index.remove_many(&left).await.unwrap();
+        assert!(index.search(&query, 5, None).await.unwrap().is_empty());
+        index.add("new".to_string(), on_a_circle(1)).await.unwrap();
+        assert_eq!(index.search(&query, 5, None).await.unwrap()[0].0, "new");
+    }
+
+    /// Half of the rows go, some alone and some together. The search finds the nearest of the rest.
+    #[tokio::test]
+    async fn a_search_after_many_removals_finds_the_nearest_rows() {
+        use rand::{Rng, SeedableRng};
+        for metric in [DistanceMetric::Euclidean, DistanceMetric::DotProduct] {
+            let mut random = rand::rngs::StdRng::seed_from_u64(7);
+            let config = AxisHnswConfig {
+                distance_metric: metric,
+                ..Default::default()
+            };
+            let index = AxisHnswIndex::new(config, 8).unwrap();
+            let mut vector = || -> Vec<f32> {
+                let raw: Vec<f32> = (0..8).map(|_| random.r#gen::<f32>() - 0.5).collect();
+                let length = raw.iter().map(|x| x * x).sum::<f32>().sqrt();
+                raw.iter().map(|x| x / length).collect()
+            };
+            let rows: Vec<Vec<f32>> = (0..800).map(|_| vector()).collect();
+            for (n, row) in rows.iter().enumerate() {
+                index.add(format!("{n}"), row.clone()).await.unwrap();
+            }
+            for n in 0..50 {
+                index.remove(&format!("{n}")).await.unwrap();
+            }
+            let more: Vec<String> = (50..400).map(|n| format!("{n}")).collect();
+            assert_eq!(index.wear_without(&more), Some((400, 400)));
+            index.remove_many(&more).await.unwrap();
+            assert_eq!(index.wear_without(&more), None, "gone already");
+            assert_eq!(index.wear_without(&["400".to_string()]), Some((401, 399)));
+
+            let mut found = 0;
+            for _ in 0..50 {
+                let query = vector();
+                // The rows have length 1: every metric has the same order.
+                let distance = |row: &[f32]| -> f32 {
+                    row.iter().zip(&query).map(|(a, b)| (a - b).powi(2)).sum()
+                };
+                let mut nearest: Vec<usize> = (400..800).collect();
+                nearest.sort_by(|a, b| distance(&rows[*a]).total_cmp(&distance(&rows[*b])));
+                let hits = index
+                    .search_with_filter_ef(&query, 10, Some(20), None)
+                    .await;
+                let hits = ids(hits.unwrap());
+                let near = nearest[..10].iter();
+                found += near.filter(|n| hits.contains(&n.to_string())).count();
+            }
+            println!("{metric:?}: {found} of 500");
+            assert!(found >= 475, "{metric:?}: {found} of 500");
+        }
+    }
+
+    /// Rows that are removed and added again while others search.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rows_that_come_and_go_do_not_disturb_a_search() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let index = Arc::new(AxisHnswIndex::new(AxisHnswConfig::default(), 2).unwrap());
+        for n in 0..40 {
+            index.add(format!("r{n}"), on_a_circle(n)).await.unwrap();
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let searching: Vec<_> = (0..2)
+            .map(|_| {
+                let (index, done) = (index.clone(), done.clone());
+                tokio::spawn(async move {
+                    while !done.load(Ordering::Relaxed) {
+                        let hits = ids(index.search(&[1.0, 0.0], 40, None).await.unwrap());
+                        for n in 20..40 {
+                            assert!(hits.contains(&format!("r{n}")), "r{n} in {hits:?}");
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+        let coming: Vec<String> = (0..20).map(|n| format!("r{n}")).collect();
+        for _ in 0..25 {
+            index.remove_many(&coming).await.unwrap();
+            for (n, id) in coming.iter().enumerate() {
+                index.add(id.clone(), on_a_circle(n)).await.unwrap();
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        for task in searching {
+            task.await.unwrap();
+        }
+        assert_eq!(index.stats().vector_count, 40);
     }
 
     #[tokio::test]
