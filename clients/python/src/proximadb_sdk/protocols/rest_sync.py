@@ -1884,13 +1884,22 @@ class ProximaDBClient:
         both transports expose plain `metadata[key]` values."""
         if not isinstance(props, dict):
             return props or {}
-        unwrapped: dict[str, Any] = {}
-        for key, cell in props.items():
-            if isinstance(cell, dict) and set(cell.keys()) == {"type", "value"}:
-                unwrapped[key] = cell["value"]
-            else:
-                unwrapped[key] = cell
-        return unwrapped
+
+        def unwrap(cell: Any) -> Any:
+            # An "array" cell holds a list of cells and a "map" or "struct"
+            # cell holds cells by key; those are unwrapped too. Any other
+            # cell's value is taken as it is, so a "json" value that happens
+            # to have the keys `type` and `value` stays whole.
+            if not (isinstance(cell, dict) and set(cell.keys()) == {"type", "value"}):
+                return cell
+            kind, value = cell["type"], cell["value"]
+            if kind == "array" and isinstance(value, list):
+                return [unwrap(item) for item in value]
+            if kind in ("map", "struct") and isinstance(value, dict):
+                return {k: unwrap(v) for k, v in value.items()}
+            return value
+
+        return {key: unwrap(cell) for key, cell in props.items()}
 
     def search(
         self,
@@ -1943,24 +1952,15 @@ class ProximaDBClient:
                 for key, value in metadata_filter.items()
             ]
 
-        # Add search optimization if hints provided
+        # The REST search route has no parameter for search hints, and refuses
+        # a key it does not declare. They were sent as `search_optimization`,
+        # which the server ignored.
         if search_hints:
-            from ..search_utils import build_search_optimization_rest
-
-            optimization = build_search_optimization_rest(
-                enable_two_stage=search_hints.get("enable_two_stage"),
-                quantization_hint=search_hints.get(
-                    "quantization_hint", quantization_level
-                ),
-                accuracy_threshold=search_hints.get("accuracy_threshold"),
-                enable_clustering_hint=search_hints.get("enable_clustering_hint"),
-                enable_metadata_filtering_hint=search_hints.get(
-                    "enable_metadata_filtering_hint"
-                ),
-                custom_hints=search_hints.get("custom_hints"),
+            warnings.warn(
+                "search_hints are not supported by the REST search route and "
+                "are not sent; use nprobe / shortlist_multiplier, or gRPC",
+                stacklevel=2,
             )
-            if optimization:
-                request_data["search_optimization"] = optimization
 
         call = _gen.search_records(collection_id, request_data)
         response = self._make_request(
@@ -2219,10 +2219,7 @@ class ProximaDBClient:
             resp = self._make_request(
                 "POST",
                 f"/api/v2/collections/{collection_id}/search?cursor={cursor}",
-                json={
-                    "include_vector": include_vectors,
-                    "include_metadata": include_metadata,
-                },
+                json={"include_vector": include_vectors},
                 timeout=timeout or self.config.timeout,
             )
             data = resp.json()

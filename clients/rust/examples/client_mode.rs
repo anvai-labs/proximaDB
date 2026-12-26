@@ -125,7 +125,7 @@ async fn main() -> proximadb_sdk::Result<()> {
         .search()
         .vector(&query_vector)
         .top_k(5)
-        .filter("category = 'tech'")
+        .filter_eq("category", "tech")
         .execute()
         .await?;
 
@@ -135,7 +135,7 @@ async fn main() -> proximadb_sdk::Result<()> {
     }
 
     // Search with approximate mode
-    println!("\n6. Approximate search (faster, ~95% recall)...");
+    println!("\n6. Search with .approximate() (sends nothing without an nprobe)...");
     let results = client
         .collection(collection_name)
         .search()

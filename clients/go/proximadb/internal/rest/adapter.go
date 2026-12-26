@@ -544,17 +544,136 @@ func (a *Adapter) Search(ctx context.Context, collection string, query *SearchQu
 		TopK:          query.TopK,
 		IncludeVector: ptr(query.IncludeVectors),
 	}
+	if query.Filter != nil {
+		filters, err := typedFilters(query.Filter)
+		if err != nil {
+			return nil, err
+		}
+		if len(filters) > 0 {
+			body.Filters = &filters
+		}
+	}
 
 	resp, err := a.gen.SearchRecords(ctx, collection, nil, body)
 	if err != nil {
 		return nil, mapTransportError(ctx, err)
 	}
 
-	var result SearchResponse
-	if err := a.decode(resp, &result); err != nil {
+	var wire genrest.TypedSearchResponse
+	if err := a.decode(resp, &wire); err != nil {
 		return nil, err
 	}
-	return &result, nil
+	return searchResponseFromWire(&wire), nil
+}
+
+// restFilterOps maps the SDK's operator names to the ones the search route
+// accepts. An operator missing here has no server equivalent.
+var restFilterOps = map[string]string{
+	"eq":       "eq",
+	"ne":       "neq",
+	"gt":       "gt",
+	"gte":      "gte",
+	"lt":       "lt",
+	"lte":      "lte",
+	"in":       "in",
+	"contains": "contains",
+}
+
+// typedFilters lowers a filter tree to the flat list the search route takes,
+// whose entries are combined with AND. A tree the list cannot express (an OR
+// group, an operator the server lacks) is an error: sending the search without
+// it would return unfiltered rows.
+func typedFilters(f *Filter) ([]genrest.TypedFilter, error) {
+	if len(f.Or) > 0 {
+		return nil, fmt.Errorf("proximadb: search filter: OR groups are not supported by the REST search route")
+	}
+	var out []genrest.TypedFilter
+	if f.Field != "" || f.Operator != "" {
+		if f.Field == "" {
+			return nil, fmt.Errorf("proximadb: search filter: operator %q has no field", f.Operator)
+		}
+		op, ok := restFilterOps[f.Operator]
+		if !ok {
+			return nil, fmt.Errorf("proximadb: search filter: operator %q on field %q is not supported by the REST search route", f.Operator, f.Field)
+		}
+		out = append(out, genrest.TypedFilter{Field: f.Field, Op: op, Value: f.Value})
+	}
+	for i := range f.And {
+		sub, err := typedFilters(&f.And[i])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sub...)
+	}
+	return out, nil
+}
+
+// unwrapCell returns the value of a typed cell, {"type": …, "value": …}, or
+// the value itself when it is not one. An "array" cell holds a list of cells
+// and a "map" or "struct" cell holds cells by key; those are unwrapped too.
+// Any other cell's value is taken as it is, so a "json" value that happens to
+// have the keys type and value stays whole.
+func unwrapCell(v interface{}) interface{} {
+	cell, ok := v.(map[string]interface{})
+	if !ok || len(cell) != 2 {
+		return v
+	}
+	typeName, hasType := cell["type"].(string)
+	value, hasValue := cell["value"]
+	if !hasType || !hasValue {
+		return v
+	}
+	switch typeName {
+	case "array":
+		if items, isList := value.([]interface{}); isList {
+			out := make([]interface{}, len(items))
+			for i, item := range items {
+				out[i] = unwrapCell(item)
+			}
+			return out
+		}
+	case "map", "struct":
+		if fields, isMap := value.(map[string]interface{}); isMap {
+			out := make(map[string]interface{}, len(fields))
+			for k, field := range fields {
+				out[k] = unwrapCell(field)
+			}
+			return out
+		}
+	}
+	return value
+}
+
+// unwrapProps takes the value out of each typed cell: the route sends a field
+// as {"type": …, "value": …} and the SDK's metadata holds the plain value.
+func unwrapProps(props map[string]interface{}) map[string]interface{} {
+	if props == nil {
+		return nil
+	}
+	out := make(map[string]interface{}, len(props))
+	for k, v := range props {
+		out[k] = unwrapCell(v)
+	}
+	return out
+}
+
+// searchResponseFromWire maps the route's response onto the SDK's result type.
+func searchResponseFromWire(wire *genrest.TypedSearchResponse) *SearchResponse {
+	out := &SearchResponse{
+		Results: make([]SearchResult, 0, len(wire.Results)),
+		TookMs:  float64(wire.LatencyMs),
+	}
+	if wire.TotalMatches != nil {
+		out.TotalCount = *wire.TotalMatches
+	}
+	for _, r := range wire.Results {
+		res := SearchResult{ID: r.Id, Score: r.Score, Metadata: unwrapProps(r.Props)}
+		if r.Vector != nil {
+			res.Vector = *r.Vector
+		}
+		out.Results = append(out.Results, res)
+	}
+	return out
 }
 
 // Get retrieves vectors by their IDs.

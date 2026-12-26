@@ -3391,6 +3391,10 @@ type TypedFilter struct {
 //	}
 //
 // ```
+//
+// A key this type does not declare is refused with 400. It used to be
+// ignored, so a client that sent `filter` in place of `filters` got
+// unfiltered rows and no error.
 type TypedSearchRequest struct {
 	// Debug Return the SearchPlanTrace + a human-readable route explain
 	// in the response (LLD §1 contract). Defaults to `false` so

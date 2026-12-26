@@ -117,6 +117,10 @@ def sync_detailed(
             }
             ```
 
+            A key this type does not declare is refused with 400. It used to be
+            ignored, so a client that sent `filter` in place of `filters` got
+            unfiltered rows and no error.
+
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
         httpx2.TimeoutException: If the request takes longer than Client.timeout.
@@ -183,6 +187,10 @@ def sync(
             }
             ```
 
+            A key this type does not declare is refused with 400. It used to be
+            ignored, so a client that sent `filter` in place of `filters` got
+            unfiltered rows and no error.
+
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
         httpx2.TimeoutException: If the request takes longer than Client.timeout.
@@ -243,6 +251,10 @@ async def asyncio_detailed(
                 "include_text": true
             }
             ```
+
+            A key this type does not declare is refused with 400. It used to be
+            ignored, so a client that sent `filter` in place of `filters` got
+            unfiltered rows and no error.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -307,6 +319,10 @@ async def asyncio(
                 "include_text": true
             }
             ```
+
+            A key this type does not declare is refused with 400. It used to be
+            ignored, so a client that sent `filter` in place of `filters` got
+            unfiltered rows and no error.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.

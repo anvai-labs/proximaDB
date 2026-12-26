@@ -4,6 +4,36 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (SDK search filters):** the Go, Node and Rust SDKs sent a search filter
+under a key the REST search route does not read, so a filtered search returned
+unfiltered rows with no error. They now send the route's typed `filters` list,
+and read the results' `props`, taking the value out of each typed cell
+(`{"type": …, "value": …}`), also inside an array, map or struct value. The
+Python SDK does the same for nested values now, and in its async client, which
+returned the cells. The Python SDK no longer sends `search_hints`, and
+its deprecated v1 client no longer sends `accuracy_threshold` and
+`search_params`, on the REST route, which never read them; both warn instead.
+**Breaking (REST search):** `POST /api/v2/collections/{collection}/search` refuses
+a body key it does not declare with 400 and the key's name; it used to ignore it.
+The declared keys are `vector`, `top_k`, `filters`, `nprobe`,
+`shortlist_multiplier`, `include_vector`, `include_text` and `debug`. A client
+that sends `filter`, `k`, `include_metadata`, `search_mode` or `timeout_ms` has
+to drop or rename the key. Any other body the route cannot read (a missing
+`vector`, a value of the wrong type, malformed JSON) now also answers 400 with
+the JSON error body of the other routes, in place of 422 with plain text.
+**Breaking (SDKs):** in Go, Node and Rust a filter the route cannot express is
+refused in the client before any request, in place of being dropped: an OR
+group (also one combined into an AND with `and_filters` / `andFilters`, which
+used to be flattened into an AND), `not_in`, and in Node and Rust also
+`exists`, `is_null` and a filter given as an expression string (Node's
+`searchVectors` takes a built `Filter` in place of a string). A search sends
+only the keys the route reads: the search mode (`exact`, `approximate`,
+`adaptive`) sends nothing except `nprobe`, and `include_metadata` and the
+timeout setters send nothing; the server ignored all of them before. In Node a
+result is `{id, score, metadata, vector}`; the raw `props` key is gone. In Rust
+a filter set with `with_filter` and the `filter_*` methods now apply together;
+the methods used to replace the other.
+
 **Changed (cost):** on S3 and Azure a flushed segment of up to 8 MiB is uploaded
 with one PUT per copy in place of a multipart upload, and the check for a due
 compaction reuses the listing the flush already fetched. The first small flush of a

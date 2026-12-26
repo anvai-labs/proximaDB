@@ -39,6 +39,10 @@ class TypedSearchRequest:
     }
     ```
 
+    A key this type does not declare is refused with 400. It used to be
+    ignored, so a client that sent `filter` in place of `filters` got
+    unfiltered rows and no error.
+
         Attributes:
             vector (list[float]): Query vector
             top_k (int): Number of results to return
@@ -72,7 +76,6 @@ class TypedSearchRequest:
     include_text: bool | None | Unset = UNSET
     include_vector: bool | None | Unset = UNSET
     debug: bool | None | Unset = UNSET
-    additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.typed_filter import TypedFilter  # noqa: PLC0415
@@ -124,7 +127,7 @@ class TypedSearchRequest:
             debug = self.debug
 
         field_dict: dict[str, Any] = {}
-        field_dict.update(self.additional_properties)
+
         field_dict.update(
             {
                 "vector": vector,
@@ -237,21 +240,4 @@ class TypedSearchRequest:
             debug=debug,
         )
 
-        typed_search_request.additional_properties = d
         return typed_search_request
-
-    @property
-    def additional_keys(self) -> list[str]:
-        return list(self.additional_properties.keys())
-
-    def __getitem__(self, key: str) -> Any:
-        return self.additional_properties[key]
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        self.additional_properties[key] = value
-
-    def __delitem__(self, key: str) -> None:
-        del self.additional_properties[key]
-
-    def __contains__(self, key: str) -> bool:
-        return key in self.additional_properties

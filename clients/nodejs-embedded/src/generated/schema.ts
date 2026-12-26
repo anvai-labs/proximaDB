@@ -3802,6 +3802,10 @@ export interface components {
          *         "include_text": true
          *     }
          *     ```
+         *
+         *     A key this type does not declare is refused with 400. It used to be
+         *     ignored, so a client that sent `filter` in place of `filters` got
+         *     unfiltered rows and no error.
          */
         TypedSearchRequest: {
             /** @description Query vector */

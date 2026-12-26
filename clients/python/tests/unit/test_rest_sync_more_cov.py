@@ -539,15 +539,17 @@ def test_search_with_filter_and_numpy(monkeypatch):
     assert kw["json"]["filters"] == [{"field": "category", "op": "eq", "value": "x"}]
 
 
-def test_search_with_hints(monkeypatch):
+def test_search_hints_are_not_sent_and_warn(monkeypatch):
+    """The search route declares no hint parameter and refuses unknown keys."""
     c = _make_client(monkeypatch, resp_body={"results": []})
-    c.search(
-        "cid",
-        [0.1, 0.2],
-        search_hints={"enable_two_stage": True, "accuracy_threshold": 0.9},
-    )
+    with pytest.warns(UserWarning, match="search_hints are not supported"):
+        c.search(
+            "cid",
+            [0.1, 0.2],
+            search_hints={"enable_two_stage": True, "accuracy_threshold": 0.9},
+        )
     _, _, kw = _last(c)
-    assert "search_optimization" in kw["json"]
+    assert set(kw["json"]) == {"vector", "top_k", "include_vector", "include_text"}
 
 
 def test_search_error_not_found_returns_empty(monkeypatch):

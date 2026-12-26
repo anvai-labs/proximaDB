@@ -16141,11 +16141,15 @@ pub mod types {
     /// }
     /// ```
     ///
+    /// A key this type does not declare is refused with 400. It used to be
+    /// ignored, so a client that sent `filter` in place of `filters` got
+    /// unfiltered rows and no error.
+    ///
     /// <details><summary>JSON schema</summary>
     ///
     /// ```json
     ///{
-    ///  "description": "Search request with typed filters\n\n## Example JSON\n\n```json\n{\n    \"vector\": [0.1, 0.2, 0.3],\n    \"top_k\": 10,\n    \"filters\": [\n        {\"field\": \"category\", \"op\": \"eq\", \"value\": \"electronics\"},\n        {\"field\": \"price\", \"op\": \"lt\", \"value\": 500},\n        {\"field\": \"in_stock\", \"op\": \"eq\", \"value\": true}\n    ],\n    \"include_text\": true\n}\n```",
+    ///  "description": "Search request with typed filters\n\n## Example JSON\n\n```json\n{\n    \"vector\": [0.1, 0.2, 0.3],\n    \"top_k\": 10,\n    \"filters\": [\n        {\"field\": \"category\", \"op\": \"eq\", \"value\": \"electronics\"},\n        {\"field\": \"price\", \"op\": \"lt\", \"value\": 500},\n        {\"field\": \"in_stock\", \"op\": \"eq\", \"value\": true}\n    ],\n    \"include_text\": true\n}\n```\n\nA key this type does not declare is refused with 400. It used to be\nignored, so a client that sent `filter` in place of `filters` got\nunfiltered rows and no error.",
     ///  "type": "object",
     ///  "required": [
     ///    "top_k",
@@ -16215,11 +16219,13 @@ pub mod types {
     ///      },
     ///      "minItems": 1
     ///    }
-    ///  }
+    ///  },
+    ///  "additionalProperties": false
     ///}
     /// ```
     /// </details>
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+    #[serde(deny_unknown_fields)]
     pub struct TypedSearchRequest {
         /// Return the SearchPlanTrace + a human-readable route explain
         /// in the response (LLD §1 contract). Defaults to `false` so

@@ -78,8 +78,8 @@ curl -X POST http://localhost:5678/api/v2/collections/products/search \
   -H "Content-Type: application/json" \
   -d '{
     "vector": [0.1, 0.2, ...],
-    "k": 10,
-    "filter": {"category": "Electronics"}
+    "top_k": 10,
+    "filters": [{"field": "category", "op": "eq", "value": "Electronics"}]
   }'
 ```
 

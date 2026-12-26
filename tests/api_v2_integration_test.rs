@@ -1405,6 +1405,80 @@ async fn test_search_between_filter_missing_upper() {
     harness.cleanup().await;
 }
 
+/// Test: a search body with a key the route does not declare is refused.
+///
+/// The route ignored unknown keys, so a client that sent `filter` in place of
+/// `filters` (the Node and Rust SDKs did) got unfiltered rows and no error.
+#[tokio::test]
+async fn test_search_refuses_an_undeclared_key() {
+    let harness = V2ApiTestHarness::new().await.expect("in-process server");
+    harness
+        .create_basic_collection()
+        .await
+        .expect("create collection");
+
+    let query_vector: Vec<f32> = vec![0.5; TEST_DIMENSION as usize];
+    let url = harness.collection_url(&harness.test_collection_name, "/search");
+
+    for key in [
+        "filter",
+        "search_mode",
+        "include_vectors",
+        "include_metadata",
+        "timeout_ms",
+        "search_optimization",
+    ] {
+        let mut request = json!({ "vector": query_vector, "top_k": 10 });
+        request[key] = json!("x");
+        let response = harness
+            .http_client
+            .post(url.clone())
+            .json(&request)
+            .send()
+            .await
+            .expect("send search");
+        let status = response.status();
+        let body = response.text().await.expect("body");
+        assert_eq!(
+            status.as_u16(),
+            400,
+            "`{key}` must be refused with 400, got {status}: {body}"
+        );
+        let parsed: JsonValue = serde_json::from_str(&body)
+            .unwrap_or_else(|e| panic!("400 body is JSON ({e}): {body}"));
+        let message = parsed["error"]["message"].as_str().unwrap_or_default();
+        // The whole phrase, not the bare key: the list of expected keys that
+        // follows contains `filters`, which a search for `filter` would match.
+        assert!(
+            message.contains(&format!("unknown field `{key}`")),
+            "the error must name `{key}` as the unknown field: {body}"
+        );
+    }
+
+    // The declared keys are still accepted together.
+    let request = json!({
+        "vector": query_vector,
+        "top_k": 10,
+        "shortlist_multiplier": 2,
+        "nprobe": 4,
+        "filters": [
+            {"field": "category", "op": "eq", "value": "test"},
+            {"field": "rank", "op": "between", "value": 0, "value_upper": 10}
+        ],
+        "include_text": true,
+        "include_vector": true,
+        "debug": true
+    });
+    let status = harness.post_status(url, &request).await;
+    assert_eq!(
+        status.as_u16(),
+        200,
+        "every declared key together: {status}"
+    );
+
+    harness.cleanup().await;
+}
+
 // ================================================================================
 // END-TO-END WORKFLOW TEST
 // ================================================================================

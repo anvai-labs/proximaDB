@@ -106,14 +106,14 @@ export enum LogicalOp {
 }
 
 /**
- * Search mode for controlling recall vs performance tradeoff
+ * Search mode. Over REST only an explicit `nprobe` reaches the server.
  */
 export enum SearchMode {
-  /** Exact search - 100% recall, searches all partitions */
+  /** Sends nothing over REST: the search route has no key for it. */
   Exact = "exact",
-  /** Approximate search - faster with ~95% recall */
+  /** Sends `nprobe` when one is given, and nothing otherwise. */
   Approximate = "approximate",
-  /** Adaptive search - auto-selects based on dataset size */
+  /** Sends nothing: the search route has no threshold key. */
   Adaptive = "adaptive",
 }
 
@@ -588,7 +588,10 @@ export interface ClientConfig {
 export interface SearchOptions {
   /** Number of results to return */
   topK?: number;
-  /** Filter expression string */
+  /**
+   * Filter expression string. The REST search route cannot take one; build a
+   * `Filter` and pass it to `SearchBuilder.withFilter`.
+   */
   filter?: string;
   /** Search mode */
   mode?: SearchMode;
@@ -596,7 +599,7 @@ export interface SearchOptions {
   nprobe?: number;
   /** Include vectors in results */
   includeVectors?: boolean;
-  /** Include metadata in results */
+  /** Results always carry their fields; this sends nothing. */
   includeMetadata?: boolean;
   /** Minimum score threshold */
   minScore?: number;
