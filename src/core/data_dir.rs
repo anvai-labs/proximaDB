@@ -97,10 +97,9 @@ pub fn apply_data_dir_override(
         rebase_default_relative_paths(config, &dir);
         config.server.data_dir = dir;
     }
-    // Here, because the data directory is final only now, and because the root
-    // lease and cold backup read the cache's path from the configuration.
-    let data_dir = config.server.data_dir.clone();
-    config.storage.default_local_disk_cache(&data_dir);
+    // Here, because the data directory is final only now.
+    let cache = config.server.data_dir.join("pax-cache");
+    config.storage.default_cache_local_disk_path = Some(cache.display().to_string());
 }
 
 #[cfg(test)]

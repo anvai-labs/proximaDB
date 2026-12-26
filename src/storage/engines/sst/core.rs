@@ -430,19 +430,22 @@ pub struct SstEngine {
     pub(crate) flush_sort_invocations: std::sync::atomic::AtomicU64,
 }
 
-/// The disk cache's budget when none is configured; zero when the disk is
-/// unknown.
+/// The directory the disk cache makes in its configured or default root.
+pub const PAX_CACHE_DIR: &str = "pax-warm-tier-v1";
+
+/// The disk cache's budget when none is configured; zero when its disk cannot
+/// be read.
 fn default_local_disk_budget(root: &std::path::Path) -> u64 {
     let existing = root.ancestors().find(|path| path.exists());
     let free =
         existing.and_then(crate::storage::common::compaction_memory::available_scratch_bytes);
-    // What the cache holds counts as free, or it would shrink at every start.
-    free.map_or(0, |free| budget_from(free, bytes_below(root)))
+    free.map_or(0, |free| share_of_disk(root, free))
 }
 
-/// Half of the space the cache could have, at most 100 GiB.
-fn budget_from(free: u64, held: u64) -> u64 {
-    (free.saturating_add(held) / 2).min(100 << 30)
+/// Half of the space the cache could have, at most 100 GiB. What it holds counts
+/// as free, or it would shrink at every start.
+fn share_of_disk(root: &std::path::Path, free: u64) -> u64 {
+    (free.saturating_add(bytes_below(root)) / 2).min(100 << 30)
 }
 
 /// Bytes of the files in the directories directly below `root`.
@@ -468,18 +471,20 @@ mod local_disk_budget_tests {
     #[test]
     fn the_budget_is_half_of_the_space_and_steady_across_restarts() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(budget_from(40 * GIB, 0), 20 * GIB);
-        assert_eq!(budget_from(20 * GIB, 20 * GIB), 20 * GIB, "after it filled");
-        assert_eq!(budget_from(900 * GIB, 0), 100 * GIB);
-        assert_eq!(budget_from(0, 0), 0);
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("not/yet/there");
         assert!(default_local_disk_budget(&root) > 0, "read from its parent");
+        assert_eq!(share_of_disk(&root, 40 * GIB), 20 * GIB);
+        assert_eq!(share_of_disk(&root, 900 * GIB), 100 * GIB);
+        assert_eq!(share_of_disk(&root, 0), 0);
+
         std::fs::create_dir_all(root.join("shard_00")).unwrap();
-        std::fs::write(root.join("shard_00/a.pxl2"), [0u8; 10]).unwrap();
-        std::fs::write(root.join("shard_00/b.pxl2"), [0u8; 5]).unwrap();
-        assert_eq!(bytes_below(&root), 15);
+        for entry in ["a.pxl2", "b.pxl2"] {
+            // Sparse: it has a size and takes no space.
+            let file = std::fs::File::create(root.join("shard_00").join(entry)).unwrap();
+            file.set_len(10 * GIB).unwrap();
+        }
+        assert_eq!(share_of_disk(&root, 20 * GIB), 20 * GIB, "after it filled");
     }
 }
 
@@ -653,30 +658,22 @@ impl SstEngine {
         > = std::sync::OnceLock::new();
         let local_disk_store = SHARED_LOCAL_DISK_STORE
             .get_or_init(|| {
-                let path = std::env::var("PROXIMADB_CACHE_LOCAL_DISK_PATH")
-                    .ok()
-                    .filter(|path| !path.trim().is_empty())
-                    .or_else(|| config.cache_local_disk_path.clone());
-                let max_gb = std::env::var("PROXIMADB_CACHE_LOCAL_DISK_MAX_GB")
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .or(config.cache_local_disk_max_gb);
-                path.and_then(|path| {
+                config.cache_local_disk_path.clone().and_then(|path| {
                     if path.contains("://") {
                         tracing::warn!(
                             "persistent PAX cache disabled: local-disk path must be a filesystem path"
                         );
                         return None;
                     }
-                    let root = std::path::PathBuf::from(path).join("pax-warm-tier-v1");
-                    let max_bytes = match max_gb {
+                    let root = std::path::PathBuf::from(path).join(PAX_CACHE_DIR);
+                    let max_bytes = match config.cache_local_disk_max_gb {
                         Some(max_gb) => max_gb.saturating_mul(1024 * 1024 * 1024),
                         None => default_local_disk_budget(&root),
                     };
                     if max_bytes == 0 {
                         tracing::warn!(
-                            "persistent PAX cache disabled: its budget is zero, or the free \
-                             space of its disk is unknown (set cache_local_disk_max_gb)"
+                            "persistent PAX cache disabled: no free space, or it cannot be read \
+                             (set cache_local_disk_max_gb)"
                         );
                         return None;
                     }

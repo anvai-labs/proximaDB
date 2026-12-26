@@ -341,7 +341,8 @@ collection_affinity = true
 # recommended for latency). Unset: "{data_dir}/pax-cache" when a storage location
 # is on an object store, otherwise no disk cache.
 # cache_local_disk_path = "/var/lib/proximadb/cache"
-# Budget in GiB; 0 switches the tier off. Unset: half of the free disk, at most 100.
+# Budget in GiB; 0 switches the tier off. Unset: half of the free disk at start, at
+# most 100. Set it when other servers or fast-growing data share the disk.
 # cache_local_disk_max_gb = 100
 # Populate immutable PAX bytes only after atomic publication:
 # "none" | "invariant" (default) | "all".

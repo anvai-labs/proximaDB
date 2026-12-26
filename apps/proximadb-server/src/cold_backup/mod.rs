@@ -531,14 +531,23 @@ pub(crate) fn run_restore(config: &Config, from: &Path, force: bool) -> anyhow::
         }
     }
 
-    // 3. The target configuration must have the source's exact root layout. A
-    //    cache root is not part of it: its contents are neither backed up nor
-    //    needed, and a newer server may place one by default.
+    // 3. The target configuration must have the source's exact root layout. Only
+    //    the cache at its default place may be missing on one side: it holds
+    //    nothing to restore, and an older server had none.
     let target = grouped_roots(config, false)?;
+    let default_cache = config
+        .storage
+        .default_cache_local_disk_path
+        .as_deref()
+        .map(|path| absolute(Path::new(path)))
+        .transpose()?;
     let shape = |roots: &[ManifestRoot]| -> Vec<(PathBuf, Vec<RootRole>, RootContent)> {
         roots
             .iter()
-            .filter(|root| root.content != RootContent::ExcludedCache)
+            .filter(|root| {
+                root.content != RootContent::ExcludedCache
+                    || Some(&root.path) != default_cache.as_ref()
+            })
             .map(|root| (root.path.clone(), root.roles.clone(), root.content))
             .collect()
     };
@@ -958,27 +967,55 @@ mod tests {
         );
     }
 
-    /// A backup from a server without the default disk cache restores on one
-    /// that has it.
+    /// The default disk cache may be new on one side (an upgrade, or the cache
+    /// switched off); a backup also needs no start of the new version first.
     #[test]
-    fn restore_ignores_a_cache_root_the_source_did_not_have() {
+    fn backup_and_restore_do_not_need_the_default_cache_root() {
         let temp = tempfile::tempdir().expect("tempdir");
         let base = temp.path().join("live");
-        let mut config = local_config(&base);
-        config
+        let mut without = local_config(&base);
+        without
             .storage
             .storage_locations
             .push(proximadb::core::config::StorageLocation {
                 url: "s3://bucket/prefix".into(),
                 ..Default::default()
             });
-        seed(&config);
-        let backup = temp.path().join("bk");
-        run_backup(&config, &backup).expect("backup");
-        config.storage.default_local_disk_cache(&base);
-        let cache = (RootRole::SstCache, base.join("pax-cache"));
-        assert!(root_plan(&config).local.contains(&cache), "owned");
-        run_restore(&config, &backup, true).expect("restore");
+        seed(&without);
+        let cache = base.join("server_data/pax-cache");
+        let mut with = without.clone();
+        with.storage.default_cache_local_disk_path = Some(cache.display().to_string());
+        let mut off = with.clone();
+        off.storage
+            .sst_config
+            .get_or_insert_default()
+            .cache_local_disk_max_gb = Some(0);
+        off.storage
+            .sst_config
+            .get_or_insert_default()
+            .data_directory = base.join("collections").display().to_string();
+        let mut on = off.clone();
+        on.storage
+            .sst_config
+            .get_or_insert_default()
+            .cache_local_disk_max_gb = None;
+
+        let old = temp.path().join("old");
+        run_backup(&without, &old).expect("backup of the old version");
+        run_restore(&with, &old, true).expect("restore on a server with the cache");
+        std::fs::remove_dir_all(&cache).expect("drop the cache");
+        run_backup(&with, &temp.path().join("new")).expect("backup before the first start");
+
+        let cached = temp.path().join("cached");
+        run_backup(&on, &cached).expect("backup with the cache");
+        run_restore(&off, &cached, true).expect("restore with the cache switched off");
+
+        // A cache the operator placed is still part of the layout.
+        on.storage
+            .sst_config
+            .get_or_insert_default()
+            .cache_local_disk_path = Some(base.join("elsewhere").display().to_string());
+        run_restore(&on, &cached, true).expect_err("another configured layout");
     }
 
     #[test]

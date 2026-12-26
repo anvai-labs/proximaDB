@@ -353,6 +353,9 @@ async fn run(common: cli::CommonArgs, serve: cli::ServeArgs) -> anyhow::Result<(
     // Runtime state is observability, not fencing. Acquire kernel-backed locks
     // before publishing lifecycle state or initializing any engine.
     let _storage_ownership = storage_ownership::StorageOwnershipLease::acquire(&config)?;
+    if let Err(error) = storage_ownership::remove_unused_default_cache(&config) {
+        warn!(%error, "could not remove the unused disk cache");
+    }
     // A restore that did not complete leaves its marker in data_dir; booting on
     // a half-restored set of roots would silently serve partial data.
     let restore_marker = config

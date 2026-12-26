@@ -266,7 +266,7 @@ sudo systemctl start proximadb
 ```
 
 - Restore verifies **every checksum before writing anything**. A corrupt backup is rejected and leaves the target untouched.
-- The target configuration must have the **same absolute root layout** as the backup, because catalog and WAL state can embed absolute paths. Restoring to a different layout is not supported yet.
+- The target configuration must have the **same absolute root layout** as the backup, because catalog and WAL state can embed absolute paths. Restoring to a different layout is not supported yet. The disk cache at its default place (`{data_dir}/pax-cache`) is never backed up and may differ.
 - Non-empty storage roots are refused. Pass `--force` to replace their contents.
 - If the source did not shut down cleanly, the backup is crash-consistent, and the WAL replays on the next start.
 - While a restore runs, a `.proximadb-restore-in-progress` marker in `data_dir` makes the server **refuse to start**. A crashed or failed restore can never be booted from silently. Re-run `restore --force` to finish it.

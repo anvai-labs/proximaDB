@@ -165,8 +165,8 @@ link:../../current/STORAGE_PLAN.adoc#storage-foundations[storage foundation cont
 
 == Verification contract
 
-. Feature/config unset: historical DRAM-only route and recall are unchanged,
-  except the corrected default-on invariant metadata population and bounded
+. Feature/config unset and no storage location on an object store: historical
+  DRAM-only route and recall are unchanged, except the corrected default-on invariant metadata population and bounded
   prefix read.
 . Reopen, corrupt-entry fallback, cross-chunk selective read, tenant
   namespacing, priority eviction, post-compaction persistent purge, and

@@ -27,11 +27,12 @@ impl StorageOwnershipLease {
 
     /// Like [`Self::acquire`], but for a process that must not invent state:
     /// every local root must already exist (cold backup of a stopped server).
-    /// A missing root is an error, never silently created-and-locked empty.
+    /// A missing root is an error, never silently created-and-locked empty;
+    /// except a cache, which holds nothing to back up.
     pub(crate) fn acquire_existing(config: &Config) -> anyhow::Result<Self> {
         for (role, root) in root_plan(config).local {
             anyhow::ensure!(
-                root.is_dir(),
+                root.is_dir() || role == RootRole::SstCache,
                 "configured {role:?} root {} does not exist; nothing to back up there \
                  (wrong --config / --data-dir, or the server never ran with this config?)",
                 root.display()
@@ -71,9 +72,12 @@ impl RootPlan {
     /// `write_buffer_directory`. Classified by the same rule that sorts the
     /// roots, so this cannot disagree with the plan (TD-METERDIR-1 step 13).
     pub(crate) fn has_object_store_data(&self) -> bool {
-        self.remote
-            .iter()
-            .any(|(role, _)| !matches!(role, RootRole::WalWriteBuffer | RootRole::WalLocalDir))
+        self.remote.iter().any(|(role, _)| {
+            !matches!(
+                role,
+                RootRole::WalWriteBuffer | RootRole::WalLocalDir | RootRole::SstCache
+            )
+        })
     }
 }
 
@@ -105,11 +109,27 @@ pub(crate) fn root_plan(config: &Config) -> RootPlan {
     if let Some(sst) = config.storage.sst_config.as_ref() {
         push_root(&mut plan, RootRole::SstData, &sst.data_directory);
     }
-    // As the engine resolves it, so a cache placed by default is owned too.
+    // As the engine resolves it: by default, from the file or the environment.
     if let Some(path) = config.storage.effective_sst_config().cache_local_disk_path {
         push_root(&mut plan, RootRole::SstCache, &path);
     }
     plan
+}
+
+/// Remove what the cache left at its default place once it is off or elsewhere:
+/// it would keep its disk space, and cold backup would copy it as data.
+pub(crate) fn remove_unused_default_cache(config: &Config) -> std::io::Result<()> {
+    let Some(default) = &config.storage.default_cache_local_disk_path else {
+        return Ok(());
+    };
+    let in_force = config.storage.effective_sst_config().cache_local_disk_path;
+    let unused =
+        std::path::Path::new(default).join(proximadb::storage::engines::sst::PAX_CACHE_DIR);
+    if in_force.as_ref() == Some(default) || !unused.is_dir() {
+        return Ok(());
+    }
+    tracing::info!(path = %unused.display(), "removing the unused disk cache");
+    std::fs::remove_dir_all(&unused)
 }
 
 fn local_writable_roots(config: &Config) -> anyhow::Result<Vec<PathBuf>> {
@@ -273,6 +293,31 @@ mod tests {
             !root_plan(&config).has_object_store_data(),
             "a remote explicit WAL root alone is not object-store data"
         );
+    }
+
+    #[test]
+    fn a_default_cache_left_behind_is_removed_only_when_unused() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = local_config(temp.path());
+        config.storage.storage_locations[0].url = "s3://bucket".to_string();
+        let default = temp.path().join("pax-cache");
+        config.storage.default_cache_local_disk_path = Some(default.display().to_string());
+        let entry = default.join("pax-warm-tier-v1/shard_00/a.pxl2");
+        std::fs::create_dir_all(entry.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&entry, b"cached").expect("write");
+        std::fs::write(default.join("not-ours"), b"kept").expect("write");
+
+        remove_unused_default_cache(&config).expect("in use");
+        assert!(entry.exists(), "the cache in force stays");
+        config
+            .storage
+            .sst_config
+            .get_or_insert_default()
+            .cache_local_disk_max_gb = Some(0);
+        remove_unused_default_cache(&config).expect("switched off");
+        assert!(!entry.exists());
+        assert!(default.join("not-ours").exists());
+        remove_unused_default_cache(&config).expect("nothing left to remove");
     }
 
     #[test]
