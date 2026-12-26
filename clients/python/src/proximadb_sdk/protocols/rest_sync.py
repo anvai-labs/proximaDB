@@ -1943,24 +1943,15 @@ class ProximaDBClient:
                 for key, value in metadata_filter.items()
             ]
 
-        # Add search optimization if hints provided
+        # The REST search route has no parameter for search hints, and refuses
+        # a key it does not declare. They were sent as `search_optimization`,
+        # which the server ignored.
         if search_hints:
-            from ..search_utils import build_search_optimization_rest
-
-            optimization = build_search_optimization_rest(
-                enable_two_stage=search_hints.get("enable_two_stage"),
-                quantization_hint=search_hints.get(
-                    "quantization_hint", quantization_level
-                ),
-                accuracy_threshold=search_hints.get("accuracy_threshold"),
-                enable_clustering_hint=search_hints.get("enable_clustering_hint"),
-                enable_metadata_filtering_hint=search_hints.get(
-                    "enable_metadata_filtering_hint"
-                ),
-                custom_hints=search_hints.get("custom_hints"),
+            warnings.warn(
+                "search_hints are not supported by the REST search route and "
+                "are not sent; use nprobe / shortlist_multiplier, or gRPC",
+                stacklevel=2,
             )
-            if optimization:
-                request_data["search_optimization"] = optimization
 
         call = _gen.search_records(collection_id, request_data)
         response = self._make_request(
