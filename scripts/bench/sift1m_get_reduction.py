@@ -2438,6 +2438,8 @@ class OwnedServer:
         environment.update(
             {
                 "PROXIMADB_COUNT_FS_IO": "1",
+                # `startup` waits for INFO lines of the server.
+                "RUST_LOG": "info",
                 "PROXIMADB_L0_COMPACTION_ENABLED": "1",
             }
         )

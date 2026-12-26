@@ -140,9 +140,9 @@ the engine, the root lease and cold backup agree. `cache_on_write` unset is then
 | cache off | 0.988 | 11.38 | 28.39
 |===
 
-The restart loaded 758 hot ranges again and fetched no segment's control data. Up to the end of that load the
-server had sent 4 requests to the store, background work included; a start with the load switched off sent 2.
-The phase with the cache off has it switched off, so that its reads stay cold.
+The restart loaded 758 hot ranges again and fetched no segment's control data. Up to the end of that load 4
+requests to the store were counted, background work included; 2 were counted at the start of the phase with the
+cache off, which has the load switched off too, so that its reads stay cold.
 
 The cache held 87.4 MB. The remaining GETs read the full-precision rows. Criteria 1 to 4 are met. Criterion 5 is
 open: p50 with the cache off was 181 ms with server and store on one shared machine, which says nothing

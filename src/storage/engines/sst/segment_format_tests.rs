@@ -946,22 +946,13 @@ async fn invariant_l2_survives_dram_and_store_restart() {
 }
 
 /// Write a small segment with every region and return its bytes.
-fn write_two_level_pax(path: &std::path::Path, dim: usize) -> Vec<u8> {
-    use proximadb_records::EmbeddingCell;
-    use proximadb_storage_common::coarse_directory::CoarseModel;
+fn write_two_level_pax(path: &std::path::Path) -> Vec<u8> {
+    use crate::storage::engines::sst::block_cluster::cluster_plan_ivf_probe;
 
-    let model = CoarseModel {
-        dim: dim as u32,
-        n_comp: 1,
-        pca_mean: vec![0.0; dim],
-        pca_components: vec![0.1; dim],
-        centroids: vec![-1.0, 1.0],
-        radii: vec![1.0, 1.0],
-        cell_rows: vec![2, 2],
-        seed: 7,
-        trained_on: 4,
-        calibration: None,
-    };
+    let records: Vec<_> = (0..100)
+        .map(|row| rec(&format!("row-{row}"), row, vec![row as f32; 8]))
+        .collect();
+    let trained = cluster_plan_ivf_probe(&records, 0, None).expect("train the cells");
     let mut writer = PaxSegmentWriter::new(
         path,
         BlockMode::Pax,
@@ -974,12 +965,9 @@ fn write_two_level_pax(path: &std::path::Path, dim: usize) -> Vec<u8> {
     .with_quant(VectorQuant::RaBitQ)
     .with_rerank_quant(VectorQuant::Sq8)
     .with_coalesced_rabitq(true)
-    .with_two_level(model);
-    for row in 0..4usize {
-        let mut record = rec(&format!("row-{row}"), row as i64, vec![row as f32; dim]);
-        record.embeddings[0] =
-            EmbeddingCell::new_fp32("", "dense", dim as u32, vec![row as f32; dim]);
-        writer.add_record(&record).expect("append record");
+    .with_two_level(trained.model);
+    for row in trained.plan.order {
+        writer.add_record(&records[row]).expect("append record");
     }
     writer.finish().expect("finish PAX");
     std::fs::read(path).expect("read PAX")
@@ -989,7 +977,7 @@ fn write_two_level_pax(path: &std::path::Path, dim: usize) -> Vec<u8> {
 async fn local_pax_seed_streams_regions_into_persistent_cache() {
     let dir = tempfile::tempdir().expect("test tempdir");
     let segment_path = dir.path().join("spill-output.pax");
-    let segment = write_two_level_pax(&segment_path, 8);
+    let segment = write_two_level_pax(&segment_path);
     let header = SegmentHeaderPrefix::parse(&segment).expect("parse PAX header");
 
     let cache_path = dir.path().join("cache");
@@ -1068,7 +1056,7 @@ async fn a_restart_loads_hot_ranges_from_the_disk_cache() {
 
     let dir = tempfile::tempdir().expect("test tempdir");
     let segment_path = dir.path().join("local.pax");
-    let segment = write_two_level_pax(&segment_path, 8);
+    let segment = write_two_level_pax(&segment_path);
     let header = SegmentHeaderPrefix::parse(&segment).expect("parse PAX header");
     let base = format!("file://{}", dir.path().display());
     let [a, b] = ["a", "b"].map(|name| format!("{base}/absent-{name}.pax"));
