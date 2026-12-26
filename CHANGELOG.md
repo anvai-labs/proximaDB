@@ -27,7 +27,9 @@ used to be flattened into an AND), `not_in`, and in Node and Rust also
 only the keys the route reads: the search mode (`exact`, `approximate`,
 `adaptive`) sends nothing except `nprobe`, and `include_metadata` and the
 timeout setters send nothing; the server ignored all of them before. In Node a
-result is `{id, score, metadata, vector}`; the raw `props` key is gone.
+result is `{id, score, metadata, vector}`; the raw `props` key is gone. In Rust
+a filter set with `with_filter` and the `filter_*` methods now apply together;
+the methods used to replace the other.
 
 **Changed (cost):** on S3 and Azure a flushed segment of up to 8 MiB is uploaded
 with one PUT per copy in place of a multipart upload, and the check for a due

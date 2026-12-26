@@ -109,9 +109,9 @@ export enum LogicalOp {
  * Search mode for controlling recall vs performance tradeoff
  */
 export enum SearchMode {
-  /** Exact search - 100% recall, searches all partitions */
+  /** Sends nothing over REST: the search route has no key for it. */
   Exact = "exact",
-  /** Approximate search - faster with ~95% recall */
+  /** Sends `nprobe` when one is given, and nothing otherwise. */
   Approximate = "approximate",
   /** Adaptive search - auto-selects based on dataset size */
   Adaptive = "adaptive",

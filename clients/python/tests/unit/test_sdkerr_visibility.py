@@ -149,6 +149,24 @@ class TestRestPlainPropertyValues:
             "plain": 7,
         }
 
+    def test_nested_cells_unwrap_and_a_json_value_stays_whole(self):
+        props = {
+            "tags": {
+                "type": "array",
+                "value": [
+                    {"type": "string", "value": "x"},
+                    {"type": "string", "value": "y"},
+                ],
+            },
+            "dims": {"type": "struct", "value": {"w": {"type": "int64", "value": 3}}},
+            "doc": {"type": "jsonb", "value": {"type": "t", "value": 1}},
+        }
+        assert rest_sync.ProximaDBClient._unwrap_props_cells(props) == {
+            "tags": ["x", "y"],
+            "dims": {"w": 3},
+            "doc": {"type": "t", "value": 1},
+        }
+
 
 class TestAuthResultContract:
     def test_success_is_derived_and_error_field_exists(self):

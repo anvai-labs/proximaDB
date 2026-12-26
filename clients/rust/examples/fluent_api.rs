@@ -168,7 +168,7 @@ async fn main() -> proximadb_sdk::Result<()> {
     println!("\n5. Search Mode Variations");
     println!("   ----------------------");
 
-    // Exact search (100% recall)
+    // `.exact()` sends nothing: the server runs its default search
     let _ = client
         .collection(collection_name)
         .search()
@@ -176,9 +176,9 @@ async fn main() -> proximadb_sdk::Result<()> {
         .exact()
         .execute()
         .await?;
-    println!("   .exact() - 100% recall, searches all partitions");
+    println!("   .exact() - sends nothing; the server runs its default search");
 
-    // Approximate search (faster, ~95% recall)
+    // `.approximate()` without an nprobe sends nothing either
     let _ = client
         .collection(collection_name)
         .search()
@@ -186,7 +186,7 @@ async fn main() -> proximadb_sdk::Result<()> {
         .approximate()
         .execute()
         .await?;
-    println!("   .approximate() - Faster with ~95% recall");
+    println!("   .approximate() - sends nothing without an nprobe");
 
     // Approximate with custom nprobe
     let _ = client
@@ -206,7 +206,7 @@ async fn main() -> proximadb_sdk::Result<()> {
         .adaptive(10000)
         .execute()
         .await?;
-    println!("   .adaptive(10000) - Auto-selects based on dataset size");
+    println!("   .adaptive(10000) - sends nothing; the route has no threshold key");
 
     // Example 6: Collection Handle Operations
     println!("\n6. Collection Handle Operations");

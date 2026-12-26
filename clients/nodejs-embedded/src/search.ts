@@ -39,31 +39,50 @@ interface WireSearchResult {
 }
 
 /**
- * The route sends each field as a typed cell, `{"type": …, "value": …}`.
- * Metadata holds the plain value.
+ * The value of a typed cell, `{"type": …, "value": …}`, or the value itself
+ * when it is not one. An `array` cell holds a list of cells and a `map` or
+ * `struct` cell holds cells by key; those are unwrapped too. Any other cell's
+ * value is taken as it is, so a `json` value that happens to have the keys
+ * `type` and `value` stays whole.
  */
+function unwrapCell(cell: unknown): unknown {
+  if (
+    typeof cell !== "object" ||
+    cell === null ||
+    Array.isArray(cell) ||
+    Object.keys(cell).length !== 2 ||
+    !("type" in cell) ||
+    !("value" in cell)
+  ) {
+    return cell;
+  }
+  const { type, value } = cell as { type: unknown; value: unknown };
+  if (type === "array" && Array.isArray(value)) {
+    return value.map(unwrapCell);
+  }
+  if (
+    (type === "map" || type === "struct") &&
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  ) {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, unwrapCell(v)]),
+    );
+  }
+  return value;
+}
+
+/** The route sends each field as a typed cell. Metadata holds plain values. */
 function unwrapProps(
   props: Record<string, unknown> | undefined,
 ): Metadata | undefined {
   if (props === undefined || props === null) {
     return undefined;
   }
-  const out: Record<string, unknown> = {};
-  for (const [key, cell] of Object.entries(props)) {
-    if (
-      typeof cell === "object" &&
-      cell !== null &&
-      !Array.isArray(cell) &&
-      Object.keys(cell).length === 2 &&
-      "type" in cell &&
-      "value" in cell
-    ) {
-      out[key] = (cell as { value: unknown }).value;
-    } else {
-      out[key] = cell;
-    }
-  }
-  return out as Metadata;
+  return Object.fromEntries(
+    Object.entries(props).map(([key, cell]) => [key, unwrapCell(cell)]),
+  ) as Metadata;
 }
 
 /**
@@ -154,7 +173,8 @@ export class SearchBuilder {
   }
 
   /**
-   * Use exact search (100% recall)
+   * Kept for source compatibility: the search route has no key for it, so
+   * this sends nothing.
    */
   exact(): SearchBuilder {
     this.searchMode = SearchMode.Exact;
@@ -196,7 +216,8 @@ export class SearchBuilder {
   }
 
   /**
-   * Include metadata in results
+   * Kept for source compatibility: results always carry their fields, and
+   * this sends nothing.
    */
   includeMetadata(_include: boolean = true): SearchBuilder {
     return this;

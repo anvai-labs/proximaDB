@@ -154,6 +154,7 @@ type SearchQuery struct {
 	// IncludeVectors indicates whether to include vectors in results.
 	IncludeVectors bool `json:"include_vectors,omitempty"`
 	// IncludeMetadata indicates whether to include metadata in results.
+	// Over REST results always carry their fields and this sends nothing.
 	IncludeMetadata bool `json:"include_metadata,omitempty"`
 }
 

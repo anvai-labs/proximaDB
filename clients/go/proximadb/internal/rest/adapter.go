@@ -608,23 +608,51 @@ func typedFilters(f *Filter) ([]genrest.TypedFilter, error) {
 	return out, nil
 }
 
-// unwrapProps takes the value out of each typed cell. The route sends a field
-// as {"type": …, "value": …}; the SDK's metadata holds the plain value.
+// unwrapCell returns the value of a typed cell, {"type": …, "value": …}, or
+// the value itself when it is not one. An "array" cell holds a list of cells
+// and a "map" or "struct" cell holds cells by key; those are unwrapped too.
+// Any other cell's value is taken as it is, so a "json" value that happens to
+// have the keys type and value stays whole.
+func unwrapCell(v interface{}) interface{} {
+	cell, ok := v.(map[string]interface{})
+	if !ok || len(cell) != 2 {
+		return v
+	}
+	typeName, hasType := cell["type"].(string)
+	value, hasValue := cell["value"]
+	if !hasType || !hasValue {
+		return v
+	}
+	switch typeName {
+	case "array":
+		if items, isList := value.([]interface{}); isList {
+			out := make([]interface{}, len(items))
+			for i, item := range items {
+				out[i] = unwrapCell(item)
+			}
+			return out
+		}
+	case "map", "struct":
+		if fields, isMap := value.(map[string]interface{}); isMap {
+			out := make(map[string]interface{}, len(fields))
+			for k, field := range fields {
+				out[k] = unwrapCell(field)
+			}
+			return out
+		}
+	}
+	return value
+}
+
+// unwrapProps takes the value out of each typed cell: the route sends a field
+// as {"type": …, "value": …} and the SDK's metadata holds the plain value.
 func unwrapProps(props map[string]interface{}) map[string]interface{} {
 	if props == nil {
 		return nil
 	}
 	out := make(map[string]interface{}, len(props))
 	for k, v := range props {
-		if cell, ok := v.(map[string]interface{}); ok && len(cell) == 2 {
-			if value, hasValue := cell["value"]; hasValue {
-				if _, hasType := cell["type"]; hasType {
-					out[k] = value
-					continue
-				}
-			}
-		}
-		out[k] = v
+		out[k] = unwrapCell(v)
 	}
 	return out
 }

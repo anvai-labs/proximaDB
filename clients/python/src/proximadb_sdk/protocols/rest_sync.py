@@ -1884,13 +1884,22 @@ class ProximaDBClient:
         both transports expose plain `metadata[key]` values."""
         if not isinstance(props, dict):
             return props or {}
-        unwrapped: dict[str, Any] = {}
-        for key, cell in props.items():
-            if isinstance(cell, dict) and set(cell.keys()) == {"type", "value"}:
-                unwrapped[key] = cell["value"]
-            else:
-                unwrapped[key] = cell
-        return unwrapped
+
+        def unwrap(cell: Any) -> Any:
+            # An "array" cell holds a list of cells and a "map" or "struct"
+            # cell holds cells by key; those are unwrapped too. Any other
+            # cell's value is taken as it is, so a "json" value that happens
+            # to have the keys `type` and `value` stays whole.
+            if not (isinstance(cell, dict) and set(cell.keys()) == {"type", "value"}):
+                return cell
+            kind, value = cell["type"], cell["value"]
+            if kind == "array" and isinstance(value, list):
+                return [unwrap(item) for item in value]
+            if kind in ("map", "struct") and isinstance(value, dict):
+                return {k: unwrap(v) for k, v in value.items()}
+            return value
+
+        return {key: unwrap(cell) for key, cell in props.items()}
 
     def search(
         self,

@@ -607,7 +607,7 @@ func TestSearchRecordsRequestMatchesSpec(t *testing.T) {
 // the adapter sent no filter at all and the server answered unfiltered rows.
 func TestSearchRecordsSendsFiltersAndReadsProps(t *testing.T) {
 	srv, cap := newCapturingServer(t,
-		`{"results":[{"id":"r1","score":0.5,"props":{"tag":{"type":"string","value":"a"},"n":{"type":"int","value":2}},"vector":[1,2]}],"latency_ms":7,"total_matches":3,"request_id":"rq"}`)
+		`{"results":[{"id":"r1","score":0.5,"props":{"tag":{"type":"string","value":"a"},"n":{"type":"int","value":2},"tags":{"type":"array","value":[{"type":"string","value":"x"}]},"doc":{"type":"jsonb","value":{"type":"t","value":1}}},"vector":[1,2]}],"latency_ms":7,"total_matches":3,"request_id":"rq"}`)
 	a := newTestAdapter(t, srv.URL)
 
 	q := &SearchQuery{
@@ -646,6 +646,11 @@ func TestSearchRecordsSendsFiltersAndReadsProps(t *testing.T) {
 	// The route sends typed cells; Metadata holds the plain values.
 	if len(resp.Results) != 1 || resp.Results[0].Metadata["tag"] != "a" || resp.Results[0].Metadata["n"] != float64(2) {
 		t.Fatalf("props must be read into Metadata as plain values: %+v", resp.Results)
+	}
+	tags, _ := resp.Results[0].Metadata["tags"].([]interface{})
+	doc, _ := resp.Results[0].Metadata["doc"].(map[string]interface{})
+	if len(tags) != 1 || tags[0] != "x" || doc["type"] != "t" || doc["value"] != float64(1) {
+		t.Fatalf("an array's cells are unwrapped and a json value stays whole: %+v", resp.Results[0].Metadata)
 	}
 	if len(resp.Results[0].Vector) != 2 || resp.TookMs != 7 || resp.TotalCount != 3 {
 		t.Fatalf("vector, latency_ms and total_matches must be read: %+v", resp)

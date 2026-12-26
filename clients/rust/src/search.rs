@@ -62,10 +62,10 @@ use std::collections::HashMap;
 /// Search mode for controlling recall vs performance tradeoff
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchMode {
-    /// Exact search - 100% recall, searches all partitions
+    /// Sends nothing: the search route has no key for it.
     #[default]
     Exact,
-    /// Approximate search - faster with ~95% recall
+    /// Sends `nprobe` when one is given, and nothing otherwise.
     Approximate {
         /// Number of partitions to probe (None = auto)
         nprobe: Option<usize>,
@@ -186,13 +186,13 @@ impl<'a> SearchBuilder<'a> {
         self
     }
 
-    /// Use approximate search for faster results
+    /// Kept for source compatibility: without an `nprobe` it sends nothing.
     pub fn approximate(mut self) -> Self {
         self.mode = SearchMode::Approximate { nprobe: None };
         self
     }
 
-    /// Use approximate search with specific nprobe value
+    /// Send `nprobe`: the number of coarse-index cells the search reads.
     pub fn approximate_with_nprobe(mut self, nprobe: usize) -> Self {
         self.mode = SearchMode::Approximate {
             nprobe: Some(nprobe),
@@ -200,7 +200,8 @@ impl<'a> SearchBuilder<'a> {
         self
     }
 
-    /// Use adaptive search mode
+    /// Kept for source compatibility: the search route has no threshold
+    /// key, so this sends nothing.
     pub fn adaptive(mut self, threshold: usize) -> Self {
         self.mode = SearchMode::Adaptive { threshold };
         self
@@ -512,14 +513,35 @@ struct WireSearchResult {
 
 /// The value of a typed cell (`{"type": …, "value": …}`), or the value itself
 /// when it is not one.
+///
+/// An `array` cell holds a list of cells and a `map` or `struct` cell holds
+/// cells by key; those are unwrapped too. Any other cell's value is taken as
+/// it is, so a `json` value that happens to have the keys `type` and `value`
+/// stays whole.
 fn unwrap_cell(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(mut cell)
-            if cell.len() == 2 && cell.contains_key("type") && cell.contains_key("value") =>
-        {
-            cell.remove("value").unwrap_or(serde_json::Value::Null)
+    use serde_json::Value;
+    let mut cell = match value {
+        Value::Object(cell) => cell,
+        other => return other,
+    };
+    if cell.len() != 2 || !cell.contains_key("value") {
+        return Value::Object(cell);
+    }
+    let Some(Value::String(type_name)) = cell.get("type").cloned() else {
+        return Value::Object(cell);
+    };
+    let inner = cell.remove("value").unwrap_or(Value::Null);
+    match (type_name.as_str(), inner) {
+        ("array", Value::Array(items)) => {
+            Value::Array(items.into_iter().map(unwrap_cell).collect())
         }
-        other => other,
+        ("map" | "struct", Value::Object(fields)) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(k, v)| (k, unwrap_cell(v)))
+                .collect(),
+        ),
+        (_, inner) => inner,
     }
 }
 
@@ -723,6 +745,11 @@ mod tests {
             "results": [{"id": "r1", "score": 0.5, "props": {
                 "tag": {"type": "string", "value": "a"},
                 "n": {"type": "int", "value": 2},
+                "tags": {"type": "array", "value": [
+                    {"type": "string", "value": "x"},
+                    {"type": "string", "value": "y"}
+                ]},
+                "doc": {"type": "jsonb", "value": {"type": "t", "value": 1}},
                 "plain": "p"
             }, "vector": [1.0]}],
             "latency_ms": 1,
@@ -732,6 +759,9 @@ mod tests {
         let result = SearchResult::from(wire.results.into_iter().next().unwrap());
         assert_eq!(result.get_meta("tag"), Some("a"));
         assert_eq!(result.get_meta("n"), Some("2"));
+        assert_eq!(result.get_meta("tags"), Some(r#"["x","y"]"#));
+        // A json value keeps its own `type` and `value` keys.
+        assert_eq!(result.get_meta("doc"), Some(r#"{"type":"t","value":1}"#));
         assert_eq!(result.get_meta("plain"), Some("p"));
         assert_eq!(result.vector, Some(vec![1.0]));
     }

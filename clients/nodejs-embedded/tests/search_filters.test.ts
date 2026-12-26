@@ -163,13 +163,29 @@ describe("search results", () => {
         props: {
           tag: { type: "string", value: "a" },
           n: { type: "int", value: 2 },
+          tags: {
+            type: "array",
+            value: [
+              { type: "string", value: "x" },
+              { type: "string", value: "y" },
+            ],
+          },
+          doc: { type: "jsonb", value: { type: "t", value: 1 } },
         },
         vector: [1, 2],
       },
     ]);
     const out = await new SearchBuilder(client, "c").vector([0.1]).execute();
     expect(out).toEqual([
-      { id: "r1", score: 0.5, metadata: { tag: "a", n: 2 }, vector: [1, 2] },
+      { id: "r1", score: 0.5, metadata: {
+          tag: "a",
+          n: 2,
+          tags: ["x", "y"],
+          // A json value keeps its own `type` and `value` keys.
+          doc: { type: "t", value: 1 },
+        },
+        vector: [1, 2],
+      },
     ]);
   });
 });
