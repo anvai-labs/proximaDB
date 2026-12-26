@@ -943,8 +943,8 @@ pub struct CoreStorageConfig {
     pub mmap_enabled: bool,
     /// SST (Sorted String Table) engine configuration
     pub sst_config: Option<SstConfig>,
-    /// The disk cache root in force when none is configured; set by
-    /// [`StorageConfig::default_local_disk_cache`], never read from a file.
+    /// Where the disk cache goes when no path is configured: `pax-cache` under
+    /// the data directory in force. Set by the server, never read from a file.
     #[serde(skip)]
     pub default_cache_local_disk_path: Option<String>,
     /// Per-collection cache-policy server defaults (TD-COMPACT-2b).
@@ -1007,20 +1007,25 @@ use proximadb_storage_common::iops_budget::{
 };
 
 impl StorageConfig {
-    /// Give the SST engine a disk cache under `data_dir` when a storage location
-    /// is on an object store, where every read that misses costs a request.
-    /// A configured path, or a budget of zero, stands.
-    pub fn default_local_disk_cache(&mut self, data_dir: &std::path::Path) {
-        let on_object_store = self
-            .storage_locations
-            .iter()
-            .any(|location| location.url.contains("://") && !location.url.starts_with("file://"));
-        let off = self
-            .sst_config
-            .as_ref()
-            .is_some_and(|sst| sst.cache_local_disk_max_gb == Some(0));
-        self.default_cache_local_disk_path =
-            (on_object_store && !off).then(|| data_dir.join("pax-cache").display().to_string());
+    /// Settle the disk cache's path and budget; no path means no cache. The
+    /// environment wins over the file. With no path from either, the cache is on
+    /// when a storage location is on an object store, where every read that
+    /// misses costs a request.
+    fn resolve_local_disk_cache(&self, sst: &mut SstConfig, env: impl Fn(&str) -> Option<String>) {
+        let on_object_store = self.storage_locations.iter().any(|location| {
+            crate::storage::persistence::write_ahead_log::config::is_object_store_url(&location.url)
+        });
+        let default = self.default_cache_local_disk_path.clone();
+        sst.cache_local_disk_path = env("PROXIMADB_CACHE_LOCAL_DISK_PATH")
+            .filter(|path| !path.trim().is_empty())
+            .or(sst.cache_local_disk_path.take())
+            .or(default.filter(|_| on_object_store));
+        sst.cache_local_disk_max_gb = env("PROXIMADB_CACHE_LOCAL_DISK_MAX_GB")
+            .and_then(|value| value.trim().parse().ok())
+            .or(sst.cache_local_disk_max_gb);
+        if sst.cache_local_disk_max_gb == Some(0) {
+            sst.cache_local_disk_path = None;
+        }
     }
 
     /// Resolve the SST configuration that every runtime SST instance must use.
@@ -1031,11 +1036,7 @@ impl StorageConfig {
     /// from silently falling back to code defaults while another honors TOML.
     pub fn effective_sst_config(&self) -> SstConfig {
         let mut config = self.sst_config.clone().unwrap_or_default();
-        if config.cache_local_disk_path.is_none() {
-            config
-                .cache_local_disk_path
-                .clone_from(&self.default_cache_local_disk_path);
-        }
+        self.resolve_local_disk_cache(&mut config, |name| std::env::var(name).ok());
         // Field-level merge for EVERY field via
         // `CompactionConfig::merge_section_over` — the section states its
         // knobs, the top level supplies whatever the section leaves
@@ -2449,37 +2450,58 @@ mod sst_config_validation_tests {
     }
 
     #[test]
-    fn the_disk_cache_defaults_to_on_only_over_an_object_store() {
-        let cache = |url: &str, sst: Option<SstConfig>| {
-            let mut storage = StorageConfig {
+    fn the_disk_cache_is_on_by_default_only_over_an_object_store() {
+        // (location, file: path and budget, environment: path and budget) => in force
+        type Settings<'a> = (Option<&'a str>, Option<u64>);
+        let resolve = |url: &str, file: Settings, env: Settings| {
+            let storage = StorageConfig {
                 storage_locations: vec![super::StorageLocation {
                     url: url.to_string(),
                     ..Default::default()
                 }],
-                sst_config: sst,
+                default_cache_local_disk_path: Some("/data/pax-cache".to_string()),
                 ..Default::default()
             };
-            storage.default_local_disk_cache(std::path::Path::new("/data"));
-            storage.effective_sst_config().cache_local_disk_path
+            let mut sst = SstConfig {
+                cache_local_disk_path: file.0.map(str::to_string),
+                cache_local_disk_max_gb: file.1,
+                ..Default::default()
+            };
+            storage.resolve_local_disk_cache(&mut sst, |name| match name {
+                "PROXIMADB_CACHE_LOCAL_DISK_PATH" => env.0.map(str::to_string),
+                _ => env.1.map(|gb| gb.to_string()),
+            });
+            (sst.cache_local_disk_path, sst.cache_local_disk_max_gb)
         };
-        let on = Some("/data/pax-cache".to_string());
+        let unset = (None, None);
+        let on = |path: &str, gb| (Some(path.to_string()), gb);
         for url in ["s3://b/p", "az://c/p", "gs://b"] {
-            assert_eq!(cache(url, None), on, "{url}");
+            assert_eq!(
+                resolve(url, unset, unset),
+                on("/data/pax-cache", None),
+                "{url}"
+            );
         }
-        assert_eq!(cache("s3://b", Some(SstConfig::default())), on);
         for url in ["file:///data/x", "./data"] {
-            assert_eq!(cache(url, None), None, "{url}");
+            assert_eq!(resolve(url, unset, unset), (None, None), "{url}");
         }
-        let off = SstConfig {
-            cache_local_disk_max_gb: Some(0),
-            ..Default::default()
-        };
-        assert_eq!(cache("s3://b", Some(off)), None);
-        let configured = SstConfig {
-            cache_local_disk_path: Some("/fast".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(cache("s3://b", Some(configured)), Some("/fast".to_string()));
+        let s3 = "s3://b";
+        assert_eq!(resolve(s3, (Some("/fast"), None), unset), on("/fast", None));
+        assert_eq!(
+            resolve("./data", (Some("/fast"), None), unset),
+            on("/fast", None)
+        );
+        assert_eq!(
+            resolve(s3, (Some("/fast"), Some(7)), (Some("/env"), Some(9))),
+            on("/env", Some(9))
+        );
+        // Zero is off from either source, and the environment can undo it.
+        assert_eq!(resolve(s3, (Some("/fast"), Some(0)), unset).0, None);
+        assert_eq!(resolve(s3, unset, (None, Some(0))).0, None);
+        assert_eq!(
+            resolve(s3, (None, Some(0)), (None, Some(50))),
+            on("/data/pax-cache", Some(50))
+        );
     }
 
     #[test]

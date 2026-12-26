@@ -64,6 +64,8 @@ data:
     memory_flush_size_bytes = {{ .Values.proximadb.storage.wal.memoryFlushSizeBytes | int64 }}
     global_flush_threshold = {{ .Values.proximadb.storage.wal.globalFlushThreshold | int64 }}
 
+    # The disk cache takes half of the data volume's free space (at most 100 GiB);
+    # PROXIMADB_CACHE_LOCAL_DISK_MAX_GB in extraEnv sets another budget, 0 = off.
     [storage.sst_config]
     data_directory = "{{ .Values.proximadb.storage.objectStoreUrl }}/collections"
     mmap_enabled = false
