@@ -1091,8 +1091,7 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
     /// tier (TD-TIER-1 SC5): a staged segment's final key must carry the
     /// collection's tier, which a native copy need not give it. Default:
     /// without a tier, exactly [`Self::copy`]; with one, read whole and write
-    /// whole with the options (what [`Self::copy`] does on object stores
-    /// anyway, so the request cost is unchanged).
+    /// whole with the options.
     async fn copy_with_options(
         &self,
         from: &str,

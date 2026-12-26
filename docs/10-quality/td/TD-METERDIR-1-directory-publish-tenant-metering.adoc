@@ -351,10 +351,10 @@ So a normal flush of a PAX segment issues, per segment:
   the SDK uses a single request for a known-size file below its resumable threshold.
   Larger files use the resumable path and the SDK determines its request count.
 . One HEAD of the staged file, after that upload and before the commit.
-. One GET of the whole segment from staging.
-. One PUT of the whole segment to its final key. This one is *not* multipart. The commit's
-  copy calls `FileSystem::write`, which is a single `put` on S3 and a single `put_blob` on
-  Azure. Only the first upload goes through `write_local_file`, which is the multipart path.
+. The copy to the final key. S3 without an access tier: three HEADs and one copy request, no
+  bytes. S3 with a tier, and Azure: one HEAD, then one GET and one PUT for a segment of up to
+  8 MiB, or one ranged GET per 8 MiB part and a multipart upload. GCS: one GET and one PUT of
+  the whole segment.
 . One DELETE of the staging key.
 
 And per flush call:

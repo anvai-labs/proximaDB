@@ -552,9 +552,15 @@ impl FileSystem for UnifiedCachingFilesystem {
         options: Option<FileOptions>,
     ) -> FsResult<()> {
         // Copy in underlying filesystem
-        self.underlying_fs
+        let copied = self
+            .underlying_fs
             .copy_with_options(from, to, options)
-            .await?;
+            .await;
+
+        // Also after an error: the destination may have been replaced.
+        self.metadata_cache.invalidate(&self.cache_key(to)).await;
+        self.disk_cache.invalidate(to).await;
+        copied?;
 
         // If source is cached, we can cache the destination too
         if let Some(data) = self.disk_cache.get_data(from).await {
@@ -967,6 +973,18 @@ mod cas_forwarding_tests {
         );
 
         assert!(cached.supports_conditional_replace());
+
+        // A copy drops what is cached of its destination.
+        cached.write("new", b"new", None).await.expect("write");
+        cached.write("live", b"old", None).await.expect("write");
+        for _ in 0..6 {
+            assert_eq!(cached.read("live").await.expect("read"), b"old");
+        }
+        assert!(cached.disk_cache.get("live").await.is_some());
+        cached.disk_cache.invalidate("new").await;
+        cached.copy("new", "live").await.expect("copy");
+        assert_eq!(cached.read("live").await.expect("read"), b"new");
+
         assert!(
             cached
                 .compare_exchange("lease.meta", None, b"first", &[])

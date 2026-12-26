@@ -132,14 +132,17 @@ only upload source and publishes it directly by bounded multipart commit; the
   which has to end within the client's request timeout (30 s by default). It timed out six times and
   the finished merge was discarded. The same copy made by the store took 0.1 s. A copy inside one S3
   bucket is now made by the store. S3 can answer 200 with an error in the body, so the server
-  checks that the copy is there, with the source's size, before the source is deleted
+  checks that the destination changed and has the source's size before the source is deleted
   (`an_s3_copy_carries_no_bytes_and_is_checked`). A copy that needs an access tier, crosses
   buckets, runs on Azure or that S3 did not make goes in 8 MiB parts
   (`a_copy_by_parts_gives_the_same_bytes_and_tier`). GCS still reads and rewrites the whole object.
 * **Limits of a copy by parts.** S3 takes 10,000 parts, about 78 GiB. A copy that is cancelled, not
   failed, leaves its unfinished upload in the bucket, as a cancelled upload of a local file already
   did; a bucket rule that expires incomplete uploads removes both. When the answer to the last
-  request is lost, a copy can be in place although it was reported as failed.
+  request is lost, or S3's own copy was made after its request timed out and the copy by parts
+  then failed, a copy can be in place although it was reported as failed.
+* **Unchanged: storage with encryption configured** still reads the whole object and sends it back
+  as one request, because the bytes are encrypted again for their new path.
 * **Open: a segment with the exact f32 tier cannot spill** (`compaction_spill.rs`, "bounded
   exact-tier projection is required before spill"). When such a merge does not fit in memory either,
   the collection is not merged at all, and nothing but the log says so (TD-COMPACT-12).

@@ -54,12 +54,6 @@ const PART_BYTES: usize = 8 * 1024 * 1024;
 /// Parts uploading at once.
 const PARTS_IN_FLIGHT: usize = 4;
 
-/// Whether `copy` can be what a copy of `source` left: the same size, and not
-/// older, which an object that was already there would be.
-fn is_copy_of(source: &ObjectMeta, copy: &ObjectMeta) -> bool {
-    copy.size == source.size && copy.last_modified >= source.last_modified
-}
-
 /// What one cloud back-end contributes to the shared implementation.
 pub(crate) struct ObjectStoreBackendSpec {
     /// Accepted path prefixes, e.g. `["s3://", "s3a://"]`.
@@ -199,7 +193,8 @@ impl<B: ObjectStoreBackend> ObjectStoreFileSystem<B> {
 
     /// Have the store copy `source` itself, and check that it did. S3 may answer
     /// 200 before the copy is made and put the error in the body, and the client
-    /// recognizes only some of those; the caller then deletes the source.
+    /// recognizes only some of those; the caller then deletes the source. What
+    /// was at `to` before is not taken for the copy: its ETag or time must change.
     async fn copy_in_store(
         &self,
         store: &Arc<dyn ObjectStore>,
@@ -207,12 +202,19 @@ impl<B: ObjectStoreBackend> ObjectStoreFileSystem<B> {
         to: &ObjPath,
     ) -> FsResult<()> {
         let ctx = format!("{} copy", self.provider);
+        let before = match self.head_for_copy(store, to, to.as_ref()).await {
+            Ok(meta) => Some(meta),
+            Err(FilesystemError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
         store
             .copy(&source.location, to)
             .await
             .map_err(|e| super::object_store_errors::denied(&ctx, e))?;
-        let copy = self.head_for_copy(store, to).await?;
-        if is_copy_of(source, &copy) {
+        let copy = self.head_for_copy(store, to, to.as_ref()).await?;
+        let changed =
+            before.is_none_or(|b| (b.e_tag, b.last_modified) != (copy.e_tag, copy.last_modified));
+        if changed && copy.size == source.size {
             return Ok(());
         }
         Err(Self::net(ctx, "the store answered 200 without copying"))
@@ -222,13 +224,14 @@ impl<B: ObjectStoreBackend> ObjectStoreFileSystem<B> {
         &self,
         store: &Arc<dyn ObjectStore>,
         key: &ObjPath,
+        path: &str,
     ) -> FsResult<ObjectMeta> {
         let ctx = format!("{} copy head", self.provider);
         super::traced_request(super::TracedOp::Head, async move {
             store
                 .head(key)
                 .await
-                .map_err(|e| super::object_store_errors::object_error(&ctx, key.as_ref(), e))
+                .map_err(|e| super::object_store_errors::object_error(&ctx, path, e))
         })
         .await
     }
@@ -499,8 +502,8 @@ where
         self.copy_with_options(from, to, None).await
     }
 
-    /// The store copies the object itself where it can: one request, and no
-    /// bytes through this process. It cannot when the destination needs an
+    /// The store copies the object itself where it can, and no bytes come through
+    /// this process: one copy request and three HEADs. It cannot when the destination needs an
     /// access tier (the client's copy request carries none) or is in another
     /// bucket, and it may refuse (S3 does above 5 GiB); those copies go by parts.
     async fn copy_with_options(
@@ -514,7 +517,7 @@ where
         let source = self.store_for(&from_bucket)?;
         let to_key = ObjPath::from(to_key);
         let meta = self
-            .head_for_copy(&source, &ObjPath::from(from_key))
+            .head_for_copy(&source, &ObjPath::from(from_key), from)
             .await?;
         let attributes = self.tier_attributes(options.as_ref());
         if self.copies_objects && attributes.is_empty() && from_bucket == to_bucket {
@@ -884,8 +887,8 @@ pub(crate) mod test_support {
     }
 
     /// Without a tier, S3 copies the object itself and no bytes come through
-    /// this process, whatever its size. The HEADs name the source and check the
-    /// copy.
+    /// this process, whatever its size. The HEADs name the source and check
+    /// that the copy is there.
     #[tokio::test]
     async fn an_s3_copy_carries_no_bytes_and_is_checked() {
         use proximadb_object_store::fake_provider::FakeProvider;
@@ -898,7 +901,7 @@ pub(crate) mod test_support {
             .unwrap();
         let received = fake.received();
         let sent: Vec<_> = received.iter().map(|r| r.method.as_str()).collect();
-        assert_eq!(sent, ["HEAD", "PUT", "HEAD"]);
+        assert_eq!(sent, ["HEAD", "HEAD", "PUT", "HEAD"]);
         assert_eq!(
             fake.object("/uploads/live").as_deref(),
             Some(content.as_slice())
@@ -948,10 +951,12 @@ pub(crate) mod test_support {
             for refusal in [Some(400), Some(403), None] {
                 let fake = FakeProvider::new();
                 fake.seed("/b/staged", content.clone());
-                fake.seed("/b/live", vec![1u8; 3]);
+                // Of the source's size, so that only its ETag and time tell it
+                // from the copy.
+                fake.seed("/b/live", vec![1u8; content.len()]);
                 let refusing = over_store(crate::testing::fake_provider_store("b", &fake, None));
                 match refusal {
-                    Some(status) => fake.fail_after(1, 1, status),
+                    Some(status) => fake.fail_after(2, 1, status),
                     None => fake.break_copies(),
                 }
                 refusing.copy("s3://b/staged", "s3://b/live").await.unwrap();
@@ -961,23 +966,6 @@ pub(crate) mod test_support {
                 );
             }
         }
-    }
-
-    /// An object that was already there is not taken for the copy.
-    #[test]
-    fn a_copy_is_told_from_an_object_left_there() {
-        let at = |seconds, size| ObjectMeta {
-            location: ObjPath::from("k"),
-            last_modified: chrono::DateTime::from_timestamp(seconds, 0).unwrap(),
-            size,
-            e_tag: None,
-            version: None,
-        };
-        let source = at(10, 4);
-        assert!(is_copy_of(&source, &at(10, 4)));
-        assert!(is_copy_of(&source, &at(11, 4)));
-        assert!(!is_copy_of(&source, &at(9, 4)), "older");
-        assert!(!is_copy_of(&source, &at(11, 3)), "another size");
     }
 
     /// Each byte is read, and so billed, once; and the wrappers that count reads,
@@ -1103,7 +1091,7 @@ pub(crate) mod test_support {
         let fs = over_store(crate::testing::fake_provider_store("b", &fake, None));
         let missing = fs.copy("s3://b/none", "s3://b/live").await.unwrap_err();
         assert!(
-            matches!(missing, FilesystemError::NotFound(_)),
+            matches!(&missing, FilesystemError::NotFound(path) if path == "s3://b/none"),
             "{missing:?}"
         );
         fake.seed("/b/staged", vec![1u8; 4]);
