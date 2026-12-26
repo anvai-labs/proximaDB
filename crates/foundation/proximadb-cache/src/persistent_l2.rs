@@ -987,72 +987,10 @@ impl PersistentByteStore {
         class: L2Class,
         value: Arc<[u8]>,
     ) -> std::io::Result<()> {
-        let key = key.into();
-        if key.len() > MAX_KEY_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "persistent cache key exceeds 16 MiB",
-            ));
-        }
-        let admit_key = key.clone();
-        let guard = Arc::clone(&self.inner.mutation).lock_owned().await;
-        if let Some(existing) = self.inner.entries.get(&key) {
-            existing.touch.store(self.next_tick(), Ordering::Relaxed);
-            drop(existing);
-            // A re-put of a resident key retries a pin that was skipped
-            // earlier (budget exhausted then, maybe not now).
-            self.protect_on_admit(&key);
-            return Ok(());
-        }
-        let final_path = self.entry_path(&key);
-        let temp_path = final_path.with_extension(format!(
-            "tmp-{}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let key_for_write = key.clone();
-        let value_for_write = value.clone();
-        let final_for_write = final_path.clone();
-        let temp_for_write = temp_path.clone();
-        let write_meta = tokio::task::spawn_blocking(move || {
-            write_entry_file(
-                &temp_for_write,
-                &final_for_write,
-                &key_for_write,
-                class,
-                &value_for_write,
-            )
+        self.admit(key.into(), move |temp, path, key| {
+            write_entry_file(temp, path, key, class, &value)
         })
         .await
-        .map_err(join_error)??;
-
-        if let Some(meta) = write_meta {
-            let file_len = meta.file_len;
-            if let Some(old) = self.inner.entries.insert(key, Arc::new(meta)) {
-                self.inner
-                    .resident_bytes
-                    .fetch_sub(old.file_len, Ordering::Relaxed);
-                self.inner.class_resident_bytes[old.class as usize]
-                    .fetch_sub(old.file_len, Ordering::Relaxed);
-            }
-            self.inner
-                .resident_bytes
-                .fetch_add(file_len, Ordering::Relaxed);
-            self.inner.class_resident_bytes[class as usize].fetch_add(file_len, Ordering::Relaxed);
-        } else if !self.inner.entries.contains_key(&key) {
-            // A prior process may already have published this immutable key.
-            if let Ok((stored_key, meta)) = read_entry_metadata(&final_path)
-                && stored_key == key
-            {
-                self.inner
-                    .resident_bytes
-                    .fetch_add(meta.file_len, Ordering::Relaxed);
-                self.inner.class_resident_bytes[meta.class as usize]
-                    .fetch_add(meta.file_len, Ordering::Relaxed);
-                self.inner.entries.insert(key, Arc::new(meta));
-            }
-        }
-        self.finish_admission(&admit_key, guard).await
     }
 
     /// Atomically persist one byte range from an existing local file without
@@ -1071,14 +1009,25 @@ impl PersistentByteStore {
         offset: u64,
         len: u64,
     ) -> std::io::Result<()> {
-        let key = key.into();
+        let source = source.as_ref().to_path_buf();
+        self.admit(key.into(), move |temp, path, key| {
+            write_entry_file_range(temp, path, key, class, &source, offset, len)
+        })
+        .await
+    }
+
+    /// Take `key` in unless it is resident: `write` (temporary path, final path,
+    /// key) makes its file, or returns `None` when a file is already there.
+    async fn admit<W>(&self, key: String, write: W) -> std::io::Result<()>
+    where
+        W: FnOnce(&Path, &Path, &str) -> std::io::Result<Option<EntryMeta>> + Send + 'static,
+    {
         if key.len() > MAX_KEY_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "persistent cache key exceeds 16 MiB",
             ));
         }
-        let admit_key = key.clone();
         let guard = Arc::clone(&self.inner.mutation).lock_owned().await;
         if let Some(existing) = self.inner.entries.get(&key) {
             existing.touch.store(self.next_tick(), Ordering::Relaxed);
@@ -1094,27 +1043,25 @@ impl PersistentByteStore {
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        let source = source.as_ref().to_path_buf();
-        let key_for_write = key.clone();
-        let final_for_write = final_path.clone();
-        let temp_for_write = temp_path.clone();
-        let write_meta = tokio::task::spawn_blocking(move || {
-            write_entry_file_range(
-                &temp_for_write,
-                &final_for_write,
-                &key_for_write,
-                class,
-                &source,
-                offset,
-                len,
-            )
+        let (key_for_write, final_for_write) = (key.clone(), final_path.clone());
+        let written = tokio::task::spawn_blocking(move || {
+            write(&temp_path, &final_for_write, &key_for_write)
         })
         .await
         .map_err(join_error)??;
 
-        if let Some(meta) = write_meta {
-            let file_len = meta.file_len;
-            if let Some(old) = self.inner.entries.insert(key, Arc::new(meta)) {
+        // Without a new file, a prior process already published this key.
+        let meta = match written {
+            Some(meta) => Some(meta),
+            None if self.inner.entries.contains_key(&key) => None,
+            None => read_entry_metadata(&final_path)
+                .ok()
+                .filter(|(stored_key, _)| *stored_key == key)
+                .map(|(_, meta)| meta),
+        };
+        if let Some(meta) = meta {
+            let (class, file_len) = (meta.class as usize, meta.file_len);
+            if let Some(old) = self.inner.entries.insert(key.clone(), Arc::new(meta)) {
                 self.inner
                     .resident_bytes
                     .fetch_sub(old.file_len, Ordering::Relaxed);
@@ -1124,19 +1071,9 @@ impl PersistentByteStore {
             self.inner
                 .resident_bytes
                 .fetch_add(file_len, Ordering::Relaxed);
-            self.inner.class_resident_bytes[class as usize].fetch_add(file_len, Ordering::Relaxed);
-        } else if !self.inner.entries.contains_key(&key)
-            && let Ok((stored_key, meta)) = read_entry_metadata(&final_path)
-            && stored_key == key
-        {
-            self.inner
-                .resident_bytes
-                .fetch_add(meta.file_len, Ordering::Relaxed);
-            self.inner.class_resident_bytes[meta.class as usize]
-                .fetch_add(meta.file_len, Ordering::Relaxed);
-            self.inner.entries.insert(key, Arc::new(meta));
+            self.inner.class_resident_bytes[class].fetch_add(file_len, Ordering::Relaxed);
         }
-        self.finish_admission(&admit_key, guard).await
+        self.finish_admission(&key, guard).await
     }
 
     /// Read and checksum-verify a complete value.

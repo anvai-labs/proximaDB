@@ -34,9 +34,9 @@ The store behind `cache_local_disk_path` had one least-recently-used order for a
 more faults that showed only when it was full:
 
 * **A full store took in nothing new.** A new entry ranks below every entry that was ever read, so
-  a full store whose entries had all been read evicted each newcomer at once: 0 hits in 1,000 reads
-  of a new 50-key working set. A key written again soon after its eviction now enters as if just
-  read (`a_full_cache_adapts_to_a_new_working_set`).
+  a full store whose entries had all been read evicted each newcomer at once. A key written again
+  soon after its eviction now enters as if just read: `a_full_cache_adapts_to_a_new_working_set`
+  counts 108 hits in 120 reads of new keys, and 0 without this rule.
 * **Each eviction scanned the whole index for one entry.** One scan now frees 1/64 of the budget
   and at most one entry more (`eviction_does_not_scan_the_index_for_every_write`,
   `eviction_frees_the_batch_and_at_most_one_entry_more`).
@@ -49,8 +49,9 @@ more faults that showed only when it was full:
 Limits: a second pass over the same keys, soon after the first, counts as use, so a repeated
 scan can displace entries; a share is equal, not weighted by tier; an idle tenant's entries keep its share until the
 others stop needing room or its collections are dropped; survivor ranges still yield to
-invariants of the same owner, whatever their age; an entry larger than a share goes first, even one in
-heavy use; for a tenant that is itself named `tenants`, each collection counts as an owner.
+invariants of the same owner, whatever their age; in an owner above its share, an entry larger than the
+share goes first, even one in heavy use; for a tenant that is itself named `tenants`, each collection
+counts as an owner (untyped layout).
 The criteria below are about the DRAM caches and
 stay open.
 
