@@ -234,6 +234,18 @@ macro_rules! forward_filesystem_impl {
             }
         ], [$($rest),*]);
     };
+    (@munch $ty:ty, $inner:ident, [$($acc:tt)*], [copy_with_options $(, $rest:ident)*]) => {
+        $crate::forward_filesystem_impl!(@munch $ty, $inner, [$($acc)*
+            async fn copy_with_options(
+                &self,
+                from: &str,
+                to: &str,
+                options: Option<$crate::FileOptions>,
+            ) -> $crate::FsResult<()> {
+                self.$inner.copy_with_options(from, to, options).await
+            }
+        ], [$($rest),*]);
+    };
     (@munch $ty:ty, $inner:ident, [$($acc:tt)*], [move_file $(, $rest:ident)*]) => {
         $crate::forward_filesystem_impl!(@munch $ty, $inner, [$($acc)*
             async fn move_file(&self, from: &str, to: &str) -> $crate::FsResult<()> {

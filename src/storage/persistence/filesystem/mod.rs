@@ -922,8 +922,7 @@ impl FilesystemFactory {
         // (the TD-096 PROXIMADB_COUNT_FS_IO CountingFileSystem) mint a fresh Arc
         // per lookup and would silently defeat a ptr_eq check. Only cloud groups
         // take this path — their whole-object copy() avoids the unsupported
-        // streaming API (today's backend copy() is client-side read+write;
-        // server-side copy is a follow-up optimization).
+        // streaming API, and on S3 the store copies the object itself.
         let same_cloud_backend = match (extract_scheme(from_url), extract_scheme(to_url)) {
             (Ok(from_scheme), Ok(to_scheme)) => {
                 use crate::storage::persistence::filesystem::scheme_validation::FilesystemScheme;

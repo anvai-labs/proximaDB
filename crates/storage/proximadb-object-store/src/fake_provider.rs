@@ -43,8 +43,12 @@ struct FakeState {
     objects: BTreeMap<String, Bytes>,
     received: Vec<ReceivedRequest>,
     list_page_size: Option<usize>,
-    /// Answer the next N data requests with this status.
-    inject: Option<(u32, u16)>,
+    /// Serve this many data requests, then answer N with this status.
+    inject: Option<(u32, u32, u16)>,
+    /// After this many more data requests, store these bytes at this path.
+    replace: Option<(u32, String, Bytes)>,
+    /// Answer a copy with 200 and an error in the body, and store nothing.
+    broken_copies: bool,
     /// Omit `Content-Length` on LIST responses (exercises the streamed count).
     chunked_lists: bool,
     token_expires_in_secs: u64,
@@ -90,7 +94,24 @@ impl FakeProvider {
 
     /// Answer the next `n` data requests (not token requests) with `status`.
     pub fn fail_next(&self, n: u32, status: u16) {
-        self.lock().inject = Some((n, status));
+        self.fail_after(0, n, status);
+    }
+
+    /// Serve `served` data requests, then answer the next `n` with `status`.
+    pub fn fail_after(&self, served: u32, n: u32, status: u16) {
+        self.lock().inject = Some((served, n, status));
+    }
+
+    /// Serve `served` data requests, then store `bytes` at `path`, as another
+    /// writer would.
+    pub fn replace_after(&self, served: u32, path: &str, bytes: impl Into<Bytes>) {
+        self.lock().replace = Some((served, path.to_string(), bytes.into()));
+    }
+
+    /// Answer every copy with 200 and an error in the body, storing nothing, as
+    /// S3 may.
+    pub fn break_copies(&self) {
+        self.lock().broken_copies = true;
     }
 
     /// Seed an object at `path` (e.g. `/bucket/key`).
@@ -283,6 +304,9 @@ impl FakeState {
                     return respond(404, &[], Bytes::new(), true);
                 };
                 let mut headers = object_headers(&bytes);
+                if header("if-match").is_some_and(|wanted| wanted != headers[0].1) {
+                    return respond(412, &[], Bytes::new(), true);
+                }
                 if method == "HEAD" {
                     let mut r = respond(200, &headers, Bytes::new(), false);
                     r.headers_mut().insert(
@@ -344,6 +368,10 @@ impl FakeState {
                     return respond(412, &[], Bytes::new(), true);
                 }
                 let source = header("x-amz-copy-source").or_else(|| header("x-ms-copy-source"));
+                if source.is_some() && self.broken_copies {
+                    let xml = "<Error><Code>AccessDenied</Code></Error>";
+                    return respond(200, &[], Bytes::from(xml), true);
+                }
                 let bytes = match source {
                     Some(src) => {
                         // S3 sends `bucket/key`; Azure sends a full URL.
@@ -453,11 +481,22 @@ impl HttpService for FakeService {
                 Bytes::from(body),
                 true,
             )
-        } else if let Some((n, status)) = state.inject.filter(|(n, _)| *n > 0) {
-            state.inject = (n > 1).then_some((n - 1, status));
+        } else if let Some((0, n, status)) = state.inject.filter(|(_, n, _)| *n > 0) {
+            state.inject = (n > 1).then_some((0, n - 1, status));
             respond(status, &[], Bytes::new(), true)
         } else {
-            state.handle(&method, &path, &q, &parts.headers, body)
+            if let Some((served, _, _)) = state.inject.as_mut() {
+                *served = served.saturating_sub(1);
+            }
+            let response = state.handle(&method, &path, &q, &parts.headers, body);
+            match state.replace.take() {
+                Some((served, path, bytes)) if served <= 1 => {
+                    state.objects.insert(path, bytes);
+                }
+                Some((served, path, bytes)) => state.replace = Some((served - 1, path, bytes)),
+                None => {}
+            }
+            response
         };
         state.received.push(ReceivedRequest {
             method,
