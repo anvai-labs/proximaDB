@@ -529,9 +529,12 @@ let scan = scan.with_read_window_growth(ReadWindowGrowth::Off);
 ```
 
 The host supplies intent. AnvaiReader owns footer prefetch, eligibility,
-retained window budgets and fallback. The preference is independent of
-Arrow batch rows, manifest overlap, range caching and grant checks. An
-explicit `Off` must survive any future change to the inherited default.
+retained window budgets and fallback. This adapter uses the published-read
+entry point. Raw pgdatalake COW/rewrite handles and `ReadTaskOptions::default()`
+remain `Off`; the adapter does not route through those internal paths. The
+preference is independent of Arrow batch rows, manifest overlap, range caching
+and grant checks. An explicit `Off` must survive any future change to the
+inherited default.
 See the [five-mode comparison](qualification/native-sql/READ_WINDOWS.md).
 
 ## Host execution contract
