@@ -153,7 +153,7 @@ with header `X-Embed-Source: native` (omit `vector` to let the server embed).
 *Search:*
 [source,json]
 ----
-{"vector":[0.1,0.2,0.3],"top_k":10,"filter":{"category":"tech"}}
+{"vector":[0.1,0.2,0.3],"top_k":10,"filters":[{"field":"category","op":"eq","value":"tech"}]}
 ----
 
 == Headers

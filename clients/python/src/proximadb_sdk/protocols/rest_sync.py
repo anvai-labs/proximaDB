@@ -2210,10 +2210,7 @@ class ProximaDBClient:
             resp = self._make_request(
                 "POST",
                 f"/api/v2/collections/{collection_id}/search?cursor={cursor}",
-                json={
-                    "include_vector": include_vectors,
-                    "include_metadata": include_metadata,
-                },
+                json={"include_vector": include_vectors},
                 timeout=timeout or self.config.timeout,
             )
             data = resp.json()

@@ -233,8 +233,7 @@ curl -X POST http://localhost:5678/api/v2/collections/products/search \
   -H "Content-Type: application/json" \
   -d '{
     "vector": [0.1, 0.2, 0.3],
-    "top_k": 5,
-    "include_metadata": true
+    "top_k": 5
   }'
 ```
 
