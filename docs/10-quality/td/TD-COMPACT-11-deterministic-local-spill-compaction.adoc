@@ -123,6 +123,22 @@ authoritative, proving the retirement ordering, but the run is not accepted as
 only upload source and publishes it directly by bounded multipart commit; the
 10M recall/GET/latency matrix must be rerun on that path.
 
+== Found on Garage (2026-12-25)
+
+100,000 rows of 768 dimensions, one 403 MB segment, a store on the local network:
+
+* **The in-memory path had the same publication defect.** S5 above fixed it for spilled merges
+  only. A merge that ran in memory read its 403 MB staging object back and sent it again as one PUT,
+  which has to end within the client's request timeout (30 s by default). It timed out six times and
+  the finished merge was discarded. The same copy made by the store took 0.1 s. A copy inside one S3
+  bucket is now one request that the store carries out; a copy that needs an access tier, crosses
+  buckets, runs on Azure or was refused by S3 goes in 8 MiB parts
+  (`an_s3_copy_is_one_request_that_carries_no_bytes`,
+  `a_copy_by_parts_gives_the_same_bytes_and_tier`). GCS still reads and rewrites the whole object.
+* **Open: a segment with the exact f32 tier cannot spill** (`compaction_spill.rs`, "bounded
+  exact-tier projection is required before spill"). When such a merge does not fit in memory either,
+  the collection is not merged at all, and nothing but the log says so (TD-COMPACT-12).
+
 == Exit criteria
 
 TD-COMPACT-11 closes only when spill is default-OFF but fully wired, the failure

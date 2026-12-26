@@ -135,6 +135,7 @@ impl AwsS3FileSystem {
             identity: ("s3", "s3"),
             append_error: "S3 objects do not support append",
             storage_class: ObjectAccessTier::as_s3_storage_class,
+            copies_objects: true,
             build_store,
         }))
     }

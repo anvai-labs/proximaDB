@@ -9,6 +9,10 @@ with one PUT per copy in place of a multipart upload, and the check for a due
 compaction reuses the listing the flush already fetched. The first small flush of a
 collection on S3 sends five requests at the PUT price instead of ten (TD-METERDIR-1).
 
+**Fixed (S3 and Azure):** a merged segment no longer has to be downloaded and uploaded
+again in one request to go live, which failed when that took longer than the request
+timeout. S3 copies the object itself; other copies go in 8 MiB parts (TD-COMPACT-11).
+
 **Fixed (local disk cache):** the cache's directories are open to the server's own user
 only (Unix); if their mode cannot be set, the cache stays off with a warning. Dropping
 a collection also removes the whole-segment and region copies kept for a pinned

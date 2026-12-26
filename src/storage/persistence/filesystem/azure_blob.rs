@@ -170,6 +170,7 @@ impl AzureBlobFileSystem {
             identity: ("adls", "az"),
             append_error: "block blobs do not support append",
             storage_class: ObjectAccessTier::as_azure_access_tier,
+            copies_objects: false,
             build_store,
         }))
     }
