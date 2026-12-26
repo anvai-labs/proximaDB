@@ -535,10 +535,13 @@ impl SstEngine {
                         .await
                         .context("Failed to create PAX staging directory")?;
                 }
+                // The first row can be a delete, which has none.
                 let embedding_count = sorted_vectors
-                    .first()
-                    .map(|(_, rec)| rec.embeddings.len().max(1))
-                    .unwrap_or(1);
+                    .iter()
+                    .map(|(_, rec)| rec.embeddings.len())
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
                 let records: Vec<_> = sorted_vectors.into_iter().map(|(_, rec)| rec).collect();
                 let collection_id = params.collection_id.as_deref().unwrap_or("default");
                 let schema_fingerprint = params.schema_fingerprint();
@@ -2830,6 +2833,46 @@ mod tests {
             "expected at least one flushed segment under {base_location}"
         );
         exts
+    }
+
+    /// TD-FLUSH-9: a delete has no embedding, and can sort before the rows that have several.
+    /// Raw vectors, because the default encoding keeps one embedding per row (TD-SST-5).
+    #[tokio::test]
+    async fn a_delete_in_front_does_not_cost_the_rows_their_second_embedding() {
+        let engine = create_test_engine().await;
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let mut deleted = create_test_vector("a", vec![]);
+        deleted.embeddings.clear();
+        deleted.valid_to_ns = Some(0);
+        let mut row = create_test_vector("b", vec![1.0, 0.0, 0.0, 0.0]);
+        let mut second = row.embeddings[0].clone();
+        second.modality = "second".to_string();
+        row.embeddings.push(second);
+        let base = temp_dir.path().to_str().unwrap();
+        flush_segment_exts(
+            &engine,
+            "two_embeddings",
+            base,
+            vec!["pax_vector_format:off".to_string()],
+            vec![deleted, row],
+        )
+        .await;
+
+        let segment = walkdir::WalkDir::new(base)
+            .into_iter()
+            .flatten()
+            .find(|file| file.path().extension().is_some_and(|ext| ext == "pax"))
+            .expect("segment");
+        let bytes = std::fs::read(segment.path()).unwrap();
+        let rows = crate::storage::engines::sst::segment_format::read_segment_records(
+            &bytes,
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
+        let count = |id: &str| rows.iter().find(|r| r.oid == id).unwrap().embeddings.len();
+        assert_eq!((count("a"), count("b")), (0, 2));
     }
 
     /// R6 (TD-FPRUNE-1 liveness): an untrained L0 beside a levelled ladder

@@ -273,6 +273,11 @@ impl ParquetReader {
             let mut vector_values = Vec::with_capacity(num_rows);
 
             for row in 0..num_rows {
+                // A null entry is a row without a vector (TD-NOVA-1).
+                if fixed_list.is_null(row) {
+                    vector_values.push(Vec::new());
+                    continue;
+                }
                 let start = row * list_size;
                 let end = start + list_size;
                 let vector: Vec<f32> = (start..end).map(|i| float_array.value(i)).collect();

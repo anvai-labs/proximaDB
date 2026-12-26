@@ -620,10 +620,8 @@ fn vector_table_delete_is_invisible_to_every_read_e2e() {
 
 /// pgwire INSERT carried `updated_at_ns = 0` (only DELETE tombstones were
 /// stamped), so any "newer stamp wins" rule lost to the tombstone. After
-/// INSERT → flush → DELETE → re-INSERT → flush, the memtable keeps only the
-/// tombstone (flush retains tombstone-only batches) and storage holds both
-/// zero-stamped versions: the by-key read hid the live re-insert, or served the
-/// deleted original. Writes are now stamped at the WAL write boundary.
+/// INSERT → flush → DELETE → re-INSERT → flush, the by-key read hid the live
+/// re-insert, or served the deleted original. Writes are now stamped at the WAL write boundary.
 #[test]
 fn vector_table_reinsert_after_delete_survives_flush_e2e() {
     run(async {

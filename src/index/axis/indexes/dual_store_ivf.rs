@@ -2259,16 +2259,21 @@ impl crate::index::axis::index_factory::AxisVectorIndex for UnifiedIvfIndex {
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
-        // Remove vector from vectors map
-        let key = PartitionedKey::new(self.collection_id.clone(), id.to_string());
-        self.vectors.remove(&key.to_string());
-
-        // Note: We don't remove from posting lists here as that would require
-        // scanning all clusters. This will be handled during compaction.
-
         // TD-064: drop cached filterable metadata for this id.
         self.filterable_metadata.remove(id);
-
+        // The posting list keeps its entry: taking it out means a scan of the clusters.
+        // Without the id mapping no search resolves it.
+        if self.id_mapping.remove_by_external(id).is_none() {
+            return Ok(());
+        }
+        self.binary_codes.remove(id);
+        self.quantized_vectors.remove(id);
+        if let Some(vectors) = self.vectors.get(&self.collection_id) {
+            vectors
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(id);
+        }
         self.vector_count.fetch_sub(1, Ordering::Relaxed);
         Ok(())
     }
@@ -3032,6 +3037,41 @@ mod tests {
         assert!(!should_early_terminate(0.99, 1.0)); // rt 1.0 disables
         assert!(should_early_terminate(0.6, 0.5)); // gap above bar
         assert!(!should_early_terminate(0.4, 0.5)); // gap below bar
+    }
+
+    /// TD-FLUSH-9: a flushed delete takes the row out of this index.
+    #[tokio::test]
+    async fn a_removed_row_is_not_found_and_can_come_back() {
+        use crate::index::axis::index_factory::AxisVectorIndex;
+        for binary in [true, false] {
+            let mut config = binary_ivf_config(4, 2);
+            config.use_binary = binary;
+            let mut index = UnifiedIvfIndex::new("removed".to_string(), config).unwrap();
+            let data = mixed_sign_vectors();
+            train_and_add(&mut index, &data).await;
+            let (id, vector) = data[0].clone();
+            let found = async |index: &UnifiedIvfIndex| {
+                let hits = index.search_with_quantized_acceleration(&vector, data.len(), Some(2));
+                let hits = hits.await.unwrap();
+                hits.iter().filter(|(hit, _)| *hit == id).count()
+            };
+            assert_eq!(found(&index).await, 1, "binary {binary}");
+            index.quantized_vectors.insert(id.clone(), vec![1]);
+            for unknown_or_known in ["unknown", &id, &id] {
+                index.remove(unknown_or_known).await.unwrap();
+            }
+            assert_eq!(found(&index).await, 0, "binary {binary}");
+            assert!(!index.binary_codes.contains_key(&id), "its code is freed");
+            assert!(!index.quantized_vectors.contains_key(&id), "and this one");
+            assert_eq!(index.len(), data.len() - 1, "binary {binary}");
+            let stored = |index: &UnifiedIvfIndex| {
+                let vectors = index.vectors.get("removed").unwrap();
+                vectors.read().unwrap().get(&id).is_some()
+            };
+            assert!(!stored(&index), "its stored vector is freed");
+            index.add(id.clone(), vector.clone()).await.unwrap();
+            assert_eq!(found(&index).await, 1, "binary {binary}");
+        }
     }
 
     #[tokio::test]

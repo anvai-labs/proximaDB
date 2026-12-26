@@ -251,10 +251,9 @@ async fn recall_and_leaks(
 /// the audit's vector gap. A deleted vector is the ANN recall hazard (visited-then-
 /// filtered). The relational OLAP read-merge does NOT apply to vector (you can't
 /// merge a WAL delta into HNSW), so this targets the IMPLEMENTED default path: MVCC
-/// tombstones remain durable in WAL while vector-only batches materialize to immutable
-/// segments. Physical deletion/reclamation requires the deletion-vector path. The
+/// tombstones go to immutable segments with the rows beside them. Physical deletion/reclamation requires the deletion-vector path. The
 /// contract pinned here is that (a) deleted ids never surface and (b) recall@k over the
-/// LIVE set holds across vector flushes without accidentally retiring tombstone batches.
+/// LIVE set holds across flushes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vector_ann_recall_under_deletes_and_compaction() {
     let server = TestPgServer::start().await.expect("server start");

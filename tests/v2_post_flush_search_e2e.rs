@@ -492,12 +492,8 @@ async fn v2_scan_hides_a_record_deleted_after_flush() {
     );
 }
 
-/// The by-id read must not let a STALE unflushed tombstone hide a newer flushed
-/// copy. Flush retires vector batches but deliberately retains tombstone-only
-/// batches (tombstone persistence is still open, TD-USUB-1), so after
-/// delete → re-insert → flush the memtable holds only the old tombstone while
-/// storage holds the live re-insert. A by-id read that trusted the memtable's
-/// dead winner without consulting storage returned 404 for a live record.
+/// The by-id read must not let an older tombstone hide a newer copy. After
+/// delete → re-insert → flush, storage holds both (TD-FLUSH-9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_get_returns_a_record_reinserted_after_delete_and_flush() {
     let server = TestPgServer::start().await.expect("server start");
@@ -543,7 +539,7 @@ async fn v2_get_returns_a_record_reinserted_after_delete_and_flush() {
     upsert(1.0).await;
     sleep(Duration::from_millis(500)).await;
 
-    // Flush: the re-insert goes to storage; the tombstone-only batch stays.
+    // Flush: the tombstone and the re-insert go to storage.
     force_flush(&server, &name).await.expect("force flush");
 
     let get = http
@@ -1054,8 +1050,8 @@ async fn v2_compact_full_response_reports_provenance_and_target_override() {
 // `Equals` conditions, and evaluates the predicate per record. Tombstones
 // and superseding versions carry props that never match the queried value,
 // so a filtered query must still see them — otherwise the stale flushed copy
-// wins the merge. The reinsert test pins the opposite hazard: a stale
-// retained tombstone must not hide a newer flushed copy.
+// wins the merge. The reinsert test pins the opposite hazard: an older
+// tombstone must not hide a newer copy.
 // ---------------------------------------------------------------------------
 
 /// A fresh server plus a uniquely-named SST collection with a filterable

@@ -344,14 +344,13 @@ impl ZeroOverheadCollection {
     /// Remove a vector by ID
     pub fn remove(&mut self, id: &str) -> Option<ZeroOverheadVector> {
         if let Some((_, index)) = self.id_index.remove(id) {
-            // Update indices for all vectors after the removed one
-            for mut entry in self.id_index.iter_mut() {
-                if *entry.value() > index {
-                    *entry.value_mut() -= 1;
-                }
+            // The last vector takes the free place, so no other one moves.
+            let removed = self.vectors.swap_remove(index);
+            if let Some(moved) = self.vectors.get(index) {
+                let id = moved.id(self.config.vector_size_bytes());
+                self.id_index.insert(id.to_string(), index);
             }
-            // Remove and return the vector
-            Some(self.vectors.remove(index))
+            Some(removed)
         } else {
             None
         }
@@ -428,6 +427,23 @@ mod tests {
         // Memory efficiency check
         // 3 * 4 bytes (vector) + 4 bytes (id) = 16 bytes per vector
         assert_eq!(collection.avg_bytes_per_vector(), 16.0);
+    }
+
+    #[test]
+    fn a_removal_leaves_every_other_id_on_its_own_vector() {
+        let mut collection = ZeroOverheadCollection::new(ZeroOverheadCollectionConfig::fp32(1));
+        for n in 0..5 {
+            collection.add_fp32(format!("r{n}"), &[n as f32]).unwrap();
+        }
+        for removed in ["r1", "r4", "r0", "unknown"] {
+            collection.remove(removed);
+        }
+        assert_eq!(collection.len(), 2);
+        for n in 0..5 {
+            let view = collection.get(&format!("r{n}"));
+            let vector = view.map(|view| view.as_f32().unwrap().to_vec());
+            assert_eq!(vector, [2, 3].contains(&n).then(|| vec![n as f32]), "r{n}");
+        }
     }
 
     #[test]

@@ -1,0 +1,34 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-AXIS-5: the server has two AXIS index managers, and a flush cleans the one that no search uses
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-25)
+| Severity | Medium: memory growth, only with `enable_axis_indexes = true` (opt-in).
+| Component | `src/storage/engine.rs`, `src/network/shared_services.rs`, `src/index/mod.rs`, `src/storage/flush_materializer.rs`
+| Relates to | TD-FLUSH-1, TD-FLUSH-9, TD-AXIS-2
+|===
+
+== Problem
+
+`SharedServices::new` and `StorageEngine::new` each make an `AxisManager`. The server makes the services
+first, so searches, the SST engine and the flush hook use the one of the services. Every flush gets the other
+one: `index::get_global_axis_manager()` and `StorageEngine.axis_index_manager`.
+
+Observed on 2026-12-25 with addresses printed in `sst_partial_index_search_e2e`: the manager that the flush
+cleaned had no index, and the search returned a row from the other one.
+
+So `clear_collection_vectors` after a flush (TD-FLUSH-1, phase 1) clears an empty map. By reading: the
+`collection_vectors` of the serving manager are never cleared by a flush, and its memory grows with the
+table. Not measured.
+
+== Fix direction
+
+One manager per server: the storage engine takes the one of the services. Then the flush gets no separate
+argument. Check first what a clear after every flush costs: it also ends the segment coverage, so the next
+search fills the index again.
+
+TD-FLUSH-9 removes flushed deletes through `axis_flush_hook::flush_axis_manager()`, which is the serving
+manager.
