@@ -1012,15 +1012,35 @@ impl<V: Clone + Send + Sync + 'static> TenantCache<V> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<V, E>>,
     {
+        let (value, outcome) = self
+            .get_or_load_memory_only(key.clone(), weight, loader)
+            .await?;
+        if outcome == CacheReadOutcome::Loaded
+            && let Some(l2) = &self.l2
+        {
+            let _ = l2.put(&key, weight, value.clone()).await;
+        }
+        Ok((value, outcome))
+    }
+
+    /// [`Self::get_or_load`] that keeps a loaded value in DRAM and does not write
+    /// the attached L2: for values that overlap each other, which would fill it
+    /// with copies of the same bytes.
+    pub async fn get_or_load_memory_only<F, Fut, E>(
+        &self,
+        key: CacheKey,
+        weight: u32,
+        loader: F,
+    ) -> Result<(V, CacheReadOutcome), E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<V, E>>,
+    {
         if let Some(found) = self.lookup(&key).await {
             return Ok(found);
         }
         // `lookup` already recorded the miss.
         let value = loader().await?;
-
-        if let Some(l2) = &self.l2 {
-            let _ = l2.put(&key, weight, value.clone()).await;
-        }
         self.insert_l1(key, weight, value.clone()).await;
         Ok((value, CacheReadOutcome::Loaded))
     }

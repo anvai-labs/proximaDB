@@ -1,0 +1,33 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-CACHE-14: the disk cache is not filled for segments that already exist
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.**
+| Priority | MEDIUM. A server with an empty disk and existing data pays the uncached number of requests until its segments are merged.
+| Component | `src/storage/engines/sst/survivor_range_cache.rs` (`get_or_fetch_in_parent`); `segment_io.rs` (background warm)
+| Relates to | TD-CACHE-9, TD-CACHE-7 (restart warming), TD-CACHE-13
+| Found | 2026-12-26, first measurement of the default disk cache
+|===
+
+== Problem
+
+A flush or merge stores the SQ8 region of its segment on disk. A read of another segment keeps its ranges
+in DRAM only: they differ from query to query and overlap, and on disk 200 queries left 4 GB of them for one
+404 MB segment. So a replaced node, or a server that had no disk cache before, starts with none of these
+regions on disk.
+
+== Fix
+
+Count the bytes read from each region that is not on disk. Once they reach the size of the region, fetch it
+whole in the background, one fetch per region, under the owner of the read. That never costs more than twice
+the bytes of the best choice made in hindsight. Skip a region larger than a set share of the budget.
+
+== Exit criteria
+
+* a test: ranges below the region's size fetch nothing extra; at the size, one fetch; concurrent queries
+  still one;
+* the acceptance script with a disk emptied between the phases: requests per query fall to those of a
+  written segment after the first few queries, and the cache is no larger than the regions.

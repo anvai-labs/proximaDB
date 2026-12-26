@@ -82,17 +82,18 @@ The persistent tier is on by default when a storage location is on an object sto
 [storage.sst_config]
 cache_local_disk_path = "/var/lib/proximadb/cache" # unset => {data_dir}/pax-cache over an object store, else none
 cache_local_disk_max_gb = 100                # 0 => off; unset => half of the free disk, at most 100
-cache_on_write = "invariant"                 # none | invariant | all
+cache_on_write = "auto"                      # none | invariant | all; auto => all with a disk cache
 ----
 
 The corresponding `PROXIMADB_CACHE_*` config mirrors are registered in
 `ENV_GATE_REGISTRY.adoc`. The path must be local; URLs are rejected. A zero
 budget disables the persistent tier.
 
-`cache_on_write = invariant` is the default because immutable control and
+Without a disk cache the default is `invariant`, because immutable control and
 Region-A bytes are already writer-owned and bounded by the invariant-cache
-policy. `all` additionally retains SQ8 and is the first-query-after-write
-benchmark policy. Population is not described as free: it performs memory
+policy. `all` additionally retains SQ8, and is the default with a disk cache
+(2026-12-26): a read puts an SQ8 region on disk only when it fetched the whole
+region, because the ranges of queries overlap and add up to many times it. Population is not described as free: it performs memory
 retention, hashing, checksumming, and an optional local write, but no extra
 encoding or object-store GET.
 

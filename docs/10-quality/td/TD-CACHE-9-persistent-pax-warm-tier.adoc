@@ -111,7 +111,11 @@ must not be presented as Azure WAN latency.
 With no path configured the cache is on when a storage location is on an object store, under
 `{data_dir}/pax-cache`, with half of the space that is free or already held by it, at most 100 GiB.
 `StorageConfig::effective_sst_config` settles path and budget from environment, file and default, so
-the engine, the root lease and cold backup agree. Known limits:
+the engine, the root lease and cold backup agree. `cache_on_write` unset is then `all`. Known limits:
+
+* a segment that this server did not write, or wrote before the cache was on, gets its SQ8 region on
+  disk only at its next merge, or when a query reads the whole region. Until then its ranges are kept
+  in DRAM only (TD-CACHE-14);
 
 * the budget is read once, at start (TD-CACHE-13): `cache_local_disk_max_gb` sets a fixed one;
 * on a server with local and object-store locations the cache also holds copies of local segments;

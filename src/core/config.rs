@@ -1037,6 +1037,10 @@ impl StorageConfig {
         if sst.cache_local_disk_max_gb == Some(0) {
             sst.cache_local_disk_path = None;
         }
+        // Reads put only whole regions on disk, and a write has them at hand.
+        if sst.cache_on_write == CacheOnWritePolicy::Auto && sst.cache_local_disk_path.is_some() {
+            sst.cache_on_write = CacheOnWritePolicy::All;
+        }
     }
 
     /// Resolve the SST configuration that every runtime SST instance must use.
@@ -1666,7 +1670,8 @@ pub struct SstConfig {
     /// 100 GiB. Env override: `PROXIMADB_CACHE_LOCAL_DISK_MAX_GB`.
     #[serde(default)]
     pub cache_local_disk_max_gb: Option<u64>,
-    /// Post-publication write-time cache population policy. Env override:
+    /// What a flush or compaction puts in the cache. Unset: `all` with a disk
+    /// cache, else `invariant`. Env override:
     /// `PROXIMADB_CACHE_ON_WRITE`.
     #[serde(default)]
     pub cache_on_write: CacheOnWritePolicy,
@@ -1955,10 +1960,12 @@ fn default_probe_cap_mb() -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheOnWritePolicy {
+    /// Not configured: `all` when the disk cache is on, else `invariant`.
+    #[default]
+    Auto,
     /// Preserve lazy read-through behavior.
     None,
     /// Seed control metadata and Region A.
-    #[default]
     Invariant,
     /// Seed invariant data plus the complete SQ8 Region B parent range.
     All,
@@ -1975,7 +1982,7 @@ impl CacheOnWritePolicy {
     }
 
     pub fn includes_invariants(self) -> bool {
-        matches!(self, Self::Invariant | Self::All)
+        matches!(self, Self::Auto | Self::Invariant | Self::All)
     }
 
     pub fn includes_survivors(self) -> bool {
@@ -2482,6 +2489,9 @@ mod sst_config_validation_tests {
                 "PROXIMADB_CACHE_LOCAL_DISK_PATH" => env.0.map(str::to_string),
                 _ => env.1.map(|gb| gb.to_string()),
             });
+            let filled = sst.cache_on_write.includes_survivors();
+            assert_eq!(filled, sst.cache_local_disk_path.is_some());
+            assert!(sst.cache_on_write.includes_invariants());
             (sst.cache_local_disk_path, sst.cache_local_disk_max_gb)
         };
         let unset = (None, None);

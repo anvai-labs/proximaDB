@@ -346,7 +346,9 @@ collection_affinity = true
 # cache_local_disk_max_gb = 100
 # Populate immutable PAX bytes only after atomic publication:
 # "none" | "invariant" (default) | "all".
-# cache_on_write = "invariant"
+# What a flush or merge puts in the cache: none, invariant or all. Unset: all with a
+# disk cache, else invariant.
+# cache_on_write = "all"
 # L0 batches five write files; query-visible L1+ levels merge at three ready
 # files. A completed job re-evaluates the collection so cascaded work drains
 # without leaving three or more ready files at one level. The multiplier
