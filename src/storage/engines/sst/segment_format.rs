@@ -3872,21 +3872,23 @@ pub async fn install_pax_cache_seed_from_local_file(
 ///
 /// Best-effort: any error leaves the cache unchanged (first query pays the
 /// legacy path). A non-coalesced/legacy segment (no `PXH1` prefix) is skipped.
+/// Returns whether it fetched them, and the offset and length of the segment's
+/// quantized vectors (Region B).
 pub async fn prefetch_segment_invariants(
     fs: &dyn proximadb_storage_filesystem_types::FileSystem,
     path: &str,
     cache: &SegmentInvariantsCache,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<(bool, Option<(u64, u64)>)> {
     use proximadb_storage_common::segment_layout::SegmentHeaderPrefix;
-    if cache.get_or_promote(path).await.value().is_some() {
-        return Ok(false); // already warm, or on the local disk
+    if let Some(known) = cache.get_or_promote(path).await.value() {
+        return Ok((false, known.sq8_region())); // already warm, or on the local disk
     }
     let size = fs
         .object_size_resident(path)
         .await
         .map_err(|e| anyhow::anyhow!("prefetch stat {path}: {e}"))?;
     if size < (SEG_HEADER_PREFIX_LEN as u64 + SEGMENT_MAGIC.len() as u64) {
-        return Ok(false);
+        return Ok((false, None));
     }
     let read_len = (SEG_HEADER_PREFIX_LEN as u64).min(size);
     let header_bytes = fs
@@ -3894,7 +3896,7 @@ pub async fn prefetch_segment_invariants(
         .await
         .map_err(|e| anyhow::anyhow!("prefetch header {path}: {e}"))?;
     let Ok(header) = SegmentHeaderPrefix::parse(&header_bytes) else {
-        return Ok(false); // legacy/non-coalesced segment — nothing to warm
+        return Ok((false, None)); // legacy/non-coalesced segment — nothing to warm
     };
     let footer_bytes = fs
         .read_range_resident(path, header.footer_off, header.footer_len)
@@ -3922,7 +3924,7 @@ pub async fn prefetch_segment_invariants(
             }),
         )
         .await;
-    Ok(true)
+    Ok((true, Some((header.sq8_off, header.sq8_len))))
 }
 
 /// ADR-062 / TD-RDSTRAT-6 **scan-then-rerank** over a coalesced-RaBitQ segment
