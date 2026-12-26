@@ -1011,6 +1011,18 @@ async fn local_pax_seed_streams_regions_into_persistent_cache() {
         control.region_bytes.is_none(),
         "streaming seed must not materialize Region A in DRAM"
     );
+    // Reads and removals find the entry under every spelling of the location.
+    let configured = "adls://container/data/1/L2_output.pax";
+    assert!(invariants.get(configured).is_some(), "read as configured");
+    invariants.invalidate(configured);
+    assert!(invariants.get(published).is_none(), "removed by path");
+    let in_memory = SegmentInvariantsCache::new(1 << 20);
+    in_memory.put(configured.to_string(), control.clone());
+    assert!(in_memory.get(published).is_some(), "stored under one name");
+    in_memory
+        .invalidate_prefix_all("abfs://container/data/1")
+        .await;
+    assert!(in_memory.get(published).is_none(), "removed by directory");
     let region_slice = invariants
         .get_region_range(published, 1, header.rabitq_len - 1)
         .await
